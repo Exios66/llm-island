@@ -112,3 +112,20 @@ def test_familiar_to_order():
     assert g.familiar_to("a", 3) == ["c", "e", "b"]
     assert g.familiar_to("a", 10) == ["c", "e", "b", "d"]
     assert g.familiar_to("e", 3) == []
+
+
+def test_same_target_blame_and_gossip_penalised_once():
+    g = init()
+    base = g.get("b", "c")["affinity"]
+    g.update_from_tone("a", ["b"], -0.5, {"blame": "c", "gossip_about": "c"}, 1)
+    assert abs(g.get("b", "c")["affinity"] - (base - 0.04)) < 1e-9
+
+
+def test_unknown_ids_create_no_nodes():
+    g = init()
+    nodes = sorted(g.g.nodes)
+    g.update_from_tone("a", ["b", "zz"], -0.5, {"blame": "ghost"}, 1)
+    g.update_from_tone("nobody", ["b"], 0.5, {}, 1)
+    assert sorted(g.g.nodes) == nodes
+    assert g.get("b", "a")["familiarity"] == 1
+    assert not g.g.has_edge("b", "nobody")

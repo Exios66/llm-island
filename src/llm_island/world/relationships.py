@@ -57,11 +57,13 @@ class RelationshipGraph:
 
     def update_from_tone(self, speaker: str, listeners: list[str], valence: float,
                          flags: dict, tick: int) -> None:
-        targets = ([t for t in (flags.get("blame"), flags.get("gossip_about")) if t]
-                   if valence < 0 else [])
+        if speaker not in self.g:
+            return
+        targets = (sorted({t for t in (flags.get("blame"), flags.get("gossip_about"))
+                           if t and t in self.g}) if valence < 0 else [])
         support = bool(flags.get("support_offer"))
         for listener in listeners:
-            if listener == speaker:
+            if listener == speaker or listener not in self.g:
                 continue
             e = self._edge(listener, speaker)
             e["affinity"] = _clamp(e["affinity"] + 0.08 * valence, -1.0, 1.0)
