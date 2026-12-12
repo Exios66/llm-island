@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import warnings
 from dataclasses import asdict, dataclass, field
 from importlib import resources
@@ -107,7 +108,7 @@ def _fallback_worldview(traits: dict[str, float]) -> str:
     return "Tends to be " + ", ".join(parts) + "."
 
 
-def _make_name(pool: list[str], used: set[str], rng) -> str:
+def _make_name(pool: list[str], used: set[str]) -> str:
     free = [n for n in pool if n not in used]
     if free:
         return free[0]
@@ -132,12 +133,20 @@ def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Per
         spec = dict(explicit[i]) if i < len(explicit) else {}
         pid = spec.pop("id", f"a{i:02d}")
         traits = {a: float(matrix[i, j]) for j, a in enumerate(TRAIT_AXES)}
-        traits.update({k: float(v) for k, v in (spec.pop("traits", None) or {}).items()})
+        unknown_traits: dict[str, float] = {}
+        for k, v in (spec.pop("traits", None) or {}).items():
+            v = float(v)
+            if not math.isfinite(v):
+                continue
+            if k in traits:
+                traits[k] = v
+            else:
+                unknown_traits[k] = v
 
-        age_draw = rng.randint(18, 80)  # always drawn so rng use is independent of overrides
+        age_draw = int(rng.integers(18, 81))  # always drawn so rng use is independent of overrides
         name = spec.pop("name", None)
         if not name:
-            name = _make_name(pool, used, rng)
+            name = _make_name(pool, used)
             used.add(name)
         age = int(spec.pop("age", age_draw))
 
@@ -182,6 +191,8 @@ def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Per
 
         extra = dict(spec.pop("extra", None) or {})
         extra.update(spec)  # unknown explicit keys are stored, nothing more
+        if unknown_traits:
+            extra["traits_unknown"] = unknown_traits
         personas.append(
             Persona(
                 id=pid,

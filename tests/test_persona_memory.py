@@ -1,6 +1,4 @@
 import json
-import random
-
 import numpy as np
 
 from llm_island.agents.memory import AssociativeMemory
@@ -49,7 +47,7 @@ def test_sample_traits_shape_range_and_seeded(recwarn):
 
 
 def test_generate_personas_with_mock():
-    ps = generate_personas(pop(6), MockLLM("m", 1), random.Random(0))
+    ps = generate_personas(pop(6), MockLLM("m", 1), np.random.default_rng(0))
     assert [p.id for p in ps] == [f"a0{i}" for i in range(6)]
     assert len({p.name for p in ps}) == 6
     assert all(p.worldview and 18 <= p.age <= 80 for p in ps)
@@ -60,7 +58,7 @@ def test_generate_personas_with_mock():
 
 def test_explicit_persona_fills_first_slot():
     p = pop(3, personas=[{"name": "Mara Voss", "traits": {"agreeableness": -0.9}, "hometown": "X"}])
-    ps = generate_personas(p, MockLLM("m", 1), random.Random(0))
+    ps = generate_personas(p, MockLLM("m", 1), np.random.default_rng(0))
     assert ps[0].id == "a00" and ps[0].name == "Mara Voss"
     assert ps[0].traits["agreeableness"] == -0.9
     assert ps[0].extra == {"hometown": "X"}
@@ -70,19 +68,19 @@ def test_explicit_persona_fills_first_slot():
 def test_explicit_worldview_and_memories_skip_calls():
     p = pop(1, personas=[{"worldview": "w", "formative_memories": ["m1"]}])
     c = CountingClient(MockLLM("m", 1))
-    ps = generate_personas(p, c, random.Random(0))
+    ps = generate_personas(p, c, np.random.default_rng(0))
     assert c.calls == 0 and ps[0].worldview == "w" and ps[0].formative_memories == ["m1"]
 
 
 def test_llm_failure_falls_back():
-    ps = generate_personas(pop(2), GarbageClient(), random.Random(0))
+    ps = generate_personas(pop(2), GarbageClient(), np.random.default_rng(0))
     assert ps[0].worldview.startswith("Tends to be")
     assert ps[0].reaction_style == "" and ps[0].occupation == ""
     assert ps[0].formative_memories == []
 
 
 def test_names_exhausted_get_suffix():
-    ps = generate_personas(pop(200), MockLLM("m", 1), random.Random(0))
+    ps = generate_personas(pop(200), MockLLM("m", 1), np.random.default_rng(0))
     assert len({p.name for p in ps}) == 200
     assert any(p.name.endswith(" II") for p in ps)
 
@@ -91,15 +89,15 @@ def test_persona_cache_reused(tmp_path):
     path = tmp_path / "sub" / "personas.json"
     p = pop(4, persona_seed=5)
     c = CountingClient(MockLLM("m", 1))
-    first = load_or_generate_personas(p, c, random.Random(0), path)
+    first = load_or_generate_personas(p, c, np.random.default_rng(0), path)
     n = c.calls
     assert n > 0
-    second = load_or_generate_personas(p, c, random.Random(0), path)
+    second = load_or_generate_personas(p, c, np.random.default_rng(0), path)
     assert c.calls == n and second == first
     blob = json.loads(path.read_text())
     assert blob["size"] == 4 and blob["persona_seed"] == 5
     # mismatch regenerates and overwrites
-    third = load_or_generate_personas(pop(4, persona_seed=6), c, random.Random(0), path)
+    third = load_or_generate_personas(pop(4, persona_seed=6), c, np.random.default_rng(0), path)
     assert c.calls > n and json.loads(path.read_text())["persona_seed"] == 6
     assert third[0].traits != first[0].traits
 
@@ -124,3 +122,12 @@ def test_memory_importance_clamp_ties_and_empty_query():
     b = m.add(2, "same words", 0.5)
     assert m.retrieve("", 2, 2)[0] is b  # tie -> later insertion first
     assert m.retrieve("same", 1, 2) == [b]
+
+
+def test_unknown_and_nonfinite_explicit_traits():
+    p = pop(1, personas=[{"traits": {"agreeableness": 0.5, "charisma": 0.9, "openness": float("nan")}}])
+    ps = generate_personas(p, MockLLM("m", 1), np.random.default_rng(0))
+    assert set(ps[0].traits) == set(TRAIT_AXES)
+    assert ps[0].traits["agreeableness"] == 0.5
+    assert ps[0].traits["openness"] == sample_traits(1, 0)[0, 0]
+    assert ps[0].extra["traits_unknown"] == {"charisma": 0.9}
