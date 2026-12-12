@@ -112,13 +112,19 @@ def summarize_run(run_dir: str | Path) -> dict:
     return summary
 
 
-def summarize_experiment(exp_dir: str | Path) -> pd.DataFrame:
+def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.DataFrame:
+    """One row per run below `exp_dir`, written to `summary.csv`.
+
+    A run's `metrics/summary.json` is reused unless it is missing, older than the run's
+    `events.jsonl`, or `force` is set; then the run is summarised again.
+    """
     exp_dir = Path(exp_dir)
     rows = []
     for ev in sorted(exp_dir.rglob("events.jsonl")):
         run_dir = ev.parent
         sj = run_dir / "metrics" / "summary.json"
-        summary = json.loads(sj.read_text()) if sj.exists() else summarize_run(run_dir)
+        fresh = sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime
+        summary = json.loads(sj.read_text()) if fresh and not force else summarize_run(run_dir)
         start = next((r for r in read_jsonl(ev) if r.get("type") == "run_start"), {})
         condition = start.get("condition", run_dir.parent.name)
         seed = start.get("seed")

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, Sequence
@@ -43,22 +45,25 @@ class _LoggedClient:
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         log = self._log
-        if log.max_calls is not None and log.count >= log.max_calls:
-            raise BudgetExhausted(f"LLM call budget of {log.max_calls} exhausted")
-        resp = self._inner.complete(
-            prompt, system=system, purpose=purpose, agent_id=agent_id, max_tokens=max_tokens
-        )
-        log.count += 1
+        log.reserve()
+        base = {"agent_id": agent_id, "client": self.name, "prompt": prompt,
+                "purpose": purpose, "system": system}  # fmt: skip
+        t0 = time.perf_counter()
+        try:
+            resp = self._inner.complete(
+                prompt, system=system, purpose=purpose, agent_id=agent_id, max_tokens=max_tokens
+            )
+        except Exception as exc:
+            log.release()  # a failed call does not use up the budget
+            log.write({**base, "error": f"{type(exc).__name__}: {exc}",
+                       "latency": time.perf_counter() - t0})  # fmt: skip
+            raise
         log.write(
             {
-                "agent_id": agent_id,
-                "client": self.name,
+                **base,
                 "latency": resp.latency_s,
                 "model": resp.model,
-                "prompt": prompt,
-                "purpose": purpose,
                 "response": resp.text,
-                "system": system,
                 "tokens": {"input": resp.input_tokens, "output": resp.output_tokens},
             }
         )
@@ -66,21 +71,38 @@ class _LoggedClient:
 
 
 class CallLog:
-    """Counts calls, enforces the budget and appends records to llm_calls.jsonl."""
+    """Counts calls, enforces the budget and appends records to llm_calls.jsonl.
+
+    Thread-safe: the budget check-and-count and each file append happen under a lock.
+    Under concurrent calls the order of lines in the file may vary between runs.
+    """
 
     def __init__(self, path: Path | None, max_calls: int | None):
         self.path = Path(path) if path is not None else None
         self.max_calls = max_calls
         self.count = 0
+        self._lock = threading.Lock()
 
     def wrap(self, client: LLMClient) -> LLMClient:
         return _LoggedClient(client, self)
 
+    def reserve(self) -> None:
+        """Count one call, or raise BudgetExhausted if the budget is used up."""
+        with self._lock:
+            if self.max_calls is not None and self.count >= self.max_calls:
+                raise BudgetExhausted(f"LLM call budget of {self.max_calls} exhausted")
+            self.count += 1
+
+    def release(self) -> None:
+        with self._lock:
+            self.count -= 1
+
     def write(self, record: dict[str, Any]) -> None:
         if self.path is None:
             return
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, sort_keys=True) + "\n")
+        line = json.dumps(record, sort_keys=True) + "\n"
+        with self._lock, self.path.open("a", encoding="utf-8") as f:
+            f.write(line)
 
 
 def _extract_object(text: str) -> dict | None:

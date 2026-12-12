@@ -7,6 +7,7 @@ so identical simulations produce byte-identical files.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -34,12 +35,21 @@ def dumps(record: Any, **kw: Any) -> str:
     return json.dumps(record, sort_keys=True, default=_default, **kw)
 
 
+DERIVED_DIRS = ("metrics", "audit")  # outputs computed from a run, stale once it is rerun
+
+
 class RunLogger:
-    """Writes events, measures, tone and resource records; truncates files of an earlier run."""
+    """Writes events, measures, tone and resource records.
+
+    Starting a logger truncates the files of an earlier run in the same directory and
+    deletes its derived `metrics/` and `audit/` outputs.
+    """
 
     def __init__(self, run_dir: Path):
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        for name in DERIVED_DIRS:
+            shutil.rmtree(self.run_dir / name, ignore_errors=True)
         self.graph_dir = self.run_dir / "graph"
         self.graph_dir.mkdir(exist_ok=True)
         for old in self.graph_dir.glob("day_*.json"):

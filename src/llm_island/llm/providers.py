@@ -3,29 +3,53 @@
 from __future__ import annotations
 
 import os
+import random
 import time
+import zlib
 
 from llm_island.config import ModelProfile
 from llm_island.llm.base import LLMResponse
 
-_ATTEMPTS = 3
+ATTEMPTS = 5
+BACKOFF_BASE_S = 2.0
+BACKOFF_CAP_S = 60.0
+_TRANSIENT_NAMES = {
+    "RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError",
+    "ServiceUnavailableError", "OverloadedError",
+}  # fmt: skip
 
 
 def _retryable(exc: Exception) -> bool:
+    """Transient failures only: rate limits, timeouts, connection errors and 5xx."""
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
-        return status == 429 or status >= 500
-    return type(exc).__name__ in {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError"}
+        return status in (408, 429) or status >= 500
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return type(exc).__name__ in _TRANSIENT_NAMES
 
 
-def _with_backoff(fn):
-    for attempt in range(_ATTEMPTS):
+def backoff_delays(prompt: str) -> list[float]:
+    """Waits between attempts: base 2 s doubling, capped at 60 s, with jitter in [0.5, 1).
+
+    The jitter comes from a generator seeded by the prompt's crc32, so it is reproducible;
+    it only ever affects wall time.
+    """
+    rng = random.Random(zlib.crc32(prompt.encode("utf-8")))
+    return [min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2.0**k) * (0.5 + 0.5 * rng.random())
+            for k in range(ATTEMPTS - 1)]  # fmt: skip
+
+
+def _with_backoff(fn, prompt: str, sleep=time.sleep):
+    """`fn()`, retried on transient errors up to `ATTEMPTS` times in all; others re-raise."""
+    delays = backoff_delays(prompt)
+    for attempt in range(ATTEMPTS):
         try:
             return fn()
         except Exception as exc:  # noqa: BLE001 - classified by _retryable
-            if attempt == _ATTEMPTS - 1 or not _retryable(exc):
+            if attempt == ATTEMPTS - 1 or not _retryable(exc):
                 raise
-            time.sleep(2.0**attempt)
+            sleep(delays[attempt])
 
 
 class AnthropicClient:
@@ -37,7 +61,9 @@ class AnthropicClient:
         self.name = name
         self.profile = profile
         key = os.environ.get(profile.api_key_env or "ANTHROPIC_API_KEY")
-        self._client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
+        # Retries are ours (_with_backoff); the SDK's own would multiply them.
+        self._client = (anthropic.Anthropic(api_key=key, max_retries=0) if key
+                        else anthropic.Anthropic(max_retries=0))  # fmt: skip
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         p = self.profile
@@ -50,7 +76,7 @@ class AnthropicClient:
         if system:
             kwargs["system"] = system
         t0 = time.perf_counter()
-        msg = _with_backoff(lambda: self._client.messages.create(**kwargs))
+        msg = _with_backoff(lambda: self._client.messages.create(**kwargs), prompt)
         text = "".join(getattr(b, "text", "") for b in msg.content)
         return LLMResponse(
             text=text,
@@ -70,7 +96,7 @@ class OpenAICompatibleClient:
         self.name = name
         self.profile = profile
         key = os.environ.get(profile.api_key_env or "OPENAI_API_KEY") or "EMPTY"
-        self._client = openai.OpenAI(base_url=profile.base_url, api_key=key)
+        self._client = openai.OpenAI(base_url=profile.base_url, api_key=key, max_retries=0)
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         p = self.profile
@@ -84,7 +110,8 @@ class OpenAICompatibleClient:
                 messages=messages,
                 max_tokens=max_tokens or p.max_tokens,
                 temperature=p.temperature,
-            )
+            ),
+            prompt,
         )
         usage = resp.usage
         return LLMResponse(

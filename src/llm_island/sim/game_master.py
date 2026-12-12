@@ -11,7 +11,11 @@ agents at the location where it happened.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
+from typing import TypeVar
 
 import numpy as np
 
@@ -46,6 +50,7 @@ NARRATION_IMPORTANCE = 0.5
 REFUSAL_IMPORTANCE = 0.5
 RULE_IMPORTANCE = 0.6
 STRUCTURED_MIN_TOKENS = 1500  # output room for tone ratings and questionnaires
+T = TypeVar("T")
 DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
@@ -117,6 +122,8 @@ class GameMaster:
         self.rule_knowers: dict[str, set[str]] = {}
         self._adopted: list[str] = []  # rule ids in adoption order
         self._parse_failed: set[str] = set()  # agents whose intent this tick was unparseable
+        workers = cfg.runtime.concurrency
+        self._pool = ThreadPoolExecutor(workers, "llm") if workers > 1 else None
 
     # -- the tick ---------------------------------------------------------------------
     def step(self, tick: int) -> None:
@@ -143,7 +150,33 @@ class GameMaster:
         if tod == clock.ticks_per_day - 1:
             self._end_of_day(tick, day)
 
+    def close(self) -> None:
+        """Stop the worker threads (if any)."""
+        if self._pool is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._pool = None
+
     # -- helpers ----------------------------------------------------------------------
+    def _in_order(self, calls: list[Callable[[], T]]) -> Iterator[T]:
+        """Results of `calls`, in order.
+
+        With `runtime.concurrency` 1 each call runs only when its result is consumed, exactly
+        as a plain loop would. Otherwise all are submitted to the thread pool at once and the
+        results are still yielded in order, so whatever the caller logs or applies comes out
+        in the sequential order; the first failure (in that order) is raised.
+        """
+        if self._pool is None:
+            for call in calls:
+                yield call()
+            return
+        futures = [self._pool.submit(call) for call in calls]
+        try:
+            for f in futures:
+                yield f.result()
+        finally:
+            for f in futures:
+                f.cancel()
+
     @property
     def _agents(self) -> dict[str, Agent]:
         return self.world.agents
@@ -302,17 +335,21 @@ class GameMaster:
         time_str = self.world.clock.time_str(tick)
         intents: dict[str, Intent] = {}
         self._parse_failed = set()
+        contexts: list[tuple[str, DecisionContext]] = []
         for aid in sorted(self._agents):
             agent = self._agents[aid]
             loc: Location = self.world.town.get(agent.location_id)
             present = [(o, self.world.name(o)) for o in occ[loc.id] if o != aid]
-            ctx = DecisionContext(
+            contexts.append((aid, DecisionContext(
                 tick=tick, time_str=time_str, location_id=loc.id,
                 location_desc=self._location_desc(aid, loc),
                 present=present, observations=agent.drain_observations(),
                 options=self._options(agent, present), groups_desc=self._groups_desc(aid),
-            )  # fmt: skip
-            intent = agent.decide(ctx)
+            )))  # fmt: skip
+        # Decisions only read shared state and touch their own agent, so they may run at once.
+        decided = self._in_order([partial(self._agents[aid].decide, ctx) for aid, ctx in contexts])
+        for (aid, _), intent in zip(contexts, decided):
+            agent = self._agents[aid]
             intents[aid] = intent
             self.logger.event({"type": "decision", "agent_id": aid, "tick": tick, "day": day,
                                "intent": intent.model_dump(), "trace": agent.last_trace})  # fmt: skip
@@ -434,6 +471,7 @@ class GameMaster:
             by_loc.setdefault(a.location_id, []).append(a)
         occ = self._occupancy()
         time_str = self.world.clock.time_str(tick)
+        jobs = []
         for loc_id in sorted(by_loc):
             present = occ.get(loc_id, [])
             if not present:
@@ -455,8 +493,13 @@ class GameMaster:
                 present=", ".join(self.world.name(p) for p in present),
                 actions="\n".join(lines),
             )  # fmt: skip
-            data = complete_json(self.instrument_client, prompt, purpose="narration",
-                                 required=("text",))  # fmt: skip
+            jobs.append((loc_id, present, plain, prompt))
+        client = self.instrument_client
+        replies = self._in_order([
+            partial(complete_json, client, prompt, purpose="narration", required=("text",))
+            for _, _, _, prompt in jobs
+        ])  # fmt: skip
+        for (loc_id, present, plain, _), data in zip(jobs, replies):
             text = str(data["text"]).strip() if data is not None else ""
             fallback = not text
             if fallback:
@@ -538,8 +581,10 @@ class GameMaster:
         due_probes = due_instruments({p.id: p.schedule for p in self.probes.values()}, *args)
         if not due and not due_probes:
             return
+        jobs: list[tuple[str, dict, Callable[[], list[dict]]]] = []
         for aid in sorted(self._agents):
             agent = self._agents[aid]
+            tokens = self.structured_tokens.get(agent.model_name)
             for name in due:
                 inst = self.instruments[name]
                 kw: dict = {}
@@ -552,17 +597,18 @@ class GameMaster:
                     ids = sociometric_targets(aid, w.structure, w.graph, m.sociometric_k,
                                               m.sociometric_max_targets)  # fmt: skip
                     kw["targets"] = [(t, w.name(t)) for t in ids]
-                records = administer(agent, inst, tick=tick, day=day, client=agent.client,
-                                     max_tokens=self.structured_tokens.get(agent.model_name), **kw)
-                for rec in records:
-                    self.logger.measure(rec)
-                self._questionnaire_failure(records, tick, day, agent_id=aid, instrument=name)
+                jobs.append((aid, {"instrument": name},
+                             partial(administer, agent, inst, tick=tick, day=day,
+                                     client=agent.client, max_tokens=tokens, **kw)))  # fmt: skip
             for pid in due_probes:
-                rec = administer_attitude_probe(
-                    agent, self.probes[pid], tick=tick, day=day, client=agent.client,
-                    max_tokens=self.structured_tokens.get(agent.model_name))  # fmt: skip
+                probe = partial(administer_attitude_probe, agent, self.probes[pid], tick=tick,
+                                day=day, client=agent.client, max_tokens=tokens)  # fmt: skip
+                jobs.append((aid, {"probe_id": pid}, lambda probe=probe: [probe()]))
+        # Questionnaires never change the world or memory, so they may run at once.
+        for (aid, unit, _), records in zip(jobs, self._in_order([job for _, _, job in jobs])):
+            for rec in records:
                 self.logger.measure(rec)
-                self._questionnaire_failure([rec], tick, day, agent_id=aid, probe_id=pid)
+            self._questionnaire_failure(records, tick, day, agent_id=aid, **unit)
 
     def _questionnaire_failure(self, records: list[dict], tick: int, day: int, **fields) -> None:
         """A parse_failure event if any answer is missing (`partial` unless nothing parsed)."""

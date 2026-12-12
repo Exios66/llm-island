@@ -12,6 +12,7 @@ import yaml
 from llm_island.config import ConfigError, ExperimentConfig, expand_conditions, load_config
 
 EXIT_USAGE = 2
+EXIT_RUN_FAILED = 1
 
 
 def _fail(message: str) -> None:
@@ -70,6 +71,11 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         _fail(f"{e}")
     for d in dirs:
         click.echo(str(d))
+    if dirs.failed:
+        click.echo(f"error: {len(dirs.failed)} run(s) failed:", err=True)
+        for d, error in dirs.failed:
+            click.echo(f"  {d}: {error}", err=True)
+        sys.exit(EXIT_RUN_FAILED)
 
 
 @main.command()
@@ -110,7 +116,7 @@ def analyze(path: str) -> None:
         return
     if not any(p.rglob("events.jsonl")):
         _fail(f"{p} is neither a run directory nor an experiment directory (no events.jsonl found)")
-    df = summarize_experiment(p)
+    df = summarize_experiment(p, force=True)
     click.echo(f"{p / 'summary.csv'} ({len(df)} rows)")
 
 
