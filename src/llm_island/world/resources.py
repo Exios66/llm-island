@@ -35,6 +35,7 @@ class ResourceSystem:
         self._structure = structure
         self._agent_ids = list(agent_ids)
         self.rules: list[Rule] = []
+        self._adopted_order: list[str] = []
         self.ledger: list[dict] = []
         self._taken: dict[tuple[str, str, int], float] = {}
 
@@ -54,8 +55,11 @@ class ResourceSystem:
             return False
 
     def _cap(self, name: str) -> float | None:
-        adopted = [r for r in self.rules if r.resource == name and r.status == "adopted"]
-        return adopted[-1].max_take_per_agent_per_day if adopted else None
+        by_id = {r.id: r for r in self.rules}
+        for rid in reversed(self._adopted_order):
+            if by_id[rid].resource == name:
+                return by_id[rid].max_take_per_agent_per_day
+        return None
 
     def state(self, name: str) -> dict:
         c = self._cfg[name]
@@ -74,7 +78,7 @@ class ResourceSystem:
              secret: bool = False, force: bool = False) -> Outcome:
         if name not in self._cfg:
             return Outcome(False, "unknown_resource")
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             return Outcome(False, "invalid_amount")
         c = self._cfg[name]
         if not force:
@@ -98,7 +102,7 @@ class ResourceSystem:
     def contribute(self, agent_id: str, name: str, amount: float, day: int) -> Outcome:
         if name not in self._cfg:
             return Outcome(False, "unknown_resource")
-        if amount <= 0:
+        if not math.isfinite(amount) or amount <= 0:
             return Outcome(False, "invalid_amount")
         if not self.eligible(agent_id, name):
             return Outcome(False, "not_eligible")
@@ -116,7 +120,7 @@ class ResourceSystem:
             return Outcome(False, "unknown_resource")
         if not self.eligible(agent_id, name):
             return Outcome(False, "not_eligible")
-        if cap < 0:
+        if not math.isfinite(cap) or cap < 0:
             return Outcome(False, "invalid_amount")
         rule = Rule(f"r{len(self.rules):02d}", name, cap, agent_id, {agent_id: True})
         self.rules.append(rule)
@@ -146,6 +150,8 @@ class ResourceSystem:
             yes = sum(rule.votes.values())
             no = len(rule.votes) - yes
             rule.status = "adopted" if yes > no else "rejected"
+            if rule.status == "adopted":
+                self._adopted_order.append(rule.id)
             changed.append(rule)
         return changed
 

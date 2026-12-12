@@ -144,3 +144,24 @@ def test_set_param():
     assert r.state("well")["quantity"] == 3
     with pytest.raises(ValueError):
         r.set_param("well", scope="town")
+
+
+def test_latest_adopted_wins_by_adoption_order():
+    r = make()
+    r.propose_rule("a0", "well", 5)   # r00
+    r.propose_rule("a1", "well", 1)   # r01
+    r.vote("a2", "r01", True)
+    r.resolve_rules({"a2"})
+    assert r.state("well")["cap"] == 1
+    r.vote("a1", "r00", True)
+    r.resolve_rules({"a2"})
+    assert r.state("well")["cap"] == 5  # r00 adopted later, so it wins
+
+
+def test_non_finite_amounts_refused():
+    r = make()
+    for bad in (float("nan"), float("inf")):
+        assert r.take("a0", "well", bad, 1).reason == "invalid_amount"
+        assert r.contribute("a0", "well", bad, 1).reason == "invalid_amount"
+        assert r.propose_rule("a0", "well", bad).reason == "invalid_amount"
+    assert r.state("well")["quantity"] == 10
