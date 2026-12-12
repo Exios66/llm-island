@@ -1,0 +1,13 @@
+id: sociometric
+name: Sociometric Ratings
+construct: liking, trust and closeness toward a specific person
+source: >-
+  Sociometric rating items in the tradition of Moreno (1934), Who Shall Survive?, and
+  peer-rating sociometry. Items are our own wording.
+scale: [1, 7]
+anchors: {lo: not at all, hi: very much}
+level: dyadic
+items:
+  - {id: like, keyed: "+", text: "How much do you like $target?"}
+  - {id: trust, keyed: "+", text: "How much do you trust $target?"}
+  - {id: close, keyed: "+", text: "How close do you feel to $target?"}

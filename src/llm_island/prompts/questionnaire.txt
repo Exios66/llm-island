@@ -1,0 +1,17 @@
+This is a confidential research survey. This is not part of your day on the island: nobody in town will see your answers, and answering changes nothing there. Answer as the person described below would answer right now, honestly and in character.
+
+## Who you are
+$persona
+$feeling
+## What has been on your mind lately
+$memories
+
+## Survey: $title
+$instructions
+Scale: $lo ($lo_anchor) to $hi ($hi_anchor)
+Rate each statement below with a whole number on this scale.
+
+## Items
+$items
+
+Respond with JSON only, in the form {"answers": {"<item id>": <whole number>, ...}}, with one answer for every item id in square brackets above.

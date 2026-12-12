@@ -1,0 +1,14 @@
+id: intragroup_trust
+name: Intragroup Trust
+construct: trust in fellow members of a group
+source: >-
+  Items in the style of intragroup trust scales (e.g. Simons & Peterson, 2000,
+  Journal of Applied Psychology 85(1), 102-111). Items are our own wording.
+scale: [1, 7]
+anchors: {lo: strongly disagree, hi: strongly agree}
+level: group
+items:
+  - {id: trust_1, keyed: "+", text: "I can rely on members of $group to keep their word."}
+  - {id: trust_2, keyed: "+", text: "Members of $group would look out for me if I needed it."}
+  - {id: trust_3, keyed: "+", text: "I can speak openly with members of $group about my concerns."}
+  - {id: trust_4, keyed: "-", text: "I worry that members of $group would take advantage of me."}

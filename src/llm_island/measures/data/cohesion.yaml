@@ -1,0 +1,17 @@
+id: cohesion
+name: Perceived Group Cohesion
+construct: perceived cohesion of a group the respondent belongs to
+source: >-
+  Items in the style of the Group Environment Questionnaire (Carron, Widmeyer &
+  Brawley, 1985, Journal of Sport Psychology 7, 244-266), adapted to everyday groups.
+  Items are our own wording.
+scale: [1, 7]
+anchors: {lo: strongly disagree, hi: strongly agree}
+level: group
+items:
+  - {id: coh_1, subscale: social, keyed: "+", text: "Members of $group stick together."}
+  - {id: coh_2, subscale: social, keyed: "+", text: "I enjoy being part of $group."}
+  - {id: coh_3, subscale: social, keyed: "+", text: "Members of $group like spending time together beyond what they have to."}
+  - {id: coh_4, subscale: task, keyed: "+", text: "Members of $group agree on what the group is trying to achieve."}
+  - {id: coh_5, subscale: task, keyed: "-", text: "Members of $group are split into camps and tense with each other."}
+  - {id: coh_6, subscale: task, keyed: "-", text: "Members of $group are unhelpful to one another when work needs doing."}
