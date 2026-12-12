@@ -20,6 +20,7 @@ from llm_island.sim.runner import (
 RUN_FILES = (
     "config.resolved.yaml", "personas.json", "assignment.json", "events.jsonl",
     "measures.jsonl", "tone.jsonl", "resources.jsonl", "llm_calls.jsonl",
+    "llm_calls_personas.jsonl",
 )  # fmt: skip
 
 
@@ -47,6 +48,22 @@ class ScriptedLogic(DecisionLogic):
     def decide(self, agent, ctx):
         agent.last_trace["intent"] = self.intent.model_dump()
         return self.intent
+
+
+class Recording(DecisionLogic):
+    """Scripted intents by tick (rest otherwise); keeps every DecisionContext it was given."""
+
+    name = "recording"
+
+    def __init__(self, script=None):
+        self.script = script or {}
+        self.contexts = {}
+
+    def decide(self, agent, ctx):
+        self.contexts[ctx.tick] = ctx
+        intent = self.script.get(ctx.tick, Intent.rest())
+        agent.last_trace["intent"] = intent.model_dump()
+        return intent
 
 
 class NarrationTagger:
@@ -138,7 +155,19 @@ def test_rerun_in_same_dir_reuses_persona_cache_and_matches(smoke_dict, tmp_path
     run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
     assert (a / "events.jsonl").read_bytes() == first
     calls_second = len((a / "llm_calls.jsonl").read_text().splitlines())
-    assert calls_second == calls_first - 2 * 6  # personas came from the cache; log not appended
+    assert calls_second == calls_first  # persona calls are logged separately; log not appended
+    assert (a / "llm_calls_personas.jsonl").read_text() == ""  # warm cache: no persona calls
+
+
+def test_budgeted_runs_identical_with_cold_and_warm_persona_cache(smoke_dict, tmp_path):
+    smoke_dict["budget"] = {"max_llm_calls": 60}
+    a = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    cold = (a / "events.jsonl").read_bytes()
+    assert len((a / "llm_calls_personas.jsonl").read_text().splitlines()) == 2 * 6
+    assert len((a / "llm_calls.jsonl").read_text().splitlines()) == 60  # simulation calls only
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert (a / "events.jsonl").read_bytes() == cold
+    assert events_of(a)[-1]["reason"] == "budget_exhausted"
 
 
 def test_no_wall_clock_in_logged_files(smoke_dict, tmp_path):
@@ -249,6 +278,88 @@ def test_take_over_adopted_cap_refused(smoke_dict, tmp_path):
     logger.close()
     act = next(e for e in events_of(tmp_path / "run", "action") if e["agent_id"] == "a00")
     assert (act["ok"], act["reason"]) == (False, "over_cap")
+
+
+def _no_schedules(smoke_dict):
+    smoke_dict["structure"]["households"] = {"size_range": [1, 1]}
+    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 0}]
+    smoke_dict["structure"]["groups"] = [{"name": "Empty Club", "size": 0, "venue": "park"}]
+
+
+def test_rule_proposal_known_only_by_co_location(smoke_dict, tmp_path):
+    _no_schedules(smoke_dict)
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    agents = gm.world.agents
+    for a in agents.values():
+        a.logic = Recording()
+    home_a00 = agents["a00"].location_id
+    agents["a00"].logic = Recording({0: Intent(kind="propose_rule", resource="food", cap=2)})
+    watcher = Recording({1: Intent(kind="move", destination=home_a00)})
+    agents["a01"].logic = watcher
+
+    def sees(tick):
+        ctx = watcher.contexts[tick]
+        in_desc = "Proposed rule r00" in ctx.groups_desc
+        votes = [o for o in ctx.options if '"vote"' in o and '"r00"' in o]
+        assert in_desc == bool(votes)
+        return in_desc
+
+    gm.step(0)  # proposed at a00's home; a01 is alone at its own home
+    gm.step(1)
+    assert agents["a01"].location_id != home_a00 and not sees(1)
+    gm.step(2)  # a01 arrives at a00's home; learns of the rule at the end of this tick
+    assert agents["a01"].location_id == home_a00 and not sees(2)
+    gm.step(3)
+    assert sees(3)
+    assert not any("Proposed rule" in ctx.groups_desc
+                   for a in ("a02", "a03", "a04", "a05")
+                   for ctx in agents[a].logic.contexts.values())  # fmt: skip
+    logger.close()
+
+
+def test_vote_on_unknown_proposal_refused(smoke_dict, tmp_path):
+    _no_schedules(smoke_dict)
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    agents = gm.world.agents
+    for a in agents.values():
+        a.logic = Recording()
+    agents["a00"].logic = Recording({0: Intent(kind="propose_rule", resource="food", cap=2)})
+    agents["a01"].logic = Recording({1: Intent(kind="vote", rule_id="r00", vote=True)})
+    gm.step(0)
+    gm.step(1)
+    logger.close()
+    act = next(e for e in events_of(tmp_path / "run", "action")
+               if e["agent_id"] == "a01" and e["tick"] == 1)  # fmt: skip
+    assert (act["ok"], act["reason"]) == (False, "unknown_rule")
+    assert gm.world.resources.rules[0].votes == {"a00": True}
+
+
+def test_parse_failure_marker_not_narrated(smoke_dict, tmp_path):
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    gm.world.agents["a00"].client = Garbage()
+    seen = []
+    tagger = NarrationTagger(gm.instrument_client)
+    inner = tagger.complete
+
+    def spy(prompt, **kw):
+        if kw.get("purpose") == "narration":
+            seen.append(prompt)
+        return inner(prompt, **kw)
+
+    tagger.complete = spy
+    gm.instrument_client = tagger
+    gm.step(0)
+    logger.close()
+    assert seen and not any("parse_failure" in p for p in seen)
+
+
+def test_unemployed_agents_not_employed(smoke_dict, tmp_path):
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    logger.close()
+    staff = {a for w in gm.world.structure.workplaces for a in w.member_ids}
+    assert {a for a, ag in gm.world.agents.items() if ag.employed} == staff
+    assert len(staff) == 3
 
 
 def test_move_takes_effect_next_tick_and_schedule_overrides(smoke_dict, tmp_path):

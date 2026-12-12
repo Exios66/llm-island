@@ -107,6 +107,11 @@ class GameMaster:
         self.homes = {a: h.home_id for h in world.structure.households for a in h.member_ids}
         self.pending_moves: dict[str, str] = {}
         self._ledger_pos = len(world.resources.ledger)
+        # Who knows of each rule proposal (and its outcome): the proposer and everyone
+        # present when it was made or resolved, then anyone who shares a place with them.
+        self.rule_knowers: dict[str, set[str]] = {}
+        self._adopted: list[str] = []  # rule ids in adoption order
+        self._parse_failed: set[str] = set()  # agents whose intent this tick was unparseable
 
     # -- the tick ---------------------------------------------------------------------
     def step(self, tick: int) -> None:
@@ -125,6 +130,7 @@ class GameMaster:
         self._narrate(tick, day, actions)
         self._converse(tick, day, intents)
         self._resolve_rules(tick, day)
+        self._spread_rule_knowledge()
         self._measure(tick, day, tod)
         if tod == clock.ticks_per_day - 1:
             self._end_of_day(tick, day)
@@ -154,6 +160,18 @@ class GameMaster:
         for entry in ledger[self._ledger_pos:]:
             self.logger.resource({"type": "ledger", "tick": tick, **entry})
         self._ledger_pos = len(ledger)
+
+    def _knows(self, aid: str, rule: Rule) -> bool:
+        return aid in self.rule_knowers.get(rule.id, ())
+
+    def _known_cap(self, aid: str, resource: str) -> float | None:
+        """The cap of the latest adopted rule on `resource` that `aid` knows of."""
+        by_id = {r.id: r for r in self.world.resources.rules}
+        for rid in reversed(self._adopted):
+            rule = by_id[rid]
+            if rule.resource == resource and self._knows(aid, rule):
+                return rule.max_take_per_agent_per_day
+        return None
 
     def _place(self, loc_id: str) -> str:
         town = self.world.town
@@ -207,7 +225,8 @@ class GameMaster:
                 opts.append({"kind": "contribute", "resource": name, "amount": amount})
             opts.append({"kind": "propose_rule", "resource": name, "cap": PROPOSED_CAP})
         for rule in res.rules:
-            if rule.status == "pending" and aid not in rule.votes and res.eligible(aid, rule.resource):
+            if (rule.status == "pending" and aid not in rule.votes and self._knows(aid, rule)
+                    and res.eligible(aid, rule.resource)):  # fmt: skip
                 for yes in (True, False):
                     opts.append({"kind": "vote", "rule_id": rule.id, "vote": yes})
         opts.append({"kind": "complain"})
@@ -247,11 +266,12 @@ class GameMaster:
         for name in self.resource_names:
             if res.eligible(aid, name):
                 st = res.state(name)
-                cap = "no cap" if st["cap"] is None else f"a cap of {st['cap']:g} per person per day"
+                known = self._known_cap(aid, name)
+                cap = "no cap" if known is None else f"a cap of {known:g} per person per day"
                 lines.append(f"Shared {name}: {st['quantity']:g} available, refilled by "
                              f"{st['regen_per_day']:g} per day; {cap}.")  # fmt: skip
         for rule in res.rules:
-            if rule.status == "pending" and res.eligible(aid, rule.resource):
+            if rule.status == "pending" and self._knows(aid, rule) and res.eligible(aid, rule.resource):
                 lines.append(
                     f"Proposed rule {rule.id}: at most {rule.max_take_per_agent_per_day:g} "
                     f"{rule.resource} per person per day (proposed by {w.name(rule.proposer_id)}; "
@@ -271,6 +291,7 @@ class GameMaster:
         occ = self._occupancy()
         time_str = self.world.clock.time_str(tick)
         intents: dict[str, Intent] = {}
+        self._parse_failed = set()
         for aid in sorted(self._agents):
             agent = self._agents[aid]
             loc: Location = self.world.town.get(agent.location_id)
@@ -286,6 +307,7 @@ class GameMaster:
             self.logger.event({"type": "decision", "agent_id": aid, "tick": tick, "day": day,
                                "intent": intent.model_dump(), "trace": agent.last_trace})  # fmt: skip
             if agent.last_parse_failure:
+                self._parse_failed.add(aid)
                 self._parse_failure("intent", tick, day, agent_id=aid, fallback="rest")
         return intents
 
@@ -305,6 +327,9 @@ class GameMaster:
                                     f"{act.reason.replace('_', ' ')}.", REFUSAL_IMPORTANCE)  # fmt: skip
             if act.intent.kind == "propose_rule" and act.ok:
                 rule = next(r for r in self.world.resources.rules if r.id == act.extra["rule_id"])
+                self.rule_knowers[rule.id] = {
+                    a for a, ag in self._agents.items() if ag.location_id == act.location_id
+                } | {aid}  # fmt: skip
                 self.logger.event({"type": "rule", "event": "proposed", "tick": tick, "day": day,
                                    "location_id": act.location_id, **_rule_record(rule)})  # fmt: skip
             actions.append(act)
@@ -370,8 +395,8 @@ class GameMaster:
                        rule_id=out.id)  # fmt: skip
         if kind == "vote":
             attempt = f"vote on rule {intent.rule_id}"
-            if intent.rule_id is None:
-                return act(False, "unknown_rule", attempt)
+            if intent.rule_id is None or aid not in self.rule_knowers.get(intent.rule_id, ()):
+                return act(False, "unknown_rule", attempt)  # nonexistent, or never heard of
             if intent.vote is None:
                 return act(False, "missing_vote", attempt)
             out = res.vote(aid, intent.rule_id, intent.vote)
@@ -408,7 +433,8 @@ class GameMaster:
                     outcome = a.done
                 else:
                     outcome = f"tries to {a.attempt}, but cannot ({a.reason.replace('_', ' ')})"
-                said = f' — "{a.intent.text}"' if a.intent.text else ""
+                words = "" if a.agent_id in self._parse_failed else a.intent.text
+                said = f' — "{words}"' if words else ""
                 lines.append(f"- {who} {outcome}{said}")
                 plain.append(f"{who} {outcome}.")
             prompt = render(
@@ -470,6 +496,9 @@ class GameMaster:
     def _resolve_rules(self, tick: int, day: int) -> None:
         for loc_id, present in sorted(self._occupancy().items()):
             for rule in self.world.resources.resolve_rules(set(present)):
+                self.rule_knowers.setdefault(rule.id, set()).update(present)
+                if rule.status == "adopted":
+                    self._adopted.append(rule.id)
                 self.logger.event({"type": "rule", "event": rule.status, "tick": tick,
                                    "day": day, "location_id": loc_id, **_rule_record(rule)})  # fmt: skip
                 text = (f"The proposal that nobody take more than "
@@ -477,6 +506,14 @@ class GameMaster:
                         f"(rule {rule.id}) was {rule.status}.")  # fmt: skip
                 for aid in present:
                     self._agents[aid].observe(tick, text, RULE_IMPORTANCE)
+
+    def _spread_rule_knowledge(self) -> None:
+        """Anyone sharing a place with someone who knows of a rule learns of it."""
+        for present in self._occupancy().values():
+            here = set(present)
+            for knowers in self.rule_knowers.values():
+                if knowers & here:
+                    knowers |= here
 
     # -- (7) measurement --------------------------------------------------------------
     def _measure(self, tick: int, day: int, tod: int) -> None:

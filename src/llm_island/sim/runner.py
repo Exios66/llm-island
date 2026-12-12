@@ -122,6 +122,7 @@ def build_world(
             memory.add(0, text, importance=FORMATIVE_IMPORTANCE, kind="formative")
         agent = Agent(p, memory, make_logic(spec["logic"]), clients[spec["model"]], spec["model"])
         agent.location_id = homes.get(p.id, "town_square")
+        agent.employed = any(p.id in w.member_ids for w in structure.workplaces)
         agents[p.id] = agent
 
     clock = Clock(cfg.ticks_per_day, cfg.start_hour, cfg.tick_minutes)
@@ -160,7 +161,10 @@ def run_single(
     run_dir.mkdir(parents=True, exist_ok=True)
     calls_path = run_dir / "llm_calls.jsonl"
     calls_path.unlink(missing_ok=True)
-    call_log = CallLog(calls_path, cfg.budget.max_llm_calls)
+    call_log = CallLog(calls_path, cfg.budget.max_llm_calls)  # the budget covers the simulation only
+    persona_calls_path = run_dir / "llm_calls_personas.jsonl"
+    persona_calls_path.write_text("", encoding="utf-8")
+    persona_log = CallLog(persona_calls_path, None)
     logger = RunLogger(run_dir)
     logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
                   "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
@@ -168,8 +172,10 @@ def run_single(
     try:
         clients = build_clients(cfg, seed, call_log)
         # Personas come from the instrument model seeded by persona_seed, so the same
-        # population is generated whichever run happens to fill the cache.
-        persona_client = build_clients(cfg, cfg.population.persona_seed, call_log)[cfg.instrument_model]
+        # population is generated whichever run happens to fill the cache. Their calls are
+        # logged apart and not budgeted, so a cold or warm cache leaves the simulation unchanged.
+        persona_client = build_clients(cfg, cfg.population.persona_seed,
+                                       persona_log)[cfg.instrument_model]  # fmt: skip
         cache = (Path(cfg.population.persona_cache) if cfg.population.persona_cache
                  else exp_dir / "personas.json")  # fmt: skip
         world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,
