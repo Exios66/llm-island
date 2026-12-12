@@ -45,7 +45,7 @@ def _swls_means(run: RunData, first_shock_day: int | None) -> dict:
     else:
         sw = m[(m["instrument"] == "swls") & (m["score_name"] == "total")]
     for cohort, inside in (("shocked", True), ("control", False)):
-        sel = sw[sw["agent_id"].isin(run.shock_targets) == inside] if not sw.empty else sw
+        sel = sw[sw["agent_id"].isin(run.shocked_cohort) == inside] if not sw.empty else sw
         pre = sel[sel["day"] < first_shock_day] if first_shock_day is not None and not sel.empty else sel
         post = sel[sel["day"] >= first_shock_day] if first_shock_day is not None and not sel.empty else sel.iloc[0:0]
         out[f"swls_{cohort}_pre"] = _mean_or_none(pre["value"]) if not pre.empty else None
@@ -65,13 +65,13 @@ def summarize_run(run_dir: str | Path) -> dict:
     net = _network_frame(run)
     blame = dyn.blame_concentration(run.tone, run.agents or None)
     ost = (dyn.ostracism_index(run.events, first_shock) if first_shock is not None
-           else pd.DataFrame(columns=["agent_id", "before", "after", "ratio"]))
+           else dyn.ostracism_index(pd.DataFrame(), 1))
     cont = dyn.emotional_contagion(run.measures, run.tone)
     rates = dyn.conflict_support_rates(run.tone)
     rum = dyn.rumour_reach(run.tone, run.events)
     belief = dyn.belief_convergence(run.attitudes, run.structure_groups)
     res = dyn.resource_behaviour(run.resources, run.agents)
-    traj = dyn.psychometric_trajectories(run.measures, run.shock_targets)
+    traj = dyn.psychometric_trajectories(run.measures, run.shocked_cohort)
 
     blame_df = pd.DataFrame([{"agent_id": a, "blame_count": c} for a, c in blame["per_agent"].items()],
                             columns=["agent_id", "blame_count"])
@@ -92,7 +92,7 @@ def summarize_run(run_dir: str | Path) -> dict:
     headline["contagion_p"] = cont["p"]
     overall = rates[rates["location_id"] == "ALL"] if not rates.empty else rates
     total_n = overall["n_utterances"].sum() if not overall.empty else 0
-    for key in ("hostile_rate", "supportive_rate"):
+    for key in ("hostile_rate", "negative_rate", "supportive_rate"):
         headline[key] = (float((overall[key] * overall["n_utterances"]).sum() / total_n)
                          if total_n else None)
     headline.update(_swls_means(run, first_shock))
@@ -104,6 +104,7 @@ def summarize_run(run_dir: str | Path) -> dict:
                                   if not run.events.empty else 0)
 
     summary = {"n_agents": len(run.agents), "shock_targets": sorted(run.shock_targets),
+               "shocked_cohort": sorted(run.shocked_cohort),
                "excluded_agents": sorted(run.excluded_agents), "contagion": cont,
                "headline": headline}
     summary = _clean(summary)

@@ -546,6 +546,8 @@ class GameMaster:
                 if inst.level == "group":
                     kw["groups"] = [(k, sid, w.scope_name(k, sid))
                                     for k, sid in w.structure.groups_of(aid)]  # fmt: skip
+                    kw["former_groups"] = [(k, sid, w.scope_name(k, sid))
+                                           for k, sid in w.structure.former_groups_of(aid)]  # fmt: skip
                 elif inst.level == "dyadic":
                     ids = sociometric_targets(aid, w.structure, w.graph, m.sociometric_k,
                                               m.sociometric_max_targets)  # fmt: skip

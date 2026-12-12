@@ -4,14 +4,15 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 
 from llm_island.analysis.dynamics import (
     belief_convergence, blame_concentration, conflict_support_rates, emotional_contagion, gini,
     ostracism_index, psychometric_trajectories, resource_behaviour, rumour_reach)
-from llm_island.analysis.load import RunData, load_run, measures_to_long
+from llm_island.analysis.load import RunData, load_run, measures_to_long, shock_cohort
 from llm_island.analysis.network import network_metrics, within_between_affinity_ratio
 from llm_island.analysis.summary import summarize_experiment, summarize_run
-from llm_island.config import load_config
+from llm_island.config import ExperimentConfig, load_config
 from llm_island.sim.runner import run_single
 
 from conftest import FIXTURES
@@ -92,10 +93,63 @@ def test_contagion_detects_planted_coupling():
     assert res["r"] > 0.5 and res["p"] < 0.05 and res["n_pairs"] > 50
 
 
+def _contagion_data(seed, coupling=None, n=20, days=10):
+    """Random conversation pairs each day; affect independent uniform, or planted contagion:
+    own(d+1) = 0.5 * own(d) + 0.5 * partner(d) + noise."""
+    rng = np.random.default_rng(seed)
+    agents = [f"a{i:02d}" for i in range(n)]
+    aff = {a: rng.uniform(1, 7) for a in agents}
+    mrows, trows = [], []
+    for day in range(1, days + 1):
+        for a in agents:
+            mrows.append({"agent_id": a, "day": day, "instrument": "esm_affect",
+                          "score_name": "negative_affect", "value": aff[a]})
+        order = list(rng.permutation(agents))
+        partner = {}
+        for k in range(0, n, 2):
+            x, y = order[k], order[k + 1]
+            partner[x], partner[y] = y, x
+            trows.append({"conversation_id": f"c{day}_{k}", "day": day, "tick": day,
+                          "speaker_id": x, "listeners": [y]})
+        if coupling is None:
+            aff = {a: rng.uniform(1, 7) for a in agents}
+        else:
+            aff = {a: 0.5 * aff[a] + 0.5 * aff[partner[a]] + rng.normal(0, coupling)
+                   for a in agents}
+    return pd.DataFrame(mrows), _tone(trows)
+
+
+def test_contagion_not_significant_on_independent_affect():
+    # Seed 0 is representative: over 300 seeds about 6% of p values fall below 0.05.
+    res = emotional_contagion(*_contagion_data(0), seed=0)
+    assert res["n_pairs"] == 180 and res["p"] > 0.05
+    runs = [emotional_contagion(*_contagion_data(s), seed=0) for s in range(5)]
+    assert np.mean([abs(r["r"]) for r in runs]) < 0.15
+    assert sum(r["p"] < 0.05 for r in runs) <= 1
+    assert all(abs(r["null_mean"]) < 0.1 for r in runs)
+
+
+def test_contagion_detects_planted_partial_coupling():
+    for s in range(3):
+        res = emotional_contagion(*_contagion_data(s, coupling=0.5), seed=0)
+        assert res["r"] > 0.3 and res["p"] < 0.05
+
+
+def test_contagion_deterministic_and_keys():
+    a = emotional_contagion(*_contagion_data(4), n_perm=100, seed=7)
+    b = emotional_contagion(*_contagion_data(4), n_perm=100, seed=7)
+    assert a == b and set(a) == {"r", "p", "null_mean", "n_pairs"}
+    assert 1 / 101 <= a["p"] <= 1
+
+
 def test_contagion_empty_and_degenerate():
     assert emotional_contagion(pd.DataFrame(), pd.DataFrame())["p"] is None
     m = measures_to_long([])
     assert emotional_contagion(m, _tone([{"speaker_id": "a", "listeners": ["b"]}]))["r"] is None
+    flat, tone = _contagion_data(1)
+    flat["value"] = 3.0  # no variance at all
+    res = emotional_contagion(flat, tone, n_perm=10)
+    assert res["r"] is None and res["p"] is None and res["n_pairs"] == 180
 
 
 def test_free_rider_index():
@@ -148,16 +202,40 @@ def test_ostracism_index():
     assert ostracism_index(pd.DataFrame(), 1).empty
 
 
+def test_ostracism_normalised_by_co_presence():
+    together = {"a": "x", "b": "x", "c": "y"}
+    apart = {"a": "z", "b": "x", "c": "y"}
+    ev = pd.DataFrame([
+        # day 1: a is with b at two ticks and gets two invitations (rate 1.0)
+        {"type": "tick", "day": 1, "tick": 0, "locations": together},
+        {"type": "tick", "day": 1, "tick": 1, "locations": together},
+        {"type": "tick", "day": 1, "tick": 2, "locations": apart},
+        _conv(1, ["a", "b"], "b"), _conv(1, ["a", "b"], "b"),
+        # day 2: a is alone most of the time; one invitation in one chance (rate 1.0)
+        {"type": "tick", "day": 2, "tick": 8, "locations": together},
+        {"type": "tick", "day": 2, "tick": 9, "locations": apart},
+        {"type": "tick", "day": 2, "tick": 10, "locations": apart},
+        _conv(2, ["a", "b"], "b"),
+    ])
+    out = ostracism_index(ev, 2).set_index("agent_id")
+    assert out.loc["a", "opportunities_before"] == 2 and out.loc["a", "opportunities_after"] == 1
+    assert out.loc["a", "before"] == 1.0 and out.loc["a", "after"] == 1.0
+    assert out.loc["a", "ratio"] == 1.0  # fewer invitations, but only because a was rarely found
+    assert out.loc["c", "opportunities_before"] == 0 and pd.isna(out.loc["c", "before"])
+
+
 def test_conflict_support_rates():
     t = _tone([
-        {"speaker_id": "a", "listeners": ["b"], "valence": -1, "turn": 0, "tick": 0},
-        {"speaker_id": "a", "listeners": ["b"], "valence": -1, "turn": 1, "tick": 1},
+        {"speaker_id": "a", "listeners": ["b"], "valence": -2, "label": "hostile", "turn": 0, "tick": 0},
+        {"speaker_id": "a", "listeners": ["b"], "valence": -1, "label": "dismissive", "turn": 1, "tick": 1},
         {"speaker_id": "a", "listeners": ["b"], "valence": 1, "label": "warm", "turn": 2, "tick": 2},
         {"speaker_id": "b", "listeners": ["a"], "valence": 0, "support_offer": True, "turn": 3, "tick": 3},
     ])
     out = conflict_support_rates(t)
     row = out[(out["day"] == 1) & (out["location_id"] == "ALL")].iloc[0]
-    assert row["hostile_rate"] == 0.5 and row["supportive_rate"] == 0.5
+    assert row["hostile_rate"] == 0.25  # labelled hostile only
+    assert row["negative_rate"] == 0.5  # any negative valence
+    assert row["supportive_rate"] == 0.5
     assert row["escalation"] is None  # too few lagged pairs
     assert conflict_support_rates(_tone([]).iloc[0:0]).empty
 
@@ -211,6 +289,39 @@ def test_psychometric_trajectories_cohorts():
     assert psychometric_trajectories(measures_to_long([]), set()).empty
 
 
+def _shock(kind, targets=("t1", "t2"), **details):
+    return {"type": "shock", "shock_type": kind, "targets": list(targets), "details": details}
+
+
+def test_shock_cohort_per_type():
+    assert shock_cohort(_shock("exclusion", agent="x")) == ["x"]
+    assert shock_cohort(_shock("leader_change", agent="lead")) == ["lead"]
+    assert shock_cohort(_shock("betrayal", agent="traitor")) == ["traitor"]
+    assert shock_cohort(_shock("rumour", about="subj", id="r1")) == ["subj"]
+    assert shock_cohort(_shock("rumour", about=None, id="r1")) == []
+    for kind in ("job_loss", "mugging", "resource_scarcity", "custom"):
+        assert shock_cohort(_shock(kind, targets=("b", "a"))) == ["a", "b"]
+
+
+def test_former_member_measured_after_exclusion(tmp_path):
+    d = yaml.safe_load((FIXTURES / "smoke.yaml").read_text())
+    d["structure"]["groups"][0]["members"] = ["a00", "a01", "a02", "a03"]
+    d["shocks"] = [{"type": "exclusion", "day": 1, "tick": 0,
+                    "params": {"agent": "a00", "scope": {"kind": "group", "id": "g00"}}}]
+    d["measurement"] = {"group": {"cohesion": "daily"}}
+    run_dir = run_single(ExperimentConfig.model_validate(d), "default", 1, tmp_path)
+    recs = [json.loads(x) for x in (run_dir / "measures.jsonl").read_text().splitlines()]
+    a00 = [r for r in recs if r["agent_id"] == "a00" and r["day"] == 1]
+    assert [(r["group_id"], r["former_member"]) for r in a00 if r["group_id"] == "g00"] == [
+        ("g00", True)]
+    assert all(not r["former_member"] for r in recs if r["agent_id"] != "a00")
+    m = load_run(run_dir).measures
+    assert set(m[m["agent_id"] == "a00"]["former_member"]) == {True, False}
+    summary = summarize_run(run_dir)
+    assert summary["shocked_cohort"] == ["a00"]
+    assert set(summary["shock_targets"]) == {"a00", "a01", "a02", "a03"}
+
+
 # -- smoke integration ---------------------------------------------------------
 
 
@@ -236,7 +347,8 @@ def test_summarize_run_on_smoke_output(smoke_run):
     summary = summarize_run(run_dir)
     path = run_dir / "metrics" / "summary.json"
     assert json.loads(path.read_text())["headline"] == summary["headline"]
-    for k in ("blame_gini", "contagion_r", "hostile_rate", "parse_failures", "net_first_density"):
+    for k in ("blame_gini", "contagion_r", "hostile_rate", "negative_rate", "parse_failures",
+              "net_first_density"):
         assert k in summary["headline"]
     assert (run_dir / "metrics" / "network.csv").exists()
 
