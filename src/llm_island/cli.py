@@ -1,0 +1,167 @@
+"""Command-line interface: ``llm-island run | personas | analyze | audit | validate``."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import click
+import yaml
+
+from llm_island.config import ConfigError, ExperimentConfig, expand_conditions, load_config
+
+EXIT_USAGE = 2
+
+
+def _fail(message: str) -> None:
+    click.echo(f"error: {message}", err=True)
+    sys.exit(EXIT_USAGE)
+
+
+def _load(path: str) -> ExperimentConfig:
+    try:
+        return load_config(path)
+    except ConfigError as e:
+        _fail(str(e))
+        raise  # unreachable
+
+
+@click.group()
+def main() -> None:
+    """LLM Island: LLM agents in a simulated town, for studying group dynamics."""
+
+
+@main.command()
+@click.argument("config", type=click.Path(exists=True, dir_okay=False))
+@click.option("--out", default="runs", show_default=True, help="Output directory.")
+@click.option("--seed", "seeds", type=int, multiple=True, help="Run only these seeds (repeatable).")
+@click.option("--condition", "conditions", multiple=True, help="Run only these conditions (repeatable).")
+@click.option("--dry-run", is_flag=True, help="Print the LLM-call estimate per condition; write nothing.")
+def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool) -> None:
+    """Run every (condition, seed) of an experiment CONFIG."""
+    from llm_island.sim.runner import estimate_calls, run_experiment, validate_run_config
+
+    cfg = _load(config)
+    try:
+        conds = expand_conditions(cfg)
+        if conditions:
+            known = [c.name for c in conds]
+            unknown = [n for n in conditions if n not in known]
+            if unknown:
+                raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
+            conds = [c for c in conds if c.name in conditions]
+        for c in conds:
+            validate_run_config(c.config)
+        if dry_run:
+            estimates = {}
+            for c in conds:
+                one = c.config.model_copy(update={"factors": {}})
+                if seeds:
+                    one = one.model_copy(update={"seeds": list(seeds)})
+                estimates[c.name] = estimate_calls(one)
+            click.echo(json.dumps(estimates, indent=2, sort_keys=True))
+            return
+        dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
+                              conditions=list(conditions) or None)
+    except ConfigError as e:
+        _fail(str(e))
+    except ImportError as e:
+        _fail(f"{e}")
+    for d in dirs:
+        click.echo(str(d))
+
+
+@main.command()
+@click.argument("config", type=click.Path(exists=True, dir_okay=False))
+@click.option("--out", default="runs", show_default=True, help="Output directory.")
+def personas(config: str, out: str) -> None:
+    """Generate (and cache) the personas of CONFIG without running a simulation."""
+    from llm_island.agents.persona import load_or_generate_personas
+    from llm_island.llm.base import CallLog
+    from llm_island.llm.registry import build_clients
+    from llm_island.sim.runner import _PERSONA_STREAM, _stream
+
+    cfg = _load(config)
+    exp_dir = Path(out) / cfg.name
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    cache = Path(cfg.population.persona_cache) if cfg.population.persona_cache else exp_dir / "personas.json"
+    try:
+        client = build_clients(cfg, cfg.population.persona_seed, CallLog(None, None))[cfg.instrument_model]
+        ps = load_or_generate_personas(
+            cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache)
+    except ImportError as e:
+        _fail(f"{e}")
+    click.echo(f"{len(ps)} personas cached at {cache}")
+
+
+@main.command()
+@click.argument("path", type=click.Path(exists=True))
+def analyze(path: str) -> None:
+    """Compute metrics for a run directory, or summarise every run of an experiment directory."""
+    from llm_island.analysis.summary import summarize_experiment, summarize_run
+
+    p = Path(path)
+    if (p / "events.jsonl").exists():
+        summary = summarize_run(p)
+        click.echo(f"metrics written to {p / 'metrics'}")
+        click.echo(json.dumps(summary["headline"], indent=2, sort_keys=True))
+        return
+    if not any(p.rglob("events.jsonl")):
+        _fail(f"{p} is neither a run directory nor an experiment directory (no events.jsonl found)")
+    df = summarize_experiment(p)
+    click.echo(f"{p / 'summary.csv'} ({len(df)} rows)")
+
+
+@main.command()
+@click.argument("run_dir", type=click.Path(exists=True, file_okay=False))
+@click.option("--model", default=None, help="Model profile from the run's config (default: its instrument_model).")
+@click.option("--sample-agents", default=10, show_default=True, type=int, help="Agents sampled into the audit excerpt.")
+def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
+    """Score a finished run with the LLM auditor."""
+    from llm_island.audit.auditor import audit_run
+    from llm_island.llm.base import CallLog
+    from llm_island.llm.registry import build_clients
+
+    rd = Path(run_dir)
+    resolved = rd / "config.resolved.yaml"
+    if not resolved.exists():
+        _fail(f"{rd} has no config.resolved.yaml; is it a run directory?")
+    try:
+        cfg = ExperimentConfig.model_validate(yaml.safe_load(resolved.read_text()))
+        profile = model or cfg.instrument_model
+        if profile not in cfg.models:
+            raise ConfigError(f"--model: unknown model profile {profile!r}; known: {sorted(cfg.models)}")
+        (rd / "audit").mkdir(exist_ok=True)
+        calls = rd / "audit" / "llm_calls.jsonl"
+        calls.unlink(missing_ok=True)
+        client = build_clients(cfg, 0, CallLog(calls, None))[profile]
+        report = audit_run(rd, client, sample_agents=sample_agents)
+    except ConfigError as e:
+        _fail(str(e))
+    except ValueError as e:
+        _fail(str(e))
+    except ImportError as e:
+        _fail(f"{e}")
+    click.echo(f"composite: {report['paper_composite']}  band: {report['band']}")
+    click.echo(f"report: {rd / 'audit' / 'report.md'}")
+
+
+@main.command()
+@click.argument("config", type=click.Path(exists=True, dir_okay=False))
+def validate(config: str) -> None:
+    """Check CONFIG and list its conditions."""
+    from llm_island.sim.runner import validate_run_config
+
+    cfg = _load(config)
+    try:
+        conds = expand_conditions(cfg)
+        for c in conds:
+            validate_run_config(c.config)
+    except ConfigError as e:
+        _fail(str(e))
+    click.echo(f"{config}: OK, {len(conds)} condition(s): {', '.join(c.name for c in conds)}")
+
+
+if __name__ == "__main__":
+    main()

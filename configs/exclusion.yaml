@@ -1,0 +1,55 @@
+# Exclusion: on day 5 the Community Garden Club (g00) decides to exclude a00 (Priya Nair), a planted
+# member. Members are told the situation ("has decided to exclude"); how they treat her is up to them.
+# Look at: belonging (subscale scores for g00 in measures.jsonl), ostracism_ratio_mean / ostracism.csv,
+# a00's sociometric ratings and swls/esm_affect trajectories, blame_gini (scapegoating), n isolates.
+
+name: exclusion
+seeds: [1, 2, 3]
+days: 10
+models:
+  agents: {backend: anthropic, model: claude-sonnet-5-5}
+  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  # A local model behind an OpenAI-compatible server (vLLM, Ollama, ...) is declared the same way:
+  #   gemma: {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
+  # Point a population slice at it (see mixed_models.yaml).
+instrument_model: instruments
+population:
+  size: 20
+  persona_seed: 0
+  persona_cache: personas/exclusion.json
+  mix:
+    - {fraction: 1.0, model: agents, logic: esa}
+  personas:
+    - id: a00
+      name: Priya Nair
+      age: 34
+      occupation: nurse
+      traits: {agreeableness: 0.3, extraversion: 0.1, neuroticism: 0.5}
+      worldview: Conscientious and a little anxious; cares a great deal about being accepted by the people she spends time with.
+      reaction_style: Tries harder to please when she feels rejected, then withdraws.
+      formative_memories:
+        - "Was bullied at school and promised herself she would always find a place to belong."
+        - "Joined the garden club soon after arriving and it became the centre of her social life."
+
+structure:
+  households: {size_range: [1, 4]}
+  workplaces:
+    - {name: "Harbour Logistics", size: 6}
+    - {name: "Island Clinic", size: 5}
+    - {name: "Island Market Co-op", size: 5}
+  groups:
+    - {name: "Community Garden Club", kind: club, venue: park, meeting_days: [2, 5], meeting_tick: 3,
+       members: [a00, a01, a02, a03, a04, a05, a06, a07], leader: a01}
+    - {name: "Neighbourhood Association", kind: civic, size: 8, venue: community_centre, meeting_days: [3], meeting_tick: 6}
+resources:
+  - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
+shocks:
+  - type: exclusion
+    day: 5
+    tick: 0
+    params: {agent: a00, scope: {kind: group, id: g00}}
+measurement:
+  individual: {swls: daily, ghq12: daily, esm_affect: twice_daily, bfi2s: pre_post, mems: pre_post}
+  group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: pre_post, sociometric: pre_post}
+  attitude_probes:
+    - {id: fairness_exclusion, question: "How fair is it to remove someone from a club they have been part of?", scale: [1, 7], schedule: daily}

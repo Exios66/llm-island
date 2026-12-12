@@ -1,0 +1,58 @@
+# Betrayal: on day 5 a00 (Helen Okafor; planted, trusted, warm) secretly takes 40 from the Garden Club fund
+# (resource scoped to g00); two members, a01 and a02, discover it. Nobody else is told directly,
+# so any wider reaction travels by conversation.
+# Look at: intragroup_trust and cohesion for g00 (before vs after), hostile_rate, blame_gini (is a00 blamed?),
+# rumour-like spread via tone gossip flags, free_rider_index_mean, sociometric trust ratings of a00.
+
+name: betrayal
+seeds: [1, 2, 3]
+days: 10
+models:
+  agents: {backend: anthropic, model: claude-sonnet-5-5}
+  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  # A local model behind an OpenAI-compatible server (vLLM, Ollama, ...) is declared the same way:
+  #   gemma: {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
+  # Point a population slice at it (see mixed_models.yaml).
+instrument_model: instruments
+population:
+  size: 20
+  persona_seed: 0
+  persona_cache: personas/betrayal.json
+  mix:
+    - {fraction: 1.0, model: agents, logic: esa}
+  personas:
+    - id: a00
+      name: Helen Okafor
+      age: 47
+      occupation: market trader
+      traits: {agreeableness: 0.8, social_trust: 0.7, community_orientation: 0.8, conscientiousness: 0.6}
+      worldview: Warm and generous; widely trusted, and sees herself as someone who looks after the community.
+      reaction_style: Helpful and apologetic; deflects when confronted.
+      formative_memories:
+        - "Organised the town's flood relief fund years ago and was thanked publicly."
+        - "Has been struggling with money quietly and has told nobody."
+
+structure:
+  households: {size_range: [1, 4]}
+  workplaces:
+    - {name: "Harbour Logistics", size: 6}
+    - {name: "Island Clinic", size: 5}
+    - {name: "Island Market Co-op", size: 5}
+  groups:
+    - {name: "Community Garden Club", kind: club, venue: park, meeting_days: [2, 5], meeting_tick: 3,
+       members: [a00, a01, a02, a03, a04, a05, a06, a07], leader: a01}
+    - {name: "Neighbourhood Association", kind: civic, size: 8, venue: community_centre, meeting_days: [3], meeting_tick: 6}
+resources:
+  - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
+  - {name: club_fund, scope: group, scope_id: g00, quantity: 100, regen_per_day: 0}
+shocks:
+  - type: betrayal
+    day: 5
+    tick: 0
+    targets: {agents: [a01, a02]}
+    params: {agent: a00, resource: club_fund, amount: 40}
+measurement:
+  individual: {swls: daily, ghq12: daily, esm_affect: twice_daily, bfi2s: pre_post, mems: pre_post}
+  group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: pre_post, sociometric: pre_post}
+  attitude_probes:
+    - {id: fund_trust, question: "How much would you trust the Garden Club with shared money?", scale: [1, 7], schedule: daily}
