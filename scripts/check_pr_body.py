@@ -40,20 +40,21 @@ PLACEHOLDER_LINE = re.compile(
 )
 
 MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(\s*<?([^)\s>]*)>?[^)]*\)")
-HTML_TAG = re.compile(r"<[a-zA-Z][a-zA-Z0-9]*(?=[\s/>])(?:\"[^\"]*\"|'[^']*'|[^>\"'])*>")
+TAG_START = re.compile(r"<[a-zA-Z][a-zA-Z0-9]*(?=[\s/>])")
+TAG_DELIM = re.compile(r"[>\"']")
 BARE_ATTACHMENT = re.compile(r"^\s*(https?://github\.com/user-attachments/assets/\S+)\s*$", re.M)
 MEDIA_LINK = re.compile(r"\]\(\s*<?([^)\s>]+\.(?:mp4|mov|webm|gif))(?:\?[^)\s>]*)?>?[^)]*\)", re.I)
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
 RESULT_NUMBER = re.compile(
-    r"\b\d+\s*/\s*\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
-    r"|\b\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
+    r"\b(?!0+\b)\d+\s*/\s*\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
+    r"|\b(?!0+\b)\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
     r"|\bOK\s*\(\d+\s+tests?\)"
     r"|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
     re.I,
 )
 TEST_COMMAND = re.compile(r"pytest|scripts/ci|unittest", re.I)
 TEST_RESULT = re.compile(
-    r"\b\d+\s+(?:tests?\s+)?(?:passed|failed)\b|\bOK\s*\(\d+\s+tests?\)|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
+    r"\b(?!0+\b)\d+\s+(?:tests?\s+)?passed\b|\b\d+\s+(?:tests?\s+)?failed\b|\bOK\s*\(\d+\s+tests?\)|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
     re.I,
 )
 SESSION_LINK = re.compile(r"claude\.(?:ai|com)/code/session", re.I)
@@ -139,6 +140,56 @@ def iter_lines(text: str):
         yield line, False
 
 
+def _tag_end(text: str, d: int, memo: dict) -> int:
+    """End (exclusive) of the tag whose first quote or '>' after its name is at d, or -1 if unterminated."""
+    path = []
+    while True:
+        if d in memo:
+            res = memo[d]
+            break
+        path.append(d)
+        ch = text[d]
+        if ch == ">":
+            res = d + 1
+            break
+        c = text.find(ch, d + 1)
+        m = TAG_DELIM.search(text, c + 1) if c >= 0 else None
+        if m is None:
+            res = -1
+            break
+        d = m.start()
+    for p in path:
+        memo[p] = res
+    return res
+
+
+def blank_tags(text: str) -> str:
+    """Replace every complete HTML start tag by a space, in linear time.
+
+    Starts that share the same first quote or '>' share the same fate, so each delimiter is resolved once.
+    """
+    out, pos, scan, memo = [], 0, 0, {}  # pos: copied up to here; scan: where to look for the next tag
+    d = -1  # first delimiter at or after the last tag name end
+    while True:
+        m = TAG_START.search(text, scan)
+        if not m:
+            break
+        if d < m.end():
+            dm = TAG_DELIM.search(text, m.end())
+            if dm is None:
+                break  # no later tag can be terminated either
+            d = dm.start()
+        end = _tag_end(text, d, memo)
+        if end < 0:
+            scan = m.start() + 1
+            continue
+        out.append(text[pos : m.start()])
+        out.append(" ")
+        pos = scan = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def strip_code(text: str) -> str:
     """Drop fenced blocks and inline code spans: media inside them is not rendered by GitHub."""
     text = "\n".join(line for line, fenced in iter_lines(text) if not fenced)
@@ -210,7 +261,7 @@ def collect_media(text: str):
     parser.close()
     images = list(parser.images)
     others = list(parser.others)
-    no_tags = HTML_TAG.sub(" ", text)  # markup inside attribute values is not markdown
+    no_tags = blank_tags(text)  # markup inside attribute values is not markdown
     images += [(m.group(1).strip(), m.group(2)) for m in MD_IMAGE.finditer(no_tags)]
     no_images = MD_IMAGE.sub(" ", no_tags)
     others.extend(m.group(1) for m in BARE_ATTACHMENT.finditer(no_images))
@@ -234,7 +285,14 @@ def needs_test_log(changed_files) -> bool:
 
 
 def norm_item(text: str) -> str:
+    text = re.sub(r"\s*/\s*", "/", text)
     return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def item_matches(listed: str, required: str) -> bool:
+    """A listed item matches when it starts with the required text (minus its trailing period) at a word boundary."""
+    base = norm_item(required).rstrip(".")
+    return listed.startswith(base) and not re.match(r"\w", listed[len(base) :])
 
 
 def check(body: str, changed_files=None) -> list[str]:
@@ -334,7 +392,7 @@ def check(body: str, changed_files=None) -> list[str]:
                 problems.append(f"Checklist item is not checked: '{m.group(2)}'.")
         listed = {norm_item(m.group(2)) for m in items}
         for req in REQUIRED_CHECKLIST:
-            if items and norm_item(req) not in listed:
+            if items and not any(item_matches(t, req) for t in listed):
                 problems.append(f"Checklist is missing the required item: '{req}'.")
     return problems
 

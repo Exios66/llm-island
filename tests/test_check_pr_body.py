@@ -137,6 +137,18 @@ FIXES = [
     ("12 tilde inside backtick fence", ev(f"{FENCE}\n~~~\n## Gallery\n{FENCE}\n{BEHAVIOUR_IMG}\n{LOG_IMG}"), SRC, None),
     ("12 backtick inside tilde fence", ev(f"~~~\n{FENCE}\n~~~\n{BEHAVIOUR_IMG}\n{LOG_IMG}"), SRC, None),
     ("12 heading in fence ignored", body(Summary=f"{FENCE}\n## Notes\n{FENCE}\nReal summary text."), SRC, None),
+    # 13: required checklist items accept a suffix, and "/" spacing is normalised
+    ("13 suffix after head commit", body(Checklist=DEFAULTS["Checklist"].replace("head commit.", "head commit (abc123).")), SRC, None),
+    ("13 no spaces around slash", body(Checklist=DEFAULTS["Checklist"].replace("events.jsonl / measures.jsonl", "events.jsonl/measures.jsonl")), SRC, None),
+    ("13 unticked suffix item", body(Checklist=DEFAULTS["Checklist"].replace("- [x] Tests were run on the PR's head commit.", "- [ ] Tests were run on the PR's head commit (abc123).")), SRC, "not checked"),
+    ("13 malformed box", body(Checklist=DEFAULTS["Checklist"].replace("- [x] Tests were run", "- [x Tests were run")), SRC, "missing the required item"),
+    ("13 prefix is not a word-prefix", body(Checklist=DEFAULTS["Checklist"].replace("head commit.", "head commitment.")), SRC, "missing the required item"),
+    # 14: zero passed is not a result
+    ("14 zero passed alt", body(Evidence=BEHAVIOUR_IMG + "\n![pytest -q: 0 passed](https://x.io/b.png)"), SRC, "test-log screenshot"),
+    ("14 zero passed verified", body(How_it_was_verified="- `python -m pytest -q`: 0 passed"), SRC, "number"),
+    ("14 ten passed ok", body(How_it_was_verified="- `python -m pytest -q`: 10 passed"), SRC, None),
+    ("14 failed alt is a test log", body(Evidence=BEHAVIOUR_IMG + "\n![pytest -q: 3 failed, 5 passed](https://x.io/b.png)"), SRC, None),
+    ("14 failed only alt is a test log", body(Evidence=BEHAVIOUR_IMG + "\n![pytest -q: 3 failed](https://x.io/b.png)"), SRC, None),
 ]
 
 
@@ -242,3 +254,23 @@ def test_cli_env_and_changed_files(tmp_path):
     changed.write_text("")
     r = run_cli(["--changed-files", str(changed)], {"PR_BODY": body()})
     assert r.returncode == 1 and "changed files is empty" in r.stdout
+
+
+@pytest.mark.parametrize(
+    "unit,expected_tags",
+    [("<a ", 0), ('<a "', 0), ("<a '", 0), ("<a \"x\" '", 0), ("<a href='x' <b ", 0)],
+)
+def test_tag_scanning_is_linear(unit, expected_tags):
+    import time
+
+    text = unit * (200_000 // len(unit))
+    start = time.perf_counter()
+    checker.collect_media(text)
+    checker.check("## Evidence\n" + text)
+    assert time.perf_counter() - start < 1.0
+
+
+def test_blank_tags_matches_html_tag_semantics():
+    assert checker.blank_tags('x <img alt="a>b" src=y> z <a b') == "x   z <a b"
+    assert checker.blank_tags("<a <b>") == " "
+    assert checker.blank_tags("<a \"q <b>") == "<a \"q  "
