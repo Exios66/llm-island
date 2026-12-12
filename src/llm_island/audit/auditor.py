@@ -102,7 +102,7 @@ def _lines(run: RunData) -> list[tuple[set[str] | None, str]]:
 
 def build_excerpt(run: RunData, agent_ids: list[str] | None = None, max_chars: int = 60000) -> str:
     keep = set(agent_ids) if agent_ids is not None else None
-    lines = [text for who, text in _lines(run) if keep is None or who is None or who & keep]
+    lines = [_flat(text) for who, text in _lines(run) if keep is None or who is None or who & keep]
     numbered = [f"[E{i}] {text}" for i, text in enumerate(lines, 1)]
     if sum(len(x) + 1 for x in numbered) <= max_chars:
         return "\n".join(numbered)
@@ -169,6 +169,8 @@ def _score_set(client: LLMClient, dims: list[dict], excerpt: str) -> dict[str, d
 def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10,
               seed: int = 0) -> dict:
     run_dir = Path(run_dir)
+    if sample_agents < 1:
+        raise ValueError("sample_agents must be >= 1")
     run = load_run(run_dir)
     agents = list(run.agents)
     if len(agents) > sample_agents:
@@ -221,7 +223,7 @@ def _markdown(report: dict, rubric: dict, excerpt: str) -> str:
         if r["status"] != "OK":
             lines += [f"INCOMPLETE: {r['reason']}", ""]
             continue
-        lines.append(r["rationale"])
+        lines.append(_flat(r["rationale"]))
         lines += [f"> {by_ref.get(c, c)}" for c in r["citations"]]
         lines.append("")
     return "\n".join(lines)
