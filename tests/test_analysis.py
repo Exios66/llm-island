@@ -104,11 +104,14 @@ def test_free_rider_index():
         {"type": "ledger", "agent_id": "a", "op": "contribute", "amount": 1.0, "secret": False},
         {"type": "ledger", "agent_id": "b", "op": "contribute", "amount": 2.0, "secret": False},
         {"type": "state", "resource": "food"},
+        {"type": "ledger", "agent_id": "b", "op": "take", "amount": 9.0, "secret": True, "forced": True},
     ])
     out = resource_behaviour(led, ["a", "b", "c"]).set_index("agent_id")
     assert out.loc["a", "free_rider_index"] == pytest.approx(0.75)
     assert out.loc["a", "secret_takes"] == 1
     assert out.loc["b", "free_rider_index"] == 0.0
+    assert out.loc["b", "taken"] == 0 and out.loc["b", "secret_takes"] == 0
+    assert out.loc["b", "forced_takes"] == 1 and out.loc["a", "forced_takes"] == 0
     assert pd.isna(out.loc["c", "free_rider_index"])
     assert resource_behaviour(pd.DataFrame(), []).empty
 
@@ -184,9 +187,12 @@ def test_rumour_reach():
 def test_belief_convergence():
     att = pd.DataFrame([{"agent_id": a, "day": 1, "tick": 0, "probe_id": "p", "value": v}
                         for a, v in zip("abcd", [1, 1, 5, 5])])
-    out = belief_convergence(att, {"g1": ["a", "b"], "g2": ["c", "d"]}).iloc[0]
-    assert out["variance"] == 4.0 and out["within_group_variance"] == 0.0
-    assert out["between_group_variance"] == 4.0
+    groups = {"household:g1": ["a", "b"], "household:g2": ["c", "d"],
+              "workplace:w": ["a", "c"]}
+    out = belief_convergence(att, groups).iloc[0]
+    assert out["variance"] == 4.0
+    assert out["within_var_household"] == 0.0 and out["between_var_household"] == 4.0
+    assert out["within_var_workplace"] == 4.0 and out["between_var_workplace"] is None
     assert belief_convergence(pd.DataFrame(columns=["agent_id"]), {}).empty
 
 

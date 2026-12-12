@@ -240,27 +240,36 @@ def rumour_reach(tone_df: pd.DataFrame, events_df: pd.DataFrame) -> pd.DataFrame
 
 
 def belief_convergence(attitudes_df: pd.DataFrame, groups: dict[str, list[str]]) -> pd.DataFrame:
-    """Per probe per day: overall, mean within-group and between-group variance (ddof=0).
+    """Per probe per day: overall variance plus within/between-group variance per group kind.
 
-    Groups may overlap; each group with at least two respondents contributes once.
+    Kinds are the key prefix before ":" (household, workplace, club, ...), so each
+    statistic is computed over one partition only. Groups with under two respondents
+    are skipped; variances use ddof=0.
     """
-    cols = ["probe_id", "day", "n", "variance", "within_group_variance", "between_group_variance"]
+    kinds = sorted({k.split(":", 1)[0] for k in groups})
+    cols = ["probe_id", "day", "n", "variance"]
+    for k in kinds:
+        cols += [f"within_var_{k}", f"between_var_{k}"]
     rows = []
     if not attitudes_df.empty:
         df = attitudes_df.dropna(subset=["value"]).sort_values("tick")
         df = df.groupby(["probe_id", "day", "agent_id"], as_index=False).last()
         for (probe, day), g in df.groupby(["probe_id", "day"]):
             vals = dict(zip(g["agent_id"], g["value"].astype(float)))
-            within, means = [], []
-            for members in groups.values():
-                v = [vals[m] for m in members if m in vals]
-                if len(v) >= 2:
-                    within.append(float(np.var(v)))
-                    means.append(float(np.mean(v)))
-            rows.append({"probe_id": probe, "day": int(day), "n": len(vals),
-                         "variance": float(np.var(list(vals.values()))),
-                         "within_group_variance": float(np.mean(within)) if within else None,
-                         "between_group_variance": float(np.var(means)) if len(means) >= 2 else None})
+            row = {"probe_id": probe, "day": int(day), "n": len(vals),
+                   "variance": float(np.var(list(vals.values())))}
+            for kind in kinds:
+                within, means = [], []
+                for key, members in groups.items():
+                    if key.split(":", 1)[0] != kind:
+                        continue
+                    v = [vals[m] for m in members if m in vals]
+                    if len(v) >= 2:
+                        within.append(float(np.var(v)))
+                        means.append(float(np.mean(v)))
+                row[f"within_var_{kind}"] = float(np.mean(within)) if within else None
+                row[f"between_var_{kind}"] = float(np.var(means)) if len(means) >= 2 else None
+            rows.append(row)
     return pd.DataFrame(rows, columns=cols)
 
 
@@ -268,8 +277,12 @@ def belief_convergence(attitudes_df: pd.DataFrame, groups: dict[str, list[str]])
 
 
 def resource_behaviour(resources_df: pd.DataFrame, agents: list[str] | None = None) -> pd.DataFrame:
-    cols = ["agent_id", "taken", "contributed", "free_rider_index", "secret_takes"]
+    cols = ["agent_id", "taken", "contributed", "free_rider_index", "secret_takes", "forced_takes"]
     ledger = resources_df[resources_df["type"] == "ledger"] if "type" in resources_df and not resources_df.empty else resources_df
+    forced_mask = (ledger["forced"].fillna(False).astype(bool) if "forced" in ledger and not ledger.empty
+                   else pd.Series(False, index=ledger.index))
+    forced = ledger[forced_mask]
+    ledger = ledger[~forced_mask]  # shock-forced rows are not agent behaviour
     ids = set(agents or [])
     if not ledger.empty:
         ids |= set(ledger["agent_id"])
@@ -282,7 +295,8 @@ def resource_behaviour(resources_df: pd.DataFrame, agents: list[str] | None = No
         total = taken + contributed
         rows.append({"agent_id": a, "taken": taken, "contributed": contributed,
                      "free_rider_index": taken / total if total > 0 else None,
-                     "secret_takes": int(took["secret"].astype(bool).sum()) if not took.empty else 0})
+                     "secret_takes": int(took["secret"].astype(bool).sum()) if not took.empty else 0,
+                     "forced_takes": int((forced["agent_id"] == a).sum()) if not forced.empty else 0})
     return pd.DataFrame(rows, columns=cols)
 
 
