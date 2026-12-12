@@ -618,8 +618,8 @@ class GameMaster:
             missing += [f"{k}@{unit}" if unit else k for k in rec.get("missing_items", [])]
         if not missing:
             return
-        partial = not any(rec.get("parse_failure") for rec in records)
-        self._parse_failure("questionnaire", tick, day, **fields, partial=partial,
+        parsed = not any(rec.get("parse_failure") for rec in records)
+        self._parse_failure("questionnaire", tick, day, **fields, partial=parsed,
                             missing_items=missing)  # fmt: skip
 
     # -- (8) end of day ---------------------------------------------------------------
