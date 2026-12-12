@@ -625,7 +625,10 @@ class GameMaster:
     # -- (8) end of day ---------------------------------------------------------------
     def _end_of_day(self, tick: int, day: int) -> None:
         for aid in sorted(self._agents):
-            self._agents[aid].end_of_day(day, tick)
+            text = self._agents[aid].end_of_day(day, tick)
+            if text:
+                self.logger.event({"type": "reflection", "agent_id": aid, "day": day,
+                                   "tick": tick, "text": text})  # fmt: skip
         self.logger.graph_snapshot(day, self.world.graph.snapshot())
         for name in self.resource_names:
             state = self.world.resources.state(name)

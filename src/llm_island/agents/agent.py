@@ -52,8 +52,9 @@ class Agent:
         self.last_trace = {}
         return self.logic.decide(self, ctx)
 
-    def end_of_day(self, day: int, tick: int) -> None:
-        self.logic.end_of_day(self, day, tick)
+    def end_of_day(self, day: int, tick: int) -> str | None:
+        """The logic's end-of-day work; returns the day's reflection text, if any."""
+        return self.logic.end_of_day(self, day, tick)
 
     def describe(self) -> str:
         p = self.persona
