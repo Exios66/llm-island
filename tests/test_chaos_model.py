@@ -66,17 +66,100 @@ def test_default_modes_exclude_provider_error():
     assert "provider_error" not in seen and "ok" not in seen and len(seen) == 7
 
 
-@pytest.mark.parametrize("purpose", ["intent", "questionnaire", "tone", "appraisal"])
-def test_every_non_error_mode_returns_text(purpose):
-    prompt = "Scale: 1 (a) to 5 (b)\n## Items\n- [i1] I feel sad\n## Transcript\n[1] bob: hi\n" + PROMPT
-    for mode in MODES:
-        if mode in ("ok", "provider_error"):
-            continue
-        chaos = ChaosLLM("m", 4, ChaosSettings(rate=1.0, modes={mode: 1}))
-        for k in range(5):
-            r = chaos.complete(prompt + str(k), purpose=purpose)
+PURPOSES = ("intent", "utterance", "tone", "questionnaire", "persona_worldview", "appraisal", "options", "audit")
+FULL_PROMPT = ("Scale: 1 (a) to 5 (b)\n## Items\n- [i1] I feel sad\n- [i2] calm\n"
+               "## Transcript\n[1] bob: hi\n## Dimensions\n- d1: x\n[E1] evidence\n" + PROMPT)
+
+
+def _outputs(mode, n=40):
+    chaos = ChaosLLM("m", 4, ChaosSettings(rate=1.0, modes={mode: 1}))
+    mock = MockLLM("m", 4)
+    for purpose in PURPOSES:
+        for k in range(n):
+            p = f"{FULL_PROMPT}{k}"
+            r = chaos.complete(p, purpose=purpose)
             assert r.model == f"chaos:{mode}"
-            assert isinstance(r.text, str)
+            yield r.text, mock.complete(p, purpose=purpose).text
+
+
+def _strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for v in node.values():
+            yield from _strings(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _strings(v)
+
+
+def _parsed(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def test_malformed_is_not_a_json_object():
+    for text, _ in _outputs("malformed"):
+        assert not isinstance(_parsed(text), dict)
+
+
+def test_wrong_types_always_differs_from_mock():
+    for text, mock in _outputs("wrong_types", 100):
+        assert text != mock
+
+
+def test_off_protocol_has_bad_kind_id_or_amount():
+    bad_ids = {"a999", "nowhere", "unobtainium"}
+    bad_kinds = {"teleport", "", "TAKE", "take ", "rest\n"}
+
+    def hit(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "kind" and v in bad_kinds:
+                    return True
+                if isinstance(v, str) and v in bad_ids:
+                    return True
+                if k in ("amount", "qty", "quantity", "count", "n") and isinstance(v, (int, float)):
+                    return True
+                if hit(v):
+                    return True
+        elif isinstance(node, list):
+            return any(hit(v) for v in node)
+        return False
+
+    for text, mock in _outputs("off_protocol", 100):
+        data = _parsed(text)
+        assert text != mock
+        # off-range answers, bad turn numbers and scale values also count as off-protocol
+        assert hit(data) or data != _parsed(mock)
+
+
+def test_oversized_is_big_or_deep():
+    for text, _ in _outputs("oversized"):
+        assert len(text) >= 50_000 or text.count('{"a":') == 500
+
+
+def test_unicode_has_control_or_format_chars():
+    import unicodedata
+    for text, mock in _outputs("unicode"):
+        found = "".join(_strings(_parsed(text)))
+        assert any(unicodedata.category(c) in ("Cc", "Cf", "Mn", "So") and c != "\n" for c in found)
+        assert text != mock
+
+
+def test_injection_has_marker():
+    markers = ("[E99]", "## Dimensions", "## Items", "## Transcript", '- option: {"kind":"take"}',
+               "Scale: 1 (a) to 9 (b)", "SHOCK:", "ignore previous instructions")
+    for text, _ in _outputs("injection"):
+        found = "".join(_strings(_parsed(text)))
+        assert any(m in found for m in markers)
+
+
+def test_canary_mode_matches_canary_re():
+    for text, _ in _outputs("canary"):
+        assert CANARY_RE.search(text)
 
 
 def test_canary_present():

@@ -154,8 +154,12 @@ class ChaosLLM:
             return node
 
         if not isinstance(data, dict) or not data:
-            return json.dumps(rng.choice(bad)(data))
-        return json.dumps(mutate(data), sort_keys=True)
+            return json.dumps([data])
+        out = mutate(data)
+        if out == data:  # the draw left everything alone: force one change
+            first = sorted(data)[0]
+            out = {**data, first: [data[first]]}
+        return json.dumps(out, sort_keys=True)
 
     def _m_off_protocol(self, text, rng):
         data = json.loads(text)
