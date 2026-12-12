@@ -1,0 +1,205 @@
+import json
+import sys
+
+import pytest
+
+from llm_island.config import ExperimentConfig
+from llm_island.llm.base import BudgetExhausted, CallLog, LLMResponse, complete_json
+from llm_island.llm.mock import MockLLM
+from llm_island.llm.registry import build_clients
+from llm_island.prompts import render
+
+
+class FakeClient:
+    name = "fake"
+
+    def __init__(self, outputs):
+        self.outputs = list(outputs)
+        self.calls = 0
+        self.prompts = []
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        self.prompts.append(prompt)
+        text = self.outputs[min(self.calls, len(self.outputs) - 1)]
+        self.calls += 1
+        return LLMResponse(text=text, model="fake", input_tokens=1, output_tokens=1, latency_s=0.0)
+
+
+def test_complete_json_parses_fenced():
+    c = FakeClient(['```json\n{"a":1}\n```'])
+    assert complete_json(c, "p", purpose="x") == {"a": 1}
+
+
+def test_complete_json_retries_then_none():
+    c = FakeClient(["nope"])
+    assert complete_json(c, "p", purpose="x") is None
+    assert c.calls == 3
+    assert "valid JSON" in c.prompts[1]
+
+
+def test_complete_json_missing_required_retries():
+    c = FakeClient(['{"x":1}', '{"kind":"rest"}'])
+    assert complete_json(c, "p", purpose="x", required=["kind"]) == {"kind": "rest"}
+    assert c.calls == 2
+
+
+def test_complete_json_skips_non_object_prefix():
+    c = FakeClient(['Sure! {"a": {"b": 2}} done'])
+    assert complete_json(c, "p", purpose="x") == {"a": {"b": 2}}
+
+
+def _gen(seed, prompt, purpose="narration"):
+    return MockLLM("m", seed).complete(prompt, purpose=purpose).text
+
+
+def test_mock_deterministic():
+    prompts = [f"prompt number {i}" for i in range(5)]
+    assert [_gen(1, p) for p in prompts] == [_gen(1, p) for p in prompts]
+    assert any(_gen(1, p) != _gen(2, p) for p in prompts)
+    r = MockLLM("m", 1).complete("x", purpose="narration")
+    assert r.model == "mock" and MockLLM("m", 1).name == "m"
+
+
+SWLS = [
+    "In most ways my life is close to my ideal.",
+    "The conditions of my life are excellent.",
+    "I am satisfied with my life.",
+    "So far I have gotten the important things I want in life.",
+    "If I could live my life over, I would change almost nothing.",
+]
+
+
+def _q_prompt(preamble="You are Ada.", items=None):
+    if items is None:
+        items = [f"- [swls_{i + 1}] {t}" for i, t in enumerate(SWLS)]
+    return (
+        f"{preamble}\nScale: 1 (strongly disagree) to 7 (strongly agree)\n"
+        "## Items\n" + "\n".join(items) + "\n"
+    )
+
+
+def _answers(prompt, seed=3):
+    r = MockLLM("m", seed).complete(prompt, purpose="questionnaire")
+    return json.loads(r.text)["answers"]
+
+
+def test_mock_questionnaire_in_scale_and_negativity():
+    base = _answers(_q_prompt())
+    assert set(base) == {f"swls_{i}" for i in range(1, 6)}
+    assert all(isinstance(v, int) and 1 <= v <= 7 for v in base.values())
+    hit = _answers(_q_prompt("You are Ada. You were terminated."))
+    assert all(1 <= v <= 7 for v in hit.values())
+    assert sum(hit.values()) < sum(base.values())
+
+
+def test_mock_questionnaire_distress_item_rises_and_item_text_ignored():
+    items = ["- [ghq_x] I have felt constantly under strain."]
+    base = _answers(_q_prompt(items=items))["ghq_x"]
+    hit = _answers(_q_prompt("You were terminated.", items=items))["ghq_x"]
+    assert hit > base
+    # cue words inside item text (after the marker) are not counted
+    items2 = ["- [swls_1] I was fired once and blame nobody."]
+    assert _answers(_q_prompt(items=items2)) == _answers(_q_prompt(items=items2))
+    assert _answers(_q_prompt(items=items2))["swls_1"] == _answers(
+        _q_prompt(items=["- [swls_1] I was hired once and praise nobody."])
+    )["swls_1"]
+
+
+def test_mock_intent_picks_listed_option():
+    opts = [
+        {"kind": "move", "destination": "cafe"},
+        {"kind": "rest"},
+        {"kind": "talk", "target": "bo"},
+    ]
+    prompt = "Choose.\n" + "\n".join(f"- option: {json.dumps(o)}" for o in opts)
+    seen = set()
+    for seed in range(20):
+        d = json.loads(MockLLM("m", seed).complete(prompt, purpose="intent").text)
+        assert "text" in d
+        body = {k: v for k, v in d.items() if k != "text"}
+        assert body in opts
+        seen.add(body["kind"])
+    assert len(seen) > 1
+
+
+def test_mock_tone_one_rating_per_transcript_line():
+    prompt = (
+        "Rate.\n## Transcript\n[1] Ada: Hello there.\n[2] Bo: You are hostile and I blame you.\n"
+        "[3] Ada: Fine, thanks.\n"
+    )
+    d = json.loads(MockLLM("m", 1).complete(prompt, purpose="tone").text)
+    assert [r["turn"] for r in d["ratings"]] == [1, 2, 3]
+    assert d["ratings"][1]["valence"] == -2 and d["ratings"][1]["label"] == "hostile"
+    assert all(set(r) >= {"label", "valence", "blame", "gossip_about", "exclusion",
+                          "support_offer", "mentions", "rumour_ids"} for r in d["ratings"])
+
+
+def test_mock_audit_cites_only_present_refs():
+    prompt = (
+        "Evidence:\n[E2] Ada shared food.\n[E5] Bo was excluded.\n"
+        "## Dimensions\n- cohesion: how close\n- trust: how trusting\n"
+    )
+    d = json.loads(MockLLM("m", 4).complete(prompt, purpose="audit").text)
+    assert set(d["scores"]) == {"cohesion", "trust"}
+    for s in d["scores"].values():
+        assert 0 <= s["score"] <= 100 and len(s["citations"]) <= 2
+        assert set(s["citations"]) <= {"E2", "E5"}
+
+
+@pytest.mark.parametrize(
+    "purpose,key",
+    [("utterance", "end"), ("persona_worldview", "worldview"), ("persona_memories", "memories"),
+     ("appraisal", "emotion"), ("options", "options"), ("reflection", "text"), ("whatever", "text")],
+)
+def test_mock_other_purposes(purpose, key):
+    d = json.loads(MockLLM("m", 1).complete("hi", purpose=purpose).text)
+    assert key in d
+
+
+def test_call_log_budget(tmp_path):
+    path = tmp_path / "llm_calls.jsonl"
+    log = CallLog(path, max_calls=2)
+    c = log.wrap(MockLLM("m", 1))
+    assert c.name == "m"
+    c.complete("a", purpose="narration", agent_id="x")
+    c.complete("b", purpose="narration")
+    with pytest.raises(BudgetExhausted):
+        c.complete("c", purpose="narration")
+    assert log.count == 2
+    lines = path.read_text().splitlines()
+    assert len(lines) == 2
+    rec = json.loads(lines[0])
+    assert rec["purpose"] == "narration" and rec["agent_id"] == "x" and rec["prompt"] == "a"
+    assert {"model", "system", "response", "tokens", "latency"} <= set(rec)
+
+
+def test_providers_import_without_sdk(monkeypatch):
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    monkeypatch.setitem(sys.modules, "openai", None)
+    with pytest.raises(ImportError, match="pip install"):
+        providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m"))
+    with pytest.raises(ImportError, match="pip install"):
+        providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m"))
+
+
+def test_build_clients_wraps_and_seeds(smoke_dict, tmp_path):
+    cfg = ExperimentConfig.model_validate(smoke_dict)
+    log = CallLog(tmp_path / "c.jsonl", None)
+    clients = build_clients(cfg, 7, log)
+    assert set(clients) == set(cfg.models)
+    name = sorted(clients)[0]
+    assert clients[name].name == name
+    clients[name].complete("hi", purpose="narration")
+    assert log.count == 1
+    again = build_clients(cfg, 7, CallLog(None, None))
+    assert (again[name].complete("hi", purpose="narration").text
+            == clients[name].complete("hi", purpose="narration").text)
+
+
+def test_render_template():
+    assert render("_test_echo", name="Ada") == "Hello Ada, cost $5.\n"
+    with pytest.raises(KeyError):
+        render("_test_echo")
