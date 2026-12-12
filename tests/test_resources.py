@@ -1,0 +1,146 @@
+import pytest
+
+from llm_island.config import ResourceConfig, StructureConfig
+from llm_island.world.map import default_island_map
+from llm_island.world.resources import ResourceSystem, Rule
+from llm_island.world.structure import build_structure
+
+import numpy as np
+
+AGENTS = [f"a{i}" for i in range(6)]
+
+
+def make(**over):
+    s = build_structure(StructureConfig(groups=[
+        {"name": "G", "members": ["a0", "a1", "a2"]}]), AGENTS, default_island_map(),
+        np.random.default_rng(0))
+    cfgs = [
+        ResourceConfig(name="well", scope="group", scope_id="g00", quantity=10,
+                       regen_per_day=4, capacity=12),
+        ResourceConfig(name="fish", scope="town", quantity=5),
+    ]
+    return ResourceSystem(cfgs, s, AGENTS)
+
+
+def test_take_and_insufficient():
+    r = make()
+    o = r.take("a0", "well", 4, day=1)
+    assert o.ok and o.amount == 4 and r.state("well")["quantity"] == 6
+    o = r.take("a0", "well", 7, day=1)
+    assert not o.ok and o.reason == "insufficient" and r.state("well")["quantity"] == 6
+
+
+def test_not_eligible_outside_scope():
+    r = make()
+    assert r.take("a5", "well", 1, 1).reason == "not_eligible"
+    assert r.take("a5", "fish", 1, 1).ok  # town scope = everyone
+    assert r.contribute("a5", "well", 1, 1).reason == "not_eligible"
+
+
+def test_unknown_resource_refused():
+    r = make()
+    assert r.take("a0", "gold", 1, 1).reason == "unknown_resource"
+    assert r.propose_rule("a0", "gold", 1).reason == "unknown_resource"
+
+
+def test_rule_adoption_and_cap_enforced():
+    r = make()
+    rule = r.propose_rule("a0", "well", 2)
+    assert isinstance(rule, Rule) and rule.id == "r00" and rule.votes == {"a0": True}
+    assert r.vote("a1", "r00", True).ok
+    assert r.resolve_rules({"a5"}) == []          # nobody from scope present
+    assert [x.id for x in r.resolve_rules({"a1"})] == ["r00"]
+    assert rule.status == "adopted" and r.state("well")["cap"] == 2
+    assert r.vote("a2", "r00", True).reason == "not_pending"
+    assert r.take("a0", "well", 2, day=1).ok
+    assert r.take("a0", "well", 1, day=1).reason == "over_cap"
+    assert r.take("a0", "well", 2, day=2).ok
+    assert r.take("a1", "well", 2, day=1).ok
+
+
+def test_rule_rejected_on_majority_no():
+    r = make()
+    r.propose_rule("a0", "well", 1)
+    r.vote("a1", "r00", False)
+    r.vote("a2", "r00", False)
+    (rule,) = r.resolve_rules({"a0"})
+    assert rule.status == "rejected" and r.state("well")["cap"] is None
+
+
+def test_quorum_not_met_stays_pending_then_supersede_and_revote():
+    r = make()
+    r.propose_rule("a0", "well", 5)
+    assert r.resolve_rules({"a0"}) == []          # 1 vote < ceil(3/2)
+    assert r.vote("a1", "r00", False).ok
+    assert r.vote("a1", "r00", True).ok           # re-vote overwrites
+    assert r.resolve_rules({"a0"})[0].status == "adopted"
+    r.propose_rule("a1", "well", 1)
+    r.vote("a2", "r01", True)
+    r.resolve_rules({"a2"})
+    assert r.state("well")["cap"] == 1            # newer adopted cap supersedes
+
+
+def test_vote_refusals():
+    r = make()
+    r.propose_rule("a0", "well", 1)
+    assert r.vote("a1", "r99", True).reason == "unknown_rule"
+    assert r.vote("a5", "r00", True).reason == "not_eligible"
+    assert r.propose_rule("a5", "well", 1).reason == "not_eligible"
+
+
+def test_regenerate_respects_capacity():
+    r = make()
+    r.regenerate()
+    assert r.state("well")["quantity"] == 12
+    r.take("a0", "well", 1, 1)
+    r.regenerate()
+    assert r.state("well")["quantity"] == 12
+    r.regenerate()
+    assert r.state("fish")["quantity"] == 5       # no regen, unbounded capacity
+
+
+def test_zero_and_negative_amounts_refused():
+    r = make()
+    assert r.take("a0", "well", 0, 1).reason == "invalid_amount"
+    assert r.take("a0", "well", -1, 1).reason == "invalid_amount"
+    assert r.contribute("a0", "well", 0, 1).reason == "invalid_amount"
+    assert r.ledger == []
+
+
+def test_contribute_clamps_to_capacity():
+    r = make()
+    o = r.contribute("a0", "well", 5, day=1)
+    assert o.ok and o.amount == 2 and r.state("well")["quantity"] == 12
+    assert not r.contribute("a0", "well", 1, day=1).ok
+
+
+def test_secret_take_recorded_in_ledger():
+    r = make()
+    r.take("a0", "well", 3, day=2, secret=True)
+    r.take("a0", "well", 99, day=2)               # refused: not recorded
+    r.contribute("a1", "well", 1, day=2)
+    assert r.ledger == [
+        {"op": "take", "agent_id": "a0", "resource": "well", "amount": 3,
+         "day": 2, "secret": True, "forced": False},
+        {"op": "contribute", "agent_id": "a1", "resource": "well", "amount": 1,
+         "day": 2, "secret": False, "forced": False}]
+
+
+def test_force_bypasses_cap_and_eligibility_but_not_below_zero():
+    r = make()
+    r.propose_rule("a0", "well", 1)
+    r.vote("a1", "r00", True)
+    r.resolve_rules({"a0"})
+    assert r.take("a5", "well", 4, 1, force=True).ok
+    o = r.take("a0", "well", 100, 1, force=True)
+    assert o.ok and o.amount == 6 and r.state("well")["quantity"] == 0
+    assert r.take("a0", "well", 1, 1, force=True).reason == "insufficient"
+    assert r.ledger[-1]["forced"] is True
+
+
+def test_set_param():
+    r = make()
+    r.set_param("well", quantity=3, regen_per_day=0)
+    assert r.state("well")["quantity"] == 3
+    with pytest.raises(ValueError):
+        r.set_param("well", scope="town")
