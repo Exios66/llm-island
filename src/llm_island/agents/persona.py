@@ -1,0 +1,222 @@
+"""Persona generation: Sobol trait sampling, LLM worldview/memories, demographic grounding."""
+
+from __future__ import annotations
+
+import json
+import warnings
+from dataclasses import asdict, dataclass, field
+from importlib import resources
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy.stats import qmc
+
+from llm_island.config import PopulationConfig
+from llm_island.llm.base import LLMClient, complete_json
+from llm_island.prompts import render
+
+TRAIT_AXES = (
+    "openness",
+    "conscientiousness",
+    "extraversion",
+    "agreeableness",
+    "neuroticism",
+    "locus_of_control",
+    "social_trust",
+    "religiosity",
+    "technology_stance",
+    "community_orientation",
+)
+
+# (low label, high label) per axis, used for fallback text and for prompts.
+_AXIS_LABELS = {
+    "openness": ("conventional and cautious about novelty", "curious and open to new ideas"),
+    "conscientiousness": ("spontaneous and disorganised", "diligent and orderly"),
+    "extraversion": ("reserved and solitary", "outgoing and sociable"),
+    "agreeableness": ("blunt and competitive", "warm and cooperative"),
+    "neuroticism": ("emotionally steady", "anxious and easily distressed"),
+    "locus_of_control": ("fatalistic about outcomes", "convinced they shape their own fate"),
+    "social_trust": ("suspicious of strangers", "trusting of others"),
+    "religiosity": ("secular", "devout"),
+    "technology_stance": ("sceptical of technology", "enthusiastic about technology"),
+    "community_orientation": ("individualistic", "devoted to the community"),
+}
+
+_MAX_MEMORIES = 5
+
+
+@dataclass
+class Persona:
+    id: str
+    name: str
+    age: int
+    traits: dict[str, float]
+    worldview: str
+    reaction_style: str
+    formative_memories: list[str]
+    occupation: str = ""
+    extra: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> Persona:
+        return cls(
+            id=d["id"],
+            name=d["name"],
+            age=int(d["age"]),
+            traits={k: float(v) for k, v in d["traits"].items()},
+            worldview=d.get("worldview", ""),
+            reaction_style=d.get("reaction_style", ""),
+            formative_memories=list(d.get("formative_memories", [])),
+            occupation=d.get("occupation", ""),
+            extra=dict(d.get("extra", {})),
+        )
+
+
+def sample_traits(n: int, seed: int) -> np.ndarray:
+    """Scrambled Sobol sample, shape (n, 10), mapped to [-1, 1] and rounded to 4 decimals."""
+    sampler = qmc.Sobol(d=len(TRAIT_AXES), scramble=True, seed=seed)
+    with warnings.catch_warnings():
+        # scipy warns when n is not a power of two; the sample is still usable here.
+        warnings.filterwarnings("ignore", message=".*balance properties.*", category=UserWarning)
+        u = sampler.random(n)
+    return np.round(2.0 * u - 1.0, 4)
+
+
+def _load_names() -> list[str]:
+    text = resources.files(__package__).joinpath("data/names.yaml").read_text(encoding="utf-8")
+    return list(yaml.safe_load(text)["names"])
+
+
+def _trait_lines(traits: dict[str, float]) -> str:
+    lines = []
+    for axis in TRAIT_AXES:
+        v = traits[axis]
+        low, high = _AXIS_LABELS[axis]
+        word = high if v >= 0 else low
+        strength = "strongly" if abs(v) >= 0.6 else ("moderately" if abs(v) >= 0.25 else "slightly")
+        lines.append(f"- {axis}: {v:+.2f} ({strength} {word})")
+    return "\n".join(lines)
+
+
+def _fallback_worldview(traits: dict[str, float]) -> str:
+    parts = [_AXIS_LABELS[a][1 if traits[a] >= 0 else 0] for a in TRAIT_AXES]
+    return "Tends to be " + ", ".join(parts) + "."
+
+
+def _make_name(pool: list[str], used: set[str], rng) -> str:
+    free = [n for n in pool if n not in used]
+    if free:
+        return free[0]
+    # Pool exhausted: suffix " II" (repeat if needed) until unique.
+    base = pool[len(used) % len(pool)]
+    name = base
+    while name in used:
+        name += " II"
+    return name
+
+
+def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Persona]:
+    n = pop.size
+    matrix = sample_traits(n, pop.persona_seed)
+    pool = _load_names()
+    rng.shuffle(pool)
+    explicit = list(pop.personas[:n])
+    used: set[str] = {str(e["name"]) for e in explicit if e.get("name")}
+    personas: list[Persona] = []
+
+    for i in range(n):
+        spec = dict(explicit[i]) if i < len(explicit) else {}
+        pid = spec.pop("id", f"a{i:02d}")
+        traits = {a: float(matrix[i, j]) for j, a in enumerate(TRAIT_AXES)}
+        traits.update({k: float(v) for k, v in (spec.pop("traits", None) or {}).items()})
+
+        age_draw = rng.randint(18, 80)  # always drawn so rng use is independent of overrides
+        name = spec.pop("name", None)
+        if not name:
+            name = _make_name(pool, used, rng)
+            used.add(name)
+        age = int(spec.pop("age", age_draw))
+
+        worldview = spec.pop("worldview", None)
+        reaction_style = spec.pop("reaction_style", "")
+        occupation = spec.pop("occupation", "")
+        if worldview is None:
+            data = complete_json(
+                client,
+                render("persona_worldview", name=name, age=age, trait_lines=_trait_lines(traits)),
+                purpose="persona_worldview",
+                agent_id=pid,
+                required=("worldview",),
+            )
+            if data is None:
+                worldview = _fallback_worldview(traits)
+            else:
+                worldview = str(data["worldview"])
+                reaction_style = reaction_style or str(data.get("reaction_style", ""))
+                occupation = occupation or str(data.get("occupation", ""))
+
+        memories = spec.pop("formative_memories", None)
+        if memories is None:
+            data = complete_json(
+                client,
+                render(
+                    "persona_memories",
+                    name=name,
+                    age=age,
+                    occupation=occupation or "unknown",
+                    worldview=worldview,
+                    trait_lines=_trait_lines(traits),
+                ),
+                purpose="persona_memories",
+                agent_id=pid,
+                required=("memories",),
+            )
+            raw = data["memories"] if data and isinstance(data["memories"], list) else []
+            memories = [str(m) for m in raw][:_MAX_MEMORIES]
+        else:
+            memories = [str(m) for m in memories]
+
+        extra = dict(spec.pop("extra", None) or {})
+        extra.update(spec)  # unknown explicit keys are stored, nothing more
+        personas.append(
+            Persona(
+                id=pid,
+                name=name,
+                age=age,
+                traits=traits,
+                worldview=worldview,
+                reaction_style=reaction_style,
+                formative_memories=memories,
+                occupation=occupation,
+                extra=extra,
+            )
+        )
+    return personas
+
+
+def load_or_generate_personas(
+    pop: PopulationConfig, client: LLMClient, rng, cache_path: Path | None
+) -> list[Persona]:
+    if cache_path is not None:
+        cache_path = Path(cache_path)
+        if cache_path.exists():
+            try:
+                blob = json.loads(cache_path.read_text(encoding="utf-8"))
+                if blob.get("size") == pop.size and blob.get("persona_seed") == pop.persona_seed:
+                    return [Persona.from_dict(d) for d in blob["personas"]]
+            except (ValueError, KeyError, TypeError):
+                pass  # unreadable cache: regenerate
+    personas = generate_personas(pop, client, rng)
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        blob = {
+            "size": pop.size,
+            "persona_seed": pop.persona_seed,
+            "personas": [p.to_dict() for p in personas],
+        }
+        cache_path.write_text(json.dumps(blob, indent=2, sort_keys=True), encoding="utf-8")
+    return personas

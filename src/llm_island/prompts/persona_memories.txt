@@ -1,0 +1,14 @@
+You are writing formative memories for a resident of a small simulated town.
+
+Name: $name
+Age: $age
+Occupation: $occupation
+Worldview: $worldview
+
+Personality traits, each on a scale from -1.0 (very low) to +1.0 (very high):
+$trait_lines
+
+Write 3 to 5 formative memories from earlier in this person's life, each one or two sentences in the first person, that explain why they hold this worldview and fit their age.
+
+Respond with JSON only:
+{"memories": ["...", "..."]}
