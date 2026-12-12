@@ -1,0 +1,134 @@
+"""Running one scenario through the real simulator and checking its invariants."""
+
+from __future__ import annotations
+
+import copy
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from llm_island.chaos import MODES
+from llm_island.chaos.invariants import (
+    CHAOS_ERROR_TYPES,
+    INVARIANTS,
+    RunContext,
+    Violation,
+    call_records,
+)
+from llm_island.chaos.scenario import Scenario
+from llm_island.config import ConfigError, ExperimentConfig, expand_conditions
+from llm_island.sim.runner import run_single_checked, validate_run_config
+
+CONCURRENCY = 4  # runtime.concurrency of the concurrency-equivalence run
+
+
+@dataclass
+class ScenarioResult:
+    scenario_id: str
+    violations: list[Violation] = field(default_factory=list)
+    modes_seen: dict[str, int] = field(default_factory=dict)
+    invariants_run: list[str] = field(default_factory=list)
+    seconds: float = 0.0
+
+
+def selected(only: set[str] | None) -> list[str]:
+    """The invariant ids to apply, in registry order; unknown ids in `only` are an error."""
+    if only is None:
+        return list(INVARIANTS)
+    unknown = sorted(set(only) - set(INVARIANTS))
+    if unknown:
+        raise ValueError(f"unknown invariant(s) {unknown}; known: {list(INVARIANTS)}")
+    return [name for name in INVARIANTS if name in only]
+
+
+def _run(cfg: ExperimentConfig, out_dir: Path) -> tuple[Path, str | None]:
+    """One run of the config's (single) condition and first seed; exceptions propagate."""
+    cond = expand_conditions(cfg)[0]
+    return run_single_checked(cond.config, cond.name, cfg.seeds[0], out_dir,
+                              factor_values=cond.factor_values)  # fmt: skip
+
+
+def _rerun(cfg: ExperimentConfig, out_dir: Path) -> Path:
+    """A comparison run's directory, even if the run raised (its files then show the damage)."""
+    try:
+        return _run(cfg, out_dir)[0]
+    except Exception:  # noqa: BLE001 - the comparison reports what is missing or different
+        return out_dir / cfg.name / expand_conditions(cfg)[0].name / f"seed_{cfg.seeds[0]}"
+
+
+def build_context(sc: Scenario, workdir: Path, only: set[str] | None = None) -> RunContext:
+    """Validate the scenario's config and run it (plus any re-runs) under `workdir`.
+
+    Re-runs happen only for `expect == "runs"` scenarios with their flag set, and only when
+    the invariant that needs them is selected.
+    """
+    names = selected(only)
+    workdir = Path(workdir)
+    ctx = RunContext(scenario=sc)
+    try:
+        ctx.cfg = ExperimentConfig.model_validate(copy.deepcopy(sc.config))
+        validate_run_config(ctx.cfg)
+    except ConfigError as e:
+        ctx.config_error = str(e)
+    except Exception as e:  # noqa: BLE001 - config_gate reports a gate that crashes
+        ctx.cfg, ctx.error = None, f"{type(e).__name__}: {e}"
+    if ctx.cfg is None or ctx.config_error is not None:
+        return ctx
+    try:
+        ctx.run_dir, ctx.error = _run(ctx.cfg, workdir / "run")
+    except ConfigError as e:
+        ctx.config_error = str(e)
+    except Exception as e:  # noqa: BLE001 - robustness reports an exception that escaped
+        ctx.error = f"{type(e).__name__}: {e}"
+    if ctx.run_dir is None or sc.expect != "runs":
+        return ctx
+    if sc.check_determinism and "determinism" in names:
+        ctx.rerun_dir = _rerun(ctx.cfg, workdir / "rerun")
+    if sc.check_concurrency and "concurrency" in names:
+        data = copy.deepcopy(sc.config)
+        data.setdefault("runtime", {})["concurrency"] = CONCURRENCY
+        ctx.concurrent_dir = _rerun(ExperimentConfig.model_validate(data), workdir / "concurrent")
+    return ctx
+
+
+def modes_seen(run_dir: Path | None) -> dict[str, int]:
+    """Chaos modes used by the run's simulation calls, from `llm_calls.jsonl`.
+
+    Answered calls report "chaos:<mode>" as their model; an injected provider error that
+    reached the log (permanent, or transient after retries) counts as `provider_error`.
+    """
+    counts: dict[str, int] = {}
+    if run_dir is None:
+        return counts
+    for rec in call_records(run_dir):
+        model, error = rec.get("model"), rec.get("error")
+        mode = None
+        if isinstance(model, str) and model.startswith("chaos:"):
+            mode = model.removeprefix("chaos:")
+        elif isinstance(error, str) and error.split(":", 1)[0] in CHAOS_ERROR_TYPES:
+            mode = "provider_error"
+        if mode is not None:
+            counts[mode] = counts.get(mode, 0) + 1
+    rank = {m: i for i, m in enumerate(MODES)}
+    return dict(sorted(counts.items(), key=lambda kv: (rank.get(kv[0], len(MODES)), kv[0])))
+
+
+def check(ctx: RunContext, names: list[str]) -> list[Violation]:
+    """Apply the named checkers; a checker that raises is itself a violation."""
+    out: list[Violation] = []
+    for name in names:
+        try:
+            out += INVARIANTS[name](ctx)
+        except Exception as e:  # noqa: BLE001 - a checker bug must never pass silently
+            out.append(Violation(name, f"checker crashed: {type(e).__name__}: {e}"))
+    return out
+
+
+def run_scenario(sc: Scenario, workdir: Path, only: set[str] | None = None) -> ScenarioResult:
+    """Run `sc` under `workdir` and apply every invariant, or those in `only`."""
+    t0 = time.perf_counter()
+    names = selected(only)
+    ctx = build_context(sc, workdir, only)
+    violations = check(ctx, names)
+    return ScenarioResult(scenario_id=sc.id, violations=violations, modes_seen=modes_seen(ctx.run_dir),
+                          invariants_run=names, seconds=time.perf_counter() - t0)  # fmt: skip
