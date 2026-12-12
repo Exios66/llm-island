@@ -16,6 +16,8 @@ CLEAN_SEEDS = (7, 4, 11)
 BASE_SEED = 7  # completed, many chaos modes, with determinism and concurrency re-runs
 # Deep seed 11 completes with a narration call whose every attempt failed to parse.
 PARSE_SEED, PARSE_PURPOSE = 11, "narration"
+# Deep seeds whose completed run holds a gave-up group for each parse-checked purpose.
+PARSE_SEEDS = {"intent": 218, "narration": 11, "utterance": 155, "tone": 21, "questionnaire": 133}
 PROVIDER_ERROR_SEED = 1  # deep: ends with an injected permanent error on a simulation call
 CONFIG_ERROR_SEED = 10  # expect == "config_error"
 
@@ -121,10 +123,26 @@ def test_robustness_detects_bad_reason(base, tmp_path):
 
 
 def test_robustness_detects_unexplained_error(base, tmp_path):
-    ctx = _copy(base, tmp_path)
-    _rewrite_run_end(ctx.run_dir, reason="error", error="KeyError: 'a03'")
+    # Everything else agrees (ctx.error equals run_end.error, and the call log records the
+    # error), so only the type filter can reject it.
+    error = "KeyError: 'a03'"
+    ctx = _copy(base, tmp_path, error=error)
+    _rewrite_run_end(ctx.run_dir, reason="error", error=error)
+    with (ctx.run_dir / "llm_calls.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"error": error}) + "\n")
     found = inv.check_robustness(ctx)
-    assert any("KeyError" in v.detail for v in found)
+    assert [v.invariant for v in found] == ["robustness"]
+    assert "not an injected provider error" in found[0].detail and "KeyError" in found[0].detail
+
+
+def test_robustness_detects_non_json_events_line(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    path = ctx.run_dir / "events.jsonl"
+    lines = _lines(path)
+    lines[1] = "{broken\n"
+    path.write_text("".join(lines), encoding="utf-8")
+    found = inv.check_robustness(ctx)  # must report directly, not raise
+    assert len(found) == 1 and "events.jsonl line 2 is not valid JSON" in found[0].detail
 
 
 def test_robustness_detects_chaos_error_not_in_call_log(base, tmp_path):
@@ -172,6 +190,16 @@ def test_gave_up_calls_counts_final_attempts():
         {**call("p5", bad), "purpose": "appraisal"},  # not a parse-checked purpose
     ]
     assert inv.gave_up_calls(calls) == {("intent", "a00"): 1, ("intent", "a01"): 1}
+
+
+@pytest.mark.parametrize("purpose", sorted(PARSE_SEEDS))
+def test_parse_check_is_not_vacuous_for_any_purpose(purpose, tmp_path):
+    """Guards drift between `PARSE_CHECKED`/`_retry_suffix` and the product's re-ask prompts."""
+    assert set(PARSE_SEEDS) == set(inv.PARSE_CHECKED)
+    ctx = build_context(generate(PARSE_SEEDS[purpose], "deep"), tmp_path, only={"robustness"})
+    gave_up = inv.gave_up_calls(inv.call_records(ctx.run_dir))
+    assert sum(n for (p, _), n in gave_up.items() if p == purpose) > 0
+    assert inv.check_robustness(ctx) == []
 
 
 def test_robustness_detects_escaped_exception(monkeypatch, tmp_path):
@@ -244,6 +272,56 @@ def test_determinism_detects_missing_rerun_file(base, tmp_path):
     assert any("measures.jsonl" in v.detail for v in inv.check_determinism(ctx))
 
 
+def _count_runs(monkeypatch, fail_from):
+    """Make run_single_checked raise (after the real run) from its `fail_from`-th call on."""
+    from llm_island.chaos import execute
+
+    real, calls = execute.run_single_checked, []
+
+    def wrapped(*args, **kwargs):
+        calls.append(1)
+        out = real(*args, **kwargs)
+        if len(calls) >= fail_from:
+            raise RuntimeError("late failure")
+        return out
+
+    monkeypatch.setattr(execute, "run_single_checked", wrapped)
+
+
+def test_rerun_exception_is_recorded_and_reported(monkeypatch, tmp_path):
+    _count_runs(monkeypatch, fail_from=2)  # the determinism re-run: streams complete, then it raises
+    sc = generate(BASE_SEED, "fast")
+    result = run_scenario(sc, tmp_path, only={"determinism"})
+    assert [v.invariant for v in result.violations] == ["determinism"]
+    assert "RuntimeError: late failure" in result.violations[0].detail
+
+
+def test_concurrent_run_exception_is_reported(monkeypatch, tmp_path):
+    _count_runs(monkeypatch, fail_from=2)  # without a determinism re-run, the concurrent one is 2nd
+    result = run_scenario(generate(BASE_SEED, "fast"), tmp_path, only={"concurrency"})
+    assert [v.invariant for v in result.violations] == ["concurrency"]
+    assert "RuntimeError: late failure" in result.violations[0].detail
+
+
+def test_invalid_concurrency_config_is_a_violation_not_an_escape(monkeypatch, tmp_path):
+    from llm_island.chaos import execute
+
+    monkeypatch.setattr(execute, "CONCURRENCY", 0)  # runtime.concurrency must be >= 1
+    result = run_scenario(generate(BASE_SEED, "fast"), tmp_path, only={"concurrency"})
+    assert [v.invariant for v in result.violations].count("concurrency") >= 1
+    assert any("ConfigError" in v.detail for v in result.violations)
+
+
+def test_trailing_newline_difference_is_described(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    path = ctx.rerun_dir / "events.jsonl"
+    path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+    found = inv.check_determinism(ctx)
+    n = len(_lines(ctx.run_dir / "events.jsonl")) + 1
+    assert len(found) == 1
+    assert f"events.jsonl line {n} differs: run has '', re-run has <end of file>" in found[0].detail
+
+
 def test_concurrency_detects_diff(base, tmp_path):
     ctx = _copy(base, tmp_path)
     assert inv.check_concurrency(ctx) == []
@@ -293,6 +371,17 @@ def test_budget_detects_estimate_overrun(base, tmp_path):
     assert any("estimate" in v.detail for v in found)
 
 
+def test_budget_factor_is_independent_of_parse_retries(base, tmp_path, monkeypatch):
+    from llm_island.sim.runner import estimate_calls
+
+    monkeypatch.setattr(inv, "MAX_PARSE_RETRIES", 5)
+    ctx = _copy(base, tmp_path)
+    limit = estimate_calls(ctx.cfg)["total"] * 3
+    line = json.dumps({"purpose": "intent", "response": "{}"}) + "\n"
+    (ctx.run_dir / "llm_calls.jsonl").write_text(line * (limit + 1), encoding="utf-8")
+    assert any(f"estimate x 3 = {limit}" in v.detail for v in inv.check_budget(ctx))
+
+
 # --- log schema ----------------------------------------------------------------------------
 
 
@@ -316,6 +405,14 @@ def test_log_schema_detects_infinity_in_other_streams(base, tmp_path):
     path.write_text(path.read_text(encoding="utf-8") + '{"valence": -Infinity}\n', encoding="utf-8")
     found = inv.check_log_schema(ctx)
     assert any("tone.jsonl" in v.detail and "Infinity" in v.detail for v in found)
+
+
+def test_log_schema_detects_overflowing_float_literal(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    path = ctx.run_dir / "tone.jsonl"
+    path.write_text(path.read_text(encoding="utf-8") + '{"valence": 1e400}\n', encoding="utf-8")
+    found = inv.check_log_schema(ctx)
+    assert any("tone.jsonl" in v.detail and "1e400" in v.detail for v in found)
 
 
 def test_log_schema_detects_garbage_line(base, tmp_path):

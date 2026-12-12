@@ -48,12 +48,17 @@ def _run(cfg: ExperimentConfig, out_dir: Path) -> tuple[Path, str | None]:
                               factor_values=cond.factor_values)  # fmt: skip
 
 
-def _rerun(cfg: ExperimentConfig, out_dir: Path) -> Path:
-    """A comparison run's directory, even if the run raised (its files then show the damage)."""
+def _rerun(cfg: ExperimentConfig, out_dir: Path) -> tuple[Path, str | None]:
+    """A comparison run's directory and the exception text if it raised.
+
+    The directory is returned even then (its files show the damage), and the caller records
+    the exception so the checker can report it.
+    """
     try:
-        return _run(cfg, out_dir)[0]
-    except Exception:  # noqa: BLE001 - the comparison reports what is missing or different
-        return out_dir / cfg.name / expand_conditions(cfg)[0].name / f"seed_{cfg.seeds[0]}"
+        return _run(cfg, out_dir)[0], None
+    except Exception as e:  # noqa: BLE001 - reported by the determinism/concurrency checkers
+        path = out_dir / cfg.name / expand_conditions(cfg)[0].name / f"seed_{cfg.seeds[0]}"
+        return path, f"{type(e).__name__}: {e}"
 
 
 def build_context(sc: Scenario, workdir: Path, only: set[str] | None = None) -> RunContext:
@@ -83,11 +88,17 @@ def build_context(sc: Scenario, workdir: Path, only: set[str] | None = None) -> 
     if ctx.run_dir is None or sc.expect != "runs":
         return ctx
     if sc.check_determinism and "determinism" in names:
-        ctx.rerun_dir = _rerun(ctx.cfg, workdir / "rerun")
+        ctx.rerun_dir, ctx.rerun_error = _rerun(ctx.cfg, workdir / "rerun")
     if sc.check_concurrency and "concurrency" in names:
         data = copy.deepcopy(sc.config)
         data.setdefault("runtime", {})["concurrency"] = CONCURRENCY
-        ctx.concurrent_dir = _rerun(ExperimentConfig.model_validate(data), workdir / "concurrent")
+        try:
+            concurrent_cfg = ExperimentConfig.model_validate(data)
+        except Exception as e:  # noqa: BLE001 - the concurrency checker reports it
+            ctx.concurrent_dir = workdir / "concurrent"  # never created: the streams show as missing
+            ctx.concurrent_error = f"{type(e).__name__}: {e}"
+        else:
+            ctx.concurrent_dir, ctx.concurrent_error = _rerun(concurrent_cfg, workdir / "concurrent")
     return ctx
 
 

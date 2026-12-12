@@ -30,6 +30,7 @@ CHAOS_ERROR_TYPES = ("ChaosPermanentError", "ChaosTransientError")
 CALL_LOGS = ("llm_calls.jsonl", "llm_calls_personas.jsonl")
 COMPARED_STREAMS = ("events.jsonl", "measures.jsonl")
 MAX_PARSE_RETRIES = 2  # `complete_json`'s default; every simulation call uses it
+ESTIMATE_FACTOR = 3  # successful calls may not exceed this multiple of `estimate_calls`
 EVENT_KEYS: dict[str, tuple[str, ...]] = {
     "tick": ("day", "tick", "locations"),
     "decision": ("agent_id", "day", "tick", "intent"),
@@ -66,6 +67,8 @@ class RunContext:
     config_error: str | None = None
     rerun_dir: Path | None = None  # the determinism re-run
     concurrent_dir: Path | None = None  # the runtime.concurrency=4 re-run
+    rerun_error: str | None = None  # an exception the determinism re-run raised
+    concurrent_error: str | None = None  # an exception the concurrency re-run raised
 
 
 Checker = Callable[[RunContext], list[Violation]]
@@ -98,6 +101,24 @@ def snippet(text: str, limit: int = SNIPPET) -> str:
 def read_jsonl(path: Path) -> list[dict]:
     """The records of a JSONL file (lenient: NaN is accepted; `log_schema` is strict)."""
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def read_events(path: Path) -> tuple[list[dict], list[str]]:
+    """The event objects of `events.jsonl`, plus a problem description per unusable line."""
+    events, problems = [], []
+    for no, line in enumerate(path.read_text(encoding="utf-8", errors="replace").split("\n"), 1):
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError as e:
+            problems.append(f"events.jsonl line {no} is not valid JSON ({e}): {snippet(line)!r}")
+            continue
+        if isinstance(rec, dict):
+            events.append(rec)
+        else:
+            problems.append(f"events.jsonl line {no} is not a JSON object: {snippet(line)!r}")
+    return events, problems
 
 
 def call_records(run_dir: Path, name: str = "llm_calls.jsonl") -> list[dict]:
@@ -184,7 +205,11 @@ def check_robustness(ctx: RunContext) -> list[Violation]:
     if not path.exists():
         bad("events.jsonl is missing")
         return v
-    events = read_jsonl(path)
+    events, problems = read_events(path)
+    if problems:
+        for problem in problems[:MAX_DETAILS]:
+            bad(problem)
+        return v
     ends = [i for i, e in enumerate(events) if e.get("type") == "run_end"]
     if not events or events[-1].get("type") != "run_end":
         last = events[-1].get("type") if events else None
@@ -258,7 +283,7 @@ def compare_streams(invariant_id: str, run_dir: Path, other_dir: Path, label: st
         x, y = a.read_bytes(), b.read_bytes()
         if x == y:
             continue
-        xs, ys = x.decode("utf-8", "replace").splitlines(), y.decode("utf-8", "replace").splitlines()
+        xs, ys = x.decode("utf-8", "replace").split("\n"), y.decode("utf-8", "replace").split("\n")
         i = next((i for i, (p, q) in enumerate(zip(xs, ys)) if p != q), min(len(xs), len(ys)))
         left = repr(snippet(xs[i])) if i < len(xs) else "<end of file>"
         right = repr(snippet(ys[i])) if i < len(ys) else "<end of file>"
@@ -271,7 +296,10 @@ def check_determinism(ctx: RunContext) -> list[Violation]:
     """A re-run with the same seed gives byte-identical events and measures."""
     if ctx.run_dir is None or ctx.rerun_dir is None:
         return []
-    return compare_streams("determinism", ctx.run_dir, ctx.rerun_dir, "re-run")
+    found = compare_streams("determinism", ctx.run_dir, ctx.rerun_dir, "re-run")
+    if ctx.rerun_error:
+        found.append(Violation("determinism", f"the re-run raised {snippet(ctx.rerun_error)}"))
+    return found
 
 
 @invariant("concurrency")
@@ -279,7 +307,10 @@ def check_concurrency(ctx: RunContext) -> list[Violation]:
     """A run with runtime.concurrency=4 gives byte-identical events and measures."""
     if ctx.run_dir is None or ctx.concurrent_dir is None:
         return []
-    return compare_streams("concurrency", ctx.run_dir, ctx.concurrent_dir, "concurrent run")
+    found = compare_streams("concurrency", ctx.run_dir, ctx.concurrent_dir, "concurrent run")
+    if ctx.concurrent_error:
+        found.append(Violation("concurrency", f"the concurrent run raised {snippet(ctx.concurrent_error)}"))
+    return found
 
 
 # --- budget -------------------------------------------------------------------------------
@@ -295,10 +326,10 @@ def check_budget(ctx: RunContext) -> list[Violation]:
     cap = ctx.cfg.budget.max_llm_calls
     if cap is not None and n > cap:
         v.append(Violation("budget", f"{n} successful calls logged, over max_llm_calls={cap}"))
-    limit = estimate_calls(ctx.cfg)["total"] * (1 + MAX_PARSE_RETRIES)
+    limit = estimate_calls(ctx.cfg)["total"] * ESTIMATE_FACTOR
     if n > limit:
         v.append(Violation("budget", f"{n} successful calls logged, over the estimate x "
-                                     f"{1 + MAX_PARSE_RETRIES} = {limit}"))  # fmt: skip
+                                     f"{ESTIMATE_FACTOR} = {limit}"))  # fmt: skip
     return v
 
 
@@ -307,6 +338,14 @@ def check_budget(ctx: RunContext) -> list[Violation]:
 
 def _reject_constant(name: str):
     raise ValueError(f"non-finite number {name}")
+
+
+def _finite_float(text: str) -> float:
+    """`float(text)`, rejecting literals such as 1e400 that overflow to infinity."""
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite number {text}")
+    return value
 
 
 @invariant("log_schema")
@@ -331,7 +370,7 @@ def check_log_schema(ctx: RunContext) -> list[Violation]:
             found.append(f"{rel}: the last line has no newline")
         for no, line in enumerate(lines, 1):
             try:
-                rec = json.loads(line, parse_constant=_reject_constant)
+                rec = json.loads(line, parse_constant=_reject_constant, parse_float=_finite_float)
             except ValueError as e:
                 found.append(f"{rel} line {no}: not valid JSON ({e}): {snippet(line)!r}")
                 continue
