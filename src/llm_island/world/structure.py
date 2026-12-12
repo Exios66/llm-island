@@ -86,6 +86,12 @@ class SocialStructure:
         if getattr(s, "leader_id", None) == agent_id:
             s.leader_id = s.member_ids[0] if s.member_ids else None
 
+    def add_member(self, scope_kind: str, scope_id: str, agent_id: str) -> None:
+        s = self._scope(scope_kind, scope_id)
+        if agent_id not in s.member_ids:
+            s.member_ids.append(agent_id)
+            s.member_ids.sort()
+
     def set_leader(self, scope_kind: str, scope_id: str, agent_id: str) -> None:
         s = self._scope(scope_kind, scope_id)
         if not hasattr(s, "leader_id"):
