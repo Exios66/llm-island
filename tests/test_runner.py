@@ -1,0 +1,398 @@
+import json
+import re
+
+import pytest
+
+from llm_island.agents.intent import Intent
+from llm_island.agents.logics import DecisionLogic
+from llm_island.config import ConfigError, ExperimentConfig
+from llm_island.llm.base import CallLog, LLMResponse
+from llm_island.llm.registry import build_clients
+from llm_island.sim.game_master import GameMaster
+from llm_island.sim.logging import RunLogger
+from llm_island.sim.runner import (
+    build_world,
+    estimate_calls,
+    run_experiment,
+    run_single,
+)
+
+RUN_FILES = (
+    "config.resolved.yaml", "personas.json", "assignment.json", "events.jsonl",
+    "measures.jsonl", "tone.jsonl", "resources.jsonl", "llm_calls.jsonl",
+)  # fmt: skip
+
+
+def cfg_of(d: dict) -> ExperimentConfig:
+    return ExperimentConfig.model_validate(d)
+
+
+def read_jsonl(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def events_of(run_dir, type_=None):
+    evs = read_jsonl(run_dir / "events.jsonl")
+    return evs if type_ is None else [e for e in evs if e["type"] == type_]
+
+
+class ScriptedLogic(DecisionLogic):
+    """Always returns the same intent (no LLM call)."""
+
+    name = "scripted"
+
+    def __init__(self, intent: Intent):
+        self.intent = intent
+
+    def decide(self, agent, ctx):
+        agent.last_trace["intent"] = self.intent.model_dump()
+        return self.intent
+
+
+class NarrationTagger:
+    """Instrument client whose narration names the place and time it was asked about."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = inner.name
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        if purpose == "narration":
+            place = prompt.split("## Place\n", 1)[1].splitlines()[0]
+            when = prompt.split("## Time\n", 1)[1].splitlines()[0]
+            return LLMResponse(json.dumps({"text": f"NARR[{place}|{when}]"}), "stub", 1, 1, 0.0)
+        return self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id)
+
+
+class Garbage:
+    name = "garbage"
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        return LLMResponse("I would rather not answer in JSON.", "stub", 1, 1, 0.0)
+
+
+def make_gm(cfg, tmp_path, seed=1):
+    clients = build_clients(cfg, seed, CallLog(None, None))
+    world, _, _ = build_world(cfg, seed, clients, persona_client=clients[cfg.instrument_model])
+    logger = RunLogger(tmp_path / "run")
+    return GameMaster(world, cfg, clients, logger, world.rng), logger
+
+
+# --- end to end ----------------------------------------------------------------------------
+
+
+def test_smoke_run_end_to_end(smoke_dict, tmp_path):
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert run_dir == tmp_path / "smoke" / "default" / "seed_1"
+    for f in RUN_FILES:
+        assert (run_dir / f).is_file(), f
+    assert (run_dir / "graph" / "day_01.json").is_file()
+    assert (run_dir / "graph" / "day_02.json").is_file()
+    assert (tmp_path / "smoke" / "personas.json").is_file()  # shared persona cache
+
+    evs = events_of(run_dir)
+    assert evs[0]["type"] == "run_start" and evs[0]["seed"] == 1
+    assert evs[0]["condition"] == "default" and evs[0]["factor_values"] == {}
+    assert evs[-1] == {"type": "run_end", "reason": "completed", "ticks_completed": 16}
+    assert len(events_of(run_dir, "conversation")) >= 1
+    assert len(events_of(run_dir, "decision")) == 6 * 16
+    assert len(events_of(run_dir, "narration")) >= 16
+    assert [e["shock_type"] for e in events_of(run_dir, "shock")] == ["resource_scarcity"]
+
+    measures = read_jsonl(run_dir / "measures.jsonl")
+    instruments = {m["instrument"] for m in measures if m["type"] == "measure"}
+    assert instruments == {"swls", "esm_affect", "cohesion", "sociometric"}
+    swls = [m for m in measures if m.get("instrument") == "swls"]
+    assert sorted({(m["day"], m["tick"]) for m in swls}) == [(1, 7), (2, 15)]
+    esm_ticks = sorted({m["tick"] for m in measures if m.get("instrument") == "esm_affect"})
+    assert esm_ticks == [3, 7, 11, 15]
+    attitudes = [m for m in measures if m["type"] == "attitude"]
+    assert sorted({m["day"] for m in attitudes}) == [1, 2]  # pre (day before shock) and post
+    assert all(m["value"] is not None for m in attitudes)
+
+    tone = read_jsonl(run_dir / "tone.jsonl")
+    assert tone and {"conversation_id", "speaker", "listeners", "valence"} <= set(tone[0])
+    res = read_jsonl(run_dir / "resources.jsonl")
+    states = [r for r in res if r["type"] == "state"]
+    assert [(s["day"], s["resource"]) for s in states] == [(1, "food"), (2, "food")]
+
+    assignment = json.loads((run_dir / "assignment.json").read_text())
+    assert sorted(a["logic"] for a in assignment.values()) == ["esa"] * 3 + ["minimal"] * 3
+    assert {a["slice"] for a in assignment.values()} == {0, 1}
+    assert len(json.loads((run_dir / "personas.json").read_text())) == 6
+    assert "name: smoke" in (run_dir / "config.resolved.yaml").read_text()
+
+
+def test_deterministic_with_mock(smoke_dict, tmp_path):
+    a = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "a")
+    b = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "b")
+    for f in ("events.jsonl", "measures.jsonl", "tone.jsonl", "resources.jsonl"):
+        assert (a / f).read_bytes() == (b / f).read_bytes(), f
+    assert (a / "graph" / "day_02.json").read_bytes() == (b / "graph" / "day_02.json").read_bytes()
+
+
+def test_rerun_in_same_dir_reuses_persona_cache_and_matches(smoke_dict, tmp_path):
+    a = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    first = (a / "events.jsonl").read_bytes()
+    calls_first = len((a / "llm_calls.jsonl").read_text().splitlines())
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert (a / "events.jsonl").read_bytes() == first
+    calls_second = len((a / "llm_calls.jsonl").read_text().splitlines())
+    assert calls_second == calls_first - 2 * 6  # personas came from the cache; log not appended
+
+
+def test_no_wall_clock_in_logged_files(smoke_dict, tmp_path):
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    for f in ("events.jsonl", "measures.jsonl", "tone.jsonl", "resources.jsonl"):
+        text = (run_dir / f).read_text()
+        assert "latency" not in text
+        assert not re.search(r"20\d\d-\d\d-\d\d", text)
+
+
+# --- observation boundaries ------------------------------------------------------------------
+
+
+def test_no_cross_location_leak(smoke_dict, tmp_path):
+    smoke_dict["structure"]["households"] = {"size_range": [1, 1]}  # everyone has their own home
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    gm.instrument_client = NarrationTagger(gm.instrument_client)
+    gm.step(0)
+    # Tick 0: every agent is alone at their own home, i.e. all at different locations.
+    homes = {a: ag.location_id for a, ag in gm.world.agents.items()}
+    assert len(set(homes.values())) == 6
+    for aid, agent in gm.world.agents.items():
+        tags = [e.text for e in agent.memory.all() if "NARR[" in e.text]
+        own = gm.world.town.get(homes[aid]).name
+        assert tags and all(f"NARR[{own}|" in t for t in tags), (aid, tags)
+    for tick in range(1, 8):
+        gm.step(tick)
+    logger.close()
+    # Over a whole day: a narration reaches exactly the agents present at that place and tick.
+    narrations = events_of(tmp_path / "run", "narration")
+    for n in narrations:
+        tag = n["text"]
+        assert tag.startswith("NARR[")
+        holders = {
+            aid for aid, ag in gm.world.agents.items()
+            if any(tag in e.text and e.tick == n["tick"] for e in ag.memory.all())
+        }  # fmt: skip
+        assert holders == set(n["present"]), n
+
+
+def test_measures_not_in_memory(smoke_dict, tmp_path):
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    for tick in range(cfg.days * cfg.ticks_per_day):
+        gm.step(tick)
+    logger.close()
+    assert read_jsonl(tmp_path / "run" / "measures.jsonl")
+    for agent in gm.world.agents.values():
+        for e in agent.memory.all():
+            low = e.text.lower()
+            assert "survey" not in low and "## items" not in low and "scale:" not in low, e.text
+            assert '"answers"' not in e.text
+
+
+# --- robustness -----------------------------------------------------------------------------
+
+
+def test_budget_exhausted_stops_cleanly(smoke_dict, tmp_path):
+    smoke_dict["budget"] = {"max_llm_calls": 30}
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    for f in RUN_FILES:
+        assert (run_dir / f).is_file(), f
+    evs = events_of(run_dir)
+    assert evs[0]["type"] == "run_start"
+    assert evs[-1]["type"] == "run_end" and evs[-1]["reason"] == "budget_exhausted"
+    assert len((run_dir / "llm_calls.jsonl").read_text().splitlines()) == 30
+
+
+@pytest.mark.parametrize(
+    "intent, reason",
+    [
+        (Intent(kind="move", destination="atlantis"), "unknown_destination"),
+        (Intent(kind="talk", target="zz"), "unknown_target"),
+        (Intent(kind="take", resource="gold", amount=1), "unknown_resource"),
+        (Intent(kind="take", resource="food", amount=10_000), "insufficient"),
+        (Intent(kind="take", resource="food"), "invalid_amount"),
+        (Intent(kind="vote", rule_id="r99", vote=True), "unknown_rule"),
+        (Intent(kind="contribute", resource=None, amount=2), "unknown_resource"),
+        (Intent(kind="propose_rule", resource="food"), "invalid_amount"),
+    ],
+)
+def test_invalid_intent_refused(smoke_dict, tmp_path, intent, reason):
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    agent = gm.world.agents["a00"]
+    agent.logic = ScriptedLogic(intent)
+    gm.step(0)
+    gm.step(1)
+    logger.close()
+    actions = [e for e in events_of(tmp_path / "run", "action") if e["agent_id"] == "a00"]
+    assert [(a["ok"], a["reason"]) for a in actions] == [(False, reason)] * 2
+    failed = [e.text for e in agent.memory.all() if e.text.startswith("Your attempt to")]
+    assert len(failed) == 2 and "failed" in failed[0]
+    assert agent.location_id in gm.world.town
+
+
+def test_take_over_adopted_cap_refused(smoke_dict, tmp_path):
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    res = gm.world.resources
+    rule = res.propose_rule("a01", "food", 2)
+    for voter in ("a02", "a03"):
+        res.vote(voter, rule.id, True)
+    assert [r.status for r in res.resolve_rules({"a01"})] == ["adopted"]
+    gm.world.agents["a00"].logic = ScriptedLogic(Intent(kind="take", resource="food", amount=3))
+    gm.step(0)
+    logger.close()
+    act = next(e for e in events_of(tmp_path / "run", "action") if e["agent_id"] == "a00")
+    assert (act["ok"], act["reason"]) == (False, "over_cap")
+
+
+def test_move_takes_effect_next_tick_and_schedule_overrides(smoke_dict, tmp_path):
+    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 0}]
+    smoke_dict["structure"]["groups"] = [{"name": "Empty Club", "size": 0, "venue": "park"}]
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    agent = gm.world.agents["a00"]
+    home = agent.location_id
+    agent.logic = ScriptedLogic(Intent(kind="move", destination="cafe"))
+    gm.step(0)
+    assert agent.location_id == home  # moves apply at the next tick
+    gm.step(1)
+    assert agent.location_id == "cafe"
+    gm.step(7)  # last tick of the day: everyone goes home, the pending move is overridden
+    assert agent.location_id == home
+    logger.close()
+
+
+def test_unparseable_output_logged_and_run_continues(smoke_dict, tmp_path):
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    gm.world.agents["a00"].client = Garbage()
+    for tick in range(8):
+        gm.step(tick)
+    logger.close()
+    run = tmp_path / "run"
+    failures = [e for e in events_of(run, "parse_failure") if e.get("agent_id") == "a00"]
+    purposes = {e["purpose"] for e in failures}
+    assert {"intent", "questionnaire"} <= purposes
+    decisions = [e for e in events_of(run, "decision") if e["agent_id"] == "a00"]
+    assert len(decisions) == 8 and all(d["intent"]["kind"] == "rest" for d in decisions)
+    swls = [m for m in read_jsonl(run / "measures.jsonl")
+            if m["agent_id"] == "a00" and m.get("instrument") == "swls"]  # fmt: skip
+    assert swls and all(v is None for v in swls[0]["answers"].values()) and swls[0]["parse_failure"]
+
+
+def test_all_agents_one_location_no_crash(smoke_dict, tmp_path):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["structure"]["households"] = {"size_range": [6, 6]}
+    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 0}]
+    smoke_dict["structure"]["groups"] = [{"name": "Empty Club", "size": 0, "venue": "park"}]
+    smoke_dict["resources"] = [{"name": "food", "scope": "town", "quantity": 0}]
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert events_of(run_dir)[-1]["reason"] == "completed"
+    first = [n for n in events_of(run_dir, "narration") if n["tick"] == 0]
+    assert len(first) == 1 and len(first[0]["present"]) == 6
+    convs = [c for c in events_of(run_dir, "conversation") if c["tick"] == 0]
+    assert len(convs) == 1 and 2 <= len(convs[0]["participant_ids"]) <= 4
+
+
+def test_lone_agent_has_no_conversation(smoke_dict, tmp_path):
+    smoke_dict["structure"]["households"] = {"size_range": [1, 1]}
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    gm.step(0)
+    logger.close()
+    assert events_of(tmp_path / "run", "conversation") == []
+    assert len(events_of(tmp_path / "run", "narration")) == 6
+
+
+# --- shocks and measurement -----------------------------------------------------------------
+
+
+def test_job_loss_lowers_shocked_swls_vs_controls_mock(smoke_dict, tmp_path):
+    smoke_dict["shocks"].append({"type": "job_loss", "day": 2, "tick": 0, "targets": {"fraction": 0.5}})
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    shock = next(e for e in events_of(run_dir, "shock") if e["shock_type"] == "job_loss")
+    targets = set(shock["targets"])
+    assert targets and shock["controls"]
+    swls = {m["agent_id"]: m["scores"]["total"] for m in read_jsonl(run_dir / "measures.jsonl")
+            if m.get("instrument") == "swls" and m["day"] == 2}  # fmt: skip
+    shocked = [v for a, v in swls.items() if a in targets]
+    controls = [v for a, v in swls.items() if a not in targets]
+    assert sum(shocked) / len(shocked) < sum(controls) / len(controls)
+
+
+def test_unknown_instrument_is_config_error(smoke_dict, tmp_path):
+    smoke_dict["measurement"]["group"]["vibes"] = "daily"
+    with pytest.raises(ConfigError, match=r"measurement\.group\.vibes"):
+        run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert not (tmp_path / "smoke").exists()
+
+
+def test_unknown_group_venue_is_config_error(smoke_dict, tmp_path):
+    smoke_dict["structure"]["groups"][0]["venue"] = "moon"
+    with pytest.raises(ConfigError, match=r"structure\.groups\[0\]\.venue"):
+        run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+
+
+def test_instrument_administered_by_level_not_section(smoke_dict, tmp_path):
+    smoke_dict["measurement"]["individual"] = {"cohesion": "daily", "perceived_support": "daily"}
+    smoke_dict["measurement"]["group"] = {}
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    ms = [m for m in read_jsonl(run_dir / "measures.jsonl") if m["type"] == "measure"]
+    coh = [m for m in ms if m["instrument"] == "cohesion"]
+    assert coh and all("group_id" in m for m in coh)
+    assert {m["agent_id"] for m in ms if m["instrument"] == "perceived_support"} == {
+        f"a{i:02d}" for i in range(6)
+    }
+
+
+# --- experiment runner ---------------------------------------------------------------------
+
+
+def test_run_experiment_conditions_and_shared_population(smoke_dict, tmp_path):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["factors"] = {"logic": ["minimal", "esa"]}
+    cfg = cfg_of(smoke_dict)
+    dirs = run_experiment(cfg, tmp_path)
+    assert [d.relative_to(tmp_path).as_posix() for d in dirs] == [
+        "smoke/logic=minimal/seed_1", "smoke/logic=esa/seed_1",
+    ]  # fmt: skip
+    p0, p1 = ((d / "personas.json").read_text() for d in dirs)
+    assert p0 == p1
+    a0, a1 = (json.loads((d / "assignment.json").read_text()) for d in dirs)
+    assert {k: v["slice"] for k, v in a0.items()} == {k: v["slice"] for k, v in a1.items()}
+    assert {v["logic"] for v in a1.values()} == {"esa"}
+    assert events_of(dirs[1])[0]["factor_values"] == {"population.mix[*].logic": "esa"}
+
+    only = run_experiment(cfg, tmp_path / "x", conditions=["logic=esa"], seeds=[7])
+    assert [d.relative_to(tmp_path / "x").as_posix() for d in only] == ["smoke/logic=esa/seed_7"]
+    with pytest.raises(ConfigError, match="conditions"):
+        run_experiment(cfg, tmp_path / "y", conditions=["logic=nope"])
+
+
+def test_estimate_calls(smoke_dict):
+    est = estimate_calls(cfg_of(smoke_dict))
+    for key in ("decisions_minimal", "decisions_esa", "utterances", "tone", "narration",
+                "measures", "total"):  # fmt: skip
+        assert key in est
+    ticks = 2 * 8
+    assert est["decisions_minimal"] == 3 * ticks
+    assert est["decisions_esa"] == 3 * ticks * 4
+    assert est["narration"] == 6 * ticks
+    calls = {k: v for k, v in est.items() if k not in ("total", "runs")}
+    assert est["total"] == sum(calls.values())
+
+
+def test_estimate_bounds_actual_smoke_run(smoke_dict, tmp_path):
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    actual = len((run_dir / "llm_calls.jsonl").read_text().splitlines())
+    assert actual <= estimate_calls(cfg_of(smoke_dict))["total"]

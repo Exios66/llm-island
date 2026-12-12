@@ -1,0 +1,78 @@
+"""Run logging: JSONL streams and daily graph snapshots in a run directory.
+
+Every record is written with ``sort_keys=True``; nothing here adds wall-clock values,
+so identical simulations produce byte-identical files.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+STREAMS = {
+    "events": "events.jsonl",
+    "measures": "measures.jsonl",
+    "tone": "tone.jsonl",
+    "resources": "resources.jsonl",
+}
+
+
+def _default(obj: Any) -> Any:
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, (set, frozenset)):
+        return sorted(obj)
+    raise TypeError(f"not JSON serializable: {type(obj).__name__}")
+
+
+def dumps(record: Any, **kw: Any) -> str:
+    return json.dumps(record, sort_keys=True, default=_default, **kw)
+
+
+class RunLogger:
+    """Writes events, measures, tone and resource records; truncates files of an earlier run."""
+
+    def __init__(self, run_dir: Path):
+        self.run_dir = Path(run_dir)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.graph_dir = self.run_dir / "graph"
+        self.graph_dir.mkdir(exist_ok=True)
+        for old in self.graph_dir.glob("day_*.json"):
+            old.unlink()
+        # Line-buffered so a long run can be followed while it is going.
+        self._files = {
+            key: (self.run_dir / name).open("w", encoding="utf-8", buffering=1)
+            for key, name in STREAMS.items()
+        }
+        self.closed = False
+
+    def _write(self, stream: str, record: dict) -> None:
+        self._files[stream].write(dumps(record) + "\n")
+
+    def event(self, record: dict) -> None:
+        self._write("events", record)
+
+    def measure(self, record: dict) -> None:
+        self._write("measures", record)
+
+    def tone(self, record: dict) -> None:
+        self._write("tone", record)
+
+    def resource(self, record: dict) -> None:
+        self._write("resources", record)
+
+    def graph_snapshot(self, day: int, snapshot: dict) -> None:
+        path = self.graph_dir / f"day_{day:02d}.json"
+        path.write_text(dumps(snapshot, indent=2) + "\n", encoding="utf-8")
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        for f in self._files.values():
+            f.close()
+        self.closed = True

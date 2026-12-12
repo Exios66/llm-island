@@ -1,0 +1,262 @@
+"""Building a run (population, structure, agents), running it, and running experiments.
+
+Randomness: `population.persona_seed` drives everything about the population and its
+social structure (personas, households/workplaces/groups, initial relationships and
+slice assignment), each from its own generator, so they are identical across conditions
+and seeds. The run `seed` drives the simulation generator (shock targeting, conversation
+randomness) and the mock clients.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+from llm_island.agents.agent import Agent
+from llm_island.agents.logics import make_logic
+from llm_island.agents.memory import AssociativeMemory
+from llm_island.agents.persona import Persona, load_or_generate_personas
+from llm_island.config import (
+    ConfigError,
+    ExperimentConfig,
+    PopulationSlice,
+    expand_conditions,
+)
+from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
+from llm_island.llm.registry import build_clients
+from llm_island.measures.instruments import due_instruments
+from llm_island.sim.game_master import GameMaster, load_instruments
+from llm_island.sim.logging import RunLogger, dumps
+from llm_island.sim.world_state import World
+from llm_island.world.clock import Clock
+from llm_island.world.map import default_island_map
+from llm_island.world.relationships import RelationshipGraph
+from llm_island.world.resources import ResourceSystem
+from llm_island.world.structure import DEFAULT_GROUPS, SocialStructure, build_structure
+
+FORMATIVE_IMPORTANCE = 0.7
+# Independent random streams derived from persona_seed.
+_PERSONA_STREAM, _STRUCTURE_STREAM, _GRAPH_STREAM, _SLICE_STREAM = range(4)
+# LLM calls per decision (first attempts) for each logic.
+CALLS_PER_DECISION = {"minimal": 1, "rational": 3, "esa": 4}
+PERSONA_CALLS = 2  # worldview + formative memories
+
+
+def _stream(persona_seed: int, stream: int) -> np.random.Generator:
+    return np.random.default_rng([persona_seed, stream])
+
+
+# --- validation ---------------------------------------------------------------------------
+
+
+def validate_run_config(cfg: ExperimentConfig) -> None:
+    """Checks that need more than the schema: instrument names and group venues."""
+    load_instruments(cfg)
+    town = default_island_map()
+    for i, spec in enumerate(cfg.structure.groups or DEFAULT_GROUPS):
+        venue = spec.get("venue", "town_square")
+        if venue not in town:
+            raise ConfigError(
+                f"structure.groups[{i}].venue: unknown location {venue!r}; "
+                f"known: {sorted(town.locations)}"
+            )
+
+
+# --- building a world ---------------------------------------------------------------------
+
+
+def slice_sizes(mix: list[PopulationSlice], size: int) -> list[int]:
+    """`round(fraction * size)` per slice, the remainder going to the last slice."""
+    sizes, left = [], size
+    for i, s in enumerate(mix):
+        n = left if i == len(mix) - 1 else min(left, round(s.fraction * size))
+        sizes.append(n)
+        left -= n
+    return sizes
+
+
+def assign_slices(persona_ids: list[str], mix: list[PopulationSlice],
+                  persona_seed: int) -> dict[str, dict]:  # fmt: skip
+    """agent_id -> {model, logic, slice}; slices shuffled over the id-ordered population."""
+    ids = sorted(persona_ids)
+    labels = [k for k, n in enumerate(slice_sizes(mix, len(ids))) for _ in range(n)]
+    order = _stream(persona_seed, _SLICE_STREAM).permutation(len(labels))
+    labels = [labels[int(j)] for j in order]
+    return {pid: {"model": mix[k].model, "logic": mix[k].logic, "slice": k}
+            for pid, k in zip(ids, labels)}  # fmt: skip
+
+
+def build_world(
+    cfg: ExperimentConfig,
+    seed: int,
+    clients: dict[str, LLMClient],
+    *,
+    persona_client: LLMClient,
+    persona_cache: Path | None = None,
+) -> tuple[World, list[Persona], dict[str, dict]]:
+    """Personas, structure, relationships, resources and agents; returns (world, personas, assignment)."""
+    ps = cfg.population.persona_seed
+    personas = load_or_generate_personas(cfg.population, persona_client,
+                                         _stream(ps, _PERSONA_STREAM), persona_cache)  # fmt: skip
+    personas = sorted(personas, key=lambda p: p.id)
+    ids = [p.id for p in personas]
+
+    town = default_island_map()
+    structure = build_structure(cfg.structure, ids, town, _stream(ps, _STRUCTURE_STREAM))
+    graph = RelationshipGraph(ids)
+    graph.init_from_structure(structure, {p.id: p.traits for p in personas},
+                              _stream(ps, _GRAPH_STREAM))  # fmt: skip
+    resources = ResourceSystem(cfg.resources, structure, ids)
+    assignment = assign_slices(ids, cfg.population.mix, ps)
+    homes = {a: h.home_id for h in structure.households for a in h.member_ids}
+
+    agents: dict[str, Agent] = {}
+    for p in personas:
+        spec = assignment[p.id]
+        memory = AssociativeMemory()
+        for text in p.formative_memories:
+            memory.add(0, text, importance=FORMATIVE_IMPORTANCE, kind="formative")
+        agent = Agent(p, memory, make_logic(spec["logic"]), clients[spec["model"]], spec["model"])
+        agent.location_id = homes.get(p.id, "town_square")
+        agents[p.id] = agent
+
+    clock = Clock(cfg.ticks_per_day, cfg.start_hour, cfg.tick_minutes)
+    world = World(clock, town, structure, resources, graph, agents,
+                  copy.deepcopy(cfg.rumours), np.random.default_rng(seed))  # fmt: skip
+    return world, personas, assignment
+
+
+def _structure_dict(s: SocialStructure) -> dict:
+    return {
+        "households": [asdict(h) for h in s.households],
+        "workplaces": [asdict(w) for w in s.workplaces],
+        "groups": [asdict(g) for g in s.groups],
+    }
+
+
+def _write_json(path: Path, data) -> None:
+    path.write_text(dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+# --- running ------------------------------------------------------------------------------
+
+
+def run_single(
+    cfg: ExperimentConfig,
+    condition_name: str,
+    seed: int,
+    out_dir: Path,
+    *,
+    factor_values: dict | None = None,
+) -> Path:
+    """Run one condition with one seed into `<out_dir>/<experiment>/<condition>/seed_<n>`."""
+    validate_run_config(cfg)
+    exp_dir = Path(out_dir) / cfg.name
+    run_dir = exp_dir / condition_name / f"seed_{seed}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    calls_path = run_dir / "llm_calls.jsonl"
+    calls_path.unlink(missing_ok=True)
+    call_log = CallLog(calls_path, cfg.budget.max_llm_calls)
+    logger = RunLogger(run_dir)
+    logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
+                  "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
+    reason, done = "error", 0
+    try:
+        clients = build_clients(cfg, seed, call_log)
+        # Personas come from the instrument model seeded by persona_seed, so the same
+        # population is generated whichever run happens to fill the cache.
+        persona_client = build_clients(cfg, cfg.population.persona_seed, call_log)[cfg.instrument_model]
+        cache = (Path(cfg.population.persona_cache) if cfg.population.persona_cache
+                 else exp_dir / "personas.json")  # fmt: skip
+        world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,
+                                                  persona_cache=cache)  # fmt: skip
+        (run_dir / "config.resolved.yaml").write_text(
+            yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
+        _write_json(run_dir / "personas.json", [p.to_dict() for p in personas])
+        _write_json(run_dir / "assignment.json", assignment)
+        _write_json(run_dir / "structure.json", _structure_dict(world.structure))
+        gm = GameMaster(world, cfg, clients, logger, world.rng)
+        for tick in range(cfg.days * cfg.ticks_per_day):
+            gm.step(tick)
+            done += 1
+        reason = "completed"
+    except BudgetExhausted:
+        reason = "budget_exhausted"
+    finally:
+        logger.event({"type": "run_end", "reason": reason, "ticks_completed": done})
+        logger.close()
+    return run_dir
+
+
+def run_experiment(
+    cfg: ExperimentConfig,
+    out_dir: Path,
+    *,
+    seeds: list[int] | None = None,
+    conditions: list[str] | None = None,
+) -> list[Path]:
+    """Every (condition, seed) run in order; `conditions` selects by name, `seeds` replaces the config's."""
+    conds = expand_conditions(cfg)
+    if conditions is not None:
+        known = [c.name for c in conds]
+        unknown = [n for n in conditions if n not in known]
+        if unknown:
+            raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
+        conds = [c for c in conds if c.name in conditions]
+    for c in conds:
+        validate_run_config(c.config)
+    dirs = []
+    for c in conds:
+        for seed in (list(seeds) if seeds is not None else c.config.seeds):
+            dirs.append(run_single(c.config, c.name, seed, out_dir, factor_values=c.factor_values))
+    return dirs
+
+
+# --- cost estimate ------------------------------------------------------------------------
+
+
+def _estimate_run(cfg: ExperimentConfig) -> dict[str, int]:
+    n = cfg.population.size
+    ticks = cfg.days * cfg.ticks_per_day
+    out = {f"decisions_{logic}": 0 for logic in CALLS_PER_DECISION}
+    esa_agents = 0
+    for s, k in zip(cfg.population.mix, slice_sizes(cfg.population.mix, n)):
+        out[f"decisions_{s.logic}"] += k * ticks * CALLS_PER_DECISION[s.logic]
+        esa_agents += k if s.logic == "esa" else 0
+    conversations = ticks * (n // 2)  # each conversation needs at least two agents
+    out["reflections"] = esa_agents * cfg.days
+    out["narration"] = ticks * n  # at most one per occupied location
+    out["utterances"] = conversations * cfg.conversation.max_turns
+    out["tone"] = conversations
+    m = cfg.measurement
+    schedules = {**m.individual, **m.group, **{p.id: p.schedule for p in m.attitude_probes}}
+    first_shock = min((s.day for s in cfg.shocks), default=None)
+    due = sum(
+        len(due_instruments(schedules, day, tod, cfg.ticks_per_day, first_shock, cfg.days))
+        for day in range(1, cfg.days + 1) for tod in range(cfg.ticks_per_day)
+    )  # fmt: skip
+    out["measures"] = due * n  # one call per agent per due instrument
+    return out
+
+
+def estimate_calls(cfg: ExperimentConfig) -> dict[str, int]:
+    """Rough upper bound of LLM calls for the whole experiment, by category.
+
+    Counts first attempts only (parse-failure retries can add up to two calls each).
+    Personas are counted once: they are cached and shared by all runs.
+    """
+    totals: dict[str, int] = {"personas": PERSONA_CALLS * cfg.population.size}
+    runs = 0
+    for c in expand_conditions(cfg):
+        per_run = _estimate_run(c.config)
+        n_seeds = len(c.config.seeds)
+        runs += n_seeds
+        for k, v in per_run.items():
+            totals[k] = totals.get(k, 0) + v * n_seeds
+    totals["total"] = sum(totals.values())
+    totals["runs"] = runs
+    return totals
