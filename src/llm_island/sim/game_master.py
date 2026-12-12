@@ -3,8 +3,9 @@
 Each `step(tick)` runs, in order: daily regeneration, due shocks, movement and intent
 collection, deterministic application of intents, per-location narration, conversations
 (tone rating and relationship updates, then rule resolution), due measurements, and the
-end-of-day work. Agents are always processed in sorted id order and every observation is
-delivered only to agents at the location where it happened.
+end-of-day work. Agents decide in sorted id order; intents are applied, and conversation
+partners sought, in one seeded permutation per tick. Every observation is delivered only to
+agents at the location where it happened.
 """
 
 from __future__ import annotations
@@ -129,10 +130,13 @@ class GameMaster:
         self._flush_ledger(tick)
         self._move(tick, day, tod)
         intents = self._decide(tick, day)
-        actions = self._apply(tick, day, intents)
+        # One seeded permutation per tick sets who acts first and who initiates talk,
+        # so no agent id is systematically favoured for scarce resources or conversation.
+        order = [str(a) for a in self.rng.permutation(sorted(self._agents))]
+        actions = self._apply(tick, day, intents, order)
         self._flush_ledger(tick)
         self._narrate(tick, day, actions)
-        self._converse(tick, day, intents)
+        self._converse(tick, day, intents, order)
         self._resolve_rules(tick, day)
         self._spread_rule_knowledge()
         self._measure(tick, day, tod)
@@ -201,10 +205,11 @@ class GameMaster:
         return None
 
     def _move(self, tick: int, day: int, tod: int) -> None:
+        """An explicit move from last tick wins; otherwise the schedule; otherwise stay."""
         pending, self.pending_moves = self.pending_moves, {}
         for aid in sorted(self._agents):
             agent = self._agents[aid]
-            agent.location_id = self._scheduled(aid, day, tod) or pending.get(aid) or agent.location_id
+            agent.location_id = pending.get(aid) or self._scheduled(aid, day, tod) or agent.location_id
         self.logger.event({
             "type": "tick", "tick": tick, "day": day, "time": self.world.clock.time_str(tick),
             "locations": {aid: self._agents[aid].location_id for aid in sorted(self._agents)},
@@ -225,6 +230,7 @@ class GameMaster:
                 continue
             for amount in TAKE_AMOUNTS:
                 opts.append({"kind": "take", "resource": name, "amount": amount})
+                opts.append({"kind": "take", "resource": name, "amount": amount, "secret": True})
             for amount in CONTRIBUTE_AMOUNTS:
                 opts.append({"kind": "contribute", "resource": name, "amount": amount})
             opts.append({"kind": "propose_rule", "resource": name, "cap": PROPOSED_CAP})
@@ -316,9 +322,11 @@ class GameMaster:
         return intents
 
     # -- (4) applying intents ---------------------------------------------------------
-    def _apply(self, tick: int, day: int, intents: dict[str, Intent]) -> list[_Action]:
+    def _apply(self, tick: int, day: int, intents: dict[str, Intent],
+               order: list[str]) -> list[_Action]:  # fmt: skip
+        """Intents applied one by one in this tick's seeded `order`."""
         actions = []
-        for aid in sorted(intents):
+        for aid in (a for a in order if a in intents):
             agent = self._agents[aid]
             act = self._apply_one(agent, intents[aid], day)
             self.logger.event({
@@ -463,7 +471,7 @@ class GameMaster:
                                "fallback": fallback})  # fmt: skip
 
     # -- (6) conversations, tone, rules -----------------------------------------------
-    def _converse(self, tick: int, day: int, intents: dict[str, Intent]) -> None:
+    def _converse(self, tick: int, day: int, intents: dict[str, Intent], order: list[str]) -> None:
         w = self.world
         occ = self._occupancy()
         located = {loc: [self._agents[a] for a in ids] for loc, ids in occ.items()}
@@ -471,15 +479,16 @@ class GameMaster:
         time_str = w.clock.time_str(tick)
         count: dict[str, int] = {}
         for participants in form_conversations(located, intents, w.graph, self.cfg.conversation,
-                                               self.rng):  # fmt: skip
+                                               self.rng, order=order):  # fmt: skip
             loc_id = participants[0].location_id
             index = count.get(loc_id, 0)
             count[loc_id] = index + 1
             loc = w.town.get(loc_id)
             here = ", ".join(names[a] for a in occ[loc_id])
             context = f"It is {time_str}. You are at {loc.name}. People here: {here}."
-            conv = run_conversation(participants, tick, loc, self.cfg.conversation, self.rng,
-                                    context, index=index)  # fmt: skip
+            conv = run_conversation(
+                participants, tick, loc, self.cfg.conversation, self.rng, context, index=index,
+                groups_desc={a.id: self._groups_desc(a.id) for a in participants})  # fmt: skip
             self.logger.event({"type": "conversation", "day": day, **conv.to_dict()})
             if conv.ended_by == "parse_failure":
                 speaker = participants[len(conv.utterances) % len(participants)].id
