@@ -8,9 +8,12 @@ Exit 0 when the body follows the template, 1 otherwise, 2 on usage errors.
 from __future__ import annotations
 
 import argparse
+import html
 import os
 import re
 import sys
+import urllib.parse
+from html.parser import HTMLParser
 
 OK_MESSAGE = "The pull request description follows the template."
 FAIL_HEADER = "The pull request description does not follow the template:"
@@ -26,45 +29,128 @@ SECTIONS = [
 ]
 
 MIN_ALT = 15
+MIN_ALT_WORDS = 3
 GENERIC_ALT = re.compile(
     r"^(screenshot|screen shot|screen recording|image|img|picture|pasted image|untitled)"
     r"[\s\d\-_.:]*(at[\s\d\-_.:]*)?(am|pm)?$",
     re.I,
 )
-PLACEHOLDER_LINE = re.compile(r"^(todo|tbd)\b|^n/?a\.?$|^(\.{2,}|…|-+)$", re.I)
+PLACEHOLDER_LINE = re.compile(
+    r"^(todo|tbd|fixme|wip)\b|^lorem ipsum|^n/?a\.?$|^(\.{2,}|\u2026|-+|x+|\?+|_+)$", re.I
+)
 
 MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(\s*<?([^)\s>]*)>?[^)]*\)")
-HTML_IMG = re.compile(r"<img\b[^>]*>", re.I | re.S)
-HTML_VIDEO = re.compile(r"<video\b[^>]*>(?:.*?</video>)?", re.I | re.S)
+HTML_TAG = re.compile(r"<[a-zA-Z][a-zA-Z0-9]*(?=[\s/>])(?:\"[^\"]*\"|'[^']*'|[^>\"'])*>")
 BARE_ATTACHMENT = re.compile(r"^\s*(https?://github\.com/user-attachments/assets/\S+)\s*$", re.M)
 MEDIA_LINK = re.compile(r"\]\(\s*<?([^)\s>]+\.(?:mp4|mov|webm|gif))(?:\?[^)\s>]*)?>?[^)]*\)", re.I)
-INLINE_CODE = re.compile(r"`[^`\n]+`")
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
 RESULT_NUMBER = re.compile(
-    r"\b\d+\s*/\s*\d+\b"
-    r"|\b\d+\s*(?:tests?\s+)?(?:passed|passes|pass|failed|failures?|errors?|ok)\b"
-    r"|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*\d+",
+    r"\b\d+\s*/\s*\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
+    r"|\b\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
+    r"|\bOK\s*\(\d+\s+tests?\)"
+    r"|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
     re.I,
 )
-TEST_COMMAND = re.compile(r"pytest|scripts/ci|llm-island|python -m pytest", re.I)
-TEST_RESULT = re.compile(r"\d+ passed|passed|exit 0|\bOK\b", re.I)
-SESSION_LINK = re.compile(r"claude\.ai/code/session[_\w-]", re.I)
-CHECKBOX = re.compile(r"^\s*[-*+]\s*\[( |x|X)\]\s*(.*?)\s*$")
+TEST_COMMAND = re.compile(r"pytest|scripts/ci|unittest", re.I)
+TEST_RESULT = re.compile(
+    r"\b\d+\s+(?:tests?\s+)?(?:passed|failed)\b|\bOK\s*\(\d+\s+tests?\)|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
+    re.I,
+)
+SESSION_LINK = re.compile(r"claude\.(?:ai|com)/code/session", re.I)
+ZERO_WIDTH = re.compile("[\u200b-\u200d\u2060\ufeff\u00ad]")
+CHECKBOX = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*\[(.*?)\]\s*(.*?)\s*$")
+FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})")
+
+# The checklist items that .github/pull_request_template.md requires; a test keeps them in sync.
+REQUIRED_CHECKLIST = [
+    "Every claim above has a screenshot or recording under Evidence.",
+    "The test-log screenshot shows the full command and its final result line.",
+    "Tests were run on the PR's head commit.",
+    "Deterministic outputs (events.jsonl / measures.jsonl) are unchanged, or the change is explained under What changed.",
+    "No secrets, API keys or personal data in the description, screenshots or logs.",
+    "No links to AI assistant coding sessions.",
+]
 
 
-def strip_comments(text: str) -> str:
-    return re.sub(r"<!--.*?-->", "", text, flags=re.S)
+def has_session_link(text: str) -> bool:
+    """True if text links an AI assistant session, also when obfuscated by URL/HTML encoding or zero-width characters."""
+    for _ in range(4):
+        if SESSION_LINK.search(ZERO_WIDTH.sub("", text)):
+            return True
+        decoded = html.unescape(urllib.parse.unquote(text))
+        if decoded == text:
+            break
+        text = decoded
+    return bool(SESSION_LINK.search(ZERO_WIDTH.sub("", text)))
+
+
+def _fence_closes(line: str, opener: str) -> bool:
+    s = line.strip()
+    return len(s) >= len(opener) and set(s) == {opener[0]}
+
+
+def clean(text: str) -> str:
+    """Remove HTML comments (also unclosed ones) outside fenced code, as GitHub hides them."""
+    out, fence, in_comment = [], None, False
+    for line in text.split("\n"):
+        if fence:
+            out.append(line)
+            if _fence_closes(line, fence):
+                fence = None
+            continue
+        if not in_comment:
+            m = FENCE_OPEN.match(line)
+            if m:
+                fence = m.group(1)
+                out.append(line)
+                continue
+        kept, pos = [], 0
+        while True:
+            if in_comment:
+                j = line.find("-->", pos)
+                if j < 0:
+                    break
+                in_comment, pos = False, j + 3
+            else:
+                j = line.find("<!--", pos)
+                if j < 0:
+                    kept.append(line[pos:])
+                    break
+                kept.append(line[pos:j])
+                in_comment, pos = True, j + 4
+        out.append("".join(kept))
+    return "\n".join(out)
+
+
+def iter_lines(text: str):
+    """Yield (line, in_fence); fence delimiter lines count as in_fence."""
+    fence = None
+    for line in text.split("\n"):
+        if fence:
+            yield line, True
+            if _fence_closes(line, fence):
+                fence = None
+            continue
+        m = FENCE_OPEN.match(line)
+        if m:
+            fence = m.group(1)
+            yield line, True
+            continue
+        yield line, False
+
+
+def strip_code(text: str) -> str:
+    """Drop fenced blocks and inline code spans: media inside them is not rendered by GitHub."""
+    text = "\n".join(line for line, fenced in iter_lines(text) if not fenced)
+    return INLINE_CODE.sub(" ", text)
 
 
 def split_sections(text: str):
     """Return (headings, sections). headings: list of (name, line_index); sections: name -> body."""
-    lines = text.splitlines()
+    lines = text.split("\n")
     found = []  # (normalised name, index)
-    in_fence = False
-    for i, line in enumerate(lines):
-        if re.match(r"^\s*(```|~~~)", line):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+    for i, (line, fenced) in enumerate(iter_lines(text)):
+        if fenced:
             continue
         m = re.match(r"^##[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
         if m:
@@ -84,41 +170,90 @@ def is_placeholder(content: str) -> bool:
     return all(PLACEHOLDER_LINE.match(ln) for ln in lines)
 
 
-def attrs(tag: str, name: str):
-    m = re.search(r"\b%s\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))" % name, tag, re.I)
-    if not m:
+class _MediaParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.images: list[tuple[str, str]] = []
+        self.others: list[str] = []
+        self._video = 0
+
+    @staticmethod
+    def _attr(attrs, name):
+        for k, v in attrs:  # browsers use the first occurrence
+            if k == name:
+                return v or ""
         return None
-    return next(g for g in m.groups() if g is not None)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "img":
+            self.images.append(((self._attr(attrs, "alt") or "").strip(), self._attr(attrs, "src") or ""))
+        elif tag == "video":
+            self._video += 1
+            src = self._attr(attrs, "src")
+            if src:
+                self.others.append(src)
+        elif tag == "source" and self._video:
+            src = self._attr(attrs, "src")
+            if src:
+                self.others.append(src)
+
+    def handle_endtag(self, tag):
+        if tag == "video" and self._video:
+            self._video -= 1
 
 
-def collect_media(evidence: str):
-    """Return (images [(alt, url)], other_media [url])."""
-    images = [(m.group(1).strip(), m.group(2)) for m in MD_IMAGE.finditer(evidence)]
-    for m in HTML_IMG.finditer(evidence):
-        images.append(((attrs(m.group(0), "alt") or "").strip(), attrs(m.group(0), "src") or ""))
-    others = []
-    for m in HTML_VIDEO.finditer(evidence):
-        urls = [attrs(t, "src") for t in re.findall(r"<(?:video|source)\b[^>]*>", m.group(0), re.I)]
-        others.extend(u for u in urls if u)
-    others.extend(m.group(1) for m in BARE_ATTACHMENT.finditer(evidence))
-    others.extend(m.group(1) for m in MEDIA_LINK.finditer(evidence))
+def collect_media(text: str):
+    """Return (images [(alt, url)], other_media [url]) that GitHub would render from text."""
+    text = strip_code(text)
+    parser = _MediaParser()
+    parser.feed(text)
+    parser.close()
+    images = list(parser.images)
+    others = list(parser.others)
+    no_tags = HTML_TAG.sub(" ", text)  # markup inside attribute values is not markdown
+    images += [(m.group(1).strip(), m.group(2)) for m in MD_IMAGE.finditer(no_tags)]
+    no_images = MD_IMAGE.sub(" ", no_tags)
+    others.extend(m.group(1) for m in BARE_ATTACHMENT.finditer(no_images))
+    others.extend(m.group(1) for m in MEDIA_LINK.finditer(no_images))
     return images, others
 
 
+def is_test_log(alt: str) -> bool:
+    return bool(TEST_COMMAND.search(alt) and TEST_RESULT.search(alt))
+
+
+def is_docs_file(path: str) -> bool:
+    p = path.strip().replace("\\", "/")
+    return p.lower().endswith(".md") and ".." not in p.split("/")
+
+
 def needs_test_log(changed_files) -> bool:
-    if changed_files is None:
+    if not changed_files:
         return True
-    return any(not (f.startswith("docs/") or f.lower().endswith(".md")) for f in changed_files)
+    return any(not is_docs_file(f) for f in changed_files)
+
+
+def norm_item(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().lower()
 
 
 def check(body: str, changed_files=None) -> list[str]:
     problems: list[str] = []
-    if SESSION_LINK.search(body):
-        problems.append("The description contains a link to an AI assistant session (claude.ai/code/session); remove it.")
-    text = strip_comments(body.replace("\r\n", "\n"))
+    if has_session_link(body):
+        problems.append("The description contains a link to an AI assistant coding session; remove it.")
+    if changed_files is not None and not changed_files:
+        problems.append("The list of changed files is empty; cannot tell whether a test log is required.")
+    text = clean(body.replace("\r\n", "\n").replace("\r", "\n"))
     found, sections = split_sections(text)
 
     wanted = [s.lower() for s in SECTIONS]
+    seen = set()
+    for name, _ in found:
+        if name not in wanted:
+            problems.append(f"Unknown section: '## {name}'; use only the template's sections.")
+        elif name in seen:
+            problems.append(f"Duplicate section: '## {name}'.")
+        seen.add(name)
     missing = [s for s, w in zip(SECTIONS, wanted) if w not in sections]
     for s in missing:
         problems.append(f"Missing section: '## {s}'.")
@@ -138,52 +273,69 @@ def check(body: str, changed_files=None) -> list[str]:
         elif s != "Checklist" and is_placeholder(content):
             problems.append(f"Section '{s}' contains only placeholder text.")
 
+    all_images, all_others = collect_media(text)
+    for url in [u for _, u in all_images] + all_others:
+        if not url.lower().startswith("https://"):
+            problems.append(f"Media URL '{url}' must use https.")
+
     evidence = sections.get("evidence", "")
     if evidence.strip():
         images, others = collect_media(evidence)
         if not images and not others:
             problems.append(
                 "Evidence has no screenshot or recording (markdown image, <img>, <video>, "
-                "user-attachments URL, or a link to .mp4/.mov/.webm/.gif)."
+                "user-attachments URL, or a link to .mp4/.mov/.webm/.gif); media inside code is ignored."
             )
-        for alt, url in images:
+        for alt, _url in images:
             label = f"'{alt}'" if alt else "(no alt text)"
-            if len(alt) < MIN_ALT or GENERIC_ALT.match(alt):
+            if len(alt) < MIN_ALT or len(alt.split()) < MIN_ALT_WORDS or GENERIC_ALT.match(alt):
                 problems.append(
-                    f"Image alt text {label} is missing, too short (< {MIN_ALT} characters) or generic; "
-                    "describe what the image shows."
+                    f"Image alt text {label} is missing, too short (< {MIN_ALT} characters or "
+                    f"< {MIN_ALT_WORDS} words) or generic; describe what the image shows."
                 )
-            if not url.lower().startswith("https://"):
-                problems.append(f"Image URL '{url}' must use https.")
-        for url in others:
-            if url and not url.lower().startswith("https://"):
-                problems.append(f"Media URL '{url}' must use https.")
+        logs = [i for i in images if is_test_log(i[0])]
+        behaviour = [i for i in images if not is_test_log(i[0])] + others
         if needs_test_log(changed_files):
-            ok = any(TEST_COMMAND.search(alt) and TEST_RESULT.search(alt) for alt, _ in images)
-            if not ok:
+            if not logs:
                 problems.append(
-                    "Evidence needs a test-log screenshot whose alt text names the test command and "
-                    "result (e.g. 'pytest -q: 337 passed'); required unless only docs/ or *.md changed."
+                    "Evidence needs a test-log screenshot whose alt text names the test command and a "
+                    "numeric result (e.g. 'pytest -q: 337 passed'); required unless only *.md files changed."
+                )
+            if not behaviour and (images or others):
+                problems.append(
+                    "Evidence needs a behaviour screenshot or recording in addition to the test-log screenshot."
                 )
 
     verified = sections.get("how it was verified", "")
     if verified.strip():
-        if not INLINE_CODE.search(verified):
+        vlines = verified.splitlines()
+        has_code = bool(INLINE_CODE.search(verified))
+        has_result = bool(RESULT_NUMBER.search(verified))
+        if not has_code:
             problems.append("'How it was verified' must name at least one command in backticks.")
-        if not RESULT_NUMBER.search(verified):
+        if not has_result:
             problems.append(
-                "'How it was verified' must give a result with a number (e.g. '337 passed', 'exit 0')."
+                "'How it was verified' must give a passing result with a number (e.g. '337 passed', 'exit 0')."
             )
+        if has_code and has_result and not any(INLINE_CODE.search(ln) and RESULT_NUMBER.search(ln) for ln in vlines):
+            problems.append("'How it was verified' must give the command and its result on the same line.")
 
     checklist = sections.get("checklist", "")
     if checklist.strip():
-        items = [CHECKBOX.match(ln) for ln in checklist.splitlines()]
-        items = [m for m in items if m]
+        items = []
+        for ln, fenced in iter_lines(checklist):
+            m = None if fenced else CHECKBOX.match(ln)
+            if m:
+                items.append(m)
         if not items:
             problems.append("Checklist has no items.")
         for m in items:
-            if m.group(1) == " ":
+            if m.group(1) not in ("x", "X"):
                 problems.append(f"Checklist item is not checked: '{m.group(2)}'.")
+        listed = {norm_item(m.group(2)) for m in items}
+        for req in REQUIRED_CHECKLIST:
+            if items and norm_item(req) not in listed:
+                problems.append(f"Checklist is missing the required item: '{req}'.")
     return problems
 
 
@@ -193,18 +345,30 @@ def main(argv=None) -> int:
     ap.add_argument("--changed-files", help="file listing changed paths, one per line (default: env CHANGED_FILES)")
     args = ap.parse_args(argv)
 
-    if args.file:
-        with open(args.file, encoding="utf-8") as fh:
-            body = fh.read()
-    elif "PR_BODY" in os.environ:
-        body = os.environ["PR_BODY"]
-    else:
-        body = sys.stdin.read()
+    try:
+        if args.file:
+            with open(args.file, encoding="utf-8") as fh:
+                body = fh.read()
+        elif "PR_BODY" in os.environ:
+            body = os.environ["PR_BODY"]
+        elif sys.stdin.isatty():
+            ap.print_usage(sys.stderr)
+            print("error: give the PR body via env PR_BODY, --file PATH, or pipe it on stdin.", file=sys.stderr)
+            return 2
+        else:
+            body = sys.stdin.read()
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     changed = None
     if args.changed_files:
-        with open(args.changed_files, encoding="utf-8") as fh:
-            raw = fh.read()
+        try:
+            with open(args.changed_files, encoding="utf-8") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         changed = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     elif "CHANGED_FILES" in os.environ:
         changed = [ln.strip() for ln in os.environ["CHANGED_FILES"].splitlines() if ln.strip()]

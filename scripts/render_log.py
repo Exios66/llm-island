@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import html
 import os
+import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -45,52 +47,93 @@ const { chromium } = require('playwright');
 (async () => {
   const b = await chromium.launch();
   const p = await b.newPage({ viewport: { width: 1000, height: 600 }, deviceScaleFactor: 2 });
-  await p.goto('file://' + process.env.RL_HTML);
+  await p.goto(process.env.RL_URL);
   await p.screenshot({ path: process.env.RL_OUT, fullPage: true });
   await b.close();
 })().catch(e => { console.error(e); process.exit(1); });
 """
 
 
-def _open(colour, bold) -> str:
-    if not (colour or bold):
+def palette256(n: int) -> str:
+    """Hex colour for an xterm 256-colour index."""
+    if n < 8:
+        return COLOURS[30 + n]
+    if n < 16:
+        return COLOURS[90 + n - 8]
+    if n < 232:
+        n -= 16
+        levels = (0, 95, 135, 175, 215, 255)
+        return "#%02x%02x%02x" % (levels[n // 36], levels[n // 6 % 6], levels[n % 6])
+    g = 8 + 10 * (n - 232)
+    return "#%02x%02x%02x" % (g, g, g)
+
+
+def _style(fg, bg, bold) -> str:
+    if not (fg or bg or bold):
         return ""
-    style = f"color:{colour};" if colour else ""
-    return f'<span class="{"b" if bold else ""}" style="{style}">'
+    css = (f"color:{fg};" if fg else "") + (f"background:{bg};" if bg else "")
+    return f'<span class="{"b" if bold else ""}" style="{css}">'
+
+
+def _extended(codes, i):
+    """Parse the arguments after 38/48 at codes[i]; return (hex colour or None, next index)."""
+    mode = codes[i + 1] if i + 1 < len(codes) else None
+    if mode == 5 and i + 2 < len(codes):
+        return (palette256(codes[i + 2]) if 0 <= codes[i + 2] <= 255 else None), i + 3
+    if mode == 2 and i + 4 < len(codes):
+        r, g, b = (max(0, min(255, c)) for c in codes[i + 2 : i + 5])
+        return "#%02x%02x%02x" % (r, g, b), i + 5
+    return None, len(codes)
 
 
 def ansi_to_html(text: str) -> str:
     text = OSC.sub("", text.replace("\r\n", "\n"))
     out_lines = []
-    colour, bold = None, False
+    fg = bg = None
+    bold = False
     for line in text.split("\n"):
         if "\r" in line:  # carriage return: later text overwrites (progress bars)
             parts = [p for p in line.split("\r") if p]
             line = parts[-1] if parts else ""
-        out = [_open(colour, bold)]  # carry colour state over from the previous line
+        out = [_style(fg, bg, bold)]  # carry colour state over from the previous line
         pos = 0
         for m in CSI.finditer(line):
             out.append(html.escape(line[pos:m.start()]))
             pos = m.end()
             if m.group(2) != "m":
                 continue
-            if out[-1:] and (colour or bold):
+            if fg or bg or bold:
                 out.append("</span>")
-            codes = [int(c) for c in m.group(1).split(";") if c.isdigit()] or [0]
-            for c in codes:
+            codes = [int(c) if c else 0 for c in m.group(1).split(";") if c.isdigit() or not c] or [0]
+            i = 0
+            while i < len(codes):
+                c = codes[i]
+                i += 1
                 if c == 0:
-                    colour, bold = None, False
+                    fg = bg = None
+                    bold = False
                 elif c == 1:
                     bold = True
                 elif c == 22:
                     bold = False
                 elif c == 39:
-                    colour = None
+                    fg = None
+                elif c == 49:
+                    bg = None
+                elif c in (38, 48):
+                    colour, i = _extended(codes, i - 1)
+                    if colour:
+                        if c == 38:
+                            fg = colour
+                        else:
+                            bg = colour
                 elif c in COLOURS:
-                    colour = COLOURS[c]
-            out.append(_open(colour, bold))
+                    fg = COLOURS[c]
+                elif c - 10 in COLOURS:
+                    bg = COLOURS[c - 10]
+            out.append(_style(fg, bg, bold))
         out.append(html.escape(line[pos:]))
-        out.append("</span>" if (colour or bold) else "")
+        out.append("</span>" if (fg or bg or bold) else "")
         out_lines.append("".join(out))
     return "\n".join(out_lines).rstrip("\n")
 
@@ -126,8 +169,8 @@ def main(argv=None) -> int:
     with open(html_path, "w", encoding="utf-8") as fh:
         fh.write(page)
 
-    if shutil_which("node") and have_playwright():
-        env = dict(os.environ, RL_HTML=html_path, RL_OUT=out)
+    if shutil.which("node") and have_playwright():
+        env = dict(os.environ, RL_URL=pathlib.Path(html_path).as_uri(), RL_OUT=out)
         r = subprocess.run(["node", "-e", SHOT_JS], env=env, capture_output=True, text=True)
         if r.returncode == 0 and os.path.exists(out):
             os.remove(html_path)
@@ -138,11 +181,6 @@ def main(argv=None) -> int:
     print(f"Open {html_path} in a browser and take a full-page screenshot, or install playwright "
           f"(npm i playwright) and re-run to get {out}.", file=sys.stderr)
     return 0
-
-
-def shutil_which(name: str):
-    import shutil
-    return shutil.which(name)
 
 
 if __name__ == "__main__":

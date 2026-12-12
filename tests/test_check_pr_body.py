@@ -21,8 +21,11 @@ DEFAULTS = {
     ),
     "How it was verified": "- `python -m pytest -q`: 337 passed",
     "Risks and follow-ups": "None known.",
-    "Checklist": "- [x] Every claim above has a screenshot or recording under Evidence.\n- [X] Tests were run on the PR's head commit.",
+    "Checklist": "\n".join(f"- [x] {i}" for i in checker.REQUIRED_CHECKLIST),
 }
+LOG_IMG = "![pytest -q: 337 passed](https://github.com/user-attachments/assets/def.png)"
+BEHAVIOUR_IMG = "![Run view after the change: the status line now shows the seed](https://x.io/a.png)"
+SESSION = "https://claude." + "ai/code/" + "session"
 ORDER = list(DEFAULTS)
 
 
@@ -43,21 +46,103 @@ CASES = [
     ("empty evidence", body(Evidence=""), SRC, "'Evidence' is empty"),
     ("generic alt text", body(Evidence=DEFAULTS["Evidence"] + "\n![Screenshot 2026-12-01 at 10.00.00](https://x.io/a.png)"), SRC, "generic"),
     ("http image", body(Evidence=DEFAULTS["Evidence"] + "\n![Status line now shows the seed value](http://x.io/a.png)"), SRC, "must use https"),
-    ("code change without test log", body(Evidence="![Status line now shows the seed value](https://x.io/a.png)"), SRC, "test-log screenshot"),
-    ("no changed-files list needs test log", body(Evidence="![Status line now shows the seed value](https://x.io/a.png)"), None, "test-log screenshot"),
-    ("docs-only without test log passes", body(Evidence="![Guide page now explains render_log.py](https://x.io/a.png)"), DOCS, None),
-    ("unchecked box", body(Checklist="- [x] Every claim above has a screenshot.\n- [ ] Tests were run on the PR's head commit."), SRC, "not checked: 'Tests were run"),
+    ("code change without test log", body(Evidence=BEHAVIOUR_IMG), SRC, "test-log screenshot"),
+    ("no changed-files list needs test log", body(Evidence=BEHAVIOUR_IMG), None, "test-log screenshot"),
+    ("docs-only without test log passes", body(Evidence="![Guide page now explains render_log.py](https://x.io/a.png)", How_it_was_verified="- `python scripts/check_pr_body.py`: exit 0"), DOCS, None),
+    ("unchecked box", body(Checklist=DEFAULTS["Checklist"] + "\n- [ ] Tests were run on the PR's head commit."), SRC, "not checked: 'Tests were run"),
     ("verification without command", body(How_it_was_verified="Ran the whole suite, 337 passed."), SRC, "command in backticks"),
     ("verification without number", body(How_it_was_verified="- `python -m pytest -q`: all green"), SRC, "number"),
     ("placeholder TODO", body(Why="TODO"), SRC, "only placeholder"),
     ("none known risks passes", body(Risks_and_follow_ups="None known."), SRC, None),
-    ("bare user-attachments video passes", body(Evidence=f"Recording of a full run:\n\n{VIDEO}\n\n![pytest -q: 337 passed](https://x.io/t.png)"), SRC, None),
+    ("bare user-attachments video passes", body(Evidence=f"Recording of a full run:\n\n{VIDEO}\n\n{LOG_IMG}"), SRC, None),
     ("html comments only", "<!-- Summary -->\n<!-- ## Why -->\n<!-- everything is commented out -->", SRC, "Missing section"),
-    ("session link", body(Summary="See https://claude.ai/code/" + "session_01Abc for context."), SRC, "AI assistant session"),
+    ("session link", body(Summary="See " + SESSION + "_01Abc for context."), SRC, "link to an AI assistant"),
+]
+
+FENCE = "```"
+
+
+def ev(text):
+    return body(Evidence=text)
+
+
+FIXES = [
+    # 1: code fences and inline code are not evidence
+    ("1 images in fence", ev(f"{FENCE}\n{BEHAVIOUR_IMG}\n{LOG_IMG}\n{FENCE}"), SRC, "no screenshot or recording"),
+    ("1 img tag in fence", ev(f"{FENCE}\n<img alt='pytest -q: 337 passed' src='https://e.com/a.png'>\n{FENCE}\n{BEHAVIOUR_IMG}"), SRC, "test-log screenshot"),
+    ("1 images in tilde fence", ev(f"~~~\n{BEHAVIOUR_IMG}\n{LOG_IMG}\n~~~"), SRC, "no screenshot or recording"),
+    ("1 images in inline code", ev(f"`{BEHAVIOUR_IMG}` `{LOG_IMG}`"), SRC, "no screenshot or recording"),
+    ("1 tilde does not close backtick fence", ev(f"{FENCE}\n~~~\n{BEHAVIOUR_IMG}\n{LOG_IMG}"), SRC, "no screenshot or recording"),
+    # 2: separate behaviour proof, strict test-log alt
+    ("2 single image for both", ev(LOG_IMG), SRC, "behaviour screenshot"),
+    ("2 llm-island alt is not a test log", ev("![llm-island homepage screenshot look OK](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, "test-log screenshot"),
+    ("2 passed without digit", ev("![pytest -q: all passed fine](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, "test-log screenshot"),
+    ("2 bare OK without count", ev("![pytest -q finished OK today](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, "test-log screenshot"),
+    ("2 failed count is a result", ev("![pytest -q: 2 failed](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, None),
+    ("2 unittest OK (n tests)", ev("![python -m unittest: OK (12 tests)](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, None),
+    ("2 video as behaviour", ev(f"{VIDEO}\n{LOG_IMG}"), SRC, None),
+    # 3: real attribute parsing
+    ("3 data-src", ev('<img data-src="https://ok.io/a.png" src="http://bad.io/a.png" alt="Run view after the change shows seed">\n' + LOG_IMG), SRC, "must use https"),
+    ("3 alt inside title", ev("<img title=\"alt='pytest -q: 337 passed'\" src=https://e.com/a.png>\n" + BEHAVIOUR_IMG), SRC, "alt text"),
+    ("3 gt inside quoted value", ev('<img title="a>b" alt="Run view after the change shows seed" src="http://bad.io/x.png">\n' + LOG_IMG), SRC, "must use https"),
+    ("3 markdown inside attribute", ev('<img title="![Run view after the change](https://x.io/a.png)" src="https://x.io/b.png" alt="">\n' + LOG_IMG), SRC, "alt text"),
+    ("3 img tag good", ev('<img alt="Run view after the change shows seed" src="https://x.io/a.png" />\n' + LOG_IMG), SRC, None),
+    ("3 video source tag", ev('<video controls><source src="https://x.io/a.mp4"></video>\n' + LOG_IMG), SRC, None),
+    # 4: unclosed comment hides the rest
+    ("4 unclosed comment hides evidence", body(drop=["Evidence", "How it was verified", "Risks and follow-ups", "Checklist"]) + "\n<!-- ## Evidence\n" + DEFAULTS["Evidence"], SRC, "Missing section: '## Evidence'"),
+    ("4 comment around fence", ev("<!--\n" + FENCE + "\n-->\n" + BEHAVIOUR_IMG + "\n" + LOG_IMG), SRC, None),
+    # 6: session link variants
+    ("6 no suffix", body(Summary=SESSION + "/abc"), SRC, "link to an AI assistant"),
+    ("6 query", body(Summary=SESSION + "?id=1"), SRC, "link to an AI assistant"),
+    ("6 end of line", body(Summary=SESSION), SRC, "link to an AI assistant"),
+    ("6 percent encoded", body(Summary=SESSION.replace("s", "%73")), SRC, "link to an AI assistant"),
+    ("6 numeric entity in word", body(Summary=SESSION.replace("session", "sess&#105;on")), SRC, "link to an AI assistant"),
+    ("6 zero width", body(Summary=SESSION.replace("session", "ses​sion")), SRC, "link to an AI assistant"),
+    ("6 word joiner and bom", body(Summary=SESSION.replace("code", "co⁠de﻿")), SRC, "link to an AI assistant"),
+    ("6 uppercase", body(Summary=SESSION.upper()), SRC, "link to an AI assistant"),
+    ("6 claude.com host", body(Summary=SESSION.replace(".ai", ".com")), SRC, "link to an AI assistant"),
+    ("6 in html comment", body(Summary="ok <!-- " + SESSION + " -->"), SRC, "link to an AI assistant"),
+    # 7: unknown / duplicate headings
+    ("7 extra heading", body() + "\n## Notes\nsomething\n", SRC, "Unknown section: '## notes'"),
+    ("7 duplicate heading", body() + "\n## Summary\nAgain.\n", SRC, "Duplicate section: '## summary'"),
+    ("7 stray heading hides unchecked boxes", body() + "\n## Extra\n- [ ] not done\n", SRC, "Unknown section"),
+    ("7 stray heading in evidence", body(Evidence=DEFAULTS["Evidence"] + "\n## Gallery\n"), SRC, "Unknown section"),
+    # 8: checklist
+    ("8 double-space box", body(Checklist=DEFAULTS["Checklist"] + "\n- [  ] one more"), SRC, "not checked: 'one more'"),
+    ("8 dash box", body(Checklist=DEFAULTS["Checklist"] + "\n- [-] one more"), SRC, "not checked: 'one more'"),
+    ("8 ordered box", body(Checklist=DEFAULTS["Checklist"] + "\n1. [ ] one more"), SRC, "not checked: 'one more'"),
+    ("8 empty box", body(Checklist=DEFAULTS["Checklist"] + "\n- [] one more"), SRC, "not checked: 'one more'"),
+    ("8 spaced x is not ticked", body(Checklist=DEFAULTS["Checklist"] + "\n- [ x ] one more"), SRC, "not checked: 'one more'"),
+    ("8 only one item", body(Checklist="- [x] " + checker.REQUIRED_CHECKLIST[0]), SRC, "missing the required item"),
+    ("8 required item unticked", body(Checklist=DEFAULTS["Checklist"].replace("- [x] Tests", "- [ ] Tests")), SRC, "not checked: 'Tests were run"),
+    ("8 extra ticked item ok", body(Checklist=DEFAULTS["Checklist"] + "\n- [x] and more"), SRC, None),
+    # 9: weak content
+    ("9 lorem ipsum", body(Why="Lorem ipsum dolor sit amet"), SRC, "placeholder"),
+    ("9 single x", body(Summary="x"), SRC, "placeholder"),
+    ("9 repeated-letter alt", ev("![aaaaaaaaaaaaaaaa](https://e.com/a.png)\n" + LOG_IMG), SRC, "alt text"),
+    ("9 two-word alt", ev("![aaaaaaaaaaaaaaaa bbbbbbbb](https://e.com/a.png)\n" + LOG_IMG), SRC, "alt text"),
+    ("9 failed run is not verification", body(How_it_was_verified="- `pytest` 12 failed"), SRC, "number"),
+    ("9 fractions are not results", body(How_it_was_verified="- `x` and 3/4 coffees"), SRC, "number"),
+    ("9 command and result on different lines", body(How_it_was_verified="Ran `pytest`.\nThen 337 passed."), SRC, "same line"),
+    # 10: http outside evidence
+    ("10 http image in summary", body(Summary="Tracker ![pixel for the tracker](http://t.io/p.png)"), SRC, "must use https"),
+    ("10 http img tag in risks", body(**{"Risks and follow-ups": '<img src="http://t.io/p.png" alt="x">'}), SRC, "must use https"),
+    # 11: docs-only exemption
+    ("11 docs script is code", body(Evidence=BEHAVIOUR_IMG), ["docs/gen.py"], "test-log screenshot"),
+    ("11 empty changed list", body(Evidence=BEHAVIOUR_IMG), [], "changed files is empty"),
+    ("11 empty changed list needs log", body(Evidence=BEHAVIOUR_IMG), [], "test-log screenshot"),
+    ("11 dotdot path", body(Evidence=BEHAVIOUR_IMG), ["docs/../x.py"], "test-log screenshot"),
+    ("11 nested markdown ok", body(Evidence=BEHAVIOUR_IMG, How_it_was_verified="- `python scripts/check_pr_body.py`: exit 0"), ["docs/a/b.md"], None),
+    # 12: fence tracking
+    ("12 tilde inside backtick fence", ev(f"{FENCE}\n~~~\n## Gallery\n{FENCE}\n{BEHAVIOUR_IMG}\n{LOG_IMG}"), SRC, None),
+    ("12 backtick inside tilde fence", ev(f"~~~\n{FENCE}\n~~~\n{BEHAVIOUR_IMG}\n{LOG_IMG}"), SRC, None),
+    ("12 heading in fence ignored", body(Summary=f"{FENCE}\n## Notes\n{FENCE}\nReal summary text."), SRC, None),
 ]
 
 
-@pytest.mark.parametrize("name,text,changed,expected", CASES, ids=[c[0] for c in CASES])
+@pytest.mark.parametrize("name,text,changed,expected", CASES + FIXES, ids=[c[0] for c in CASES + FIXES])
+
+
 def test_check(name, text, changed, expected):
     problems = checker.check(text, changed)
     if expected is None:
@@ -89,3 +174,71 @@ def test_render_log_smoke(tmp_path):
     if produced[0].suffix == ".html":
         page = produced[0].read_text()
         assert "337 passed" in page and "&lt;ok&gt;" in page
+
+
+def run_cli(args=(), env_extra=None, stdin_text=""):
+    env = {k: v for k, v in __import__("os").environ.items() if k not in ("PR_BODY", "CHANGED_FILES")}
+    env.update(env_extra or {})
+    return subprocess.run([sys.executable, str(ROOT / "scripts" / "check_pr_body.py"), *args],
+                          input=stdin_text, capture_output=True, text=True, env=env)
+
+
+def test_template_fails_only_as_unfilled():
+    template = (ROOT / ".github" / "pull_request_template.md").read_text()
+    problems = checker.check(template, SRC)
+    assert problems
+    assert not any("link to an AI assistant" in p for p in problems), problems
+
+
+def test_template_checklist_matches_required_items():
+    template = (ROOT / ".github" / "pull_request_template.md").read_text()
+    items = [m.group(2) for m in map(checker.CHECKBOX.match, template.splitlines()) if m]
+    assert items == checker.REQUIRED_CHECKLIST
+
+
+def test_no_session_url_literal_in_repo():
+    needle = "claude." + "ai/code/" + "session"
+    for path in ROOT.rglob("*"):
+        if path.is_file() and ".git" not in path.parts and "__pycache__" not in path.parts and path.suffix in {".md", ".py", ".yml", ".yaml", ".txt"}:
+            assert needle not in path.read_text(errors="ignore").lower(), path
+
+
+def test_workflow_hardening():
+    wf = (ROOT / ".github" / "workflows" / "pr-body.yml").read_text()
+    assert "timeout-minutes: 5" in wf
+    assert "BASE_REF: ${{ github.base_ref }}" in wf
+    for line in wf.splitlines():
+        if line.strip().startswith(("run:", "- run:")):
+            assert "${{" not in line, line
+
+
+def test_cli_tty_without_input_exits_2(monkeypatch, capsys):
+    monkeypatch.delenv("PR_BODY", raising=False)
+    monkeypatch.delenv("CHANGED_FILES", raising=False)
+
+    class Tty:
+        def isatty(self):
+            return True
+
+        def read(self):
+            raise AssertionError("must not block on a TTY")
+
+    monkeypatch.setattr(sys, "stdin", Tty())
+    assert checker.main([]) == 2
+    err = capsys.readouterr().err
+    assert "usage" in err.lower() and "PR_BODY" in err
+
+
+def test_cli_missing_file_exits_2(tmp_path):
+    r = run_cli(["--file", str(tmp_path / "nope.md")])
+    assert r.returncode == 2
+
+
+def test_cli_env_and_changed_files(tmp_path):
+    changed = tmp_path / "c.txt"
+    changed.write_text("docs/a.md\n")
+    r = run_cli(["--changed-files", str(changed)], {"PR_BODY": body(Evidence=BEHAVIOUR_IMG, How_it_was_verified="- `python scripts/check_pr_body.py`: exit 0")})
+    assert r.returncode == 0, r.stdout
+    changed.write_text("")
+    r = run_cli(["--changed-files", str(changed)], {"PR_BODY": body()})
+    assert r.returncode == 1 and "changed files is empty" in r.stdout

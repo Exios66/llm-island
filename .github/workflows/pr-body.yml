@@ -12,6 +12,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -22,7 +23,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: List changed files
-        run: git diff --name-only "origin/${{ github.base_ref }}...HEAD" > changed.txt
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff --name-only "origin/$BASE_REF...HEAD" > changed.txt
       - name: Check description
         env:
           PR_BODY: ${{ github.event.pull_request.body }}

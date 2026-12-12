@@ -4,10 +4,11 @@ Every PR description follows `.github/pull_request_template.md`. GitHub pre-fill
 
 ## What reviewers expect
 
-- **Evidence of behaviour**: a screenshot or screen recording of what the change does. Before/after is preferred. Alt text must describe what the image shows.
-- **Evidence of tests**: for any code change, a screenshot of the terminal test log showing the full command and the final result line. The alt text names the command and result, e.g. `pytest -q: 337 passed`. Docs-only PRs (only `docs/` or `*.md`) can skip this.
-- **Verification**: the exact commands you ran, in backticks, with a numeric result.
-- A fully ticked checklist, with no secrets, personal data or AI assistant session links anywhere.
+- **Evidence of behaviour**: a screenshot or screen recording of what the change does. Before/after is preferred. Alt text must describe what the image shows (at least 15 characters and 3 words). Media inside code blocks or inline code does not count.
+- **Evidence of tests**: for any code change, a screenshot of the terminal test log showing the full command and the final result line. The alt text names the command and a numeric result, e.g. `pytest -q: 337 passed`, `2 failed` or `OK (12 tests)`. This must be a separate image from the behaviour evidence. Docs-only PRs (only Markdown `*.md` files changed) can skip it.
+- **Verification**: the exact commands you ran, in backticks, each on the same line as a passing numeric result (`337 passed`, `exit 0`).
+- Only the template's `##` sections, each once and in order.
+- A fully ticked checklist containing every item from the template, with no secrets, personal data or AI assistant session links anywhere.
 
 ## Making the test-log screenshot
 
@@ -30,8 +31,12 @@ scripts/render_log.py /tmp/t.log evidence.png --title '$ python -m pytest -q'
 PR_BODY="$(cat body.md)" python scripts/check_pr_body.py --changed-files <(git diff --name-only origin/main...HEAD)
 ```
 
-The body can also come from `--file PATH` or stdin; changed files from `--changed-files PATH` or the `CHANGED_FILES` env var. Without a changed-files list the checker assumes code changed and requires the test-log screenshot. It exits 0 on success and 1 with one `- problem` line per issue.
+The body can also come from `--file PATH` or stdin; changed files from `--changed-files PATH` or the `CHANGED_FILES` env var. Without a changed-files list, or with an empty one, the checker assumes code changed and requires the test-log screenshot. It exits 0 on success, 1 with one `- problem` line per issue, and 2 on usage errors (for example no body given on a terminal).
 
 ## CI (optional)
 
 The checker is plain Python 3.11+ with no dependencies, so any CI service can run it: provide the body in `PR_BODY` and the changed paths in a file. `.github/workflows/pr-body.yml` is a thin optional GitHub Actions adapter that does exactly that.
+
+### The check is advisory
+
+The workflow runs `scripts/check_pr_body.py` from the PR's own ref, so a PR can edit the checker to always pass. Treat a green check as a convenience for authors and reviewers, not as a security boundary. To make it binding, protect `scripts/` and `.github/` with a `CODEOWNERS` entry (for example `/scripts/ @owners` and `/.github/ @owners`) so changes to the checker need an owner's review. The job has `timeout-minutes: 5`, read-only `contents` permission, and receives the PR body and base branch only through environment variables, never through shell interpolation. `fetch-depth: 0` is used so the changed-file list can be computed against the base branch.
