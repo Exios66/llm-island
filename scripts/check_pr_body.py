@@ -8,6 +8,7 @@ Exit 0 when the body follows the template, 1 otherwise, 2 on usage errors.
 from __future__ import annotations
 
 import argparse
+import bisect
 import html
 import os
 import re
@@ -42,7 +43,7 @@ PLACEHOLDER_LINE = re.compile(
 MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(\s*<?([^)\s>]*)>?[^)]*\)")
 TAG_START = re.compile(r"<[a-zA-Z][a-zA-Z0-9]*(?=[\s/>])")
 TAG_DELIM = re.compile(r"[>\"']")
-BARE_ATTACHMENT = re.compile(r"^\s*(https?://github\.com/user-attachments/assets/\S+)\s*$", re.M)
+BARE_ATTACHMENT = re.compile(r"^[ \t]*(https?://github\.com/user-attachments/assets/\S+)[ \t]*$", re.M)
 MEDIA_LINK = re.compile(r"\]\(\s*<?([^)\s>]+\.(?:mp4|mov|webm|gif))(?:\?[^)\s>]*)?>?[^)]*\)", re.I)
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
 RESULT_NUMBER = re.compile(
@@ -90,36 +91,79 @@ def _fence_closes(line: str, opener: str) -> bool:
     return len(s) >= len(opener) and set(s) == {opener[0]}
 
 
+TICKS = re.compile(r"`+")
+COMMENT_OR_TICKS = re.compile(r"<!--|`+")
+
+
 def clean(text: str) -> str:
-    """Remove HTML comments (also unclosed ones) outside fenced code, as GitHub hides them."""
-    out, fence, in_comment = [], None, False
-    for line in text.split("\n"):
+    """Remove HTML comments (also unclosed ones) outside code, as GitHub hides them.
+
+    One pass that understands fenced blocks and inline code spans first: `<!--` inside code is literal
+    text. A code span closes within its paragraph (no blank line or fence line in between); an
+    unmatched backtick run is literal. Inside a comment nothing but `-->` is recognised, so a comment
+    hides fence markers and backticks. Linear: backtick runs are indexed once and closers found by bisect.
+    """
+    lines = text.split("\n")
+    n = len(lines)
+    runs: dict[int, list[tuple[int, int]]] = {}  # run length -> [(line, col)] in text order
+    for i, line in enumerate(lines):
+        if "`" in line:
+            for m in TICKS.finditer(line):
+                runs.setdefault(m.end() - m.start(), []).append((i, m.start()))
+    para_end = [n] * (n + 1)  # first line at or after i that is blank or looks like a fence line
+    for i in range(n - 1, -1, -1):
+        para_end[i] = i if (not lines[i].strip() or FENCE_OPEN.match(lines[i])) else para_end[i + 1]
+
+    out, fence, in_comment, i = [], None, False, 0
+    while i < n:
+        line = lines[i]
         if fence:
             out.append(line)
             if _fence_closes(line, fence):
                 fence = None
+            i += 1
             continue
         if not in_comment:
             m = FENCE_OPEN.match(line)
             if m:
                 fence = m.group(1)
                 out.append(line)
+                i += 1
                 continue
-        kept, pos = [], 0
+        kept, pos, cur = [], 0, i  # kept: pieces of the output line; pos: column in lines[cur]
         while True:
+            line = lines[cur]
             if in_comment:
                 j = line.find("-->", pos)
                 if j < 0:
                     break
                 in_comment, pos = False, j + 3
+                continue
+            m = COMMENT_OR_TICKS.search(line, pos)
+            if not m:
+                kept.append(line[pos:])
+                break
+            if m.group() == "<!--":
+                kept.append(line[pos : m.start()])
+                in_comment, pos = True, m.end()
+                continue
+            length = m.end() - m.start()
+            lst = runs[length]
+            k = bisect.bisect_right(lst, (cur, m.start()))
+            if k < len(lst) and lst[k][0] < para_end[cur]:  # closing run of the same length
+                cl, cc = lst[k]
+                if cl == cur:
+                    kept.append(line[pos : cc + length])
+                else:
+                    out.append("".join(kept) + line[pos:])
+                    out.extend(lines[cur + 1 : cl])
+                    kept, cur = [lines[cl][: cc + length]], cl
+                pos = cc + length
             else:
-                j = line.find("<!--", pos)
-                if j < 0:
-                    kept.append(line[pos:])
-                    break
-                kept.append(line[pos:j])
-                in_comment, pos = True, j + 4
+                kept.append(line[pos : m.end()])  # unmatched run: literal
+                pos = m.end()
         out.append("".join(kept))
+        i = cur + 1
     return "\n".join(out)
 
 

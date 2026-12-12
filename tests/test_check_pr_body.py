@@ -149,6 +149,18 @@ FIXES = [
     ("14 ten passed ok", body(How_it_was_verified="- `python -m pytest -q`: 10 passed"), SRC, None),
     ("14 failed alt is a test log", body(Evidence=BEHAVIOUR_IMG + "\n![pytest -q: 3 failed, 5 passed](https://x.io/b.png)"), SRC, None),
     ("14 failed only alt is a test log", body(Evidence=BEHAVIOUR_IMG + "\n![pytest -q: 3 failed](https://x.io/b.png)"), SRC, None),
+    # 15: comment markers inside code are literal text
+    ("15 open marker in inline code", body(Summary="The `<!--` token."), SRC, None),
+    ("15 open marker in double-backtick span", body(Summary="The ``a ` <!-- b`` token."), SRC, None),
+    ("15 open marker in multi-line span", body(Summary="The `a\n<!-- b` token."), SRC, None),
+    ("15 open marker in backtick fence", body(Summary="Text\n```\n<!--\n```\nMore text"), SRC, None),
+    ("15 open marker in tilde fence", body(Summary="Text\n~~~\n<!--\n~~~\nMore text"), SRC, None),
+    ("15 closed comment hides fence marker", body(Summary="Text <!-- ```\n-->\nMore text"), SRC, None),
+    ("15 comment hides fence and heading", body(Summary="Text\n<!--\n```\n-->\n## Bogus\nMore"), SRC, "Unknown section"),
+    ("15 unclosed comment outside code still hides rest", body(Summary="Text <!-- oops"), SRC, "Missing section"),
+    ("15 unmatched backtick does not shield comment", body(Summary="a ` b <!-- oops"), SRC, "Missing section"),
+    ("15 span does not cross a blank line", body(Summary="a ` b\n\n<!-- oops"), SRC, "Missing section"),
+    ("15 unclosed comment hides later sections", body(Evidence=BEHAVIOUR_IMG + "\n" + LOG_IMG + "\n<!--"), SRC, "Missing section: '## How it was verified'"),
 ]
 
 
@@ -258,7 +270,8 @@ def test_cli_env_and_changed_files(tmp_path):
 
 @pytest.mark.parametrize(
     "unit,expected_tags",
-    [("<a ", 0), ('<a "', 0), ("<a '", 0), ("<a \"x\" '", 0), ("<a href='x' <b ", 0)],
+    [("<a ", 0), ('<a "', 0), ("<a '", 0), ("<a \"x\" '", 0), ("<a href='x' <b ", 0),
+     ("` ", 0), ("`` ` ", 0), ("<!-- ` ", 0), ("`<!--\n", 0), ("```\n<!--\n~~~\n", 0)],
 )
 def test_tag_scanning_is_linear(unit, expected_tags):
     import time
