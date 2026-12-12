@@ -102,6 +102,27 @@ def test_persona_cache_reused(tmp_path):
     assert third[0].traits != first[0].traits
 
 
+def test_persona_cache_keyed_on_planted_personas_and_model(tmp_path):
+    path = tmp_path / "personas.json"
+    c = CountingClient(MockLLM("m", 1))
+    p = pop(3, persona_seed=5)
+    load_or_generate_personas(p, c, np.random.default_rng(0), path, generator_model="ins/x")
+    n = c.calls
+    load_or_generate_personas(p, c, np.random.default_rng(0), path, generator_model="ins/x")
+    assert c.calls == n
+    blob = json.loads(path.read_text())
+    assert len(blob["personas_sha256"]) == 64 and blob["generator_model"] == "ins/x"
+    # another generating model regenerates
+    load_or_generate_personas(p, c, np.random.default_rng(0), path, generator_model="ins/y")
+    assert c.calls > n
+    n = c.calls
+    # an edited planted persona regenerates, and the edit shows
+    edited = p.model_copy(update={"personas": [{"name": "Mara Voss"}]})
+    got = load_or_generate_personas(edited, c, np.random.default_rng(0), path,
+                                    generator_model="ins/y")  # fmt: skip
+    assert c.calls > n and got[0].name == "Mara Voss"
+
+
 def test_memory_retrieve_prefers_relevant_and_recent():
     m = AssociativeMemory()
     old_rel = m.add(0, "The bakery ran out of flour", 0.5)

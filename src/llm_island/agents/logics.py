@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -181,13 +182,16 @@ class ESALogic(DecisionLogic):
         )
         if appraisal is not None:
             try:
+                valence, arousal = float(appraisal["valence"]), float(appraisal["arousal"])
+            except (TypeError, ValueError):
+                valence = arousal = math.nan
+            if math.isfinite(valence) and math.isfinite(arousal):
                 agent.affect = {
                     "emotion": str(appraisal["emotion"]),
-                    "valence": _clamp(float(appraisal["valence"]), -1.0, 1.0),
-                    "arousal": _clamp(float(appraisal["arousal"]), 0.0, 1.0),
+                    "valence": _clamp(valence, -1.0, 1.0),
+                    "arousal": _clamp(arousal, 0.0, 1.0),
                 }
-            except (TypeError, ValueError):
-                pass  # keep the previous affect
+            # otherwise keep the previous affect
         agent.last_trace["appraisal"] = appraisal
         feeling = _feeling(agent)
 

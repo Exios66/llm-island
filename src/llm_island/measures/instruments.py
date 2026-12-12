@@ -6,6 +6,7 @@ instrument never writes to the agent's memory or observations.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
@@ -163,16 +164,38 @@ def _prompt(agent: Agent, *, tick: int, title: str, query: str, instructions: st
     )
 
 
-def _ask(client: LLMClient, agent: Agent, prompt: str) -> dict | None:
-    """The raw answers object, or None if the reply could not be parsed."""
+def _key(key: object) -> str:
+    """An answer key as the item id: surrounding whitespace and square brackets removed."""
+    return str(key).strip().strip("[]").strip()
+
+
+def _ask(client: LLMClient, agent: Agent, prompt: str, max_tokens: int | None = None) -> dict | None:
+    """The raw answers object (keys normalised), or None if the reply could not be parsed."""
     data = complete_json(client, prompt, purpose="questionnaire", agent_id=agent.id,
-                         required=("answers",))  # fmt: skip
+                         required=("answers",), max_tokens=max_tokens)  # fmt: skip
     answers = data.get("answers") if data is not None else None
-    return answers if isinstance(answers, dict) else None
+    if not isinstance(answers, dict):
+        return None
+    out: dict[str, object] = {}
+    for k, v in answers.items():
+        out.setdefault(_key(k), v)
+    return out
 
 
 def _valid(value: object, scale: tuple[int, int]) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+    """A whole number on the scale (ints, int-valued floats, numeric strings), else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or value != int(value):
+            return None
+        value = int(value)
+    if not isinstance(value, int):
         return None
     return value if scale[0] <= value <= scale[1] else None
 
@@ -186,6 +209,7 @@ def administer(
     client: LLMClient,
     groups: list[tuple[str, str, str]] | None = None,
     targets: list[tuple[str, str]] | None = None,
+    max_tokens: int | None = None,
 ) -> list[dict]:
     """Ask `agent` one instrument in a single questionnaire call; one record per unit.
 
@@ -193,6 +217,9 @@ def administer(
     `(scope_kind, scope_id, group_name)` in `groups`, dyadic ones about each
     `(agent_id, name)` in `targets`; items are expanded per unit as `<item_id>@<unit_id>`
     and each unit gets its own record. No units means no call and no records.
+
+    Answers are coerced to whole numbers where unambiguous; anything missing, non-numeric
+    or off the scale becomes None and is listed in the record's `missing_items`.
     """
     if instrument.level == "group":
         units = [(sid, {"group_scope": kind, "group_id": sid}, {"group": gname})
@@ -218,7 +245,7 @@ def administer(
         instructions=_INSTRUCTIONS[instrument.level], scale=instrument.scale,
         anchors=(instrument.anchors["lo"], instrument.anchors["hi"]), items=items,
     )  # fmt: skip
-    raw = _ask(client, agent, prompt)
+    raw = _ask(client, agent, prompt, max_tokens)
 
     records = []
     for uid, fields, _ in units:
@@ -235,6 +262,7 @@ def administer(
             "day": day,
             **fields,
             "answers": answers,
+            "missing_items": [k for k, v in answers.items() if v is None],
             "scores": instrument.score(answers),
         }
         if raw is None:
@@ -244,7 +272,7 @@ def administer(
 
 
 def administer_attitude_probe(agent: Agent, probe: AttitudeProbe, *, tick: int, day: int,
-                              client: LLMClient) -> dict:  # fmt: skip
+                              client: LLMClient, max_tokens: int | None = None) -> dict:  # fmt: skip
     """Ask one configured attitude question as a one-item out-of-world survey."""
     scale = (int(probe.scale[0]), int(probe.scale[1]))
     prompt = _prompt(
@@ -252,14 +280,16 @@ def administer_attitude_probe(agent: Agent, probe: AttitudeProbe, *, tick: int, 
         instructions=_INSTRUCTIONS["attitude"], scale=scale, anchors=_PROBE_ANCHORS,
         items=[(probe.id, probe.question)],
     )  # fmt: skip
-    raw = _ask(client, agent, prompt)
+    raw = _ask(client, agent, prompt, max_tokens)
+    value = _valid(raw.get(probe.id), scale) if raw is not None else None
     rec = {
         "type": "attitude",
         "probe_id": probe.id,
         "agent_id": agent.id,
         "tick": tick,
         "day": day,
-        "value": _valid(raw.get(probe.id), scale) if raw is not None else None,
+        "value": value,
+        "missing_items": [probe.id] if value is None else [],
     }
     if raw is None:
         rec["parse_failure"] = True

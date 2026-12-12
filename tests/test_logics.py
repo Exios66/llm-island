@@ -110,6 +110,26 @@ def test_affect_is_clamped():
     assert a.affect == {"emotion": "rage", "valence": -1.0, "arousal": 1.0}
 
 
+def test_nan_affect_keeps_previous():
+    a = make_agent("esa", Recorder(reply=json.dumps(
+        {"text": "t", "emotion": "calm", "valence": 0.4, "arousal": 0.2, "kind": "rest"})))
+    a.decide(ctx())
+    assert a.affect == {"emotion": "calm", "valence": 0.4, "arousal": 0.2}
+    for bad in ('{"text": "t", "emotion": "rage", "valence": NaN, "arousal": 0.5, "kind": "rest"}',
+                '{"text": "t", "emotion": "rage", "valence": 0.1, "arousal": Infinity, "kind": "rest"}',
+                '{"text": "t", "emotion": "rage", "valence": "very", "arousal": 0.5, "kind": "rest"}'):
+        a.client.reply = bad
+        a.decide(ctx())
+        assert a.affect == {"emotion": "calm", "valence": 0.4, "arousal": 0.2}
+
+
+def test_null_intent_text_is_missing_text():
+    it = Intent.from_dict({"kind": "rest", "text": None})
+    assert it is not None and it.text == ""
+    a = make_agent("minimal", Recorder(reply='{"kind": "complain", "text": null}'))
+    assert a.decide(ctx()).kind == "complain" and not a.last_parse_failure
+
+
 def test_minimal_rational_end_of_day_noop():
     for name in ("minimal", "rational"):
         a = make_agent(name)

@@ -37,7 +37,7 @@ def _valence(v) -> int:
         return 0
     if not math.isfinite(f):
         return 0
-    return max(-2, min(2, int(f)))
+    return max(-2, min(2, int(round(f))))
 
 
 def _flag(v) -> bool:
@@ -56,9 +56,39 @@ def _turn(v) -> int | None:
     return int(f) if math.isfinite(f) and f == int(f) else None
 
 
+def _match(ratings: list, turns: list[int]) -> dict[int, dict]:
+    """Ratings keyed by utterance turn; empty when nothing can be matched.
+
+    By their `turn` field: 0-based as asked, or 1-based when every rating is off by one.
+    When no `turn` matches, by position if there is exactly one rating per utterance.
+    """
+    items = [r for r in ratings if isinstance(r, dict)]
+    by_turn: dict[int, dict] = {}
+    for item in items:
+        t = _turn(item.get("turn"))
+        if t is not None:
+            by_turn.setdefault(t, item)
+    expected = set(turns)
+    got = set(by_turn)
+    if got and got <= {t + 1 for t in expected} and not got <= expected:
+        return {t - 1: by_turn[t] for t in got}
+    matched = {t: item for t, item in by_turn.items() if t in expected}
+    if matched:
+        return matched
+    if len(items) == len(turns):
+        return dict(zip(turns, items))
+    return {}
+
+
 def rate_conversation(
-    client, conv: Conversation, names: dict[str, str], rumours: list[dict]
+    client,
+    conv: Conversation,
+    names: dict[str, str],
+    rumours: list[dict],
+    *,
+    max_tokens: int | None = None,
 ) -> tuple[list[ToneRating], bool]:
+    """One rating per utterance; `ok` is False when the reply could not be parsed or matched."""
     if not conv.utterances:
         return [], True
     neutral = [ToneRating(u.turn, u.speaker_id) for u in conv.utterances]
@@ -71,16 +101,14 @@ def rate_conversation(
     rumour_lines = "\n".join(f"- rumour {r['id']}: {r['claim']}" for r in rumours) or "(none)"
     transcript = "\n".join(f"[{u.turn}] {names[u.speaker_id]}: {u.text}" for u in conv.utterances)
     prompt = render("tone", rumours=rumour_lines, transcript=transcript)
-    data = complete_json(client, prompt, purpose="tone", required=("ratings",))
+    data = complete_json(client, prompt, purpose="tone", required=("ratings",),
+                         max_tokens=max_tokens)  # fmt: skip
     if data is None or not isinstance(data["ratings"], list):
         return neutral, False
 
-    raw: dict[int, dict] = {}
-    for item in data["ratings"]:
-        if isinstance(item, dict):
-            t = _turn(item.get("turn"))
-            if t is not None:
-                raw.setdefault(t, item)
+    raw = _match(data["ratings"], [u.turn for u in conv.utterances])
+    if not raw:
+        return neutral, False
 
     out: list[ToneRating] = []
     for base in neutral:

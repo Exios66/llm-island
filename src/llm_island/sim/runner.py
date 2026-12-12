@@ -31,6 +31,7 @@ from llm_island.llm.registry import build_clients
 from llm_island.measures.instruments import due_instruments
 from llm_island.sim.game_master import GameMaster, load_instruments
 from llm_island.sim.logging import RunLogger, dumps
+from llm_island.sim.shocks import apply_shock
 from llm_island.sim.world_state import World
 from llm_island.world.clock import Clock
 from llm_island.world.map import default_island_map
@@ -53,8 +54,42 @@ def _stream(persona_seed: int, stream: int) -> np.random.Generator:
 # --- validation ---------------------------------------------------------------------------
 
 
+RUMOUR_KEYS = ("id", "claim", "about")
+
+
+def agent_ids(cfg: ExperimentConfig) -> list[str]:
+    """The population's agent ids, known without generating personas (sorted)."""
+    explicit = cfg.population.personas
+    return sorted(
+        (explicit[i].get("id") if i < len(explicit) else None) or f"a{i:02d}"
+        for i in range(cfg.population.size)
+    )
+
+
+def _dry_world(cfg: ExperimentConfig, ids: list[str]) -> World:
+    """The run's deterministic structure and resources with stand-in agents (no LLM calls)."""
+    town = default_island_map()
+    structure = build_structure(cfg.structure, ids, town,
+                                _stream(cfg.population.persona_seed, _STRUCTURE_STREAM))  # fmt: skip
+    resources = ResourceSystem(cfg.resources, structure, ids)
+    agents = {}
+    for aid in ids:
+        agent = Agent(Persona(aid, aid, 0, {}, "", "", []), AssociativeMemory(),
+                      make_logic("minimal"), None, "")  # fmt: skip
+        agent.employed = any(aid in w.member_ids for w in structure.workplaces)
+        agents[aid] = agent
+    clock = Clock(cfg.ticks_per_day, cfg.start_hour, cfg.tick_minutes)
+    return World(clock, town, structure, resources, RelationshipGraph(ids), agents,
+                 [], np.random.default_rng(0))  # fmt: skip
+
+
 def validate_run_config(cfg: ExperimentConfig) -> None:
-    """Checks that need more than the schema: instrument names and group venues."""
+    """Checks that need more than the schema, all without any LLM call.
+
+    Instrument names, group venues, explicit group members and leaders, resource scopes,
+    top-level rumours, and every shock: each is dry-applied, in firing order, to a throwaway
+    copy of the run's deterministic structure (from `persona_seed`) with stand-in agents.
+    """
     load_instruments(cfg)
     town = default_island_map()
     for i, spec in enumerate(cfg.structure.groups or DEFAULT_GROUPS):
@@ -64,6 +99,34 @@ def validate_run_config(cfg: ExperimentConfig) -> None:
                 f"structure.groups[{i}].venue: unknown location {venue!r}; "
                 f"known: {sorted(town.locations)}"
             )
+    ids = agent_ids(cfg)
+    world = _dry_world(cfg, ids)
+    for i, r in enumerate(cfg.resources):
+        if r.scope != "town":
+            try:
+                world.structure.members(r.scope, r.scope_id or "")
+            except KeyError as e:
+                raise ConfigError(f"resources[{i}].scope_id: {e.args[0]}") from None
+    for i, rumour in enumerate(cfg.rumours):
+        where = f"rumours[{i}]"
+        if not isinstance(rumour, dict):
+            raise ConfigError(f"{where}: expected a mapping with id and claim")
+        unknown = sorted(set(rumour) - set(RUMOUR_KEYS))
+        if unknown:
+            raise ConfigError(f"{where}: unknown key(s) {unknown}; known: {list(RUMOUR_KEYS)}")
+        for key in ("id", "claim"):
+            if not isinstance(rumour.get(key), str) or not rumour[key]:
+                raise ConfigError(f"{where}.{key}: required text")
+        if rumour.get("about") is not None and rumour["about"] not in world.agents:
+            raise ConfigError(f"{where}.about: unknown agent id {rumour['about']!r}")
+    order = sorted(range(len(cfg.shocks)), key=lambda i: (cfg.shocks[i].day, cfg.shocks[i].tick))
+    for i in order:
+        shock = cfg.shocks[i]
+        tick = world.clock.tick_for(shock.day, shock.tick)
+        try:
+            apply_shock(world, shock, tick, world.rng)
+        except ConfigError as e:
+            raise ConfigError(f"shocks[{i}]: {e}") from e
 
 
 # --- building a world ---------------------------------------------------------------------
@@ -90,6 +153,11 @@ def assign_slices(persona_ids: list[str], mix: list[PopulationSlice],
             for pid, k in zip(ids, labels)}  # fmt: skip
 
 
+def persona_generator(cfg: ExperimentConfig) -> str:
+    """The instrument profile that writes personas, as "<profile>/<model>" (part of the cache key)."""
+    return f"{cfg.instrument_model}/{cfg.models[cfg.instrument_model].model}"
+
+
 def build_world(
     cfg: ExperimentConfig,
     seed: int,
@@ -101,7 +169,8 @@ def build_world(
     """Personas, structure, relationships, resources and agents; returns (world, personas, assignment)."""
     ps = cfg.population.persona_seed
     personas = load_or_generate_personas(cfg.population, persona_client,
-                                         _stream(ps, _PERSONA_STREAM), persona_cache)  # fmt: skip
+                                         _stream(ps, _PERSONA_STREAM), persona_cache,
+                                         generator_model=persona_generator(cfg))  # fmt: skip
     personas = sorted(personas, key=lambda p: p.id)
     ids = [p.id for p in personas]
 

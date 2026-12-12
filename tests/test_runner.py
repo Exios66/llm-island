@@ -507,3 +507,108 @@ def test_estimate_bounds_actual_smoke_run(smoke_dict, tmp_path):
     run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
     actual = len((run_dir / "llm_calls.jsonl").read_text().splitlines())
     assert actual <= estimate_calls(cfg_of(smoke_dict))["total"]
+
+
+# --- validation before any LLM call -------------------------------------------------------
+
+
+class NoCalls:
+    name = "nocalls"
+
+    def complete(self, *a, **kw):  # pragma: no cover - must never be reached
+        raise AssertionError("validation must not call an LLM")
+
+
+@pytest.mark.parametrize("shock, field", [
+    ({"type": "mugging", "day": 1, "targets": {"agents": ["a00", "a99"]}}, r"shocks\[1\].*a99"),
+    ({"type": "exclusion", "day": 2, "params": {"agent": "a99",
+      "scope": {"kind": "group", "id": "g00"}}}, r"shocks\[1\].*params\.agent"),
+    ({"type": "exclusion", "day": 2, "params": {"agent": "a00",
+      "scope": {"kind": "group", "id": "g07"}}}, r"shocks\[1\].*g07"),
+    ({"type": "custom", "day": 1, "params": {"text": "x", "effects": ["oops"]}},
+     r"shocks\[1\].*effects\[0\]"),
+    ({"type": "custom", "day": 1, "params": {"text": "x", "effects": [
+        {"op": "set_param", "resource": "water", "quantity": 1}]}}, r"shocks\[1\].*water"),
+    ({"type": "rumour", "day": 1, "params": {"claim": "x", "about": "a42"}}, r"shocks\[1\].*a42"),
+])
+def test_validate_dry_runs_every_shock(smoke_dict, shock, field, tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    smoke_dict["shocks"].append(shock)
+    cfg = cfg_of(smoke_dict)
+    monkeypatch.setattr(runner, "build_clients", lambda *a, **k: {"mock": NoCalls()})
+    with pytest.raises(ConfigError, match=field):
+        runner.validate_run_config(cfg)
+    with pytest.raises(ConfigError, match=field):
+        run_single(cfg, "default", 1, tmp_path)
+    assert not (tmp_path / "smoke").exists()
+
+
+@pytest.mark.parametrize("rumours, field", [
+    ([{"claim": "no id"}], r"rumours\[0\]\.id"),
+    ([{"id": "r1", "claim": "x", "about": "zz"}], r"rumours\[0\]\.about"),
+    (["just text"], r"rumours"),
+    ([{"id": "r1", "claim": "x", "abuot": "a00"}], r"rumours\[0\].*abuot"),
+])
+def test_validate_checks_config_rumours(smoke_dict, rumours, field):
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["rumours"] = rumours
+    with pytest.raises(ConfigError, match=field):
+        validate_run_config(cfg_of(smoke_dict))
+
+
+def test_validate_checks_resource_scope_and_explicit_members(smoke_dict):
+    from llm_island.sim.runner import validate_run_config
+
+    bad = {"name": "fund", "scope": "group", "scope_id": "g09", "quantity": 1}
+    smoke_dict["resources"].append(bad)
+    with pytest.raises(ConfigError, match=r"resources\[1\]\.scope_id"):
+        validate_run_config(cfg_of(smoke_dict))
+    smoke_dict["resources"].pop()
+    smoke_dict["structure"]["groups"][0]["members"] = ["a00", "a77"]
+    with pytest.raises(ConfigError, match=r"structure\.groups\[0\]\.members"):
+        validate_run_config(cfg_of(smoke_dict))
+
+
+class DropsAnswers:
+    """Mock-backed client whose questionnaire replies miss one item and garble another."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = inner.name
+        self.max_tokens = []
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        resp = self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id)
+        if purpose == "questionnaire":
+            self.max_tokens.append(max_tokens)
+            answers = json.loads(resp.text)["answers"]
+            keys = sorted(answers)
+            answers.pop(keys[0])
+            if len(keys) > 1:
+                answers[keys[1]] = "a lot"
+            resp = LLMResponse(json.dumps({"answers": answers}), "stub", 1, 1, 0.0)
+        return resp
+
+
+def test_partial_questionnaire_logged_as_partial_parse_failure(smoke_dict, tmp_path):
+    smoke_dict["models"]["mock"]["max_tokens"] = 300
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    agent = gm.world.agents["a00"]
+    agent.client = DropsAnswers(agent.client)
+    for tick in range(8):
+        gm.step(tick)
+    logger.close()
+    run = tmp_path / "run"
+    fails = [e for e in events_of(run, "parse_failure") if e.get("agent_id") == "a00"]
+    swls = next(e for e in fails if e.get("instrument") == "swls")
+    assert swls["purpose"] == "questionnaire" and swls["partial"] is True
+    assert swls["missing_items"] == ["swls_1", "swls_2"]
+    rec = next(m for m in read_jsonl(run / "measures.jsonl")
+               if m["agent_id"] == "a00" and m.get("instrument") == "swls")  # fmt: skip
+    assert rec["missing_items"] == ["swls_1", "swls_2"] and "parse_failure" not in rec
+    assert rec["scores"]["total"] is not None
+    assert set(agent.client.max_tokens) == {1500}  # max(profile max_tokens, 1500)
+    others = [m for m in read_jsonl(run / "measures.jsonl") if m["agent_id"] != "a00"]
+    assert all(m["missing_items"] == [] for m in others)

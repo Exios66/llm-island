@@ -44,6 +44,7 @@ PROPOSED_CAP = 2
 NARRATION_IMPORTANCE = 0.5
 REFUSAL_IMPORTANCE = 0.5
 RULE_IMPORTANCE = 0.6
+STRUCTURED_MIN_TOKENS = 1500  # output room for tone ratings and questionnaires
 DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
@@ -100,6 +101,9 @@ class GameMaster:
         self.logger = logger
         self.rng = rng
         self.instruments = load_instruments(cfg)
+        # Long structured replies (one rating per utterance, one answer per item) need room.
+        self.structured_tokens = {name: max(p.max_tokens, STRUCTURED_MIN_TOKENS)
+                                  for name, p in cfg.models.items()}  # fmt: skip
         self.schedules = {**cfg.measurement.individual, **cfg.measurement.group}
         self.probes = {p.id: p for p in cfg.measurement.attitude_probes}
         self.first_shock_day = min((s.day for s in cfg.shocks), default=None)
@@ -481,7 +485,9 @@ class GameMaster:
                 speaker = participants[len(conv.utterances) % len(participants)].id
                 self._parse_failure("utterance", tick, day, conversation_id=conv.id,
                                     agent_id=speaker)  # fmt: skip
-            ratings, ok = rate_conversation(self.instrument_client, conv, names, w.rumours)
+            ratings, ok = rate_conversation(
+                self.instrument_client, conv, names, w.rumours,
+                max_tokens=self.structured_tokens[self.cfg.instrument_model])  # fmt: skip
             if not ok:
                 self._parse_failure("tone", tick, day, conversation_id=conv.id)
             for r in ratings:
@@ -535,17 +541,29 @@ class GameMaster:
                     ids = sociometric_targets(aid, w.structure, w.graph, m.sociometric_k,
                                               m.sociometric_max_targets)  # fmt: skip
                     kw["targets"] = [(t, w.name(t)) for t in ids]
-                records = administer(agent, inst, tick=tick, day=day, client=agent.client, **kw)
+                records = administer(agent, inst, tick=tick, day=day, client=agent.client,
+                                     max_tokens=self.structured_tokens.get(agent.model_name), **kw)
                 for rec in records:
                     self.logger.measure(rec)
-                if any(rec.get("parse_failure") for rec in records):
-                    self._parse_failure("questionnaire", tick, day, agent_id=aid, instrument=name)
+                self._questionnaire_failure(records, tick, day, agent_id=aid, instrument=name)
             for pid in due_probes:
-                rec = administer_attitude_probe(agent, self.probes[pid], tick=tick, day=day,
-                                                client=agent.client)  # fmt: skip
+                rec = administer_attitude_probe(
+                    agent, self.probes[pid], tick=tick, day=day, client=agent.client,
+                    max_tokens=self.structured_tokens.get(agent.model_name))  # fmt: skip
                 self.logger.measure(rec)
-                if rec.get("parse_failure"):
-                    self._parse_failure("questionnaire", tick, day, agent_id=aid, probe_id=pid)
+                self._questionnaire_failure([rec], tick, day, agent_id=aid, probe_id=pid)
+
+    def _questionnaire_failure(self, records: list[dict], tick: int, day: int, **fields) -> None:
+        """A parse_failure event if any answer is missing (`partial` unless nothing parsed)."""
+        missing = []
+        for rec in records:
+            unit = rec.get("group_id") or rec.get("target_id")
+            missing += [f"{k}@{unit}" if unit else k for k in rec.get("missing_items", [])]
+        if not missing:
+            return
+        partial = not any(rec.get("parse_failure") for rec in records)
+        self._parse_failure("questionnaire", tick, day, **fields, partial=partial,
+                            missing_items=missing)  # fmt: skip
 
     # -- (8) end of day ---------------------------------------------------------------
     def _end_of_day(self, tick: int, day: int) -> None:

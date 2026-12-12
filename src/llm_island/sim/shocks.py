@@ -1,6 +1,7 @@
 """Shock library: experimental manipulations that change the situation, never behaviour."""
 from __future__ import annotations
 
+import math
 from typing import Any, Callable
 
 import numpy as np
@@ -23,6 +24,59 @@ def _scope_of(world: World, spec: Any, where: str) -> tuple[str, str]:
     except KeyError as e:
         raise ConfigError(f"{where}: {e.args[0]}") from e
     return kind, sid
+
+
+TARGET_KEYS = ("scope", "agents", "exclude", "fraction")
+PARAM_KEYS = {
+    "job_loss": ("reason",),
+    "mugging": ("item", "place"),
+    "resource_scarcity": ("resource", "quantity", "regen_per_day"),
+    "rumour": ("claim", "about", "id"),
+    "exclusion": ("agent", "scope", "text"),
+    "leader_change": ("agent", "scope"),
+    "betrayal": ("agent", "resource", "amount"),
+    "custom": ("text", "effects"),
+}
+EFFECT_KEYS = {
+    "set_param": ("op", "resource", "quantity", "regen_per_day", "capacity"),
+    "remove_member": ("op", "scope", "agent"),
+    "set_leader": ("op", "scope", "agent"),
+}
+
+
+def _number(value: Any, where: str, *, positive: bool = False) -> float:
+    """A finite number >= 0 (> 0 with `positive`), else a ConfigError naming `where`."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = math.nan
+    if isinstance(value, bool) or not math.isfinite(v) or v < 0 or (positive and v == 0):
+        bound = "> 0" if positive else ">= 0"
+        raise ConfigError(f"{where}: expected a finite number {bound}, got {value!r}")
+    return v
+
+
+def _check_targets(world: World, targets: Any) -> None:
+    if not isinstance(targets, dict):
+        raise ConfigError(f"targets: expected a mapping, got {targets!r}")
+    unknown = sorted(set(targets) - set(TARGET_KEYS))
+    if unknown:
+        raise ConfigError(f"targets: unknown key(s) {unknown}; known: {list(TARGET_KEYS)}")
+    for key in ("agents", "exclude"):
+        ids = targets.get(key)
+        if ids is None:
+            continue
+        if not isinstance(ids, list):
+            raise ConfigError(f"targets.{key}: expected a list of agent ids")
+        bad = sorted({str(a) for a in ids if a not in world.agents})
+        if bad:
+            raise ConfigError(f"targets.{key}: unknown agent id(s) {bad}")
+    if "scope" in targets:
+        _scope_of(world, targets["scope"], "targets.scope")
+    if targets.get("fraction") is not None:
+        frac = _number(targets["fraction"], "targets.fraction")
+        if frac > 1.0:
+            raise ConfigError(f"targets.fraction: {frac} is outside 0..1")
 
 
 def select_targets(world: World, targets: dict, rng: np.random.Generator,
@@ -123,7 +177,7 @@ def _mugging(world: World, shock: ShockConfig, tick: int, rng):
 
 def _resource_scarcity(world: World, shock: ShockConfig, tick: int, rng):
     name = _resource(world, shock.params, "resource_scarcity")
-    changes = {k: float(shock.params[k]) for k in ("quantity", "regen_per_day")
+    changes = {k: _number(shock.params[k], f"params.{k}") for k in ("quantity", "regen_per_day")
                if shock.params.get(k) is not None}
     if changes:
         world.resources.set_param(name, **changes)
@@ -139,8 +193,10 @@ def _resource_scarcity(world: World, shock: ShockConfig, tick: int, rng):
 def _rumour(world: World, shock: ShockConfig, tick: int, rng):
     p = shock.params
     claim = _req(p, "claim", "rumour")
+    if not isinstance(claim, str):
+        raise ConfigError("shock 'rumour': params.claim: expected text")
     about = _agent(world, p, "about", "rumour") if p.get("about") is not None else None
-    rid = p.get("id") or f"rum{len(world.rumours):02d}"
+    rid = str(p.get("id") or f"rum{len(world.rumours):02d}")
     world.rumours.append({"id": rid, "claim": claim, "about": about})
     targets = select_targets(world, shock.targets, rng)
     subject = f" about {world.name(about)}" if about else ""
@@ -167,12 +223,11 @@ def _leader_change(world: World, shock: ShockConfig, tick: int, rng):
     p = shock.params
     who = _agent(world, p, "agent", "leader_change")
     kind, sid = _scope(world, p, "leader_change")
+    if kind == "household":
+        raise ConfigError("shock 'leader_change': params.scope: households have no leader")
     if who not in world.structure.members(kind, sid):
         world.structure.add_member(kind, sid, who)
-    try:
-        world.structure.set_leader(kind, sid, who)
-    except ValueError as e:
-        raise ConfigError(f"shock 'leader_change': params.scope: {e}") from e
+    world.structure.set_leader(kind, sid, who)
     targets = select_targets(world, shock.targets, rng, world.structure.members(kind, sid))
     sname = world.scope_name(kind, sid)
     _tell(world, targets, tick,
@@ -184,7 +239,7 @@ def _betrayal(world: World, shock: ShockConfig, tick: int, rng):
     p = shock.params
     who = _agent(world, p, "agent", "betrayal")
     name = _resource(world, p, "betrayal")
-    amount = float(_req(p, "amount", "betrayal"))
+    amount = _number(_req(p, "amount", "betrayal"), "shock 'betrayal': params.amount", positive=True)
     out = world.resources.take(who, name, amount, world.clock.day(tick), secret=True, force=True)
     details = {"agent": who, "resource": name, "requested": amount,
                "taken": out.amount if out.ok else 0.0, "ok": out.ok, "reason": out.reason}
@@ -198,35 +253,54 @@ def _betrayal(world: World, shock: ShockConfig, tick: int, rng):
     return targets, details
 
 
+def _custom_effect(world: World, i: int, e: Any) -> tuple:
+    """One validated custom effect as (op, *args); a ConfigError names the bad field."""
+    where = f"shock 'custom': params.effects[{i}]"
+    if not isinstance(e, dict):
+        raise ConfigError(f"{where}: expected a mapping like {{op: set_param, ...}}, got {e!r}")
+    op = e.get("op")
+    if op not in EFFECT_KEYS:
+        raise ConfigError(f"{where}.op: unknown op {op!r}; known: {list(EFFECT_KEYS)}")
+    unknown = sorted(set(e) - set(EFFECT_KEYS[op]))
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s) {unknown} for op {op!r}; "
+                          f"known: {list(EFFECT_KEYS[op])}")
+    if op == "set_param":
+        name = e.get("resource")
+        try:
+            world.resources.state(name)
+        except KeyError:
+            raise ConfigError(f"{where}.resource: unknown resource {name!r}") from None
+        vals = {k: _number(e[k], f"{where}.{k}") for k in ("quantity", "regen_per_day", "capacity")
+                if k in e}
+        if not vals:
+            raise ConfigError(f"{where}: set_param needs quantity, regen_per_day or capacity")
+        return op, name, vals
+    kind, sid = _scope_of(world, e.get("scope"), f"{where}.scope")
+    who = e.get("agent")
+    if who not in world.agents:
+        raise ConfigError(f"{where}.agent: unknown agent {who!r}")
+    if op == "set_leader" and kind == "household":
+        raise ConfigError(f"{where}.scope: households have no leader")
+    return op, kind, sid, who
+
+
 def _custom(world: World, shock: ShockConfig, tick: int, rng):
     p = shock.params
     text = _req(p, "text", "custom")
     effects = p.get("effects") or []
-    for i, e in enumerate(effects):
-        where = f"shock 'custom': params.effects[{i}]"
-        op = e.get("op")
+    if not isinstance(effects, list):
+        raise ConfigError("shock 'custom': params.effects: expected a list of effects")
+    # Validate every effect before applying any, so a bad effect never half-applies.
+    planned = [_custom_effect(world, i, e) for i, e in enumerate(effects)]
+    for op, *args in planned:
         if op == "set_param":
-            name = e.get("resource")
-            try:
-                world.resources.state(name)
-            except KeyError:
-                raise ConfigError(f"{where}.resource: unknown resource {name!r}") from None
-            vals = {k: float(e[k]) for k in ("quantity", "regen_per_day", "capacity") if k in e}
+            name, vals = args
             world.resources.set_param(name, **vals)
-        elif op in ("remove_member", "set_leader"):
-            kind, sid = _scope_of(world, e.get("scope"), f"{where}.scope")
-            who = e.get("agent")
-            if who not in world.agents:
-                raise ConfigError(f"{where}.agent: unknown agent {who!r}")
-            if op == "remove_member":
-                world.structure.remove_member(kind, sid, who)
-            else:
-                try:
-                    world.structure.set_leader(kind, sid, who)
-                except ValueError as err:
-                    raise ConfigError(f"{where}.scope: {err}") from err
+        elif op == "remove_member":
+            world.structure.remove_member(*args)
         else:
-            raise ConfigError(f"{where}.op: unknown op {op!r}")
+            world.structure.set_leader(*args)
     targets = select_targets(world, shock.targets, rng)
     _tell(world, targets, tick, text, IMPORTANCE["custom"])
     return targets, {"text": text, "effects": list(effects)}
@@ -244,6 +318,10 @@ def apply_shock(world: World, shock: ShockConfig, tick: int, rng: np.random.Gene
     if handler is None:
         raise ConfigError(f"shock type: unknown shock {shock.type!r}; known: {sorted(SHOCKS)}")
     try:
+        unknown = sorted(set(shock.params) - set(PARAM_KEYS[shock.type]))
+        if unknown:
+            raise ConfigError(f"params: unknown key(s) {unknown}; known: {list(PARAM_KEYS[shock.type])}")
+        _check_targets(world, shock.targets)
         targets, details = handler(world, shock, tick, rng)
     except ConfigError as e:
         msg = str(e)

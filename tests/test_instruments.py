@@ -307,14 +307,31 @@ def test_sociometric_one_call_one_record_per_target():
 
 
 def test_invalid_answers_become_none():
-    reply = json.dumps({"answers": {"swls_1": 9, "swls_2": "5", "swls_3": 4.5,
+    reply = json.dumps({"answers": {"swls_1": 9, "swls_2": "five", "swls_3": 4.5,
                                     "swls_4": True, "swls_5": 3}})  # fmt: skip
     recs = administer(make_agent(), Instrument.load("swls"), tick=7, day=1,
                       client=Recorder(reply=reply))  # fmt: skip
     assert recs[0]["answers"] == {"swls_1": None, "swls_2": None, "swls_3": None,
                                   "swls_4": None, "swls_5": 3}  # fmt: skip
+    assert recs[0]["missing_items"] == ["swls_1", "swls_2", "swls_3", "swls_4"]
     assert recs[0]["scores"]["total"] == 3
     assert "parse_failure" not in recs[0]
+
+
+def test_answers_coerced_and_keys_normalised():
+    reply = json.dumps({"answers": {" [swls_1] ": 4.0, "[swls_2]": "5", "swls_3 ": " 2 ",
+                                    "swls_4": "6.0", "swls_5": 3}})  # fmt: skip
+    recs = administer(make_agent(), Instrument.load("swls"), tick=7, day=1,
+                      client=Recorder(reply=reply))  # fmt: skip
+    assert recs[0]["answers"] == {"swls_1": 4, "swls_2": 5, "swls_3": 2, "swls_4": 6, "swls_5": 3}
+    assert recs[0]["missing_items"] == []
+    probe = AttitudeProbe(id="fair", question="Fair?", scale=(1, 7), schedule="daily")
+    rec = administer_attitude_probe(make_agent(), probe, tick=7, day=1,
+                                    client=Recorder(reply='{"answers": {"[fair]": "6"}}'))
+    assert rec["value"] == 6 and rec["missing_items"] == []
+    rec = administer_attitude_probe(make_agent(), probe, tick=7, day=1,
+                                    client=Recorder(reply='{"answers": {"fair": 9}}'))
+    assert rec["value"] is None and rec["missing_items"] == ["fair"]
 
 
 def test_unparseable_reply_yields_null_answers_and_flag():
