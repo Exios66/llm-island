@@ -194,3 +194,61 @@ replayed on every fast run forever. The corpus replay is part of the 60 s budget
 
 Exact probability tables and ranges, chaos text corpora, shrinker order, which unit tests go (within §8),
 the `harness version` scheme, multiprocessing details, and the dedupe rule for an oversized corpus.
+
+## 10. Builder-check resolutions (controller's calls)
+
+The builder read the code mid-way through the final fix wave. That wave adds `runtime.concurrency`, a permutation
+p-value for contagion, `run_end.error`, run-level error capture with `run_experiment` continuing, and per-call
+`max_tokens`. The harness builds on that state.
+
+1. **Statistical checks (§6).** The harness owns them in `chaos/stats.py`; `analysis/` gets no new inference API.
+   - Metrics that already report a p-value (emotional contagion after the fix wave, and any other with a test) get
+     the null false-positive-rate and planted-power checks.
+   - Descriptive metrics (ostracism index, conflict/support rates, free-rider index, belief convergence,
+     shocked-vs-control difference) get:
+     - null data → value within a documented tolerance of its no-effect value;
+     - planted effect → value moves in the right direction by at least half the planted size;
+     - always finite or null.
+   - The builder documents each planted effect size in `stats.py`.
+2. **Errors and injection.**
+   - A `chaos` provider kind is added to the model registry, so `ChaosLLM` is built like any other profile. This is
+     acceptable, and it lets researchers stress their own configs.
+   - `ChaosLLM` raises the same transient error type the providers retry, with zero sleep under chaos. Transient
+     errors go through the shared retry helper; permanent errors propagate.
+   - I1 is restated: no exception escapes `run_experiment`/CLI; `run_single` may record `run_end.reason="error"`
+     with a non-empty `error`, and only when permanent provider errors were injected.
+3. **I8 and retries.**
+   - I8 becomes `actual ≤ estimate × (1 + max_parse_retries)`.
+   - The chaos draw is keyed on crc32(seed|purpose|prompt|attempt). Attempt is a per-prompt counter, held in
+     ChaosLLM under a lock, so retries can succeed. Prompts are agent-specific, so this stays order-independent
+     under concurrency.
+   - The parse_failure part of I1 counts per final attempt.
+4. **I2 locality.** The bar is the same-tick check: a canary emitted at location L in tick t appears in no prompt
+   of tick t for an agent who was not at L or not in that conversation. Full information-flow tracking is out of
+   scope.
+5. **I3.**
+   - The chaos questionnaire answer carries a canary in an extra free-text key and in surrounding prose.
+   - The check is that the canary never appears in any later prompt of any agent.
+   - To guard against vacuity, the runner asserts that canaried questionnaire answers were produced at least
+     once per scenario with instruments.
+6. **I6/I7 comparisons.**
+   - Compare `events.jsonl` and `measures.jsonl` only.
+   - I7 runs only on scenarios with no budget cap that can bite and no injected provider errors.
+7. **Fast-tier size.**
+   - The 60 s budget covers the whole `scripts/ci fast` wall-clock.
+   - N is sized from measured per-scenario cost, leaving ≥ 25% headroom. The target count and the measured cost are
+     recorded in `scripts/ci`.
+8. **Mode coverage.**
+   - Every chaos mode must be hit by the fixed fast-tier seeds, and the fast tier asserts it.
+   - The deep tier asserts it too.
+   - Corpus replay is excluded from the coverage count.
+9. **Coverage for pruning.** Measured with `coverage run -m pytest` on the fast tier over `src/llm_island`,
+   **excluding** `llm_island/chaos/`, before vs after pruning.
+10. **Stale regressions.**
+    - Each regression file stores `harness_version` (an int in `chaos/__init__.py`, bumped when the scenario schema
+      changes).
+    - A file that no longer validates fails loudly, naming the file and telling the maintainer to migrate or delete
+      it. Silent skips are not allowed.
+11. **Smaller calls.**
+    - `scripts/ci` and the optional `.github/workflows/ci.yml` are part of this work.
+    - `coverage` goes in the `dev` extra.
