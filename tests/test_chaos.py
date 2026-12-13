@@ -41,3 +41,11 @@ def test_fast_sample(tmp_path):
     assert all(report.invariants_run[i] for i in INVARIANT_IDS), shown
     assert report.stat_checks and all(c.passed for c in report.stat_checks), shown
     assert report.checks.get("resources.cap_checks"), shown
+
+
+@pytest.mark.parametrize("seed", [37, 42])
+def test_documented_seeds_reach_the_resources_cap_check(tmp_path, seed):
+    """Seeds 37 and 42 are the fast seeds that hit the cap check; losing a hit must fail."""
+    assert FAST_SEED <= seed < FAST_SEED + FAST_N
+    report = run_batch("fast", n=1, budget_minutes=None, seed=seed, workers=1, out=tmp_path)
+    assert report.checks.get("resources.cap_checks"), format_report(report)

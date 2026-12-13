@@ -331,6 +331,18 @@ def test_changed_says_no_for_docs_and_yes_for_code(repo):
     assert (r.returncode, r.stdout) == (0, "yes\n")
 
 
+def test_changed_counts_an_untracked_code_file(repo):
+    (repo / "src" / "new_module.py").write_text("x = 1\n")  # never added to git
+    r = _run(repo, "changed", "--base", "HEAD")
+    assert (r.returncode, r.stdout) == (0, "yes\n")
+
+
+def test_changed_ignores_an_untracked_docs_file(repo):
+    (repo / "docs" / "new.md").write_text("x\n")
+    r = _run(repo, "changed", "--base", "HEAD")
+    assert (r.returncode, r.stdout) == (0, "no\n")
+
+
 def test_changed_assumes_yes_for_an_unknown_ref(repo):
     r = _run(repo, "changed", "--base", "no-such-ref")
     assert (r.returncode, r.stdout) == (0, "yes\n") and "assuming a change" in r.stderr

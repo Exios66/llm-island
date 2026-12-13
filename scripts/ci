@@ -284,7 +284,7 @@ def cmd_deep(args: argparse.Namespace) -> int:
 
 
 def cmd_changed(args: argparse.Namespace) -> int:
-    """`yes` when any code path differs between REF and the working tree; always exit 0.
+    """`yes` when any code path differs between REF and the working tree (untracked files included); always exit 0.
 
     An unknown REF answers `yes` (with a warning): when in doubt, run the tests."""
     r = _git("diff", "--name-only", args.base, "--", *CHANGED_PATHS)
@@ -292,8 +292,14 @@ def cmd_changed(args: argparse.Namespace) -> int:
         print(f"warning: git diff against {args.base!r} failed, assuming a change: {r.stderr.strip()}",
               file=sys.stderr)  # fmt: skip
         print("yes")
+        return 0
+    # git diff leaves out untracked files, so a brand-new source or test file would read as "no".
+    u = _git("ls-files", "--others", "--exclude-standard", "--", *CHANGED_PATHS)
+    if u.returncode != 0:
+        print(f"warning: git ls-files failed, assuming a change: {u.stderr.strip()}", file=sys.stderr)
+        print("yes")
     else:
-        print("yes" if r.stdout.strip() else "no")
+        print("yes" if (r.stdout.strip() or u.stdout.strip()) else "no")
     return 0
 
 
