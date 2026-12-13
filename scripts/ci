@@ -62,7 +62,6 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
 from __future__ import annotations
 
 import argparse
-import math
 import os
 import re
 import secrets
@@ -88,7 +87,12 @@ FILE_SECONDS = {
     "tests/test_persona_memory.py": 0.5,
 }  # fmt: skip
 DEFAULT_FILE_SECONDS = 0.3
-MAX_SCENARIO_TIMEOUT_S = 86400.0  # llm_island.chaos.MAX_SCENARIO_TIMEOUT_S (a test checks they agree)
+# Restated from llm_island.chaos (this script imports nothing from the package; a test checks
+# that they agree), with why each cap exists.
+MAX_SCENARIO_TIMEOUT_S = 86400.0  # one day
+MAX_BUDGET_MINUTES = 10080.0  # one week
+BUDGET_CAP_WHY = "a longer budget is a mistake, and a batch with it would never stop in practice"
+TIMEOUT_CAP_WHY = "each worker arms the faulthandler watchdog with it, which overflows on longer times"
 _POLL_S = 0.05
 SLOWEST_SHOWN = 15
 CHANGED_PATHS = ("src/", "tests/", "configs/", "scripts/", "pyproject.toml")
@@ -344,7 +348,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("fast", help=f"unit tests and the chaos fast tier, within {FAST_BUDGET_S} s")
     d = sub.add_parser("deep", help="the chaos deep tier until the time budget is spent")
-    d.add_argument("--budget-minutes", type=float, default=30.0)
+    d.add_argument("--budget-minutes", type=float, default=30.0,
+                   help=f"start no scenario after this many minutes (at most {MAX_BUDGET_MINUTES:g})")
     d.add_argument("--workers", default="auto",
                    help="worker processes, or auto (one per core, at least 2); with 1 no time limit applies "
                         "and --scenario-timeout is refused")
@@ -360,10 +365,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--since", default="7d", help="window, e.g. 7d, 36h, 2w")
     args = p.parse_args(argv)
     if args.command == "deep":
-        # NaN fails every comparison and inf passes "> 0", so each float is checked to be finite;
+        # NaN fails every comparison, and inf or 1e300 passes "> 0", so each float has a range;
         # --workers is compared as the number it is ("01" is 1), not as typed.
-        if not (math.isfinite(args.budget_minutes) and args.budget_minutes > 0):
-            p.error("--budget-minutes must be a finite number > 0")
+        if not 0 < args.budget_minutes <= MAX_BUDGET_MINUTES:  # NaN fails every comparison
+            p.error(f"--budget-minutes must be > 0 and at most {MAX_BUDGET_MINUTES:g} (one week): {BUDGET_CAP_WHY}")
         if args.seed is not None and args.seed < 0:
             p.error("--seed must be >= 0")
         if args.workers != "auto":
@@ -371,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
                 p.error("--workers must be auto or a positive integer")
             args.workers = int(args.workers)
         if args.scenario_timeout is not None and not 0 < args.scenario_timeout <= MAX_SCENARIO_TIMEOUT_S:
-            p.error(f"--scenario-timeout must be > 0 and at most {MAX_SCENARIO_TIMEOUT_S:g}")
+            p.error(f"--scenario-timeout must be > 0 and at most {MAX_SCENARIO_TIMEOUT_S:g} (one day): {TIMEOUT_CAP_WHY}")
         if args.scenario_timeout is not None and args.workers == 1:
             p.error("--scenario-timeout needs --workers auto or 2 or more (with 1, scenarios run in-process)")
     handler = {"fast": cmd_fast, "deep": cmd_deep, "changed": cmd_changed, "should-deep": cmd_should_deep}

@@ -286,6 +286,24 @@ def test_deep_refuses_a_scenario_timeout_with_one_worker_however_it_is_written(m
     assert "--scenario-timeout needs --workers auto or 2 or more" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("option", "why"), [(["--budget-minutes", "1e300"], "would never stop"),
+                                             (["--budget-minutes", "10080.5"], "would never stop"),
+                                             (["--scenario-timeout", "1e300"], "faulthandler watchdog")])  # fmt: skip
+def test_deep_refuses_times_past_their_caps_and_says_why(monkeypatch, option, why, capsys):
+    monkeypatch.setattr(ci.subprocess, "run", lambda cmd, **kw: pytest.fail(f"ran {cmd}"))
+    with pytest.raises(SystemExit) as e:
+        ci.main(["deep", *option])
+    err = " ".join(capsys.readouterr().err.split())
+    assert e.value.code == 2 and option[0] in err and why in err
+
+
+def test_deep_and_chaos_run_share_the_longest_budget_and_why_the_caps_exist():
+    from llm_island import chaos
+
+    assert ci.MAX_BUDGET_MINUTES == chaos.MAX_BUDGET_MINUTES
+    assert (ci.BUDGET_CAP_WHY, ci.TIMEOUT_CAP_WHY) == (chaos.BUDGET_CAP_WHY, chaos.TIMEOUT_CAP_WHY)
+
+
 def test_deep_and_chaos_run_share_the_longest_scenario_timeout():
     from llm_island.chaos.runner import MAX_SCENARIO_TIMEOUT_S
 

@@ -753,6 +753,38 @@ def test_budget_minutes_must_be_finite_and_positive(tmp_path, monkeypatch, value
         run_batch("fast", n=None, budget_minutes=value, seed=0, workers=1, out=tmp_path)
 
 
+@pytest.mark.parametrize("value", [1e300, 10080.5])
+def test_budget_minutes_has_a_cap_and_says_why(tmp_path, monkeypatch, value):
+    """A finite but absurd budget would keep a budget-only batch running practically forever
+    (and past about 3e306 minutes its deadline overflows to inf)."""
+    monkeypatch.setattr(chaos_runner, "run_one", lambda *a: pytest.fail("the batch ran"))
+    with pytest.raises(ValueError, match="budget_minutes must be .* at most 10080 .*would never stop"):
+        run_batch("fast", n=None, budget_minutes=value, seed=0, workers=1, out=tmp_path)
+
+
+def test_the_longest_budget_is_accepted(tmp_path, monkeypatch, no_stats):
+    seen = []
+    monkeypatch.setattr(chaos_runner, "_run_pool", lambda *args: seen.append(args) or ({}, []))
+    run_batch("fast", n=None, budget_minutes=chaos_runner.MAX_BUDGET_MINUTES, seed=0, workers=2, out=tmp_path)
+    assert len(seen) == 1
+
+
+def test_scenario_timeout_error_says_why_it_has_a_cap(tmp_path):
+    with pytest.raises(ValueError, match="faulthandler watchdog"):
+        run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=1e300)
+
+
+@pytest.mark.parametrize(("option", "why"), [(["--budget-minutes", "1e300"], "would never stop"),
+                                             (["--budget-minutes", "10080.5"], "would never stop"),
+                                             (["--scenario-timeout", "1e300"], "faulthandler watchdog")])  # fmt: skip
+def test_cli_run_refuses_times_past_their_caps_and_says_why(tmp_path, option, why, monkeypatch):
+    monkeypatch.setattr(chaos_runner, "run_batch", lambda *a, **kw: pytest.fail("run_batch was called"))
+    args = ["chaos", "run", "--tier", "fast", "--n", "1", "--workers", "2", *option, "--out", str(tmp_path)]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert option[0] in result.output and why in " ".join(result.output.split())
+
+
 @pytest.mark.parametrize("option", [["--scenario-timeout", "inf"], ["--scenario-timeout", "nan"],
                                     ["--scenario-timeout", "1e300"], ["--budget-minutes", "inf"],
                                     ["--budget-minutes", "nan"]])  # fmt: skip

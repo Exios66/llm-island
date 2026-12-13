@@ -10,7 +10,12 @@ from pathlib import Path
 import click
 import yaml
 
-from llm_island.chaos import MAX_SCENARIO_TIMEOUT_S
+from llm_island.chaos import (
+    BUDGET_CAP_WHY,
+    MAX_BUDGET_MINUTES,
+    MAX_SCENARIO_TIMEOUT_S,
+    TIMEOUT_CAP_WHY,
+)
 from llm_island.config import (
     ConfigError,
     ExperimentConfig,
@@ -27,11 +32,16 @@ def _fail(message: str) -> None:
     sys.exit(EXIT_USAGE)
 
 
-def _finite(ctx: click.Context, param: click.Parameter, value: float | None) -> float | None:
-    """Refuse NaN and inf: FloatRange lets NaN through, and inf where it has no maximum."""
-    if value is not None and not math.isfinite(value):
-        raise click.BadParameter(f"{value} is not a finite number.")
-    return value
+def _bounded(most: float, why: str):
+    """A click callback: the value must be finite and at most `most` (FloatRange lets NaN
+    through), else a usage error that says `why` there is a cap."""
+
+    def check(ctx: click.Context, param: click.Parameter, value: float | None) -> float | None:
+        if value is not None and not (math.isfinite(value) and value <= most):
+            raise click.BadParameter(f"{value} is not a finite number of at most {most:g}: {why}.")
+        return value
+
+    return check
 
 
 def _load(path: str) -> ExperimentConfig:
@@ -203,15 +213,16 @@ def chaos() -> None:
 @chaos.command("run")
 @click.option("--tier", type=click.Choice(["fast", "deep"]), required=True, help="Scenario tier.")
 @click.option("--n", "n", type=click.IntRange(min=1), default=None, help="Number of scenarios.")
-@click.option("--budget-minutes", type=click.FloatRange(min=0, min_open=True), default=None, callback=_finite,
+@click.option("--budget-minutes", type=click.FloatRange(min=0, min_open=True), default=None,
+              callback=_bounded(MAX_BUDGET_MINUTES, BUDGET_CAP_WHY),
               help="Start no scenario after this many minutes (a running one finishes).")
 @click.option("--seed", type=click.IntRange(min=0), default=0, show_default=True,
               help="First scenario seed; scenario i uses seed + i.")
 @click.option("--workers", type=click.IntRange(min=1), default=1, show_default=True,
               help="Worker processes. With 1, scenarios run in this process, with no time limit "
                    "(--scenario-timeout is refused).")
-@click.option("--scenario-timeout", type=click.FloatRange(min=0, min_open=True, max=MAX_SCENARIO_TIMEOUT_S),
-              default=None, callback=_finite,
+@click.option("--scenario-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              callback=_bounded(MAX_SCENARIO_TIMEOUT_S, TIMEOUT_CAP_WHY),
               help="Seconds one scenario (run, shrink and failure file) may take in a worker process "
                    "before it is stopped and reported as a harness error; needs --workers 2 or more; "
                    f"at most {MAX_SCENARIO_TIMEOUT_S:g} [default: 300].")

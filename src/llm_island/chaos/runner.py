@@ -57,7 +57,6 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import json
-import math
 import multiprocessing
 import os
 import re
@@ -70,7 +69,14 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from llm_island.chaos import HARNESS_VERSION, MAX_SCENARIO_TIMEOUT_S, MODES
+from llm_island.chaos import (
+    BUDGET_CAP_WHY,
+    HARNESS_VERSION,
+    MAX_BUDGET_MINUTES,
+    MAX_SCENARIO_TIMEOUT_S,
+    MODES,
+    TIMEOUT_CAP_WHY,
+)
 from llm_island.chaos.execute import ScenarioResult, run_scenario
 from llm_island.chaos.invariants import INVARIANT_IDS, Violation
 from llm_island.chaos.scenario import Scenario, ScenarioVersionError, generate
@@ -399,21 +405,24 @@ def _start_pool(workers: int, context) -> tuple[ProcessPoolExecutor, set[int]]:
     why = ""
     for _ in range(POOL_START_TRIES):
         before = {p.pid for p in multiprocessing.active_children()}
-        pool = ProcessPoolExecutor(workers, mp_context=context)
-        try:
+        pool = None
+        try:  # the pool is made inside the guarded region, so an interrupt anywhere here stops it
+            pool = ProcessPoolExecutor(workers, mp_context=context)
             for f in [pool.submit(WARM_UP) for _ in range(workers)]:
                 f.result(timeout=POOL_START_S)
         except Exception as e:  # noqa: BLE001 - retried, then reported in the batch
             why = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
         except BaseException:  # Ctrl-C while the workers start: stop them, then raise
-            _kill_workers(pool, _new_children(before))
+            if pool is not None:  # the constructor starts no process; the first submit does
+                _kill_workers(pool, _new_children(before))
             raise
         else:
             pids = _new_children(before)
             if len(pids) == workers:
                 return pool, pids
             why = f"{len(pids)} of {workers} worker processes started, in each of {POOL_START_TRIES} tries"
-        _kill_workers(pool, _new_children(before))
+        if pool is not None:
+            _kill_workers(pool, _new_children(before))
     raise PoolStartError(f"the worker pool could not be started: {why}")
 
 
@@ -608,11 +617,12 @@ def run_batch(tier: str, *, n: int | None, budget_minutes: float | None, seed: i
         raise ValueError("run_batch needs n or budget_minutes")
     if workers < 1:
         raise ValueError("workers must be >= 1")
-    if budget_minutes is not None and not (math.isfinite(budget_minutes) and budget_minutes > 0):
-        raise ValueError(f"budget_minutes must be a finite number > 0, got {budget_minutes!r}")
+    if budget_minutes is not None and not 0 < budget_minutes <= MAX_BUDGET_MINUTES:  # NaN fails too
+        raise ValueError(f"budget_minutes must be > 0 and at most {MAX_BUDGET_MINUTES:g} (one week): "
+                         f"{BUDGET_CAP_WHY}; got {budget_minutes!r}")  # fmt: skip
     if scenario_timeout is not None and not 0 < scenario_timeout <= MAX_SCENARIO_TIMEOUT_S:
-        raise ValueError(f"scenario_timeout must be > 0 and at most {MAX_SCENARIO_TIMEOUT_S:g} s, "
-                         f"got {scenario_timeout!r}")  # fmt: skip
+        raise ValueError(f"scenario_timeout must be > 0 and at most {MAX_SCENARIO_TIMEOUT_S:g} s (one day): "
+                         f"{TIMEOUT_CAP_WHY}; got {scenario_timeout!r}")  # fmt: skip
     if scenario_timeout is not None and workers == 1:
         raise ValueError("scenario_timeout needs workers >= 2: with one worker scenarios run in this "
                          "process, where a scenario cannot be stopped safely")  # fmt: skip

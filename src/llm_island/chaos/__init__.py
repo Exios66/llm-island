@@ -27,3 +27,13 @@ FAST_N = 43
 # faulthandler's watchdog with the limit, and it cannot take inf, NaN or a time far past this
 # (it overflows near 1e10 s): every worker would fail.
 MAX_SCENARIO_TIMEOUT_S = 86400.0
+
+# The longest time budget of a chaos batch, one week (`chaos run --budget-minutes`, `scripts/ci
+# deep`, which restates it; a test checks that they agree). The deep tier's default is 30 minutes
+# and CI services stop jobs long before a week (GitHub-hosted runners after 6 hours), so any longer
+# budget is a mistake, such as 1e300, with which a batch would never stop in practice (and past
+# about 3e306 minutes its deadline overflows to infinity).
+MAX_BUDGET_MINUTES = 10080.0
+# Why each cap exists, as the error texts of run_batch and `chaos run` say it.
+BUDGET_CAP_WHY = "a longer budget is a mistake, and a batch with it would never stop in practice"
+TIMEOUT_CAP_WHY = "each worker arms the faulthandler watchdog with it, which overflows on longer times"
