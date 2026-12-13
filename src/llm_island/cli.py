@@ -123,7 +123,7 @@ def analyze(path: str) -> None:
 @main.command()
 @click.argument("run_dir", type=click.Path(exists=True, file_okay=False))
 @click.option("--model", default=None, help="Model profile from the run's config (default: its instrument_model).")
-@click.option("--sample-agents", default=10, show_default=True, type=int, help="Agents sampled into the audit excerpt.")
+@click.option("--sample-agents", default=10, show_default=True, type=click.IntRange(min=1), help="Agents sampled into the audit excerpt.")
 def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
     """Score a finished run with the LLM auditor."""
     from llm_island.audit.auditor import audit_run

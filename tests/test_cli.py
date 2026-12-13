@@ -129,3 +129,19 @@ def test_audit_uses_structured_max_tokens(tmp_path, monkeypatch, profile, expect
     r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "3"])
     assert r.exit_code == 0, r.output
     assert seen and set(seen) == {expected}
+
+
+def test_audit_rejects_zero_sample_agents_before_touching_old_logs(tmp_path):
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load((CONFIGS / "smoke_mock.yaml").read_text())
+    cfg["days"] = 1
+    cfg["shocks"] = []
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    (run_dir / "audit").mkdir()
+    old = run_dir / "audit" / "llm_calls.jsonl"
+    old.write_text('{"old": true}\n')
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "0"])
+    assert r.exit_code == 2
+    assert "--sample-agents" in r.output
+    assert old.read_text() == '{"old": true}\n'

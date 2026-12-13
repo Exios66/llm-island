@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from importlib import resources
 from pathlib import Path
@@ -106,8 +105,28 @@ def _lines(run: RunData) -> list[tuple[set[str] | None, int | None, str]]:
     return out
 
 
+def _spaced_order(lines: list[int]) -> list[int]:
+    """`lines` reordered so that every prefix is spread evenly (midpoints of ever finer halves)."""
+    out: list[int] = []
+    seen: set[int] = set()
+    n = len(lines)
+    m = 1
+    while len(out) < n:
+        for j in range(m):
+            k = int((j + 0.5) * n / m)
+            if k not in seen:
+                seen.add(k)
+                out.append(lines[k])
+        m *= 2
+    return out
+
+
 def _downsample(idx: list[int], days: list[int | None], cost: list[int], budget: int) -> list[int]:
-    """Evenly spaced lines of each day, the budget shared equally between days."""
+    """Evenly spaced lines of each day, the budget shared equally between days.
+
+    When no evenly spaced pick fits a day's share (one line costs more than the rest), the
+    day's lines are tried in spaced order and each one that still fits is kept.
+    """
     by_day: dict[int | None, list[int]] = {}
     for i in idx:
         by_day.setdefault(days[i], []).append(i)
@@ -130,6 +149,13 @@ def _downsample(idx: list[int], days: list[int | None], cost: list[int], budget:
                     break
                 m -= 1
                 pick = []
+            if not pick:  # no even spacing fits: keep, in spaced order, each line that still fits
+                spent = 0
+                for i in _spaced_order(lines):
+                    if spent + cost[i] <= share:
+                        pick.append(i)
+                        spent += cost[i]
+                pick.sort()
         chosen += pick
         left -= sum(cost[i] for i in pick)
     return chosen
@@ -210,8 +236,8 @@ def _check(entry: object, valid_refs: set[str]) -> dict:
     if not isinstance(entry, dict):
         return {"status": "INCOMPLETE", "reason": "missing_or_malformed_entry"}
     score = entry.get("score")
-    if (isinstance(score, bool) or not isinstance(score, (int, float))
-            or not math.isfinite(score) or not 0 <= score <= 100):
+    # The range test also rejects NaN and inf, and never converts a huge int to float.
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 100:
         return {"status": "INCOMPLETE", "reason": "invalid_score"}
     cites = entry.get("citations")
     if not isinstance(cites, list) or not cites:
@@ -251,12 +277,13 @@ def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10
         rng = np.random.default_rng(seed)
         idx = sorted(rng.choice(len(agents), size=sample_agents, replace=False))
         agents = [agents[i] for i in idx]
-    excerpt = build_excerpt(run, agents)
+    # Paper dimensions are about the sampled agents; group dimensions about the whole town.
+    excerpts = {"paper": build_excerpt(run, agents), "group": build_excerpt(run, None)}
     rubric = load_rubric()
     results: dict[str, dict] = {}
     for dset in ("paper", "group"):
         results.update(_score_set(client, [d for d in rubric["dimensions"] if d["set"] == dset],
-                                  excerpt, max_tokens))
+                                  excerpts[dset], max_tokens))
     paper_ids = [d["id"] for d in rubric["dimensions"] if d["set"] == "paper"]
     ok = [results[i]["score"] for i in paper_ids if results[i]["status"] == "OK"]
     composite = float(np.mean(ok)) if len(ok) >= MIN_PAPER_FOR_COMPOSITE else None
@@ -271,13 +298,15 @@ def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10
     out = run_dir / "audit"
     out.mkdir(exist_ok=True)
     (out / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
-    (out / "report.md").write_text(_markdown(report, rubric, excerpt))
+    (out / "report.md").write_text(_markdown(report, rubric, excerpts))
     return report
 
 
-def _markdown(report: dict, rubric: dict, excerpt: str) -> str:
-    by_ref = {m.group(1): m.group(0) for m in
-              re.finditer(r"^\[(E\d+)\] .*$", excerpt, flags=re.MULTILINE)}
+def _markdown(report: dict, rubric: dict, excerpts: dict[str, str]) -> str:
+    """`excerpts` maps a dimension set to the excerpt its citations refer to."""
+    by_ref = {dset: {m.group(1): m.group(0) for m in
+                     re.finditer(r"^\[(E\d+)\] .*$", ex, flags=re.MULTILINE)}
+              for dset, ex in excerpts.items()}
     comp = report["paper_composite"]
     lines = ["# Audit report", "", f"Run: `{report['run_dir']}`",
              f"Sampled agents: {', '.join(report['sampled_agents'])}",
@@ -298,6 +327,6 @@ def _markdown(report: dict, rubric: dict, excerpt: str) -> str:
             lines += [f"INCOMPLETE: {r['reason']}", ""]
             continue
         lines.append(_flat(r["rationale"]))
-        lines += [f"> {by_ref.get(c, c)}" for c in r["citations"]]
+        lines += [f"> {by_ref[d['set']].get(c, c)}" for c in r["citations"]]
         lines.append("")
     return "\n".join(lines)

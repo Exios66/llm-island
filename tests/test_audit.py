@@ -268,3 +268,57 @@ def test_hostile_strings_cannot_forge_refs_or_markers(tmp_path, smoke_run_dir):
 def test_sample_agents_must_be_positive(smoke_run_dir):
     with pytest.raises(ValueError):
         audit_run(smoke_run_dir, FakeClient(text="x"), sample_agents=0)
+
+
+def test_huge_integer_score_is_invalid_not_a_crash(smoke_run_dir):
+    def scores(prompt):
+        ids = _dim_ids(prompt)
+        out = {i: {"score": 60, "rationale": "r", "citations": ["E1"]} for i in ids}
+        out[ids[0]]["score"] = 10**400
+        return out
+
+    rep = audit_run(smoke_run_dir, FakeClient(scores))
+    bad = [r for r in rep["dimensions"].values() if r["status"] == "INCOMPLETE"]
+    assert len(bad) == 2 and all(r["reason"] == "invalid_score" for r in bad)
+
+
+def test_group_dimensions_see_conversations_of_unsampled_agents(tmp_path):
+    run = _synthetic_run(tmp_path, days=2, shock_day=1)
+    (run.run_dir / "assignment.json").write_text(
+        json.dumps({a: "m" for a in ("a00", "a01", "a02", "a03")}))
+    run = load_run(run.run_dir)
+    rubric = load_rubric()
+    paper = {d["id"] for d in rubric["dimensions"] if d["set"] == "paper"}
+    first = audit_run(run.run_dir, FakeClient(text="x"), sample_agents=2, seed=0)
+    others = sorted(set(run.agents) - set(first["sampled_agents"]))
+    assert len(others) == 2
+    conv = {"type": "conversation", "id": "c1", "day": 2, "tick": 9, "location_id": "cafe",
+            "participant_ids": others,
+            "utterances": [{"speaker_id": others[0], "text": "the unsampled pair talks"}]}
+    with open(run.run_dir / "events.jsonl", "a") as f:
+        f.write(json.dumps(conv) + "\n")
+
+    def scores(prompt):
+        ref = next(ln.split("]")[0][1:] for ln in prompt.splitlines()
+                   if "unsampled pair talks" in ln) if "unsampled pair talks" in prompt else "E1"
+        return {i: {"score": 50, "rationale": "r", "citations": [ref]} for i in _dim_ids(prompt)}
+
+    client = FakeClient(scores)
+    rep = audit_run(run.run_dir, client, sample_agents=2, seed=0)
+    assert rep["sampled_agents"] == first["sampled_agents"]
+    by_set = {"paper" if set(_dim_ids(p)) <= paper else "group": p for p in client.prompts}
+    assert "unsampled pair talks" in by_set["group"]
+    assert "unsampled pair talks" not in by_set["paper"]
+    assert all(r["status"] == "OK" for r in rep["dimensions"].values())
+    md = (run.run_dir / "audit" / "report.md").read_text()
+    group_name = next(d["name"] for d in rubric["dimensions"] if d["set"] == "group")
+    section = md.split(f"### {group_name}", 1)[1].split("###", 1)[0]
+    assert "unsampled pair talks" in section  # the citation quotes the group excerpt's line
+
+
+def test_downsample_keeps_lines_that_fit_around_a_costly_one():
+    from llm_island.audit.auditor import _downsample
+
+    pick = _downsample([0, 1, 2, 3], [1, 1, 1, 1], [10, 10, 1000, 10], 500)
+    assert pick and sum([10, 10, 1000, 10][i] for i in pick) <= 500
+    assert sorted(pick) == [0, 1, 3]

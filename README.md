@@ -323,10 +323,11 @@ calibration, narrative and temporal coherence, agent distinctiveness, conversati
 quality, LLM groundedness, game-master quality) give a composite and a band: Inhabited (75+),
 Legible (55+), Performed (35+), Degenerate. The 7 group dimensions (cohesion, mutual support,
 conflict escalation, scapegoating/ostracism, polarization, conformity/groupthink,
-recovery/resilience) measure how strongly a phenomenon is *present*, not its quality. The auditor
-sees a sample of agents (`--sample-agents`, default 10), so it is a screen and not a measurement.
-Its evidence excerpt keeps every shock, all of the sampled agents' lines from a day before to a day
-after each shock, and evenly spaced lines of every other day (if the window around the shocks alone is
+recovery/resilience) measure how strongly a phenomenon is *present*, not its quality. The paper
+dimensions see a sample of agents (`--sample-agents`, at least 1, default 10), so the audit is a
+screen and not a measurement; the group dimensions are scored on an excerpt of all agents, held to
+the same length. Each evidence excerpt keeps every shock, all of its agents' lines from a day before
+to a day after each shock, and evenly spaced lines of every other day (if the window around the shocks alone is
 too long, it is thinned and the other days still get up to half the space); decision traces appear as
 `THOUGHT` lines and ESA journal entries as `REFLECTION` lines.
 
