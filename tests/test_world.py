@@ -106,6 +106,21 @@ def test_remove_member_and_set_leader():
     assert s.groups[0].leader_id is None
 
 
+def test_set_leader_refuses_agent_employed_at_another_workplace():
+    s, _ = build(StructureConfig(workplaces=[{"name": "A", "size": 3}, {"name": "B", "size": 3}]))
+    a, b = s.workplaces
+    outsider = b.member_ids[0]
+    before = (list(a.member_ids), a.leader_id)
+    with pytest.raises(ValueError, match=rf"workplace 'w00': {outsider!r} already works at another workplace 'w01'"):
+        s.set_leader("workplace", "w00", outsider)
+    assert (a.member_ids, a.leader_id) == before and outsider in b.member_ids
+    s.set_leader("workplace", "w01", outsider)  # their own workplace: fine
+    assert b.leader_id == outsider
+    free = min(set(AGENTS) - set(a.member_ids) - set(b.member_ids))
+    s.set_leader("workplace", "w00", free)  # works nowhere: joins and leads
+    assert a.leader_id == free and free in a.member_ids
+
+
 def test_configured_leader_added_to_members_when_not_drawn():
     for seed in range(5):
         s, _ = build(StructureConfig(groups=[{"name": "G", "size": 2, "leader": "a11"}]), seed=seed)

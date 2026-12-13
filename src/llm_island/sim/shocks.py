@@ -243,8 +243,11 @@ def _leader_change(world: World, shock: ShockConfig, tick: int, rng):
     kind, sid = _scope(world, p, "leader_change")
     if kind == "household":
         raise ConfigError("shock 'leader_change': params.scope: households have no leader")
-    if who not in world.structure.members(kind, sid):
-        world.structure.add_member(kind, sid, who)
+    # A new leader joins the scope; workplace membership is exclusive (see build_structure).
+    other = world.structure.other_workplace(who, sid) if kind == "workplace" else None
+    if other is not None:
+        raise ConfigError(f"shock 'leader_change': params.agent: {who!r} already works at another "
+                          f"workplace {other!r}")
     world.structure.set_leader(kind, sid, who)
     members = world.structure.members(kind, sid)
     targets = select_targets(world, shock.targets, rng, members)
@@ -308,6 +311,27 @@ def _custom_effect(world: World, i: int, e: Any) -> tuple:
     return op, kind, sid, who
 
 
+def _check_workplace_leaders(world: World, planned: list[tuple]) -> None:
+    """No `set_leader` may install someone employed at another workplace at that point.
+
+    Workplace membership is exclusive, and a new leader joins the workplace. Employment is
+    followed through the effects in order, so an earlier `remove_member` frees the agent.
+    """
+    jobs = {a: {w.id for w in world.structure.workplaces if a in w.member_ids} for a in world.agents}
+    for i, (op, *args) in enumerate(planned):
+        if op == "set_param" or args[0] != "workplace":
+            continue
+        _, sid, who = args
+        if op == "remove_member":
+            jobs[who].discard(sid)
+            continue
+        other = sorted(jobs[who] - {sid})
+        if other:
+            raise ConfigError(f"shock 'custom': params.effects[{i}].agent: {who!r} already works at "
+                              f"another workplace {other[0]!r}")
+        jobs[who].add(sid)
+
+
 def _custom(world: World, shock: ShockConfig, tick: int, rng):
     p = shock.params
     text = _req(p, "text", "custom")
@@ -316,6 +340,7 @@ def _custom(world: World, shock: ShockConfig, tick: int, rng):
         raise ConfigError("shock 'custom': params.effects: expected a list of effects")
     # Validate every effect before applying any, so a bad effect never half-applies.
     planned = [_custom_effect(world, i, e) for i, e in enumerate(effects)]
+    _check_workplace_leaders(world, planned)
     for op, *args in planned:
         if op == "set_param":
             name, vals = args
