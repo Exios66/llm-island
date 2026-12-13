@@ -457,16 +457,18 @@ BOT_TITLE = "## **CodeAnt-AI Description**"
 TOP_HEADING = re.compile(r" {0,3}#{1,2}(\s|$)")
 
 
-def strip_bot_wrapper(text: str) -> str:
-    """Remove the wrapper the CodeAnt review bot adds to a description, and nothing else.
+def strip_bot_wrapper(text: str) -> tuple[str, str]:
+    """Split the wrapper the CodeAnt review bot adds off a description: (author text, stripped tail).
 
     Only two exact shapes are removed: a first line equal to `## **User description**`, and a
     trailing block that starts with a line equal to `___`, then (after blank lines) a line equal to
     `## **CodeAnt-AI Description**`, and runs to the end of the body without any further `#` or `##`
     heading line. The last such pair wins. Anything else (a fake heading mid-body, a block followed
-    by author sections) is left in place and fails as an unknown section.
+    by author sections) is left in place and fails as an unknown section. The removed tail is not
+    ignored: check() still scans it for hazards (see check_bot_tail).
     """
     lines = text.split("\n")
+    tail: list[str] = []
     if lines[0] == BOT_HEADER:
         lines = lines[1:]
     for i in range(len(lines) - 1, -1, -1):
@@ -477,9 +479,30 @@ def strip_bot_wrapper(text: str) -> str:
             j += 1
         if j < len(lines) and lines[j] == BOT_TITLE:
             if not any(TOP_HEADING.match(x) for x in lines[j + 1 :]):
-                lines = lines[:i]
+                lines, tail = lines[:i], lines[i:]
             break
-    return "\n".join(lines)
+    return "\n".join(lines), "\n".join(tail)
+
+
+def check_bot_tail(tail: str) -> list[str]:
+    """Fail-closed checks for the stripped bot block, which has no checkboxes and no media.
+
+    Works on the raw tail, so a comment or fence cannot hide anything. The session-link scan
+    already covers the whole body.
+    """
+    problems = []
+    for line in tail.split("\n"):
+        if parse_checkbox(line):
+            problems.append("The CodeAnt block must not contain task-list items; they are not checked there.")
+            break
+    images, others = collect_media(tail)
+    urls = [u for _, u in images] + others
+    for url in urls:
+        if not url.lower().startswith("https://"):
+            problems.append(f"Media URL '{url}' must use https.")
+    if urls:
+        problems.append("The CodeAnt block must not contain images or media.")
+    return problems
 
 
 def check(body: str, changed_files=None) -> list[str]:
@@ -488,7 +511,9 @@ def check(body: str, changed_files=None) -> list[str]:
         problems.append("The description contains a link to an AI assistant coding session; remove it.")
     if changed_files is not None and not changed_files:
         problems.append("The list of changed files is empty; cannot tell whether a test log is required.")
-    text = clean(strip_bot_wrapper(body.replace("\r\n", "\n").replace("\r", "\n")))
+    author, tail = strip_bot_wrapper(body.replace("\r\n", "\n").replace("\r", "\n"))
+    problems += check_bot_tail(tail)
+    text = clean(author)
     found, sections = split_sections(text)
 
     wanted = [s.lower() for s in SECTIONS]

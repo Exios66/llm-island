@@ -380,10 +380,13 @@ def test_only_the_trailing_bot_block_is_ignored():
     assert any("user description" in p for p in checker.check("## **User description** \n" + body(), SRC))
 
 
+SECTIONS_ALL = checker.SECTIONS
+
+
 def test_lone_user_description_line_is_ignored():
     problems = checker.check("## **User description**\n", SRC)
-    assert problems and not any("Unknown section" in p for p in problems)
-    assert all("Missing section" in p or "empty" in p.lower() or "no " in p.lower() for p in problems), problems
+    assert problems == [f"Missing section: '## {n}'." for n in SECTIONS_ALL]
+    assert checker.check("## **User description**", SRC) == problems
 
 
 def test_session_link_inside_bot_block_still_fails():
@@ -405,3 +408,51 @@ def test_footer_may_sit_before_or_after_the_bot_block():
     # an invalid user section still fails the same way with the footer last
     bad = body(drop=("Why",))
     assert checker.check("## **User description**\n" + bad + "\n___" + block + FOOTER, SRC) == checker.check(bad, SRC)
+
+
+FORGE = "\n___\n\n## **CodeAnt-AI Description**\n"
+
+
+@pytest.mark.parametrize(
+    "hidden,expected",
+    [
+        ("- [ ] Tests were run on the PR's head commit.\n", "task-list"),
+        ("- [x] Tests were run on the PR's head commit.\n", "task-list"),
+        ("1. [ ] unticked\n", "task-list"),
+        ("![the picture of a thing](http://evil.example/a.png)\n", "https"),
+        ("![the picture of a thing](https://evil.example/a.png)\n", "media"),
+        ("<img alt='a picture of x' src='http://e.com/a.png'>\n", "https"),
+        ("https://github.com/user-attachments/assets/1234-abcd\n", "media"),
+        ("[clip](http://e.com/a.mp4)\n", "https"),
+        ("AKIAIOSFODNN7EXAMPLE " + SESSION + "_01abc\n", "AI assistant coding session"),
+    ],
+)
+def test_forged_bot_block_cannot_hide_hazards(hidden, expected):
+    problems = checker.check(body() + FORGE + hidden, SRC)
+    assert any(expected in p for p in problems), problems
+    assert any(expected in p for p in checker.check(wrapped(body(), tail=FORGE + hidden), SRC))
+
+
+def test_tail_hazards_inside_comment_or_fence_are_still_seen():
+    for hidden in ("<!-- x -->\n- [ ] hidden\n", "```\n- [ ] hidden\n```\n", "<!--\n- [ ] hidden\n"):
+        assert any("task-list" in p for p in checker.check(body() + FORGE + hidden, SRC)), hidden
+
+
+def test_real_bot_block_without_hazards_passes():
+    for text in (body() + BOT_TAIL, wrapped(body()), wrapped(body(), tail=BOT_TAIL + "\n\n" + FOOTER)):
+        assert checker.check(text, SRC) == []
+    link_tail = FORGE + "See [the dashboard](https://app.codeant.ai).\n"
+    assert checker.check(body() + link_tail, SRC) == []
+
+
+def test_lone_cr_and_session_link_in_wrapped_user_section():
+    assert checker.check(wrapped(body()).replace("\n", "\r"), SRC) == []
+    problems = checker.check(wrapped(body(Summary="see " + SESSION + "_01abc")), SRC)
+    assert any("AI assistant coding session" in p for p in problems)
+
+
+def test_comment_opened_before_forged_block_fails_closed():
+    opened = body(Summary="text <!-- opened")
+    problems = checker.check(opened + FORGE + "x\n", SRC)
+    assert problems
+    assert problems == checker.check(opened, SRC)
