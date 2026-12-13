@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 
@@ -48,7 +49,7 @@ def _number(value: Any, where: str, *, positive: bool = False) -> float:
     """A finite number >= 0 (> 0 with `positive`), else a ConfigError naming `where`."""
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an int too large for a float
         v = math.nan
     if isinstance(value, bool) or not math.isfinite(v) or v < 0 or (positive and v == 0):
         bound = "> 0" if positive else ">= 0"
@@ -66,9 +67,9 @@ def _check_targets(world: World, targets: Any) -> None:
         ids = targets.get(key)
         if ids is None:
             continue
-        if not isinstance(ids, list):
-            raise ConfigError(f"targets.{key}: expected a list of agent ids")
-        bad = sorted({str(a) for a in ids if a not in world.agents})
+        if not isinstance(ids, list) or not all(isinstance(a, str) for a in ids):
+            raise ConfigError(f"targets.{key}: expected a list of agent ids (text), got {ids!r}")
+        bad = sorted({a for a in ids if a not in world.agents})
         if bad:
             raise ConfigError(f"targets.{key}: unknown agent id(s) {bad}")
     if "scope" in targets:
@@ -115,6 +116,8 @@ def _req(params: dict, key: str, shock: str) -> Any:
 
 def _agent(world: World, params: dict, key: str, shock: str) -> str:
     aid = _req(params, key, shock)
+    if not isinstance(aid, str):
+        raise ConfigError(f"shock {shock!r}: params.{key}: expected an agent id (text), got {aid!r}")
     if aid not in world.agents:
         raise ConfigError(f"shock {shock!r}: params.{key}: unknown agent {aid!r}")
     return aid
@@ -139,7 +142,9 @@ def _tell(world: World, ids: list[str], tick: int, text: str, importance: float)
 
 
 
-# -- handlers: (world, shock, tick, rng) -> (targets, details) ---------------
+# -- handlers: (world, shock, tick, rng) -> (targets, details, pool) ---------
+# `pool` is who was eligible for the shock (None: everyone); `apply_shock` logs as controls the
+# pool minus the targets and minus the agent the shock is about.
 def _job_loss(world: World, shock: ShockConfig, tick: int, rng):
     reason = shock.params.get("reason", "workplace automation")
     employer = {}
@@ -154,10 +159,9 @@ def _job_loss(world: World, shock: ShockConfig, tick: int, rng):
         world.structure.remove_member("workplace", w.id, a)
         world.agents[a].observe(
             tick, f"You received a termination notice from {w.name}: you have been laid off "
-                  f"and your role has been replaced by {reason}. Your workplace access has been "
-                  f"revoked.",
+                  f"and your role has been replaced by {reason}. You no longer work there.",
             IMPORTANCE["job_loss"])
-    return targets, {"reason": reason, "workplaces": {a: employer[a].id for a in targets}}
+    return targets, {"reason": reason, "workplaces": {a: employer[a].id for a in targets}}, pool
 
 
 def _mugging(world: World, shock: ShockConfig, tick: int, rng):
@@ -172,7 +176,7 @@ def _mugging(world: World, shock: ShockConfig, tick: int, rng):
         world.agents[a].observe(
             tick, f"You were mugged{where}: a stranger took your {item} and ran off.",
             IMPORTANCE["mugging"])
-    return targets, {"item": item, "place": place}
+    return targets, {"item": item, "place": place}, None
 
 
 def _resource_scarcity(world: World, shock: ShockConfig, tick: int, rng):
@@ -187,7 +191,7 @@ def _resource_scarcity(world: World, shock: ShockConfig, tick: int, rng):
     text = (f"Word has spread that the {name} supply is running short: only "
             f"{st['quantity']:g} remain, and it refills by {st['regen_per_day']:g} per day.")
     _tell(world, targets, tick, text, IMPORTANCE["resource_scarcity"])
-    return targets, {"resource": name, **changes}
+    return targets, {"resource": name, **changes}, pool
 
 
 def _rumour(world: World, shock: ShockConfig, tick: int, rng):
@@ -201,13 +205,23 @@ def _rumour(world: World, shock: ShockConfig, tick: int, rng):
     targets = select_targets(world, shock.targets, rng)
     subject = f" about {world.name(about)}" if about else ""
     _tell(world, targets, tick, f"You heard a rumour{subject}: {claim}", IMPORTANCE["rumour"])
-    return targets, {"id": rid, "claim": claim, "about": about}
+    return targets, {"id": rid, "claim": claim, "about": about}, None
 
 
 def _exclusion(world: World, shock: ShockConfig, tick: int, rng):
     p = shock.params
     who = _agent(world, p, "agent", "exclusion")
     kind, sid = _scope(world, p, "exclusion")
+    if kind == "household":
+        # Homes follow household membership only at the start of a run, so excluding someone
+        # from a household would leave them sleeping there; groups and workplaces only.
+        raise ConfigError("shock 'exclusion': params.scope: households cannot exclude members; "
+                          "use a group or workplace")
+    # Someone who never belonged cannot be excluded (a config mistake, independent of the run
+    # seed, so the dry run catches it). Someone who left earlier (e.g. laid off by a random
+    # job_loss) is still announced as excluded, but nothing is removed or recorded.
+    if not world.structure.was_member(kind, sid, who):
+        raise ConfigError(f"shock 'exclusion': params.agent: {who!r} is not a member of {kind} {sid!r}")
     sname = world.scope_name(kind, sid)
     world.structure.exclude_member(kind, sid, who)
     remaining = world.structure.members(kind, sid)
@@ -216,7 +230,7 @@ def _exclusion(world: World, shock: ShockConfig, tick: int, rng):
     _tell(world, targets, tick, text, IMPORTANCE["exclusion"])
     world.agents[who].observe(
         tick, p.get("text") or f"You have been excluded from {sname}.", IMPORTANCE["exclusion"])
-    return sorted(set(targets) | {who}), {"agent": who, "scope": {"kind": kind, "id": sid}}
+    return sorted(set(targets) | {who}), {"agent": who, "scope": {"kind": kind, "id": sid}}, remaining
 
 
 def _leader_change(world: World, shock: ShockConfig, tick: int, rng):
@@ -228,11 +242,12 @@ def _leader_change(world: World, shock: ShockConfig, tick: int, rng):
     if who not in world.structure.members(kind, sid):
         world.structure.add_member(kind, sid, who)
     world.structure.set_leader(kind, sid, who)
-    targets = select_targets(world, shock.targets, rng, world.structure.members(kind, sid))
+    members = world.structure.members(kind, sid)
+    targets = select_targets(world, shock.targets, rng, members)
     sname = world.scope_name(kind, sid)
     _tell(world, targets, tick,
           f"{world.name(who)} is now the leader of {sname}.", IMPORTANCE["leader_change"])
-    return targets, {"agent": who, "scope": {"kind": kind, "id": sid}}
+    return targets, {"agent": who, "scope": {"kind": kind, "id": sid}}, members
 
 
 def _betrayal(world: World, shock: ShockConfig, tick: int, rng):
@@ -243,14 +258,14 @@ def _betrayal(world: World, shock: ShockConfig, tick: int, rng):
     out = world.resources.take(who, name, amount, world.clock.day(tick), secret=True, force=True)
     details = {"agent": who, "resource": name, "requested": amount,
                "taken": out.amount if out.ok else 0.0, "ok": out.ok, "reason": out.reason}
-    if not out.ok:
-        return [], details
     pool = [a for a in world.resources._members(name) if a != who]
+    if not out.ok:
+        return [], details, pool
     targets = select_targets(world, shock.targets, rng, pool)
     _tell(world, targets, tick,
           f"You discovered that {world.name(who)} secretly took {out.amount:g} of the shared "
           f"{name} without telling anyone.", IMPORTANCE["betrayal"])
-    return targets, details
+    return targets, details, pool
 
 
 def _custom_effect(world: World, i: int, e: Any) -> tuple:
@@ -278,10 +293,14 @@ def _custom_effect(world: World, i: int, e: Any) -> tuple:
         return op, name, vals
     kind, sid = _scope_of(world, e.get("scope"), f"{where}.scope")
     who = e.get("agent")
+    if not isinstance(who, str):
+        raise ConfigError(f"{where}.agent: expected an agent id (text), got {who!r}")
     if who not in world.agents:
         raise ConfigError(f"{where}.agent: unknown agent {who!r}")
     if op == "set_leader" and kind == "household":
         raise ConfigError(f"{where}.scope: households have no leader")
+    if op == "remove_member" and kind == "household":
+        raise ConfigError(f"{where}.scope: households cannot remove members; use a group or workplace")
     return op, kind, sid, who
 
 
@@ -303,8 +322,11 @@ def _custom(world: World, shock: ShockConfig, tick: int, rng):
             world.structure.set_leader(*args)
     targets = select_targets(world, shock.targets, rng)
     _tell(world, targets, tick, text, IMPORTANCE["custom"])
-    return targets, {"text": text, "effects": list(effects)}
+    return targets, {"text": text, "effects": list(effects)}, None
 
+
+# The `details` key naming the agent a shock is about (see analysis.load.shock_cohort).
+FOCAL_KEY = {"exclusion": "agent", "leader_change": "agent", "betrayal": "agent", "rumour": "about"}
 
 SHOCKS: dict[str, Callable] = {
     "job_loss": _job_loss, "mugging": _mugging, "resource_scarcity": _resource_scarcity,
@@ -322,13 +344,16 @@ def apply_shock(world: World, shock: ShockConfig, tick: int, rng: np.random.Gene
         if unknown:
             raise ConfigError(f"params: unknown key(s) {unknown}; known: {list(PARAM_KEYS[shock.type])}")
         _check_targets(world, shock.targets)
-        targets, details = handler(world, shock, tick, rng)
+        targets, details, pool = handler(world, shock, tick, rng)
     except ConfigError as e:
         msg = str(e)
         if not msg.startswith("shock"):
             msg = f"shock {shock.type!r}: {msg}"
         raise ConfigError(msg) from e
-    controls = sorted(set(world.agents) - set(targets))
+    # Controls: agents eligible for the shock (its pool) who were neither targeted nor its subject.
+    focal = details.get(FOCAL_KEY[shock.type]) if shock.type in FOCAL_KEY else None
+    eligible = set(world.agents) if pool is None else set(pool)
+    controls = sorted(eligible - set(targets) - {focal})
     return {"type": "shock", "shock_type": shock.type, "tick": tick,
             "day": world.clock.day(tick), "targets": targets, "controls": controls,
             "details": details}

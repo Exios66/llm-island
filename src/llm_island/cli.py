@@ -143,7 +143,9 @@ def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
         calls = rd / "audit" / "llm_calls.jsonl"
         calls.unlink(missing_ok=True)
         client = build_clients(cfg, 0, CallLog(calls, None))[profile]
-        report = audit_run(rd, client, sample_agents=sample_agents)
+        tokens = cfg.models[profile].structured_max_tokens
+        report = audit_run(rd, client, sample_agents=sample_agents,
+                           **({} if tokens is None else {"max_tokens": tokens}))
     except ConfigError as e:
         _fail(str(e))
     except ValueError as e:

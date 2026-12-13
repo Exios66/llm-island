@@ -876,3 +876,107 @@ def test_rerun_clears_stale_metrics_and_audit(smoke_dict, tmp_path):
     os.utime(sj, (ev.stat().st_mtime - 100, ev.stat().st_mtime - 100))
     assert summarize_experiment(tmp_path / "smoke")["blame_gini"].tolist() == \
         first["blame_gini"].tolist()  # older than events.jsonl: recomputed
+
+
+# --- review fixes: job loss, estimates, structured tokens, budget --------------------------
+
+
+def test_laid_off_worker_at_workplace_is_sent_home(smoke_dict, tmp_path):
+    smoke_dict["shocks"] = [{"type": "job_loss", "day": 1, "tick": 2, "targets": {"fraction": 1.0}}]
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    wp = gm.world.structure.workplaces[0]
+    workers = list(wp.member_ids)
+    for a in gm.world.agents.values():
+        a.logic = Recording()
+    for tick in range(3):
+        gm.step(tick)
+    logger.close()
+    ticks = {e["tick"]: e["locations"] for e in events_of(tmp_path / "run", "tick")}
+    assert all(ticks[1][a] == wp.location_id for a in workers)  # at work when the notice comes
+    assert all(ticks[2][a] == gm.homes[a] for a in workers)  # sent home at the shock's tick
+    assert not any(a in wp.member_ids for a in workers)
+
+
+def test_estimate_counts_personas_per_distinct_population(smoke_dict):
+    smoke_dict["factors"] = {"population.size": [4, 8]}
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * (4 + 8)
+    smoke_dict["factors"] = {"logic": ["minimal", "esa"]}  # same population in both conditions
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * 6
+
+
+def test_estimate_skips_persona_calls_planted_personas_do_not_need(smoke_dict):
+    smoke_dict["population"]["personas"] = [
+        {"worldview": "w", "formative_memories": ["m"]},  # no calls
+        {"worldview": "w"},                                # memories only
+    ]
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 0 + 1 + 2 * 4
+
+
+class TokenRecorder:
+    """Mock-backed client that records max_tokens per purpose."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = inner.name
+        self.max_tokens: dict[str, set] = {}
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        self.max_tokens.setdefault(purpose, set()).add(max_tokens)
+        return self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id)
+
+
+@pytest.mark.parametrize("profile, expected", [
+    ({"backend": "mock", "structured_max_tokens": 512}, 512),
+    ({"backend": "mock", "max_tokens": 300}, 1500),
+    ({"backend": "mock", "max_tokens": 2000}, 2000),
+])
+def test_structured_max_tokens_used_for_tone_and_questionnaires(smoke_dict, tmp_path, profile, expected):
+    smoke_dict["models"]["mock"] = profile
+    smoke_dict["structure"]["households"] = {"size_range": [6, 6]}  # conversations at tick 0
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    gm.instrument_client = rec = TokenRecorder(gm.instrument_client)
+    for a in gm.world.agents.values():
+        a.client = TokenRecorder(a.client)
+    for tick in range(8):
+        gm.step(tick)
+    logger.close()
+    assert rec.max_tokens["tone"] == {expected}
+    questionnaire = set().union(*(a.client.max_tokens.get("questionnaire", set())
+                                  for a in gm.world.agents.values()))  # fmt: skip
+    assert questionnaire == {expected}
+
+
+def test_structured_max_tokens_must_be_positive(smoke_dict):
+    smoke_dict["models"]["mock"]["structured_max_tokens"] = 0
+    with pytest.raises(ConfigError, match="structured_max_tokens"):
+        cfg_of(smoke_dict)
+
+
+def test_finite_budget_runs_sequentially_with_warning(smoke_dict, tmp_path, caplog):
+    smoke_dict["population"]["mix"] = [
+        {"fraction": 0.5, "model": "mock", "logic": "rational"},
+        {"fraction": 0.5, "model": "mock", "logic": "esa"},
+    ]
+    smoke_dict["budget"] = {"max_llm_calls": 150}
+    a = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "seq")
+    assert events_of(a)[-1]["reason"] == "budget_exhausted"
+    smoke_dict["runtime"] = {"concurrency": 3}
+    with caplog.at_level("WARNING"):
+        b = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "par")
+    assert any("budget" in r.getMessage() and "concurrency" in r.getMessage() for r in caplog.records)
+    for f in ("events.jsonl", "measures.jsonl"):
+        assert (a / f).read_bytes() == (b / f).read_bytes(), f
+
+    def calls(run_dir):  # latencies differ; compare the calls, in order, without them
+        return [{k: v for k, v in json.loads(x).items() if k != "latency_s"}
+                for x in (run_dir / "llm_calls.jsonl").read_text().splitlines()]
+
+    assert calls(a) == calls(b)
+
+
+def test_budgeted_game_master_has_no_pool(smoke_dict, tmp_path):
+    smoke_dict["budget"] = {"max_llm_calls": 1000}
+    smoke_dict["runtime"] = {"concurrency": 4}
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    assert gm._pool is None
+    logger.close()

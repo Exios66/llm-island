@@ -101,3 +101,31 @@ def test_run_unknown_condition_exit_2(tmp_path):
                                   "--condition", "nope"])
     assert r.exit_code == 2
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("profile, expected", [
+    ({"backend": "mock", "structured_max_tokens": 512}, 512),
+    ({"backend": "mock"}, 4096),
+])
+def test_audit_uses_structured_max_tokens(tmp_path, monkeypatch, profile, expected):
+    from llm_island.audit import auditor
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load((CONFIGS / "smoke_mock.yaml").read_text())
+    cfg["days"] = 1
+    cfg["shocks"] = []
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    resolved["models"][resolved["instrument_model"]] = profile
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    seen = []
+    real = auditor.complete_json
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("max_tokens"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "complete_json", spy)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "3"])
+    assert r.exit_code == 0, r.output
+    assert seen and set(seen) == {expected}

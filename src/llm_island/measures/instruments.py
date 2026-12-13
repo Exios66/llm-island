@@ -96,7 +96,7 @@ class Instrument:
                 raise ValueError(f"{iid}: {level} item {it.id!r} must mention {placeholder}")
         has_total = d.get("total", True)
         if not isinstance(has_total, bool):
-            raise ValueError(f"{iid}: total must be true or false")
+            raise TypeError(f"{iid}: total must be true or false, got {has_total!r}")
         return cls(str(d["id"]), str(d["name"]), str(d["construct"]), str(d["source"]),
                    (lo, hi), anchors, level, items, has_total)  # fmt: skip
 

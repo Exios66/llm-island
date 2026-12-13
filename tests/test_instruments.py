@@ -475,5 +475,5 @@ def test_single_construct_instruments_keep_total(name):
 def test_instrument_total_flag_must_be_bool():
     d = yaml.safe_load(resources.files("llm_island.measures").joinpath("data", "swls.yaml").read_text())
     d["total"] = "no"
-    with pytest.raises(ValueError, match="total"):
+    with pytest.raises(TypeError, match="total"):
         Instrument.from_dict(d)

@@ -223,14 +223,15 @@ def _check(entry: object, valid_refs: set[str]) -> dict:
             "citations": list(dict.fromkeys(norm))}
 
 
-def _score_set(client: LLMClient, dims: list[dict], excerpt: str) -> dict[str, dict]:
+def _score_set(client: LLMClient, dims: list[dict], excerpt: str,
+               max_tokens: int = AUDIT_MAX_TOKENS) -> dict[str, dict]:  # fmt: skip
     dim_text = "\n".join(
         f"- {d['id']}: {d['name']}. {d['description']} "
         f"Anchors: 0 = {d['anchors'][0]} 50 = {d['anchors'][50]} 100 = {d['anchors'][100]}"
         for d in dims)
     prompt = render("audit", excerpt=excerpt, dimensions=dim_text)
     resp = complete_json(client, prompt, purpose="audit", required=("scores",),
-                         max_tokens=AUDIT_MAX_TOKENS)  # fmt: skip
+                         max_tokens=max_tokens)  # fmt: skip
     if resp is None:
         return {d["id"]: {"status": "INCOMPLETE", "reason": "parse_failure"} for d in dims}
     scores = resp["scores"] if isinstance(resp["scores"], dict) else {}
@@ -239,7 +240,8 @@ def _score_set(client: LLMClient, dims: list[dict], excerpt: str) -> dict[str, d
 
 
 def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10,
-              seed: int = 0) -> dict:
+              seed: int = 0, max_tokens: int = AUDIT_MAX_TOKENS) -> dict:
+    """Score the run's logs; `max_tokens` is the output limit of each scoring call."""
     run_dir = Path(run_dir)
     if sample_agents < 1:
         raise ValueError("sample_agents must be >= 1")
@@ -254,7 +256,7 @@ def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10
     results: dict[str, dict] = {}
     for dset in ("paper", "group"):
         results.update(_score_set(client, [d for d in rubric["dimensions"] if d["set"] == dset],
-                                  excerpt))
+                                  excerpt, max_tokens))
     paper_ids = [d["id"] for d in rubric["dimensions"] if d["set"] == "paper"]
     ok = [results[i]["score"] for i in paper_ids if results[i]["status"] == "OK"]
     composite = float(np.mean(ok)) if len(ok) >= MIN_PAPER_FOR_COMPOSITE else None

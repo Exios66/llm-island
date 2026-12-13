@@ -126,6 +126,8 @@ models:                          # named profiles
   local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
   instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
   # backend: anthropic | openai_compatible | mock;  api_key_env optional
+  # structured_max_tokens (optional): output limit for tone ratings, questionnaires and the audit;
+  # default max(max_tokens, 1500) in a run and 4096 for the audit. Set it if your server's limit is lower.
 instrument_model: instruments    # profile for personas, tone rating, narration, questionnaires
 
 population:
@@ -175,7 +177,7 @@ measurement:
 
 conversation: {max_conversations_per_location: 1, max_participants: 4, max_turns: 6}
 budget: {max_llm_calls: 20000}   # optional; the run stops cleanly with reason budget_exhausted
-runtime: {concurrency: 1}        # optional; > 1 runs independent LLM calls of a step on that many threads
+runtime: {concurrency: 1}        # optional; > 1 runs independent LLM calls of a step on that many threads (not with a budget)
 rumours: []                      # optional initial rumours [{id, claim, about}]; the rumour shock registers its own
 
 factors:                         # full-factorial sweep: one condition per combination
@@ -201,10 +203,10 @@ Notes:
   take a lock on `<cache>.lock`, so the population is generated once and shared.
 - **`runtime.concurrency`** (default 1): with N > 1, the agents' decisions of a tick, the per-location
   narrations and the questionnaires run on N threads. Results are applied and logged in the same order
-  as with 1, so `events.jsonl` and `measures.jsonl` are byte-identical for mock runs (unless the run
-  stops on `budget.max_llm_calls`, where the calls that fit the budget can differ). Only the order of
+  as with 1, so `events.jsonl` and `measures.jsonl` are byte-identical for mock runs. Only the order of
   lines in `llm_calls.jsonl` may change. Conversations and everything that changes the world stay
-  sequential.
+  sequential. With a finite `budget.max_llm_calls` the run is sequential whatever N is (concurrency 1,
+  with a logged warning), because which calls fit the budget would otherwise depend on thread timing.
 - **Movement**: agents follow a schedule (home at the first and last tick of the day, work on workdays,
   group meetings), but a `move` chosen in one tick takes them there at the next tick, whatever the
   schedule says.
@@ -213,21 +215,24 @@ Notes:
 
 Shocks change the situation (observations, state); they never script behaviour. `targets` is an
 optional selector: `fraction` (random share, using the run seed), `scope: {kind, id}` (a household,
-workplace or group), `agents: [ids]`, `exclude: [ids]` (unknown ids are an error). Everyone not
-targeted is logged as a control. Each shock has `day`, optional `tick` (default 0). For analysis the
-*shocked cohort* is the agent the shock is about where there is one (the excluded agent, the new leader,
-the betrayer, the rumour's subject), else the targets; see `shock_cohort` in `analysis/load.py`.
+workplace or group), `agents: [ids]`, `exclude: [ids]` (unknown ids are an error). Each shock has
+`day`, optional `tick` (default 0). For analysis the *shocked cohort* is the agent the shock is about
+where there is one (the excluded agent, the new leader, the betrayer, the rumour's subject), else the
+targets; see `shock_cohort` in `analysis/load.py`. The shock event's `controls` are the agents who were
+eligible for the shock but neither targeted nor its subject: for `job_loss` the employed, for
+`resource_scarcity` and `betrayal` the resource's members, for `exclusion` and `leader_change` the
+scope's members, otherwise everyone. A shock that tells every eligible agent has no controls.
 
 | Type | `params` | Who observes | What it manipulates |
 |---|---|---|---|
-| `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice; removed from their workplace; `employed=false` (paper manipulation) |
+| `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice ("you no longer work there"); removed from their workplace; `employed=false`; anyone at the workplace goes home at that tick (paper manipulation) |
 | `mugging` | `item` (default `phone`), `place` | Targeted agents | Item removed from their possessions; acute personal event (paper manipulation) |
 | `resource_scarcity` | `resource` (required), `quantity`, `regen_per_day` | Targets among the resource's eligible members | Stock and/or regrowth cut; scarcity becomes public knowledge |
 | `rumour` | `claim` (required), `about` (agent id), `id` | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
-| `exclusion` | `agent`, `scope: {kind, id}` (required), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | Agent removed from the group/workplace and remembered as a former member; the situation is announced, not the reaction |
+| `exclusion` | `agent`, `scope: {kind, id}` (required; a group or workplace the agent belongs or belonged to), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | Agent removed from the group/workplace and remembered as a former member; the situation is announced, not the reaction. Households and agents who never belonged are a ConfigError |
 | `leader_change` | `agent`, `scope: {kind, id}` (required; not households) | Members of the scope (filtered by `targets`) | Agent added to the scope if absent, installed as leader; members are told |
 | `betrayal` | `agent`, `resource`, `amount` (required) | Targets among the resource's other members (use `targets.agents` for chosen observers) | The agent secretly takes from the resource (forced, secret); observers learn of it |
-| `custom` | `text` (required), `effects: [...]` | Targeted agents | Free-text event plus optional state effects: `{op: set_param, resource, quantity/regen_per_day/capacity}`, `{op: remove_member, scope, agent}`, `{op: set_leader, scope, agent}` (the new leader is added to the scope if absent) |
+| `custom` | `text` (required), `effects: [...]` | Targeted agents | Free-text event plus optional state effects: `{op: set_param, resource, quantity/regen_per_day/capacity}`, `{op: remove_member, scope, agent}` (not households), `{op: set_leader, scope, agent}` (the new leader is added to the scope if absent) |
 
 ## Measures reference
 
@@ -286,8 +291,11 @@ Rerunning into the same run directory overwrites the logs and deletes the old `m
 ## Metrics reference
 
 `metrics/summary.json` holds `headline` (below) plus `n_agents`, `shock_targets` (everyone any shock
-targeted), `shocked_cohort` (see the shock reference) and `excluded_agents`. The headline keys are the
-columns of `summary.csv`. Cohort comparisons (`swls_*`, `trajectories.csv`) use the shocked cohort.
+targeted), `shocked_cohort` (see the shock reference), `control_cohort` and `excluded_agents`. The
+headline keys are the columns of `summary.csv`. Cohort comparisons (`swls_*`, `trajectories.csv`)
+compare the shocked cohort with the control cohort: every agent a shock logged as a control (eligible
+but not targeted), minus the shocked cohort; everyone when the run had no shock. Agents in neither
+cohort (for a job loss, those who never had a job) are left out.
 
 | Headline key | Group phenomenon it indexes |
 |---|---|
@@ -326,7 +334,7 @@ too long, it is thinned and the other days still get up to half the space); deci
 
 - **Same config + same seed + mock model gives byte-identical `events.jsonl` and `measures.jsonl`.**
   No wall-clock time is written to those files (latency goes only to `llm_calls.jsonl`). This holds
-  for any `runtime.concurrency`.
+  for any `runtime.concurrency` (a run with a finite `budget.max_llm_calls` is always sequential).
 - `population.persona_seed` fixes the population: personas, households/workplaces/groups, initial
   relationships and which agents get which model/logic. These are identical across conditions and
   run seeds, so conditions compare like with like.
@@ -349,7 +357,8 @@ the example measurement schedule (`paper_job_loss.yaml`, `logic=esa`) is up to a
 run. At one to a few seconds per call that is many hours per run when calls go one at a time, so
 start with `--seed 1 --condition ...`, fewer agents or days, sparser schedules, a cheaper agent model,
 or set `budget.max_llm_calls`, and use `runtime.concurrency` to run the independent calls of each step
-in parallel (bounded by your provider's rate limits; conversations stay sequential). Nothing has been
+in parallel (bounded by your provider's rate limits; conversations stay sequential; a run with a budget
+is sequential). Persona calls are counted once per distinct population. Nothing has been
 tuned for, or tested at, a particular town size beyond the mock tests.
 
 Provider calls are retried on transient errors only (rate limits, timeouts, connection errors, 5xx):

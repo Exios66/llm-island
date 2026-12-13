@@ -60,6 +60,11 @@ class SocialStructure:
         self.groups = groups
         # agent id -> scopes they were excluded from, in order (see `exclude_member`)
         self.former: dict[str, list[tuple[str, str]]] = {}
+        # (kind, id) -> everyone who has been a member at any time (see `was_member`)
+        self._ever: dict[tuple[str, str], set[str]] = {}
+        for kind, coll in (("household", households), ("workplace", workplaces), ("group", groups)):
+            for x in coll:
+                self._ever[(kind, x.id)] = set(x.member_ids)
 
     def _scope(self, scope_kind: str, scope_id: str):
         coll = {"household": self.households, "workplace": self.workplaces,
@@ -89,11 +94,21 @@ class SocialStructure:
             s.leader_id = s.member_ids[0] if s.member_ids else None
 
     def exclude_member(self, scope_kind: str, scope_id: str, agent_id: str) -> None:
-        """Remove `agent_id` and remember the scope as one they were excluded from."""
+        """Remove `agent_id` and remember the scope as one they were excluded from.
+
+        Nothing is recorded when `agent_id` was not a member.
+        """
+        if agent_id not in self._scope(scope_kind, scope_id).member_ids:
+            return
         self.remove_member(scope_kind, scope_id, agent_id)
         scopes = self.former.setdefault(agent_id, [])
         if (scope_kind, scope_id) not in scopes:
             scopes.append((scope_kind, scope_id))
+
+    def was_member(self, scope_kind: str, scope_id: str, agent_id: str) -> bool:
+        """Whether `agent_id` is or ever was a member of the scope (since the structure was built)."""
+        self._scope(scope_kind, scope_id)
+        return agent_id in self._ever.get((scope_kind, scope_id), set())
 
     def former_groups_of(self, agent_id: str) -> list[tuple[str, str]]:
         """Scopes `agent_id` was excluded from and has not rejoined."""
@@ -105,6 +120,7 @@ class SocialStructure:
         if agent_id not in s.member_ids:
             s.member_ids.append(agent_id)
             s.member_ids.sort()
+        self._ever.setdefault((scope_kind, scope_id), set()).add(agent_id)
 
     def set_leader(self, scope_kind: str, scope_id: str, agent_id: str) -> None:
         """Install `agent_id` as leader, adding them to the members first if absent."""

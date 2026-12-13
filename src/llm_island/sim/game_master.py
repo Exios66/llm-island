@@ -11,6 +11,7 @@ agents at the location where it happened.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -50,6 +51,7 @@ NARRATION_IMPORTANCE = 0.5
 REFUSAL_IMPORTANCE = 0.5
 RULE_IMPORTANCE = 0.6
 STRUCTURED_MIN_TOKENS = 1500  # output room for tone ratings and questionnaires
+log = logging.getLogger(__name__)
 T = TypeVar("T")
 DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
@@ -107,9 +109,13 @@ class GameMaster:
         self.logger = logger
         self.rng = rng
         self.instruments = load_instruments(cfg)
-        # Long structured replies (one rating per utterance, one answer per item) need room.
-        self.structured_tokens = {name: max(p.max_tokens, STRUCTURED_MIN_TOKENS)
-                                  for name, p in cfg.models.items()}  # fmt: skip
+        # Long structured replies (one rating per utterance, one answer per item) need room;
+        # a profile's `structured_max_tokens`, when set, is used as given.
+        self.structured_tokens = {
+            name: p.structured_max_tokens if p.structured_max_tokens is not None
+            else max(p.max_tokens, STRUCTURED_MIN_TOKENS)
+            for name, p in cfg.models.items()
+        }  # fmt: skip
         self.schedules = {**cfg.measurement.individual, **cfg.measurement.group}
         self.probes = {p.id: p for p in cfg.measurement.attitude_probes}
         self.first_shock_day = min((s.day for s in cfg.shocks), default=None)
@@ -123,6 +129,12 @@ class GameMaster:
         self._adopted: list[str] = []  # rule ids in adoption order
         self._parse_failed: set[str] = set()  # agents whose intent this tick was unparseable
         workers = cfg.runtime.concurrency
+        if workers > 1 and cfg.budget.max_llm_calls is not None:
+            # Budget slots go to calls in completion order, so which calls fit a finite budget
+            # would depend on thread timing; run sequentially to keep the logs deterministic.
+            log.warning("budget.max_llm_calls is set, so runtime.concurrency %d is ignored and the "
+                        "run is sequential (concurrency 1)", workers)
+            workers = 1
         self._pool = ThreadPoolExecutor(workers, "llm") if workers > 1 else None
 
     # -- the tick ---------------------------------------------------------------------
@@ -133,7 +145,10 @@ class GameMaster:
             self.world.resources.regenerate()
         for shock in self.cfg.shocks:
             if clock.tick_for(shock.day, shock.tick) == tick:
-                self.logger.event(apply_shock(self.world, shock, tick, self.rng))
+                event = apply_shock(self.world, shock, tick, self.rng)
+                self.logger.event(event)
+                if event["shock_type"] == "job_loss":
+                    self._send_home_from_work(event["details"]["workplaces"])
         self._flush_ledger(tick)
         self._move(tick, day, tod)
         intents = self._decide(tick, day)
@@ -191,6 +206,15 @@ class GameMaster:
         if not self._agents[aid].employed:
             return None
         return next((w for w in self.world.structure.workplaces if aid in w.member_ids), None)
+
+    def _send_home_from_work(self, former: dict[str, str]) -> None:
+        """Laid-off agents still at their former workplace go home at this tick's movement."""
+        locations = {w.id: w.location_id for w in self.world.structure.workplaces}
+        for aid, wid in sorted(former.items()):
+            work = locations.get(wid)
+            agent = self._agents[aid]
+            if agent.location_id == work and self.pending_moves.get(aid) in (None, work):
+                self.pending_moves[aid] = self.homes.get(aid, "town_square")
 
     def _parse_failure(self, purpose: str, tick: int, day: int, **fields) -> None:
         self.logger.event({"type": "parse_failure", "purpose": purpose, "tick": tick,

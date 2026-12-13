@@ -368,11 +368,14 @@ def resource_behaviour(resources_df: pd.DataFrame, agents: list[str] | None = No
     return pd.DataFrame(rows, columns=cols)
 
 
-def psychometric_trajectories(measures_df: pd.DataFrame, shocked: set[str]) -> pd.DataFrame:
+def psychometric_trajectories(measures_df: pd.DataFrame, shocked: set[str],
+                              controls: set[str]) -> pd.DataFrame:  # fmt: skip
+    """Per-day mean/sd/n of each individual score, shocked vs control cohort (others left out)."""
     cols = ["day", "instrument", "score_name", "cohort", "mean", "sd", "n"]
     if measures_df.empty:
         return pd.DataFrame(columns=cols)
-    df = measures_df[measures_df["level"] == "individual"].copy()
+    df = measures_df[(measures_df["level"] == "individual")
+                     & measures_df["agent_id"].isin(shocked | controls)].copy()
     if df.empty:
         return pd.DataFrame(columns=cols)
     df["cohort"] = np.where(df["agent_id"].isin(shocked), "shocked", "control")

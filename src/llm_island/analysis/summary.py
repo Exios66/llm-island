@@ -44,8 +44,8 @@ def _swls_means(run: RunData, first_shock_day: int | None) -> dict:
         sw = m
     else:
         sw = m[(m["instrument"] == "swls") & (m["score_name"] == "total")]
-    for cohort, inside in (("shocked", True), ("control", False)):
-        sel = sw[sw["agent_id"].isin(run.shocked_cohort) == inside] if not sw.empty else sw
+    for cohort, members in (("shocked", run.shocked_cohort), ("control", run.control_cohort)):
+        sel = sw[sw["agent_id"].isin(members)] if not sw.empty else sw
         pre = sel[sel["day"] < first_shock_day] if first_shock_day is not None and not sel.empty else sel
         post = sel[sel["day"] >= first_shock_day] if first_shock_day is not None and not sel.empty else sel.iloc[0:0]
         out[f"swls_{cohort}_pre"] = _mean_or_none(pre["value"]) if not pre.empty else None
@@ -71,7 +71,7 @@ def summarize_run(run_dir: str | Path) -> dict:
     rum = dyn.rumour_reach(run.tone, run.events)
     belief = dyn.belief_convergence(run.attitudes, run.structure_groups)
     res = dyn.resource_behaviour(run.resources, run.agents)
-    traj = dyn.psychometric_trajectories(run.measures, run.shocked_cohort)
+    traj = dyn.psychometric_trajectories(run.measures, run.shocked_cohort, run.control_cohort)
 
     blame_df = pd.DataFrame([{"agent_id": a, "blame_count": c} for a, c in blame["per_agent"].items()],
                             columns=["agent_id", "blame_count"])
@@ -105,6 +105,7 @@ def summarize_run(run_dir: str | Path) -> dict:
 
     summary = {"n_agents": len(run.agents), "shock_targets": sorted(run.shock_targets),
                "shocked_cohort": sorted(run.shocked_cohort),
+               "control_cohort": sorted(run.control_cohort),
                "excluded_agents": sorted(run.excluded_agents), "contagion": cont,
                "headline": headline}
     summary = _clean(summary)

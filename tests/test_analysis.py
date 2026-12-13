@@ -282,14 +282,18 @@ def test_psychometric_trajectories_cohorts():
           "level": "individual", "scores": {"anger": 2, "anxiety": 4, "happiness": 6}}]
       + [{"type": "measure", "agent_id": "a", "day": 1, "tick": 7, "instrument": "bfi2s",
           "level": "individual", "scores": {"extraversion": 3.0}}])
-    out = psychometric_trajectories(m, {"a", "b"})
+    out = psychometric_trajectories(m, {"a", "b"}, {"c"})
     sw = out[out["instrument"] == "swls"].set_index("cohort")
     assert sw.loc["shocked", "mean"] == 3 and sw.loc["shocked", "n"] == 2
     assert sw.loc["control", "mean"] == 6
     assert "negative_affect" in set(out["score_name"]) and "total" not in set(
         out[out["instrument"] == "esm_affect"]["score_name"])
     assert set(out[out["instrument"] == "bfi2s"]["score_name"]) == {"extraversion"}
-    assert psychometric_trajectories(measures_to_long([]), set()).empty
+    assert psychometric_trajectories(measures_to_long([]), set(), set()).empty
+    # agents in neither cohort are left out
+    out = psychometric_trajectories(m, {"a"}, {"c"})
+    sw = out[out["instrument"] == "swls"].set_index("cohort")
+    assert sw.loc["shocked", "n"] == 1 and sw.loc["control", "n"] == 1 and sw.loc["control", "mean"] == 6
 
 
 def _shock(kind, targets=("t1", "t2"), **details):
@@ -368,3 +372,46 @@ def test_summarize_run_on_bare_run(tmp_path):
     s = summarize_run(tmp_path)
     assert s["headline"]["parse_failures"] == 0 and s["headline"]["blame_gini"] == 0.0
     assert list(summarize_experiment(tmp_path)["seed"]) == [2]
+
+
+def _write_bare_run(run_dir, shock, swls):
+    """events.jsonl with one shock on day 2, assignment.json and swls totals for days 1-2."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    events = [{"type": "run_start", "condition": "c", "seed": 1},
+              {"type": "shock", "day": 2, "tick": 0, **shock}]
+    (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    (run_dir / "assignment.json").write_text(json.dumps({a: {} for a in swls}))
+    rows = [{"type": "measure", "agent_id": a, "day": d, "tick": 7, "instrument": "swls",
+             "level": "individual", "scores": {"total": v}} for a, v in swls.items() for d in (1, 2)]
+    (run_dir / "measures.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_control_cohort_is_the_logged_controls(tmp_path):
+    # a laid off; b employed and not targeted (control); c never employed (neither)
+    _write_bare_run(tmp_path, {"shock_type": "job_loss", "targets": ["a"], "controls": ["b"],
+                               "details": {}}, {"a": 2.0, "b": 4.0, "c": 7.0})  # fmt: skip
+    run = load_run(tmp_path)
+    assert run.shocked_cohort == {"a"} and run.control_cohort == {"b"}
+    s = summarize_run(tmp_path)
+    assert s["control_cohort"] == ["b"]
+    assert s["headline"]["swls_control_pre"] == 4.0 and s["headline"]["swls_control_post"] == 4.0
+    assert s["headline"]["swls_shocked_post"] == 2.0
+    traj = pd.read_csv(tmp_path / "metrics" / "trajectories.csv")
+    assert set(traj["cohort"]) == {"shocked", "control"}
+    assert traj[traj["cohort"] == "control"]["mean"].tolist() == [4.0, 4.0]
+
+
+def test_control_cohort_excludes_agents_shocked_by_another_shock(tmp_path):
+    _write_bare_run(tmp_path, {"shock_type": "mugging", "targets": ["a"], "controls": ["b", "c"],
+                               "details": {}}, {"a": 2.0, "b": 4.0, "c": 7.0})  # fmt: skip
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(ev.read_text() + json.dumps({"type": "shock", "day": 2, "tick": 1, "shock_type": "mugging",
+                                               "targets": ["c"], "controls": ["a", "b"], "details": {}}) + "\n")
+    run = load_run(tmp_path)
+    assert run.shocked_cohort == {"a", "c"} and run.control_cohort == {"b"}
+
+
+def test_without_shocks_everyone_is_a_control(tmp_path):
+    (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start"}) + "\n")
+    (tmp_path / "assignment.json").write_text(json.dumps({"a": {}, "b": {}}))
+    assert load_run(tmp_path).control_cohort == {"a", "b"}

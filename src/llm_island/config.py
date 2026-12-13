@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from llm_island.chaos import MODES
 
@@ -72,7 +78,17 @@ class ModelProfile(_Strict):
     api_key_env: str | None = None
     temperature: float = 0.8
     max_tokens: int = 600
+    # Output limit for long structured replies (tone ratings, questionnaires, audit); when unset,
+    # max(max_tokens, 1500) for the simulation and 4096 for the audit.
+    structured_max_tokens: int | None = None
     chaos: ChaosSettings | None = None
+
+    @field_validator("structured_max_tokens")
+    @classmethod
+    def _positive_tokens(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError(f"must be >= 1, got {value}")
+        return value
 
 
 def _check_fraction(value: float | None) -> float | None:

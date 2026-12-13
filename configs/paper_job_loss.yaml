@@ -1,5 +1,6 @@
 # Replication-style manipulation from the Concordia Island paper (arXiv:2612.16981): on day 6,
-# half the employed town is laid off (targets.fraction 0.5; the rest are controls). Crossed with the three decision
+# half the employed town is laid off (targets.fraction 0.5; the employed who keep their jobs are the controls,
+# residents who never had a job are in neither cohort). Crossed with the three decision
 # logics (minimal, rational, esa) via `factors`, so each logic is one condition x 3 seeds.
 # Look at: swls_shocked_pre/post vs swls_control_pre/post (shocked vs control cohorts),
 # the trajectories.csv and network.csv in metrics/, contagion_r / contagion_p (does distress

@@ -225,7 +225,7 @@ def test_tone_partial_ratings_not_ok():
 
 
 def test_tone_full_failure_lists_every_turn_unrated():
-    rs, ok, unrated = rate_conversation(Fake(fn=lambda p: "nope"), _conv(), NAMES, [])
+    _, ok, unrated = rate_conversation(Fake(fn=lambda p: "nope"), _conv(), NAMES, [])
     assert not ok and unrated == [0, 1, 2]
 
 

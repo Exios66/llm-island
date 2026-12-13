@@ -261,10 +261,8 @@ def _shock(rng: np.random.Generator, kind: str, n: int, n_groups: int, resources
                   "regen_per_day": float(_pick(rng, (0, 1, 5)))}  # fmt: skip
     elif kind == "rumour":
         params = {"claim": _pick(rng, HOSTILE_TEXT), "about": agent, "id": f"rum{_int(rng, 0, 2)}"}
-    elif kind == "exclusion":
-        params = {"agent": agent, "scope": _pick(rng, (group_scope, {"kind": "workplace", "id": "w00"},
-                                                       {"kind": "household", "id": "h00"}))}  # fmt: skip
-    elif kind == "leader_change":
+    elif kind in ("exclusion", "leader_change"):
+        # Not households (no leader; cannot exclude); `_valid_exclusions` fixes an exclusion's agent.
         params = {"agent": agent, "scope": _pick(rng, (group_scope, {"kind": "workplace", "id": "w00"}))}
     elif kind == "betrayal":
         params = {"agent": agent, "resource": resource(), "amount": float(_pick(rng, (1, 5, 1000)))}
@@ -301,6 +299,43 @@ def _shocks(rng: np.random.Generator, n: int, days: int, tpd: int, n_groups: int
         if out[1]["type"] != "job_loss" or "agents" not in out[0]["targets"]:
             out[1]["targets"] = copy.deepcopy(out[0]["targets"])
     return out
+
+
+def _valid_exclusions(cfg: dict) -> None:
+    """Point every exclusion at someone who belongs (or belonged) to its scope.
+
+    Membership is only known once the structure is built from `persona_seed`, so this builds
+    the run's dry world and dry-applies the shocks in firing order, as validation does. An
+    exclusion whose agent never belonged to the scope gets the first such member instead; if
+    the scope never had anyone, the first scope that did; with none at all it becomes a mugging.
+    No random draw is used, so the rest of the scenario is unchanged.
+    """
+    from llm_island.config import ConfigError, ExperimentConfig, ShockConfig
+    from llm_island.sim.runner import _dry_world, agent_ids
+    from llm_island.sim.shocks import apply_shock
+
+    exp = ExperimentConfig.model_validate(cfg)
+    world = _dry_world(exp, agent_ids(exp))
+    st = world.structure
+    order = sorted(range(len(cfg["shocks"])), key=lambda i: (cfg["shocks"][i]["day"], cfg["shocks"][i]["tick"]))
+    for i in order:
+        spec = cfg["shocks"][i]
+        if spec["type"] == "exclusion":
+            p = spec["params"]
+            scopes = [p["scope"]] + [{"kind": k, "id": x.id} for k, coll in
+                                     (("group", st.groups), ("workplace", st.workplaces)) for x in coll]
+            ever = [(sc, sorted(a for a in world.agents if st.was_member(sc["kind"], sc["id"], a)))
+                    for sc in scopes]  # fmt: skip
+            if not st.was_member(p["scope"]["kind"], p["scope"]["id"], p["agent"]):
+                found = next(((sc, m) for sc, m in ever if m), None)
+                if found is None:
+                    spec.update(type="mugging", params={})
+                else:
+                    p["scope"], p["agent"] = dict(found[0]), found[1][0]
+        try:
+            apply_shock(world, ShockConfig(**spec), world.clock.tick_for(spec["day"], spec["tick"]), world.rng)
+        except ConfigError:
+            pass  # not an exclusion problem; the config gate reports it
 
 
 def _schedule(rng: np.random.Generator, days: int):
@@ -418,6 +453,7 @@ def generate(seed: int, tier: str) -> Scenario:
         "budget": {"max_llm_calls": _int(rng, 5, 80)} if budget else {},
         "runtime": {"concurrency": 1},
     }
+    _valid_exclusions(cfg)
     notes = [f"agents={n}", f"days={days}", f"ticks={tpd}", f"profiles={len(models)}",
              f"shocks={','.join(s['type'] for s in shocks) or 'none'}"]  # fmt: skip
     if budget:

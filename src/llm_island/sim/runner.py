@@ -20,7 +20,7 @@ import yaml
 from llm_island.agents.agent import Agent
 from llm_island.agents.logics import make_logic
 from llm_island.agents.memory import AssociativeMemory
-from llm_island.agents.persona import Persona, load_or_generate_personas
+from llm_island.agents.persona import Persona, cache_key, load_or_generate_personas
 from llm_island.config import (
     ConfigError,
     ExperimentConfig,
@@ -45,7 +45,6 @@ FORMATIVE_IMPORTANCE = 0.7
 _PERSONA_STREAM, _STRUCTURE_STREAM, _GRAPH_STREAM, _SLICE_STREAM = range(4)
 # LLM calls per decision (first attempts) for each logic.
 CALLS_PER_DECISION = {"minimal": 1, "rational": 3, "esa": 4}
-PERSONA_CALLS = 2  # worldview + formative memories
 
 
 def _stream(persona_seed: int, stream: int) -> np.random.Generator:
@@ -384,15 +383,32 @@ def _estimate_run(cfg: ExperimentConfig) -> dict[str, int]:
     return out
 
 
+def _persona_calls(cfg: ExperimentConfig) -> int:
+    """Persona-generation calls for one population: a worldview and memories per agent,
+    except what planted personas already give."""
+    explicit = cfg.population.personas
+    calls = 0
+    for i in range(cfg.population.size):
+        spec = explicit[i] if i < len(explicit) else {}
+        calls += (spec.get("worldview") is None) + (spec.get("formative_memories") is None)
+    return calls
+
+
 def estimate_calls(cfg: ExperimentConfig) -> dict[str, int]:
     """Rough upper bound of LLM calls for the whole experiment, by category.
 
     Counts first attempts only (parse-failure retries can add up to two calls each).
-    Personas are counted once: they are cached and shared by all runs.
+    Personas are counted once per distinct population (persona cache key): they are cached
+    and shared by the runs of that population.
     """
-    totals: dict[str, int] = {"personas": PERSONA_CALLS * cfg.population.size}
+    conditions = expand_conditions(cfg)
+    populations = {}
+    for c in conditions:
+        key = cache_key(c.config.population, persona_generator(c.config))
+        populations[json.dumps(key, sort_keys=True)] = c.config
+    totals: dict[str, int] = {"personas": sum(_persona_calls(c) for c in populations.values())}
     runs = 0
-    for c in expand_conditions(cfg):
+    for c in conditions:
         per_run = _estimate_run(c.config)
         n_seeds = len(c.config.seeds)
         runs += n_seeds
