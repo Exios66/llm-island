@@ -60,11 +60,13 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
 - The suite in one pytest process: before this tier 51-54 s on 2 cores; with it 60.8 s
   measured on 4 cores, over the hard limit, hence the 2 processes.
 - `scripts/ci fast` (2 processes, files balanced by FILE_SECONDS), measured when FILE_SECONDS
-  was last refreshed, after the slowest unit tests were made cheaper (64.3 s in one process on
-  2 cores on that box): 2 cores 34.6-36.3 s wall (the processes within
-  0.1 s of each other), against 48.7-49.6 s for the tree before, run alternately with it. A
-  busier spell on the same box gave 43.5-47.5 s. Earlier figures: 42.8-43.3 s after the unit
-  tests the harness covers were pruned, 50.1-50.9 s before that pruning; 34-37 s when the table
+  was last refreshed (2026-12-13, on a shared 4-core box, after package data was read once per
+  process, iterrows left the conflict/support analysis and the documented-seed tests reused the
+  fast sample; 78-81 s in one process on 2 cores): 39.2-39.3 s wall, and 41.6-42.7 s with
+  --browser, against 46.0-47.5 s and 50.4-50.7 s for the tree before, run alternately with it.
+  Earlier figures: 34.6-36.3 s (48.7-49.6 s before) after the slowest unit tests were made
+  cheaper, on a quieter box; 42.8-43.3 s after the unit tests the harness covers were pruned,
+  50.1-50.9 s before that pruning; 34-37 s when the table
   was first set, with fewer tests, and 40-42 s for the earlier test-by-test split. The same tree
   runs several seconds slower on a slower or busier box, so the run's own last line is the
   current figure, not this one.
@@ -87,16 +89,16 @@ ROOT = Path(__file__).resolve().parent.parent
 FAST_BUDGET_S = 60
 FAST_MAX_JOBS = 2
 FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its durations
-# Seconds per test file in one process on 2 cores (2026-12-13), to balance the processes. A stale
-# or missing entry only unbalances them; every file still runs. test_chaos.py is weighted above
-# its one-process 12 s because its 2 worker processes compete with the other pytest process.
+# Seconds per test file in one process on 2 cores (2026-12-13: the summed setup, call and teardown
+# durations of its tests, mean of two runs of the whole suite), to balance the processes. A stale or
+# missing entry only unbalances them; every file still runs.
 FILE_SECONDS = {
-    "tests/test_chaos.py": 13.5, "tests/test_chaos_runner.py": 17.0, "tests/test_cli.py": 12.5,
-    "tests/test_chaos_stats.py": 5.5, "tests/test_chaos_invariants.py": 5.0, "tests/test_check_pr_body.py": 5.5,
-    "tests/test_ci_script.py": 7.0, "tests/test_chaos_scenario.py": 4.0, "tests/test_runner.py": 3.5,
-    "tests/test_analysis.py": 1.0, "tests/test_audit.py": 1.0, "tests/test_chaos_model.py": 0.5,
-    "tests/test_persona_memory.py": 0.5, "tests/test_viz_digest.py": 5.0, "tests/test_viz_vendor.py": 0.4,
-    "tests/test_viz_layout.py": 2.5, "tests/test_viz_build.py": 5.0, "tests/test_viz_browser.py": 8.0,
+    "tests/test_chaos.py": 8.0, "tests/test_chaos_runner.py": 13.5, "tests/test_cli.py": 10.5,
+    "tests/test_chaos_stats.py": 4.0, "tests/test_chaos_invariants.py": 3.5, "tests/test_check_pr_body.py": 6.0,
+    "tests/test_ci_script.py": 6.0, "tests/test_chaos_scenario.py": 4.5, "tests/test_runner.py": 3.0,
+    "tests/test_analysis.py": 0.8, "tests/test_audit.py": 0.4, "tests/test_chaos_model.py": 0.5,
+    "tests/test_persona_memory.py": 0.3, "tests/test_viz_digest.py": 3.5, "tests/test_viz_vendor.py": 0.1,
+    "tests/test_viz_layout.py": 0.5, "tests/test_viz_build.py": 1.5, "tests/test_viz_browser.py": 7.0,
 }  # fmt: skip
 DEFAULT_FILE_SECONDS = 0.3
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks

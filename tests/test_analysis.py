@@ -1,4 +1,5 @@
 import json
+import math
 import os
 
 import networkx as nx
@@ -218,6 +219,29 @@ def test_escalation_positive_for_persistent_valence():
     t = _tone([{"speaker_id": "a", "listeners": ["b"], "valence": v, "turn": i, "tick": i}
                for i, v in enumerate(vals)])
     assert dyadic_escalation(t) > 0.3
+
+
+def test_escalation_pairs_each_dyad_in_conversation_order_and_skips_missing_valence():
+    """Lag-1 pairs are taken within each (speaker, listener) dyad, in (tick, conversation, turn)
+    order whatever the row order, and an utterance with no valence is left out."""
+    from llm_island.analysis.dynamics import dyadic_escalation
+    rows = [  # (tick, conversation, turn, speaker, listeners, valence)
+        (0, "c0", 0, "a", ["b"], -2), (0, "c0", 1, "b", ["a"], 1), (0, "c1", 0, "a", ["c"], 2),
+        (1, "c0", 0, "a", ["b", "c"], -1), (1, "c0", 1, "b", ["a"], float("nan")), (1, "c0", 2, "b", ["a"], 2),
+        (2, "c0", 0, "a", ["b"], 1), (2, "c1", 0, "a", ["c"], -2), (2, "c1", 1, "b", ["a"], -1),
+        (3, "c0", 0, "a", ["b", "c"], 2), (3, "c0", 1, "b", ["a"], 1), (4, "c0", 0, "a", ["c"], 0),
+    ]
+    seqs: dict[tuple[str, str], list[float]] = {}
+    for _tick, _conv, _turn, speaker, listeners, v in sorted(rows):
+        if not math.isnan(v):
+            for listener in listeners:
+                seqs.setdefault((speaker, listener), []).append(float(v))
+    pairs = np.array([(s[i], s[i + 1]) for s in seqs.values() for i in range(len(s) - 1)])
+    expected = float(np.corrcoef(pairs[:, 0], pairs[:, 1])[0, 1])
+    shuffled = [rows[i] for i in (7, 2, 11, 0, 9, 4, 1, 10, 5, 3, 8, 6)]
+    t = _tone([{"tick": tick, "conversation_id": conv, "turn": turn, "speaker_id": speaker,
+                "listeners": listeners, "valence": v} for tick, conv, turn, speaker, listeners, v in shuffled])
+    assert dyadic_escalation(t) == pytest.approx(expected)
 
 
 def test_rumour_reach():

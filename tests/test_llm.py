@@ -370,3 +370,37 @@ def test_call_log_keeps_int_tokens_and_finite_latency(tmp_path):
     CallLog(path, None).wrap(MockLLM("m", 1)).complete("p", purpose="intent")
     rec = json.loads(path.read_text())
     assert isinstance(rec["tokens"]["input"], int) and rec["latency"] == 0.0
+
+
+def test_render_reads_each_template_once_under_concurrent_first_use(monkeypatch):
+    """`render` runs in worker threads: N concurrent first uses read the package file once."""
+    import threading
+    import time
+    from string import Template
+
+    from llm_island import prompts
+
+    reads: dict[str, int] = {}
+
+    def counting_read(name):
+        reads[name] = reads.get(name, 0) + 1
+        time.sleep(0.02)  # widen the race window between the miss and the fill
+        return Template(f"{name}:$x")
+
+    monkeypatch.setattr(prompts, "_read", counting_read)
+    monkeypatch.setattr(prompts, "_templates", {})
+    names = ["alpha", "beta"]
+    start = threading.Barrier(16)
+    out: list[str] = []
+
+    def worker(i):
+        start.wait()
+        out.append(prompts.render(names[i % 2], x=i))
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert reads == {"alpha": 1, "beta": 1}
+    assert sorted(out) == sorted(f"{names[i % 2]}:{i}" for i in range(16))

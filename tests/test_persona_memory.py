@@ -61,6 +61,15 @@ def test_generate_personas_with_mock():
     assert Persona.from_dict(ps[0].to_dict()) == ps[0]
 
 
+def test_generated_names_do_not_depend_on_earlier_generations():
+    """The name pool is read once per process and shuffled per call: each call shuffles its own
+    copy, so the same rng gives the same names whatever ran before."""
+    first = [p.name for p in generate_personas(pop(6), MockLLM("m", 1), np.random.default_rng(0))]
+    generate_personas(pop(6), MockLLM("m", 1), np.random.default_rng(5))
+    again = [p.name for p in generate_personas(pop(6), MockLLM("m", 1), np.random.default_rng(0))]
+    assert again == first
+
+
 def test_explicit_persona_fills_first_slot():
     p = pop(3, personas=[{"name": "Mara Voss", "traits": {"agreeableness": -0.9}, "hometown": "X"}])
     ps = generate_personas(p, MockLLM("m", 1), np.random.default_rng(0))
