@@ -45,10 +45,6 @@
     return v === undefined ? "(not logged)" : JSON.stringify(v);
   }
 
-  function number(v) {
-    return String(v);
-  }
-
   // What a text field shows: omitted at no_text, a marker when the log has none, else the text.
   function shownText(text, detail) {
     if (typeof text !== "string") return NO_TEXT;
@@ -111,7 +107,10 @@
 
     // Piles: the logged stock points of each resource, shock points before state rows of the
     // same tick (a tick's shocks run at its start, its state rows are written at its end).
-    const piles = resources.map((res, k) => {
+    // A resource without a string id cannot be named or anchored: it is skipped, not labelled.
+    const piles = [];
+    resources.forEach((res, k) => {
+      if (typeof res.id !== "string") return;
       const points = [];
       (Array.isArray(res.shock_stock) ? res.shock_stock : []).forEach((s, i) => {
         if (Array.isArray(s) && finite(s[0]) && finite(s[1])) points.push({ t: s[0], q: s[1], order: [0, i], derived: s[2] === true, kind: "shock" });
@@ -127,15 +126,15 @@
       const ledger = (Array.isArray(res.ledger) ? res.ledger : []).filter(
         (l) => Array.isArray(l) && finite(l[0]) && agentIndex(l[1], n) && finite(l[3])
       );
-      return {
-        id: typeof res.id === "string" ? res.id : String(k),
-        name: typeof res.name === "string" ? res.name : typeof res.id === "string" ? res.id : "resource " + k,
+      piles.push({
+        id: res.id,
+        name: typeof res.name === "string" ? res.name : res.id,
         colour: PILE_COLOURS[k % PILE_COLOURS.length],
         points,
         initial: finite(res.initial) ? res.initial : null,
         scale: Number.isFinite(scale) ? scale : null,
         ledger: byT(ledger, (l) => l[0]),
-      };
+      });
     });
 
     return {
@@ -153,24 +152,34 @@
   }
 
   // The stock a pile shows at tick value T: the latest logged point at <= T, else the configured
-  // initial stock, else none. With its tooltip and voxel layers.
+  // initial stock, else none. With its provenance (`note`, shown in the label; `title`, the long
+  // form kept as the label's title attribute) and voxel layers.
   function pileAt(pile, T) {
     let point = null;
     for (const p of pile.points) if (p.t <= T) point = p;
     let stock = null;
     let title = null;
+    let note = null;
     if (point) {
       stock = point.q;
-      if (point.derived) title = "clamped to capacity " + number(point.q) + " by a shock (derived)";
-      else if (point.kind === "shock") title = "stock as of tick " + point.t + " (set by a shock)";
-      else title = "stock as of tick " + point.t;
+      if (point.derived) {
+        title = "clamped to capacity " + String(point.q) + " by a shock (derived)";
+        note = "derived, tick " + point.t;
+      } else if (point.kind === "shock") {
+        title = "stock as of tick " + point.t + " (set by a shock)";
+        note = "shock, tick " + point.t;
+      } else {
+        title = "stock as of tick " + point.t;
+        note = "tick " + point.t;
+      }
     } else if (pile.initial !== null) {
       stock = pile.initial;
       title = "initial stock from config";
+      note = "config";
     }
     if (stock === null) return null;
     const layers = pile.scale !== null && pile.scale > 0 ? Math.min(MAX_LAYERS, Math.max(0, Math.round((MAX_LAYERS * stock) / pile.scale))) : 0;
-    return { stock, layers, title };
+    return { stock, layers, title, note };
   }
 
   // Which utterance of a conversation is due at `phase`: none while agents walk (phase < 0.4),
@@ -212,7 +221,7 @@
       for (const pile of ix.piles) {
         for (const [k, l] of pile.ledger.get(T) || []) {
           const sign = l[2] === "contribute" ? "+" : l[2] === "take" ? "−" : display(l[2]) + " ";
-          view.floaters.push({ key: pile.id + "\u0000" + k, a: l[1], text: sign + number(l[3]) + " " + pile.name + (l[4] === true ? " 🔒" : "") });
+          view.floaters.push({ key: pile.id + "\u0000" + k, a: l[1], text: sign + String(l[3]) + " " + pile.name + (l[4] === true ? " 🔒" : "") });
         }
       }
       for (const [k, v] of ix.votesAt.get(T) || []) view.votes.push({ key: "v" + k, a: v.a, yes: v.yes });
@@ -246,7 +255,6 @@
     world.scene.add(group);
     const cube = new THREE.BoxGeometry(1, 1, 1);
     const white = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    const tmp = new THREE.Vector3();
     const matrix = new THREE.Matrix4();
     const colour = new THREE.Color();
 
@@ -271,14 +279,14 @@
     scrub.parentNode.insertBefore(marks, scrub.nextSibling);
     if (marks.childElementCount) scrub.setAttribute("list", "shock-ticks");
 
-    // World point -> CSS px in the overlay layers; null behind the camera or outside the clip volume.
-    // The rects are read once per renderSocial call, before any node is moved.
+    // World point -> CSS px in the overlay layers (VIZ.project, relative to #main); null behind
+    // the camera or outside the clip volume. The rects are read once per renderSocial call,
+    // before any node is moved.
     let origin = null;
     let rect = null;
     function screen(x, y, z) {
-      tmp.set(x, y, z).project(world.camera);
-      if (!(tmp.z >= -1 && tmp.z <= 1)) return null;
-      return [rect.left - origin.left + ((tmp.x + 1) / 2) * rect.width, rect.top - origin.top + ((1 - tmp.y) / 2) * rect.height];
+      const xy = VIZ.project(x, y, z, rect);
+      return xy ? [xy[0] - origin.left, xy[1] - origin.top] : null;
     }
 
     function placeNode(node, xy) {
@@ -397,11 +405,12 @@
     const anchors = layout.anchors && typeof layout.anchors === "object" ? layout.anchors : {};
     const perAnchor = new Map();
     for (const pile of ix.piles) {
-      const loc = typeof anchors[pile.id] === "string" ? anchors[pile.id] : null;
+      // No anchor, or an anchor the layout cannot place: no pile (its ledger floaters still show).
+      const loc = Object.prototype.hasOwnProperty.call(anchors, pile.id) && typeof anchors[pile.id] === "string" ? anchors[pile.id] : null;
       const k = perAnchor.get(loc) || 0;
+      const base = loc === null ? null : besideDoor(loc, 3.6 + 1.4 * k, 1.0);
+      if (!base) continue;
       perAnchor.set(loc, k + 1);
-      const square = layout.square && finite(layout.square.x) && finite(layout.square.z) ? [layout.square.x, layout.square.z] : [0, 0];
-      const base = (loc !== null && besideDoor(loc, 3.6 + 1.4 * k, 1.0)) || [square[0] + 1.4 * k, square[1] - 2.5];
       const mesh = new THREE.InstancedMesh(cube, new THREE.MeshLambertMaterial({ color: pile.colour }), MAX_LAYERS * 4);
       for (let layer = 0; layer < MAX_LAYERS; layer++) {
         for (let c = 0; c < 4; c++) {
@@ -449,11 +458,14 @@
     };
     const voteSprites = new Map(); // key -> sprite
 
-    const signs = new Map(); // rule id -> {group, board, canvas, texture, text}
+    // Per sign only the board's material, canvas and texture are created (the post shares one
+    // geometry and material); removeSign disposes them, so scrubbing across signs leaks nothing.
+    const postMaterial = new THREE.MeshLambertMaterial({ color: 0x6b4a2b });
+    const signs = new Map(); // rule id -> {group, board, canvas, texture, text, info}
     function makeSign(id) {
       const g = new THREE.Group();
       g.name = "sign:" + id;
-      const post = new THREE.Mesh(cube, new THREE.MeshLambertMaterial({ color: 0x6b4a2b }));
+      const post = new THREE.Mesh(cube, postMaterial);
       post.scale.set(0.16, 1.9, 0.16);
       post.position.y = 0.95;
       const canvas = document.createElement("canvas");
@@ -506,7 +518,6 @@
       const view = memo.view;
       origin = main.getBoundingClientRect();
       rect = world.renderer.domElement.getBoundingClientRect();
-      world.camera.updateMatrixWorld(); // the orbit may have moved it since the last render
 
       // Bubbles: the due utterance of each conversation at this tick, in digest order.
       const items = [];
@@ -597,7 +608,7 @@
           pile.shown = s;
           pile.label.hidden = s === null;
           if (s) {
-            setText(pile.label, pile.name + " " + number(s.stock));
+            setText(pile.label, pile.name + " " + String(s.stock) + " · " + s.note);
             if (pile.label.getAttribute("title") !== s.title) pile.label.setAttribute("title", s.title);
           }
         }
@@ -640,7 +651,7 @@
             sign.group.position.set(base[0], 0.05, base[1]);
             dirty = true;
           }
-          const cap = finite(s.cap) ? number(s.cap) : "?";
+          const cap = finite(s.cap) ? String(s.cap) : "?";
           const lines = [s.id, display(s.resource === null || s.resource === undefined ? "?" : s.resource) + " ≤ " + cap,
                          s.status === null ? "" : s.status, "yes " + s.yes + " · no " + s.no];
           if (drawSign(sign, lines)) dirty = true;
@@ -731,6 +742,11 @@
       sync();
       const pile = piles.get(name);
       return pile && pile.shown ? pile.label.getAttribute("title") : null;
+    };
+    test.pileLabel = (name) => {
+      sync();
+      const pile = piles.get(name);
+      return pile && pile.shown ? pile.label.textContent : null;
     };
     test.signCount = () => {
       sync();

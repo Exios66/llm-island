@@ -305,20 +305,25 @@
       return VIZ.agentPositionAt(a, state.tick, state.phase);
     };
 
-    // The middle of agent a's figure on screen, in CSS px relative to the viewport; null while
-    // hidden, and null when that point is behind the camera or outside the near..far range
-    // (projected depth outside [-1, 1]), where the projection would give a meaningless point.
-    // A point beside the view (x or y off screen) gives coordinates outside the canvas rect.
+    // A world point on screen, in CSS px relative to the viewport; null when it is behind the
+    // camera or outside the near..far range (projected depth outside [-1, 1]), where the
+    // projection would give a meaningless point. A point beside the view (x or y off screen)
+    // gives coordinates outside the canvas rect. `rect` is the canvas's bounding rect when the
+    // caller already has it (read once per frame), else it is read here.
     const projected = new THREE.Vector3();
-    VIZ.agentScreen = function (a) {
-      const p = VIZ.agentWorld(a);
-      if (!p) return null;
+    VIZ.project = function (x, y, z, rect) {
       const { camera, renderer } = world;
       camera.updateMatrixWorld();
-      projected.set(p[0], p[1] + FIGURE_MID, p[2]).project(camera);
+      projected.set(x, y, z).project(camera);
       if (!(projected.z >= -1 && projected.z <= 1)) return null;
-      const rect = renderer.domElement.getBoundingClientRect();
-      return [rect.left + ((projected.x + 1) / 2) * rect.width, rect.top + ((1 - projected.y) / 2) * rect.height];
+      const r = rect || renderer.domElement.getBoundingClientRect();
+      return [r.left + ((projected.x + 1) / 2) * r.width, r.top + ((1 - projected.y) / 2) * r.height];
+    };
+
+    // The middle of agent a's figure on screen (VIZ.project); null while hidden or off the clip volume.
+    VIZ.agentScreen = function (a) {
+      const p = VIZ.agentWorld(a);
+      return p ? VIZ.project(p[0], p[1] + FIGURE_MID, p[2]) : null;
     };
 
     // The mood tint shown for agent a at the shown tick, "#rrggbb", or null when it has none.

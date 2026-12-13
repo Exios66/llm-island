@@ -197,7 +197,7 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": SKY_CHECK},
                        {"do": "eval", "js": KEY_CHECK},
                        {"do": "eval", "js": A11Y_CHECK},
-                       {"do": "eval", "js": "[typeof VIZ.renderSocial, VIZ.frameHooks.length, document.getElementById('fatal').hidden]"}])  # fmt: skip
+                       {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden]"}])  # fmt: skip
     assert_clean(out)
     r = out["results"]
     assert r[0] is True
@@ -225,8 +225,8 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert keys["shift"] is True and keys["panned"] is True and keys["panKeepsAzimuth"] is True
     assert keys["panFar"] == pytest.approx(keys["clamp"])
     assert keys["other"] == [False, False, False]  # Tab, space and letters keep their default
-    # the social layer loaded and registered its frame hook (scene, agents, social), and is still running
-    assert r[14] == ["function", 3, True]
+    # the social layer loaded, and the viewer is still running
+    assert r[14] == ["function", True]
     a11y = json.loads(r[13])
     assert a11y["role"] == "img" and "island" in a11y["label"]
     assert a11y["cls"] == "sr-only" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden"]
@@ -776,6 +776,11 @@ def _at(i: int, phase: float | None = None) -> str:
     return f"(() => {{ vizTest.setTick({i});{set_phase} return {SOCIAL_RECORD}; }})()"
 
 
+def _js_round(x: float) -> int:
+    """JS Math.round (halves round up), not Python's round (halves to even)."""
+    return math.floor(x + 0.5)
+
+
 def _index(digest: dict, t: int) -> int:
     return next(i for i, row in enumerate(digest["ticks"]) if row["t"] == t)
 
@@ -885,7 +890,7 @@ def social_page(viz_town_run, tmp_path_factory):
         ("next_day", _eval(_at(i_next_day))),
         ("rumour", _eval(_at(i_rumour))),
         ("piles", _eval("JSON.stringify(" + json.dumps(pile_ticks) + ".map((i) => (vizTest.setTick(i),"
-                        " [vizTest.pileStock('food'), vizTest.pileHeight('food'), vizTest.pileTitle('food')])))")),
+                        " [vizTest.pileStock('food'), vizTest.pileHeight('food'), vizTest.pileTitle('food'), vizTest.pileLabel('food')])))")),
         ("ledger", _eval(_at(i_ledger))),
         ("vote", _eval(_at(i_vote))),
         ("signs", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => (vizTest.setTick(i), [vizTest.signCount(),"
@@ -896,11 +901,19 @@ def social_page(viz_town_run, tmp_path_factory):
                           " return document.getElementById('scene-summary').textContent; })()")),
         ("layers", _eval("""(async () => { vizTest.setTick(__I__); __FRAMES__
             const b = [...document.querySelectorAll('#bubbles .bubble')].find((n) => !n.hidden).getBoundingClientRect();
+            const canvas = document.querySelector('#stage canvas'), view = canvas.getBoundingClientRect();
             const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+            const labels = [...document.querySelectorAll('#pile-labels .pile-label')].filter((n) => !n.hidden).map((n) => {
+              const r = n.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+              const inside = x > view.left && x < view.right && y > view.top && y < view.bottom;
+              return [getComputedStyle(n).pointerEvents, inside, inside && document.elementFromPoint(x, y) === canvas]; });
             return JSON.stringify({ pe: ['#bubbles', '#banner', '#floaters', '#pile-labels'].map((s) => getComputedStyle(document.querySelector(s)).pointerEvents),
               bubblePe: getComputedStyle(document.querySelector('#bubbles .bubble')).pointerEvents,
-              hit: hit === document.querySelector('#stage canvas') }); })()""".replace("__I__", str(i_excl))
+              hit: hit === canvas, labels }); })()""".replace("__I__", str(i_excl))
                          .replace("__FRAMES__", _FRAMES))),
+        ("textures", _eval(f"""(async () => {{ const count = () => VIZ.world.renderer.info.memory.textures, out = [];
+            for (const i of [0, {i_excl}, 0, {i_excl}, 0]) {{ vizTest.setTick(i); {_FRAMES} out.push([vizTest.signCount(), count()]); }}
+            return out; }})()""")),
         ("scrub0", _eval(_at(0))),
         ("play", _eval("vizTest.setSpeed(8); vizTest.play(); VIZ.state.playing")),
         ("wait", {"do": "wait", "ms": 2000}),
@@ -976,8 +989,11 @@ def test_piles_follow_logged_stock(social_page):
     assert seen[s1_t][0] == s1_q
     scale = max(v for v in [food["initial"], food["init_capacity"]] + [x for s in food["states"] for x in s[1:3]]
                 + [s[1] for s in food["shock_stock"]] if v is not None)
-    for t, (stock, height, _title) in seen.items():
-        assert height == round(8 * stock / scale), t
+    notes = {0: "config", s0_t: f"tick {s0_t}", shock_t: f"shock, tick {shock_t}", s1_t - 1: f"shock, tick {shock_t}",
+             s1_t: f"tick {s1_t}"}  # the provenance is in the visible label, not only in its title
+    for t, (stock, height, _title, label) in seen.items():
+        assert label == f"food {stock:g} · {notes[t]}", t
+        assert height == _js_round(8 * stock / scale), t
     assert seen[0][1] > seen[shock_t][1]
     # floaters: this tick's ledger rows over the agents; vote marks over this tick's voters
     digest = social_page["digest"]
@@ -1026,6 +1042,10 @@ def test_scrub_back_clears_transients(social_page):
     r = social_page["r"]
     assert r["play"] is True and r["paused"] > 0  # playing got past tick 0
     fresh, again = json.loads(r["scrub0"]), json.loads(r["scrub0_again"])
+    # scrubbing into the signs' lifetimes and back out frees each sign board's texture
+    (s0, t0), (s1, t1), (s2, t2), (s3, t3), (s4, t4) = r["textures"]
+    assert s0 == s2 == s4 == 0 and s1 == s3 > 0
+    assert t1 == t3 >= t0 + s1 and t0 == t2 == t4
     assert fresh["visible"] > 0 and fresh["piles"]  # tick 0 has bubbles and piles to compare
     assert again == fresh
 
@@ -1036,6 +1056,10 @@ def test_overlay_layers_do_not_eat_clicks(social_page):
     layers = json.loads(social_page["r"]["layers"])
     assert layers["pe"] == ["none"] * 4 and layers["bubblePe"] == "none"
     assert layers["hit"] is True  # a click at a bubble's centre reaches the canvas
+    # pile labels are overlay marks too (F18): they never take a click from the canvas
+    assert layers["labels"] and all(pe == "none" for pe, _, _ in layers["labels"])
+    assert any(inside for _, inside, _ in layers["labels"])
+    assert all(hit for _, inside, hit in layers["labels"] if inside)
 
 
 # Edits to a copy of the reference run, all checked in one launch: a failed betrayal (tick 4), no
@@ -1085,21 +1109,44 @@ def _edited_run(viz_town_run: Path, tmp: Path) -> tuple[Path, dict]:
                  "close_votes": close["votes"]}
 
 
+def _rewrite_digest(html: Path, digest: dict) -> None:
+    """Replace the page's embedded digest (the CSP hash covers only the app script)."""
+    page = html.read_text(encoding="utf-8")
+    head, rest = page.split('id="viz-digest">', 1)
+    tail = rest.split("</script>", 1)[1]
+    html.write_text(head + 'id="viz-digest">' + embed_json(digest) + "</script>" + tail, encoding="utf-8")
+
+
+def _hand_resource(rid: object, ledger: list) -> dict:
+    return {"id": rid, "name": "orphan" if rid == "orphan" else "noid", "scope": None, "scope_id": None, "initial": 5.0,
+            "init_capacity": None, "states": [[0, 5.0, None, None]], "shock_stock": [], "ledger": ledger}
+
+
 @pytest.fixture(scope="module")
 def edited_page(viz_town_run, tmp_path_factory):
     tmp = tmp_path_factory.mktemp("social_edited")
     run, edits = _edited_run(viz_town_run, tmp)
     html = write_html(run, tmp / "edited.html")
+    # Hand-built digest entries: a resource the layout has no anchor for, and one without a string id.
+    digest = _digest(html)
+    assert "orphan" not in digest["layout"]["anchors"]
+    digest["resources"] += [_hand_resource("orphan", [[0, 0, "take", 1.0, False]]),
+                            _hand_resource(7, [[0, 1, "contribute", 2.0, False]])]
+    _rewrite_digest(html, digest)
     digest = _digest(html)
     pile_ticks = [0, 12, 13, 20, 21, 22, 24, 31]
     piles = f"JSON.stringify({json.dumps(pile_ticks)}.map((i) => (vizTest.setTick(i), ['food', 'club_fund', 'extra40', 'zero']" \
-            ".map((n) => [vizTest.pileStock(n), vizTest.pileHeight(n), vizTest.pileTitle(n)]))))"
+            ".map((n) => [vizTest.pileStock(n), vizTest.pileHeight(n), vizTest.pileTitle(n), vizTest.pileLabel(n)]))))"
     revote = [_index(digest, t) for t in range(edits["t_revote"] - 1, edits["t_close"] + 1)]
     out, r = _run_steps(html, [
         ("ready", {"do": "wait_ready"}),
         ("betrayal", _eval(_at(_index(digest, 4)))),
         ("quiet", _eval(_at(_index(digest, 11)))),
         ("piles", _eval(piles)),
+        ("orphans", _eval("""(() => { vizTest.setTick(0); return JSON.stringify({ stock: vizTest.pileStock('orphan'),
+            labels: [...document.querySelectorAll('#pile-labels .pile-label')].map((n) => n.textContent),
+            meshes: VIZ.world.scene.getObjectByName('social').children.filter((c) => c.name.startsWith('pile:')).map((c) => c.name),
+            floaters: vizTest.floaterTexts() }); })()""")),
         ("revote", _eval(f"JSON.stringify({json.dumps(revote)}.map((i) => (vizTest.setTick(i),"
                          f" vizTest.signInfo({json.dumps(edits['rule'])}))))")),
     ])  # fmt: skip
@@ -1127,16 +1174,34 @@ def test_piles_edge_cases(edited_page):
     food = next(r for r in digest["resources"] if r["id"] == "food")
     extra = next(r for r in digest["resources"] if r["id"] == "extra40")
     for t, (f, club, x40, zero) in seen.items():
-        assert club == [None, None, None], t  # neither a stock point nor an initial stock: no pile
-        assert zero == [0, 0, "initial stock from config"], t  # S = 0: 0 layers, never NaN
+        assert club == [None, None, None, None], t  # neither a stock point nor an initial stock: no pile
+        assert zero == [0, 0, "initial stock from config", "zero 0 · config"], t  # S = 0: 0 layers, never NaN
         if t < 24:
-            assert x40 == [40, 8, "initial stock from config"], t  # unbounded, initial only: S = 40
+            assert x40 == [40, 8, "initial stock from config", "extra40 40 · config"], t  # unbounded, initial only: S = 40
     assert seen[12][0][0] == seen[13][0][0] == food["shock_stock"][0][1]  # capacity 500 above the stock: unchanged
     assert seen[20][0][0] == food["states"][1][1] > 10
     assert seen[21][0][0] == 10 and "derived" in seen[21][0][2] and "capacity 10" in seen[21][0][2]
+    assert seen[21][0][3] == "food 10 · derived, tick 21"
     assert seen[22][0][0] == 10  # until the next logged point (the day-end state row at 23)
     assert extra["shock_stock"] == [[24, 3.0, True]]  # the digest: set_param quantity 5, capacity 3 -> min
-    assert seen[24][2] == [3, round(8 * 3 / 40), "clamped to capacity 3 by a shock (derived)"]
+    assert seen[24][2] == [3, _js_round(8 * 3 / 40), "clamped to capacity 3 by a shock (derived)", "extra40 3 · derived, tick 24"]
+
+
+@needs_browser
+def test_piles_never_invented(edited_page):
+    """A resource without an anchor gets no pile (its logged ledger rows still float), and a
+    resource without a string id is skipped: no pile, label or floater is made up for it."""
+    assert_clean(edited_page["out"])
+    digest = edited_page["digest"]
+    got = json.loads(edited_page["r"]["orphans"])
+    placed = [r["id"] for r in digest["resources"] if isinstance(r["id"], str) and r["id"] in digest["layout"]["anchors"]]
+    assert "orphan" not in placed and len(placed) == 4
+    assert got["stock"] is None
+    assert got["meshes"] == [f"pile:{rid}" for rid in placed]
+    assert len(got["labels"]) == len(placed)
+    assert not any("orphan" in text or "noid" in text or text.startswith("resource") for text in got["labels"])
+    assert "\u22121 orphan" in got["floaters"]  # the take is logged, so it still floats over the agent
+    assert not any("noid" in text or "resource" in text for text in got["floaters"])
 
 
 @needs_browser
