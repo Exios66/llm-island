@@ -11,4 +11,4 @@ $trait_lines
 Write 3 to 5 formative memories from earlier in this person's life, each one or two sentences in the first person, that explain why they hold this worldview and fit their age.
 
 Respond with JSON only:
-{"memories": ["...", "..."]}
+{"memories": ["...", "...", "..."]}

@@ -1,5 +1,9 @@
 import json
+import threading
+import time
+
 import numpy as np
+import pytest
 
 from llm_island.agents.memory import AssociativeMemory
 from llm_island.agents.persona import (
@@ -9,7 +13,7 @@ from llm_island.agents.persona import (
     load_or_generate_personas,
     sample_traits,
 )
-from llm_island.config import PopulationConfig
+from llm_island.config import ConfigError, PopulationConfig
 from llm_island.llm.base import LLMResponse
 from llm_island.llm.mock import MockLLM
 
@@ -152,3 +156,139 @@ def test_unknown_and_nonfinite_explicit_traits():
     assert ps[0].traits["agreeableness"] == 0.5
     assert ps[0].traits["openness"] == sample_traits(1, 0)[0, 0]
     assert ps[0].extra["traits_unknown"] == {"charisma": 0.9}
+
+
+# --- review fixes ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [5.0, -1.5, 1.0001])
+def test_trait_override_outside_range_is_config_error(value):
+    # model_copy skips validation, so generate_personas' own check is what raises
+    p = pop(1).model_copy(update={"personas": [{"traits": {"openness": value}}]})
+    with pytest.raises(ConfigError, match=r"population\.personas\[0\]\.traits\.openness"):
+        generate_personas(p, MockLLM("m", 1), np.random.default_rng(0))
+
+
+def test_trait_override_outside_range_rejected_by_config(smoke_dict):
+    from llm_island.config import ExperimentConfig
+
+    smoke_dict["population"]["personas"] = [{}, {"traits": {"neuroticism": -3}}]
+    with pytest.raises(ConfigError, match=r"population\.personas\[1\]\.traits\.neuroticism"):
+        ExperimentConfig.model_validate(smoke_dict)
+
+
+def test_trait_override_in_range_used_unclamped():
+    p = pop(1, personas=[{"traits": {"openness": 1.0, "neuroticism": -0.98765}}])
+    ps = generate_personas(p, MockLLM("m", 1), np.random.default_rng(0))
+    assert ps[0].traits["openness"] == 1.0 and ps[0].traits["neuroticism"] == -0.98765
+
+
+class ScriptedMemories:
+    """Replies to persona_memories with the next scripted memory count; worldview from the mock."""
+
+    name = "scripted"
+
+    def __init__(self, counts):
+        self.counts = list(counts)
+        self.inner = MockLLM("m", 1)
+        self.memory_calls = 0
+
+    def complete(self, prompt, *, purpose, **kw):
+        if purpose != "persona_memories":
+            return self.inner.complete(prompt, purpose=purpose, **kw)
+        n = self.counts[min(self.memory_calls, len(self.counts) - 1)]
+        self.memory_calls += 1
+        text = json.dumps({"memories": [f"memory {i}" for i in range(n)]})
+        return LLMResponse(text=text, model="s", input_tokens=1, output_tokens=1, latency_s=0.0)
+
+
+def test_too_few_memories_are_retried():
+    c = ScriptedMemories([2, 3])
+    ps = generate_personas(pop(1), c, np.random.default_rng(0))
+    assert c.memory_calls == 2
+    assert ps[0].formative_memories == ["memory 0", "memory 1", "memory 2"]
+
+
+def test_best_short_memory_reply_kept_after_retries():
+    c = ScriptedMemories([1, 2, 0])
+    ps = generate_personas(pop(1), c, np.random.default_rng(0))
+    assert c.memory_calls == 3
+    assert ps[0].formative_memories == ["memory 0", "memory 1"]
+
+
+def test_memories_prompt_example_shows_three_entries():
+    from llm_island.prompts import render
+
+    text = render("persona_memories", name="A", age=30, occupation="x", worldview="w", trait_lines="")
+    example = json.loads(text[text.rindex("{"):])
+    assert len(example["memories"]) >= 3
+
+
+def test_cache_key_changes_with_generator_sampling_settings(smoke_dict):
+    from llm_island.config import ExperimentConfig
+    from llm_island.sim.runner import persona_generator
+
+    base = ExperimentConfig.model_validate(smoke_dict)
+    keys = {persona_generator(base)}
+    for field, value in (("temperature", 0.0), ("base_url", "http://x/v1"), ("backend", "chaos")):
+        d = json.loads(json.dumps(smoke_dict))
+        d["models"]["mock"][field] = value
+        keys.add(persona_generator(ExperimentConfig.model_validate(d)))
+    assert len(keys) == 4
+
+
+def test_temperature_change_regenerates_cached_personas(smoke_dict, tmp_path):
+    from llm_island.config import ExperimentConfig
+    from llm_island.sim.runner import persona_generator
+
+    path = tmp_path / "personas.json"
+    c = CountingClient(MockLLM("m", 1))
+    a = ExperimentConfig.model_validate(smoke_dict)
+    load_or_generate_personas(a.population, c, np.random.default_rng(0), path,
+                              generator_model=persona_generator(a))  # fmt: skip
+    n = c.calls
+    smoke_dict["models"]["mock"]["temperature"] = 0.0
+    b = ExperimentConfig.model_validate(smoke_dict)
+    load_or_generate_personas(b.population, c, np.random.default_rng(0), path,
+                              generator_model=persona_generator(b))  # fmt: skip
+    assert c.calls > n
+
+
+class SlowDistinctClient:
+    """Every call returns new text, slowly, so concurrent cold starts overlap."""
+
+    name = "distinct"
+
+    def __init__(self):
+        self.calls = 0
+        self.lock = threading.Lock()
+
+    def complete(self, prompt, *, purpose, **kw):
+        with self.lock:
+            self.calls += 1
+            n = self.calls
+        time.sleep(0.01)
+        if purpose == "persona_worldview":
+            text = json.dumps({"worldview": f"view {n}"})
+        else:
+            text = json.dumps({"memories": [f"m{n}a", f"m{n}b", f"m{n}c"]})
+        return LLMResponse(text=text, model="d", input_tokens=1, output_tokens=1, latency_s=0.0)
+
+
+def test_concurrent_cold_starts_generate_once_and_agree(tmp_path):
+    path = tmp_path / "personas.json"
+    client = SlowDistinctClient()
+    results = [None, None]
+
+    def work(i):
+        results[i] = load_or_generate_personas(pop(2), client, np.random.default_rng(0), path)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results[0] == results[1]
+    assert client.calls == 4  # one generation: 2 personas x (worldview + memories)
+    assert json.loads(path.read_text())["personas"] == [p.to_dict() for p in results[0]]
+    assert not list(tmp_path.glob("*.tmp"))

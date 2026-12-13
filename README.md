@@ -140,7 +140,7 @@ population:
       name: Priya Nair
       age: 34
       occupation: nurse
-      traits: {agreeableness: 0.3, neuroticism: 0.5}   # override sampled axes (sampled values lie in -1..1; overrides are used as given, not clamped)
+      traits: {agreeableness: 0.3, neuroticism: 0.5}   # override sampled axes; values must lie in -1..1 like sampled ones (else a ConfigError) and are used as given
       worldview: "..."
       reaction_style: "..."
       formative_memories: ["...", "..."]
@@ -196,7 +196,9 @@ Notes:
   them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.
   An explicit persona with `worldview` and `formative_memories` costs no persona LLM calls.
 - The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the
-  instrument profile (name and model) that writes personas; a mismatch regenerates it.
+  instrument profile that writes personas (name, backend, `base_url`, model and temperature); a mismatch
+  regenerates it. Concurrent cold starts on one cache file (for example, one process per `--condition`)
+  take a lock on `<cache>.lock`, so the population is generated once and shared.
 - **`runtime.concurrency`** (default 1): with N > 1, the agents' decisions of a tick, the per-location
   narrations and the questionnaires run on N threads. Results are applied and logged in the same order
   as with 1, so `events.jsonl` and `measures.jsonl` are byte-identical for mock runs (unless the run

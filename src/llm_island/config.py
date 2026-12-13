@@ -103,6 +103,29 @@ class PopulationSlice(_Strict):
     _fraction = field_validator("fraction")(_check_fraction)
 
 
+TRAIT_RANGE = (-1.0, 1.0)
+
+
+def check_planted_traits(personas: list[dict]) -> None:
+    """Planted trait overrides must be numbers on the trait scale (-1..1); non-finite ones are ignored.
+
+    In-range values are used as given (not clamped or rounded).
+    """
+    lo, hi = TRAIT_RANGE
+    for i, spec in enumerate(personas):
+        traits = spec.get("traits") if isinstance(spec, dict) else None
+        if traits is None:
+            continue
+        if not isinstance(traits, dict):
+            raise ConfigError(f"population.personas[{i}].traits: expected a mapping of trait -> number")
+        for name, value in traits.items():
+            where = f"population.personas[{i}].traits.{name}"
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError(f"{where}: expected a number in {lo:g}..{hi:g}, got {value!r}")
+            if math.isfinite(value) and not lo <= value <= hi:
+                raise ConfigError(f"{where}: {value!r} is outside the trait range {lo:g}..{hi:g}")
+
+
 class PopulationConfig(_Strict):
     size: int
     persona_seed: int = 0
@@ -121,6 +144,7 @@ class PopulationConfig(_Strict):
             raise ValueError(f"population.mix fractions must sum to 1 (+/-{FRACTION_TOLERANCE}), got {total:g}")
         if len(self.personas) > self.size:
             raise ValueError("population.personas has more entries than population.size")
+        check_planted_traits(self.personas)
         return self
 
 

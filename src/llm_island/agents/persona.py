@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
+import tempfile
 import warnings
 from dataclasses import asdict, dataclass, field
 from importlib import resources
@@ -14,7 +17,7 @@ import numpy as np
 import yaml
 from scipy.stats import qmc
 
-from llm_island.config import PopulationConfig
+from llm_island.config import PopulationConfig, check_planted_traits
 from llm_island.llm.base import LLMClient, complete_json
 from llm_island.prompts import render
 
@@ -45,6 +48,7 @@ _AXIS_LABELS = {
     "community_orientation": ("individualistic", "devoted to the community"),
 }
 
+_MIN_MEMORIES = 3
 _MAX_MEMORIES = 5
 
 
@@ -121,7 +125,16 @@ def _make_name(pool: list[str], used: set[str]) -> str:
     return name
 
 
+def _memory_list(data: dict) -> list[str]:
+    """The non-empty string memories of a reply, at most `_MAX_MEMORIES`."""
+    raw = data.get("memories")
+    if not isinstance(raw, list):
+        return []
+    return [m for m in raw if isinstance(m, str) and m.strip()][:_MAX_MEMORIES]
+
+
 def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Persona]:
+    check_planted_traits(pop.personas)  # also run by the config; repeated for direct callers
     n = pop.size
     matrix = sample_traits(n, pop.persona_seed)
     pool = _load_names()
@@ -171,6 +184,12 @@ def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Per
 
         memories = spec.pop("formative_memories", None)
         if memories is None:
+            replies: list[list[str]] = []
+
+            def enough(d: dict, replies: list[list[str]] = replies) -> bool:
+                replies.append(_memory_list(d))
+                return len(replies[-1]) >= _MIN_MEMORIES
+
             data = complete_json(
                 client,
                 render(
@@ -184,9 +203,10 @@ def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Per
                 purpose="persona_memories",
                 agent_id=pid,
                 required=("memories",),
+                check=enough,
             )
-            raw = data["memories"] if data and isinstance(data["memories"], list) else []
-            memories = [str(m) for m in raw][:_MAX_MEMORIES]
+            # Too few memories count as a failed parse; after the retries keep the longest reply.
+            memories = _memory_list(data) if data is not None else max(replies, key=len, default=[])
         else:
             memories = [str(m) for m in memories]
 
@@ -225,6 +245,47 @@ def cache_key(pop: PopulationConfig, generator_model: str = "") -> dict:
     }
 
 
+@contextlib.contextmanager
+def _locked(path: Path):
+    """Exclusive lock on `<path>.lock` (between processes and threads); a no-op without fcntl."""
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - not POSIX
+        yield
+        return
+    lock_path = path.with_name(path.name + ".lock")
+    with lock_path.open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _read_cache(cache_path: Path, key: dict) -> list[Persona] | None:
+    if not cache_path.exists():
+        return None
+    try:
+        blob = json.loads(cache_path.read_text(encoding="utf-8"))
+        if all(blob.get(k) == v for k, v in key.items()):
+            return [Persona.from_dict(d) for d in blob["personas"]]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass  # unreadable cache: regenerate
+    return None
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def load_or_generate_personas(
     pop: PopulationConfig,
     client: LLMClient,
@@ -233,20 +294,22 @@ def load_or_generate_personas(
     *,
     generator_model: str = "",
 ) -> list[Persona]:
-    """Personas from `cache_path` if its key matches, else generated (and cached)."""
+    """Personas from `cache_path` if its key matches, else generated (and cached).
+
+    Check, generation and write happen under a lock on `<cache>.lock`, so concurrent cold starts
+    (threads, or processes such as one per `--condition`) generate once and share the result.
+    The cache file is replaced atomically.
+    """
     key = cache_key(pop, generator_model)
-    if cache_path is not None:
-        cache_path = Path(cache_path)
-        if cache_path.exists():
-            try:
-                blob = json.loads(cache_path.read_text(encoding="utf-8"))
-                if all(blob.get(k) == v for k, v in key.items()):
-                    return [Persona.from_dict(d) for d in blob["personas"]]
-            except (ValueError, KeyError, TypeError, AttributeError):
-                pass  # unreadable cache: regenerate
-    personas = generate_personas(pop, client, rng)
-    if cache_path is not None:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
+    if cache_path is None:
+        return generate_personas(pop, client, rng)
+    cache_path = Path(cache_path)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(cache_path):
+        cached = _read_cache(cache_path, key)
+        if cached is not None:
+            return cached
+        personas = generate_personas(pop, client, rng)
         blob = {**key, "personas": [p.to_dict() for p in personas]}
-        cache_path.write_text(json.dumps(blob, indent=2, sort_keys=True), encoding="utf-8")
+        _write_atomic(cache_path, json.dumps(blob, indent=2, sort_keys=True))
     return personas

@@ -10,6 +10,7 @@ randomness) and the mock clients.
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import asdict
 from pathlib import Path
 
@@ -172,8 +173,15 @@ def assign_slices(persona_ids: list[str], mix: list[PopulationSlice],
 
 
 def persona_generator(cfg: ExperimentConfig) -> str:
-    """The instrument profile that writes personas, as "<profile>/<model>" (part of the cache key)."""
-    return f"{cfg.instrument_model}/{cfg.models[cfg.instrument_model].model}"
+    """The instrument profile that writes personas (part of the persona cache key).
+
+    Canonical JSON of the profile name and the settings that change what it writes:
+    backend, base_url, model and temperature.
+    """
+    p = cfg.models[cfg.instrument_model]
+    return json.dumps({"profile": cfg.instrument_model, "backend": p.backend, "base_url": p.base_url,
+                       "model": p.model, "temperature": p.temperature},
+                      sort_keys=True, separators=(",", ":"))  # fmt: skip
 
 
 def build_world(
