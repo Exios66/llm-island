@@ -29,7 +29,7 @@ Browser tests (tests/test_viz_browser.py: Node + Playwright + headless Chromium)
   always runs. Without Node or Playwright the browser tests skip in fast.
 - fast runs only the SMOKE subset of the file: the tests marked browser_smoke (the availability
   gate, the page load under the CSP with three.js and a rendered frame, and the agent count and
-  playback checks: 2 Chromium launches, about 8 s against 59 s for the file, which
+  playback checks: 2 Chromium launches, about 7 s against 56 s for the file, which
   --browser-full partitions by as BROWSER_FULL_SECONDS). Every browser test
   carries the module-wide viz_browser marker, and fast passes `-m "browser_smoke or not
   viz_browser"` to its pytest processes, which keeps every non-browser test and filters only the
@@ -165,10 +165,11 @@ DEFAULT_FILE_SECONDS = 0.3
 # test_viz_browser.py (Chromium, 1.2) is left to the balance by seconds: it starts no pool, and as
 # a third such file on 2 processes it would force a pair, which can then be the two pool files.
 PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"})
-# The whole of tests/test_viz_browser.py, measured as FILE_SECONDS is (a fresh pytest process on
-# the file alone, without the smoke filter, `taskset -c 0,1`, median of 3 runs of the summed
-# durations): what `_partition` weighs it with under --browser-full, where the whole file runs.
-BROWSER_FULL_SECONDS = 59.3
+# The whole of tests/test_viz_browser.py (43 tests), measured as FILE_SECONDS is (a fresh pytest
+# process on the file alone, without the smoke filter, `taskset -c 0,1`, no other pytest running,
+# median of 3 runs of the summed durations; 2026-12-13 on this tree: 58.8, 56.2, 56.1 s): what
+# `_partition` weighs it with under --browser-full, where the whole file runs.
+BROWSER_FULL_SECONDS = 56.2
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
 # that they agree), with why each cap exists.
 MAX_SCENARIO_TIMEOUT_S = 86400.0  # one day
