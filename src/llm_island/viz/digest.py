@@ -17,6 +17,7 @@ import yaml
 
 from llm_island.analysis.load import NEGATIVE_AFFECT, POSITIVE_AFFECT, shock_cohort
 from llm_island.sim.tone import LABELS
+from llm_island.viz.layout import build_layout
 
 DIGEST_VERSION = 1
 DETAIL_LEVELS = ("full", "short_text", "no_thoughts", "no_text")
@@ -638,9 +639,14 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         "rules": _rules(events, index),
         "votes": _votes(events, index),
     }
-    if layout is not None:
-        digest["layout"] = layout
-    return _scrub(digest)
+    scrubbed = _scrub(digest)
+    if layout is None:  # the size ladder builds it once and passes it for every detail level
+        seen = [x for t in ticks for x in t["loc"]]
+        seen += [c["loc"] for c in conversations] + [r["loc"] for r in digest["rules"]]
+        seen += [v["loc"] for v in digest["votes"]]
+        layout = build_layout(run.structure, resources, seen)
+    scrubbed["layout"] = layout  # attached after the scrub so a passed-in layout is the same object
+    return scrubbed
 
 
 def _resources(run: RunFiles, events: list[dict], index: dict[str, int]) -> list[dict]:
