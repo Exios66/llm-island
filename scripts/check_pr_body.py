@@ -451,13 +451,44 @@ def item_matches(listed: str, required: str) -> bool:
     return listed.startswith(base) and not re.match(r"\w", listed[len(base) :])
 
 
+BOT_HEADER = "## **User description**"
+BOT_RULE = "___"
+BOT_TITLE = "## **CodeAnt-AI Description**"
+TOP_HEADING = re.compile(r" {0,3}#{1,2}(\s|$)")
+
+
+def strip_bot_wrapper(text: str) -> str:
+    """Remove the wrapper the CodeAnt review bot adds to a description, and nothing else.
+
+    Only two exact shapes are removed: a first line equal to `## **User description**`, and a
+    trailing block that starts with a line equal to `___`, then (after blank lines) a line equal to
+    `## **CodeAnt-AI Description**`, and runs to the end of the body without any further `#` or `##`
+    heading line. The last such pair wins. Anything else (a fake heading mid-body, a block followed
+    by author sections) is left in place and fails as an unknown section.
+    """
+    lines = text.split("\n")
+    if lines[0] == BOT_HEADER:
+        lines = lines[1:]
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i] != BOT_RULE:
+            continue
+        j = i + 1
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines) and lines[j] == BOT_TITLE:
+            if not any(TOP_HEADING.match(x) for x in lines[j + 1 :]):
+                lines = lines[:i]
+            break
+    return "\n".join(lines)
+
+
 def check(body: str, changed_files=None) -> list[str]:
     problems: list[str] = []
     if has_session_link(body):
         problems.append("The description contains a link to an AI assistant coding session; remove it.")
     if changed_files is not None and not changed_files:
         problems.append("The list of changed files is empty; cannot tell whether a test log is required.")
-    text = clean(body.replace("\r\n", "\n").replace("\r", "\n"))
+    text = clean(strip_bot_wrapper(body.replace("\r\n", "\n").replace("\r", "\n")))
     found, sections = split_sections(text)
 
     wanted = [s.lower() for s in SECTIONS]

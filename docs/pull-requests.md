@@ -10,6 +10,8 @@ Every PR description follows `.github/pull_request_template.md`. GitHub pre-fill
 - Only the template's `##` sections, each once and in order.
 - A fully ticked checklist containing every item from the template, with no secrets, personal data or AI assistant session links anywhere.
 
+The CodeAnt review bot rewrites a description after the PR is opened. The checker ignores exactly two things it adds, before it looks at sections: a first line that is exactly `## **User description**`, and a trailing block that starts with a line that is exactly `___`, followed (after blank lines) by a line that is exactly `## **CodeAnt-AI Description**`, and that runs to the end of the body with no further `#` or `##` heading. Nothing else is skipped: the same heading in the middle of the body, a block followed by more sections, or a different spelling is reported as an unknown section, and the author's own text is checked as usual. Session links are still rejected anywhere in the body, including the bot block.
+
 ## Making the test-log screenshot
 
 ```sh
