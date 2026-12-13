@@ -20,7 +20,7 @@ structure:
 resources:
   - {name: food, scope: town, quantity: 100, regen_per_day: 10, capacity: 150}
 shocks:
-  - {type: scarcity, day: 2, tick: 0, targets: {resource: food}, params: {factor: 0.5}}
+  - {type: resource_scarcity, day: 2, tick: 0, params: {resource: food, quantity: 50}}
 measurement:
   individual: {mood: daily}
   group: {cohesion: twice_daily}
