@@ -132,9 +132,14 @@ def test_wrong_types_turns_a_string_into_a_non_string():
     import random
 
     chaos = ChaosLLM("m", 1, ChaosSettings(rate=1.0, modes={"wrong_types": 1}))
-    out = json.loads(chaos._m_wrong_types(json.dumps({"kind": "rest", "text": "hello"}),
-                                          random.Random(30)))
-    assert out != {"kind": "rest", "text": "3"}
+    changed = 0
+    for seed in range(500):
+        out = json.loads(chaos._m_wrong_types(json.dumps({"kind": "rest", "text": "hello"}),
+                                              random.Random(seed)))
+        if "text" in out and out["text"] != "hello":  # the string was mutated...
+            assert not isinstance(out["text"], str), (seed, out)  # ...into another type
+            changed += 1
+    assert changed > 100
 
 
 def test_chaos_llm_keeps_no_prompt_text_between_calls():
