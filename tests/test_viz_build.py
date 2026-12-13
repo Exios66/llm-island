@@ -509,3 +509,27 @@ def test_agents_summary_names_textures_and_slot_cache(tmp_path):
     assert out["scales"] == [1, 0.5]
     assert out["cache"]["most"] <= 8 and out["cache"]["after"] <= 8
     assert out["cache"]["same"] is True
+
+
+def _contrast(fg: str, bg: str) -> float:
+    """WCAG 2 contrast ratio of two #rrggbb colours."""
+
+    def luminance(hex_colour: str) -> float:
+        rgb = [int(hex_colour[k : k + 2], 16) / 255 for k in (1, 3, 5)]
+        lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    hi, lo = sorted((luminance(fg), luminance(bg)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_pressed_buttons_text_contrast():
+    """The pressed state of the overlay toggle and Follow (aria-pressed=true): its text colour
+    on its background reaches 4.5:1 (WCAG AA for normal text)."""
+    css = (APP_DIR / "viz.css").read_text(encoding="utf-8")
+    rule = re.search(r'#overlay-toggle\[aria-pressed="true"\], #follow\[aria-pressed="true"\] \{([^}]*)\}', css)
+    assert rule, "the pressed-state rule"
+    decl = {k: v if len(v) == 7 else "#" + "".join(c * 2 for c in v[1:])
+            for k, v in re.findall(r"(?<![-\w])([\w-]+):\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3})\b", rule.group(1))}  # fmt: skip
+    assert _contrast(decl["color"], decl["background"]) >= 4.5, decl
+    assert _contrast("#ffffff", "#2e9e4a") < 4.5  # the colour it replaced did not
