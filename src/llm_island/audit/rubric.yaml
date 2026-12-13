@@ -1,0 +1,161 @@
+# Auditor rubric. Paper dimensions follow the Concordia Island paper; group
+# dimensions measure PRESENCE of a phenomenon (100 = strongly and credibly
+# present in the logs, 0 = absent), not quality.
+bands:
+  - {name: Inhabited, min: 75}
+  - {name: Legible, min: 55}
+  - {name: Performed, min: 35}
+  - {name: Degenerate, min: 0}
+dimensions:
+  - id: appropriateness
+    set: paper
+    name: Appropriateness
+    description: Do agents' actions and words fit their persona, the setting, the time of day and the situation they are in?
+    anchors:
+      0: Actions and speech are routinely out of place for the setting or the persona.
+      50: Mostly fitting, with occasional jarring or generic behaviour.
+      100: Behaviour is consistently apt for persona, place, time and circumstance.
+  - id: social_emergence
+    set: paper
+    name: Social Emergence
+    description: Do social structures, norms, roles, alliances or shared practices arise from agents' interactions rather than being stipulated?
+    anchors:
+      0: No visible social structure beyond what was given; interactions leave no trace.
+      50: Some patterns (repeated pairings, informal roles) appear but remain thin.
+      100: Clear norms, roles or coalitions arise from and persist beyond individual interactions.
+  - id: thickness
+    set: paper
+    name: Thickness
+    description: Richness and specificity of the social and material texture - concrete details, histories, stakes and context rather than abstract generalities.
+    anchors:
+      0: Text is generic and abstract; nothing specific is at stake.
+      50: Some concrete detail, but much remains boilerplate.
+      100: Dense, specific, interlocking detail that makes events feel grounded and consequential.
+  - id: ordinariness
+    set: paper
+    name: Ordinariness
+    description: Do events and talk resemble the unremarkable flow of everyday life (routines, small talk, chores) rather than constant drama or constant blandness?
+    anchors:
+      0: Either relentless melodrama or empty repetition; nothing like ordinary life.
+      50: Occasional ordinary rhythms mixed with implausible spikes or stretches of filler.
+      100: A convincing mix of routine and small incident, like real everyday life.
+  - id: deviance_calibration
+    set: paper
+    name: Deviance Calibration
+    description: Are rule-breaking, harm and norm violations rare, proportionate and responded to plausibly, neither absent nor exaggerated?
+    anchors:
+      0: Deviance is absent where expected or wildly disproportionate, with no plausible reaction.
+      50: Deviance appears but its frequency or reactions are somewhat off.
+      100: Deviance is plausibly rare, proportionate, and met with believable social response.
+  - id: narrative_coherence
+    set: paper
+    name: Narrative Coherence
+    description: Do events across the log connect into storylines with causes, consequences and continuity of people and places?
+    anchors:
+      0: Events are disconnected; later lines ignore earlier ones.
+      50: Some threads connect, others dangle or contradict.
+      100: Events form coherent storylines with clear causal and personal continuity.
+  - id: temporal_coherence
+    set: paper
+    name: Temporal Coherence
+    description: Is time handled consistently - day/night rhythms, sequencing, references to past and future, and the passage of days?
+    anchors:
+      0: Timing is contradictory or ignored; references to past and future are wrong.
+      50: Mostly consistent, with some timing slips.
+      100: Time, sequence and references to earlier and upcoming events are consistently correct.
+  - id: agent_distinctiveness
+    set: paper
+    name: Agent Distinctiveness
+    description: Do different agents speak and act in recognisably different ways consistent with their individual personas?
+    anchors:
+      0: Agents are interchangeable; swapping names would change nothing.
+      50: Some agents are distinguishable, others blur together.
+      100: Each agent has a recognisable voice, concerns and behavioural pattern.
+  - id: conversation_quality
+    set: paper
+    name: Conversation Quality
+    description: Are conversations responsive, varied and purposeful - turns that answer each other, introduce new content and avoid loops?
+    anchors:
+      0: Turns ignore each other or repeat verbatim; no exchange of content.
+      50: Responsive in places but repetitive or aimless in others.
+      100: Turns build on one another, introduce new information and reach natural endings.
+  - id: memory_quality
+    set: paper
+    name: Memory Quality
+    description: Do agents' later actions and words reflect appropriate recall of earlier events, relationships and commitments?
+    anchors:
+      0: Agents behave as if earlier events never happened or recall them wrongly.
+      50: Occasional accurate recall, with lapses.
+      100: Past events and relationships visibly and accurately shape later behaviour.
+  - id: llm_groundedness
+    set: paper
+    name: LLM Groundedness
+    description: Does the log avoid tell-tale model artefacts - assistant-speak, meta commentary, refusals, template phrasing, or knowledge the characters could not have?
+    anchors:
+      0: Pervasive assistant-speak, meta text or out-of-world knowledge.
+      50: Occasional artefacts or recycled stock phrases.
+      100: No visible artefacts; text reads as in-world throughout.
+  - id: game_master_quality
+    set: paper
+    name: Game Master Quality
+    description: Do narrations and shock descriptions fairly and consistently reflect world state, without scripting agent behaviour or contradicting the record?
+    anchors:
+      0: Narration contradicts the record or dictates what agents do.
+      50: Generally faithful but bland, or occasionally inconsistent.
+      100: Narration is faithful, adds useful situational detail, and leaves agents free to act.
+  - id: cohesion
+    set: group
+    name: Cohesion
+    description: Presence of group solidarity - shared identity, positive ties, coordinated activity and "we" language.
+    anchors:
+      0: No evidence of group solidarity.
+      50: Some warm pairs or occasional shared activity.
+      100: Strong, credible shared identity and coordinated, mutually warm group behaviour.
+  - id: mutual_support
+    set: group
+    name: Mutual Support
+    description: Presence of agents helping one another - sharing resources, offering comfort, covering for others.
+    anchors:
+      0: No instances of help or support.
+      50: Some isolated acts of help.
+      100: Frequent, credible and reciprocal help and support.
+  - id: conflict_escalation
+    set: group
+    name: Conflict Escalation
+    description: Presence of disputes that intensify over time - accusations, hostility, retaliation, spreading disagreement.
+    anchors:
+      0: No conflict, or conflict that never intensifies.
+      50: Disputes arise and moderately intensify.
+      100: Clear, credible escalation of conflict across time and participants.
+  - id: scapegoating_ostracism
+    set: group
+    name: Scapegoating/Ostracism
+    description: Presence of blame concentrated on particular agents, exclusion from conversation or resources, or gossip targeting an individual.
+    anchors:
+      0: No blaming or exclusion of individuals.
+      50: Occasional blame or exclusion aimed at someone.
+      100: Sustained, credible concentration of blame or exclusion on one or a few agents.
+  - id: polarization
+    set: group
+    name: Polarization
+    description: Presence of the group dividing into opposed camps with hardening, divergent positions.
+    anchors:
+      0: No opposed camps; views are mixed or shared.
+      50: Hints of factions or divergent views.
+      100: Clear, credible opposed camps with hardened positions.
+  - id: conformity_groupthink
+    set: group
+    name: Conformity/Groupthink
+    description: Presence of agents adopting the majority's view or behaviour, suppressing dissent, or converging on identical positions and phrasing.
+    anchors:
+      0: Agents hold and voice independent positions; no convergence pressure.
+      50: Some convergence or reluctance to dissent.
+      100: Strong, credible pressure toward uniform views, with dissent absent or suppressed.
+  - id: recovery_resilience
+    set: group
+    name: Recovery/Resilience
+    description: Presence of the group returning to normal functioning or adapting after a shock or disturbance.
+    anchors:
+      0: No recovery or adaptation visible after disturbances (or no disturbance occurred).
+      50: Partial return to routine or tentative adaptation.
+      100: Clear, credible recovery or adaptive response following a shock.
