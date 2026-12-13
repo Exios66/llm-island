@@ -513,7 +513,9 @@ def _rule(metric: str, kind: str) -> str:
 
 def false_positive_bound(n: int) -> float:
     """The largest acceptable false-positive rate over n null seeds: alpha plus the binomial
-    99% margin."""
+    99% margin. `n` must be at least 1."""
+    if n < 1:
+        raise ValueError(f"n must be at least 1, got {n}")
     return ALPHA + Z99 * math.sqrt(ALPHA * (1 - ALPHA) / n)
 
 
@@ -563,7 +565,11 @@ def pick_fast_seeds(null: dict[int, float | None], planted: dict[int, float | No
     """Rule R19 on given values (seed -> value): the first `k` seeds, in ascending order, that
     have both values and whose null and planted values both lie between the 10th and 90th
     percentiles of their kind's values. Bounds are inclusive; percentiles are numpy's default
-    (linear interpolation) over the seeds that have a value."""
+    (linear interpolation) over the seeds that have a value. `k` must not be negative."""
+    if k < 0:
+        raise ValueError(f"k must be non-negative, got {k}")
+    if k == 0:
+        return []
     bands = {}
     for kind, values in (("null", null), ("planted", planted)):
         known = [v for v in values.values() if v is not None]
@@ -608,6 +614,8 @@ def run_stat_checks(tier: str, seeds: list[int] | None = None) -> list[StatCheck
     """
     if tier not in ("fast", "deep"):
         raise ValueError(f"unknown tier {tier!r}; expected 'fast' or 'deep'")
+    if seeds is not None and len(seeds) == 0:
+        raise ValueError("seeds must not be empty; pass None to use the tier's default seeds")
     checks = []
     for metric in METRICS:
         if tier == "fast":

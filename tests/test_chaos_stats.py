@@ -218,3 +218,26 @@ def test_select_fast_seeds_matches_fast_seeds_from_given_trials():
                                            {s: float(s % 7) for s in range(20)})
     check = stats._fast_seed_check("free_rider", trials["null"], trials["planted"])
     assert check.kind == "fast_seeds" and check.passed == (picked == stats.FAST_SEEDS["free_rider"])
+
+
+def test_false_positive_bound_rejects_nonpositive_n():
+    for n in (0, -1):
+        with pytest.raises(ValueError, match="n"):
+            stats.false_positive_bound(n)
+
+
+@pytest.mark.parametrize("tier", ["fast", "deep"])
+def test_run_stat_checks_rejects_empty_seeds(tier):
+    with pytest.raises(ValueError, match="seeds"):
+        stats.run_stat_checks(tier, seeds=[])
+
+
+def test_pick_fast_seeds_k_zero_is_empty():
+    vals = {s: float(s) for s in range(10)}
+    assert stats.pick_fast_seeds(vals, vals, k=0) == []
+
+
+def test_pick_fast_seeds_rejects_negative_k():
+    vals = {s: float(s) for s in range(10)}
+    with pytest.raises(ValueError, match="k"):
+        stats.pick_fast_seeds(vals, vals, k=-1)
