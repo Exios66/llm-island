@@ -79,6 +79,12 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
   was first set, with fewer tests, and 40-42 s for the earlier test-by-test split. The same tree
   runs several seconds slower on a slower or busier box, so the run's own last line is the
   current figure, not this one.
+- Task H2 (the browser smoke subset), measured 2026-12-13 with `taskset -c 0,1`, nothing else
+  running, on a noisy 4-core box (the same tree swings by several seconds between runs, and this
+  day the box ran about 20% slower than when the figures above were taken): `fast` 47.8-49.1 s
+  (and 44.2 s once) wall; `fast --browser` (the smoke subset) 45.9-48.4 s wall, three runs;
+  `fast --browser-full` (the whole file, the cost before H2) 60.0 and 60.8 s wall. The subset costs
+  about 7 s of CPU against 16 s for the file, so it saves about 6-7 s of wall-clock.
 """
 
 from __future__ import annotations
