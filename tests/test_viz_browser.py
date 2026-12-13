@@ -180,7 +180,8 @@ def test_browser_available_when_required():
 @pytest.mark.browser_smoke
 def test_page_loads_clean(viz_town_run, tmp_path):
     """Under the enforced CSP: the app script's hash is accepted (else vizTest never exists and
-    wait_ready fails), three.js loads from its blob: URL (revision), and a frame is rendered."""
+    wait_ready fails), three.js loads from its blob: URL (revision), a frame is rendered, and the
+    social layer is loaded (the only smoke check that notices it missing from the page)."""
     html = write_html(viz_town_run, tmp_path / "town.html")
     out = drive(html, [{"do": "wait_ready"},
                        {"do": "eval", "js": "vizTest.revision"},
@@ -195,7 +196,8 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": ORBIT_CHECK},
                        {"do": "eval", "js": SKY_CHECK},
                        {"do": "eval", "js": KEY_CHECK},
-                       {"do": "eval", "js": A11Y_CHECK}])  # fmt: skip
+                       {"do": "eval", "js": A11Y_CHECK},
+                       {"do": "eval", "js": "[typeof VIZ.renderSocial, VIZ.frameHooks.length, document.getElementById('fatal').hidden]"}])  # fmt: skip
     assert_clean(out)
     r = out["results"]
     assert r[0] is True
@@ -223,6 +225,8 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert keys["shift"] is True and keys["panned"] is True and keys["panKeepsAzimuth"] is True
     assert keys["panFar"] == pytest.approx(keys["clamp"])
     assert keys["other"] == [False, False, False]  # Tab, space and letters keep their default
+    # the social layer loaded and registered its frame hook (scene, agents, social), and is still running
+    assert r[14] == ["function", 3, True]
     a11y = json.loads(r[13])
     assert a11y["role"] == "img" and "island" in a11y["label"]
     assert a11y["cls"] == "sr-only" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden"]
@@ -745,3 +749,497 @@ def test_hidden_when_location_missing(viz_town_run, tmp_path):
     assert world2 is None and screen2 is None and count == 12
     assert "11 agents at" in sentence and "1 agent at a logged location the layout does not have (not shown)." in sentence
     assert "without a logged location" not in sentence
+
+
+# --- social replay: bubbles, arcs, shocks, piles, rules ----------------------------------------
+# Ticks are indices into digest.ticks; records are matched on ticks[i]["t"]. Expected values are
+# computed here from the digest (and, for votes, from the sim's own logged rule events).
+
+OMITTED = "(text omitted: run too large)"
+STATUS = {"proposed": "pending", "adopted": "adopted", "rejected": "rejected"}
+
+# Everything the social layer shows at the current tick and phase, as JSON.
+SOCIAL_RECORD = """JSON.stringify({
+  visible: vizTest.visibleBubbles(), bubbles: vizTest.bubbleTexts(), arcs: vizTest.arcCount(), banner: vizTest.bannerText(),
+  marked: vizTest.markedAgents(), about: vizTest.aboutAgents(),
+  piles: VIZ.digest.resources.map((r) => [r.id, vizTest.pileStock(r.id), vizTest.pileHeight(r.id), vizTest.pileTitle(r.id)]),
+  signs: vizTest.signCount(), info: Object.fromEntries(VIZ.digest.rules.map((r) => [r.id, vizTest.signInfo(r.id)])),
+  floaters: vizTest.floaterTexts().sort(), votes: vizTest.voteMarks().sort(),
+  dom: ["#bubbles", "#banner", "#floaters"].map((s) => document.querySelector(s).children.length),
+  objects: VIZ.world.scene.getObjectByName("social").children.filter((c) => c.visible && (c.count === undefined || c.count > 0)).length,
+  positions: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentWorld(a)) })"""
+
+
+def _at(i: int, phase: float | None = None) -> str:
+    """JS: show tick index i (paused, phase 1, or the given phase) and record the social layer."""
+    set_phase = "" if phase is None else f" VIZ.state.phase = {phase};"
+    return f"(() => {{ vizTest.setTick({i});{set_phase} return {SOCIAL_RECORD}; }})()"
+
+
+def _index(digest: dict, t: int) -> int:
+    return next(i for i, row in enumerate(digest["ticks"]) if row["t"] == t)
+
+
+def _shocks(digest: dict, kind: str) -> list[dict]:
+    return [s for s in digest["shocks"] if s["type"] == kind]
+
+
+def _rings(digest: dict, i: int) -> tuple[list[int], list[int]]:
+    """Target and about rings at tick index i: shocks from their tick through their day's last tick."""
+    ticks, t_value = digest["ticks"], digest["ticks"][i]["t"]
+    last = {}
+    for row in ticks:
+        last[row["day"]] = max(row["t"], last.get(row["day"], row["t"]))
+    targets, about = set(), set()
+    for s in digest["shocks"]:
+        if s["t"] <= t_value <= last.get(s["day"], s["t"]):
+            targets.update(s["targets"])
+            about.update(s["about"])
+    return sorted(targets), sorted(about)
+
+
+def _signs(digest: dict, i: int) -> dict[str, dict]:
+    """The rule signs at tick index i: {id: {loc, status, yes, no}}, the votes replayed like the
+    sim's `rule.votes` (proposer seeded yes, each later vote replaces the agent's earlier one)."""
+    t_value, last = digest["ticks"][i]["t"], digest["ticks"][-1]["t"]
+    rules, out = digest["rules"], {}
+    for r in rules:
+        if r["event"] != "proposed" or r["id"] in out:
+            continue
+        close = next((x for x in rules if x["id"] == r["id"] and x["event"] in ("adopted", "rejected") and x["t"] >= r["t"]), None)
+        if not r["t"] <= t_value <= (close["t"] if close else last):
+            continue
+        status = None
+        for x in rules:
+            if x["id"] == r["id"] and x["t"] <= t_value:
+                status = STATUS[x["event"]]
+        votes = {} if r["proposer"] is None else {r["proposer"]: True}
+        for v in digest["votes"]:
+            if v["rule"] == r["id"] and v["t"] <= t_value:
+                votes[v["a"]] = v["yes"]
+        yes = sum(votes.values())
+        out[r["id"]] = {"loc": r["loc"], "status": status, "yes": yes, "no": len(votes) - yes}
+    return out
+
+
+def _floaters(digest: dict, i: int) -> list[str]:
+    t_value = digest["ticks"][i]["t"]
+    out = []
+    for res in digest["resources"]:
+        for t, _a, op, amount, secret in res["ledger"]:
+            if t == t_value:
+                sign = {"contribute": "+", "take": "−"}[op]
+                out.append(f"{sign}{amount:g} {res['name']}" + (" \U0001f512" if secret else ""))
+    return sorted(out)
+
+
+def _events(run: Path) -> list[dict]:
+    path = run / "events.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _write_events(run: Path, events: list[dict]) -> None:
+    (run / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+
+def _insert_at_tick(events: list[dict], tick: int, new: dict) -> None:
+    """Insert `new` right after the tick event of `tick`."""
+    k = next(k for k, e in enumerate(events) if e.get("type") == "tick" and e.get("tick") == tick)
+    events.insert(k + 1, new)
+
+
+def _evidence_shot(ev: Path, digest: dict, i: int) -> list[tuple[str, dict]]:
+    """viz-social.png: the exclusion tick, the camera close over the shock's targets."""
+    targets = _shocks(digest, "exclusion")[0]["targets"]
+    js = f"""(async () => {{
+      vizTest.setTick({i}); const pts = {json.dumps(targets)}.map((a) => vizTest.agentWorld(a)).filter((p) => p);
+      VIZ.orbit.target.set(pts.reduce((s, p) => s + p[0], 0) / pts.length, 0, pts.reduce((s, p) => s + p[2], 0) / pts.length);
+      VIZ.orbit.distance = 34; VIZ.orbit.update(); {_FRAMES} return document.getElementById('scene-summary').textContent; }})()"""
+    return [("shot_frames", _eval(js)), ("shot", {"do": "screenshot", "path": str(ev / "viz-social.png")})]
+
+
+@pytest.fixture(scope="module")
+def social_page(viz_town_run, tmp_path_factory):
+    """One Chromium launch on the reference town for the bubble, shock, pile, rule and scrub checks."""
+    tmp = tmp_path_factory.mktemp("social")
+    html = write_html(viz_town_run, tmp / "town.html")
+    digest = _digest(html)
+    ticks = digest["ticks"]
+    busy = max(range(len(ticks)), key=lambda i: (sum(c["t"] == ticks[i]["t"] for c in digest["conversations"]), -i))
+    long_conv = next(c for c in digest["conversations"] if len(c["u"]) >= 3)
+    excl, rumour = _shocks(digest, "exclusion")[0], _shocks(digest, "rumour")[0]
+    i_excl, i_rumour = _index(digest, excl["t"]), _index(digest, rumour["t"])
+    i_next_day = next(i for i, row in enumerate(ticks) if row["day"] == excl["day"] + 1)
+    food = next(r for r in digest["resources"] if r["id"] == "food")
+    pile_ticks = sorted({0, food["states"][0][0], food["shock_stock"][0][0], food["states"][1][0] - 1, food["states"][1][0]})
+    i_ledger = max(range(len(ticks)), key=lambda i: (len(_floaters(digest, i)), -i))
+    i_vote = _index(digest, digest["votes"][0]["t"])
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        ("busy", _eval(_at(busy))),
+        ("walking", _eval(_at(busy, 0.2))),
+        ("spread", _eval(f"JSON.stringify([0.4, 0.4 + 0.6 * 1.5 / {len(long_conv['u'])}, 0.999, 1].map((p) => "
+                         f"(vizTest.setTick({_index(digest, long_conv['t'])}), VIZ.state.phase = p, vizTest.bubbleTexts())))")),
+        ("excl", _eval(_at(i_excl))),
+        ("excl_next", _eval(_at(i_excl + 1))),
+        ("next_day", _eval(_at(i_next_day))),
+        ("rumour", _eval(_at(i_rumour))),
+        ("piles", _eval("JSON.stringify(" + json.dumps(pile_ticks) + ".map((i) => (vizTest.setTick(i),"
+                        " [vizTest.pileStock('food'), vizTest.pileHeight('food'), vizTest.pileTitle('food')])))")),
+        ("ledger", _eval(_at(i_ledger))),
+        ("vote", _eval(_at(i_vote))),
+        ("signs", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => (vizTest.setTick(i), [vizTest.signCount(),"
+                        " Object.fromEntries(VIZ.digest.rules.map((r) => [r.id, vizTest.signInfo(r.id)]))])))")),
+        ("marks", _eval("JSON.stringify([...document.querySelectorAll('#shock-ticks option')].map((o) => [o.value, o.label]))"
+                        " + '|' + document.getElementById('scrub').getAttribute('list')")),
+        ("summary", _eval(f"(async () => {{ vizTest.setTick({i_excl}); {_FRAMES}"
+                          " return document.getElementById('scene-summary').textContent; })()")),
+        ("layers", _eval("""(async () => { vizTest.setTick(__I__); __FRAMES__
+            const b = [...document.querySelectorAll('#bubbles .bubble')].find((n) => !n.hidden).getBoundingClientRect();
+            const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+            return JSON.stringify({ pe: ['#bubbles', '#banner', '#floaters', '#pile-labels'].map((s) => getComputedStyle(document.querySelector(s)).pointerEvents),
+              bubblePe: getComputedStyle(document.querySelector('#bubbles .bubble')).pointerEvents,
+              hit: hit === document.querySelector('#stage canvas') }); })()""".replace("__I__", str(i_excl))
+                         .replace("__FRAMES__", _FRAMES))),
+        ("scrub0", _eval(_at(0))),
+        ("play", _eval("vizTest.setSpeed(8); vizTest.play(); VIZ.state.playing")),
+        ("wait", {"do": "wait", "ms": 2000}),
+        ("paused", _eval("vizTest.pause(); vizTest.tick()")),
+        ("scrub0_again", _eval(_at(0))),
+        *_evidence_shot(evidence_dir(tmp), digest, i_excl),
+    ])  # fmt: skip
+    return {"out": out, "r": r, "digest": digest, "busy": busy, "long_conv": long_conv, "excl": excl, "rumour": rumour,
+            "i_excl": i_excl, "i_rumour": i_rumour, "i_next_day": i_next_day, "food": food, "pile_ticks": pile_ticks,
+            "i_ledger": i_ledger, "i_vote": i_vote, "html": html}
+
+
+@needs_browser
+def test_bubbles_match_conversations(social_page):
+    assert_clean(social_page["out"])
+    r, digest, busy = social_page["r"], social_page["digest"], social_page["busy"]
+    convs = [c for c in digest["conversations"] if c["t"] == digest["ticks"][busy]["t"]]
+    assert len(convs) >= 3
+    rec = json.loads(r["busy"])
+    assert rec["visible"] == len(convs) == rec["dom"][0]
+    assert rec["bubbles"] == [c["u"][-1]["text"] for c in convs]  # paused: the last utterance, in digest order
+    assert rec["arcs"] == sum(len(c["p"]) - 1 for c in convs)
+    walking = json.loads(r["walking"])  # phase 0.2: agents still walking, nobody speaks yet
+    assert walking["visible"] == 0 and walking["bubbles"] == [] and walking["arcs"] == 0
+    # utterances are spread over phase 0.4..1: the first at 0.4, the second after 1/n of it, the last at the end
+    conv = social_page["long_conv"]
+    first, second, late, end = (texts[[c["id"] for c in digest["conversations"] if c["t"] == conv["t"]].index(conv["id"])]
+                                for texts in json.loads(r["spread"]))
+    assert [first, second, late, end] == [conv["u"][0]["text"], conv["u"][1]["text"], conv["u"][-1]["text"], conv["u"][-1]["text"]]
+
+
+@needs_browser
+def test_shock_banner_and_marks(social_page):
+    assert_clean(social_page["out"])
+    r, digest, excl, rumour = social_page["r"], social_page["digest"], social_page["excl"], social_page["rumour"]
+    a00, a03 = (next(k for k, g in enumerate(digest["agents"]) if g["id"] == x) for x in ("a00", "a03"))
+    at = json.loads(r["excl"])
+    assert at["banner"].startswith("exclusion · " + digest["ticks"][social_page["i_excl"]]["time"])
+    assert "agent: a00" in at["banner"] and 'scope: {"id":"g00","kind":"group"}' in at["banner"]
+    assert at["marked"] == sorted(excl["targets"]) and at["about"] == excl["about"] == [a00]
+    after = json.loads(r["excl_next"])
+    assert after["banner"] is None and after["dom"][1] == 0  # the banner shows only at the shock's tick
+    assert after["marked"] == sorted(excl["targets"]) and after["about"] == [a00]  # marks last the day
+    next_day = json.loads(r["next_day"])
+    assert next_day["marked"] == [] and next_day["about"] == [] and next_day["banner"] is None
+    # the rumour (same day as the exclusion): its banner, and its rings next to the exclusion's
+    ru = json.loads(r["rumour"])
+    assert "rumour · " in ru["banner"] and "claim: a03 took the food" in ru["banner"] and "exclusion" not in ru["banner"]
+    assert set(rumour["targets"]) <= set(ru["marked"]) and rumour["about"] == [a03] and a03 in ru["about"]
+    assert (ru["marked"], ru["about"]) == _rings(digest, social_page["i_rumour"])
+    assert sorted(set(rumour["targets"]) | set(excl["targets"])) == ru["marked"]
+    # one scrubber mark per shock, at its tick
+    marks, listed = r["marks"].split("|")
+    assert listed == "shock-ticks"
+    assert json.loads(marks) == [[str(_index(digest, s["t"])), s["type"]] for s in digest["shocks"]]
+    # the text alternative names the shock and the conversations of the shown tick
+    n_conv = sum(c["t"] == excl["t"] for c in digest["conversations"])
+    assert f"{n_conv} conversations." in r["summary"] and "Shock: exclusion." in r["summary"]
+
+
+@needs_browser
+def test_piles_follow_logged_stock(social_page):
+    assert_clean(social_page["out"])
+    food, ticks = social_page["food"], social_page["pile_ticks"]
+    seen = dict(zip(ticks, json.loads(social_page["r"]["piles"]), strict=True))
+    (s0_t, s0_q), (s1_t, s1_q) = food["states"][0][:2], food["states"][1][:2]
+    shock_t, shock_q, derived = food["shock_stock"][0]
+    assert derived is False and s0_t < shock_t < s1_t
+    assert seen[0][0] == food["initial"] and seen[0][2] == "initial stock from config"
+    assert seen[s0_t][0] == s0_q and seen[s0_t][2] == f"stock as of tick {s0_t}"
+    assert seen[shock_t][0] == shock_q and "set by a shock" in seen[shock_t][2]
+    assert seen[s1_t - 1][0] == shock_q  # the shock's stock holds until the next logged point
+    assert seen[s1_t][0] == s1_q
+    scale = max(v for v in [food["initial"], food["init_capacity"]] + [x for s in food["states"] for x in s[1:3]]
+                + [s[1] for s in food["shock_stock"]] if v is not None)
+    for t, (stock, height, _title) in seen.items():
+        assert height == round(8 * stock / scale), t
+    assert seen[0][1] > seen[shock_t][1]
+    # floaters: this tick's ledger rows over the agents; vote marks over this tick's voters
+    digest = social_page["digest"]
+    ledger = json.loads(social_page["r"]["ledger"])
+    assert ledger["floaters"] == _floaters(digest, social_page["i_ledger"]) and len(ledger["floaters"]) >= 3
+    vote = json.loads(social_page["r"]["vote"])
+    t_vote = digest["ticks"][social_page["i_vote"]]["t"]
+    assert vote["votes"] == sorted([v["a"], v["yes"]] for v in digest["votes"] if v["t"] == t_vote)
+
+
+@needs_browser
+def test_rule_signs(social_page, viz_town_run):
+    assert_clean(social_page["out"])
+    digest = social_page["digest"]
+    seen = json.loads(social_page["r"]["signs"])
+    first = min(r["t"] for r in digest["rules"])
+    for i, (count, info) in enumerate(seen):
+        expected = _signs(digest, i)
+        assert count == len(expected), i
+        assert {k: v for k, v in info.items() if v is not None} == expected, i
+        if digest["ticks"][i]["t"] < first:
+            assert count == 0
+    i_first = _index(digest, first)
+    proposed = next(r for r in digest["rules"] if r["t"] == first and r["event"] == "proposed")
+    assert seen[i_first][1][proposed["id"]]["loc"] == proposed["loc"]
+    closing = {r["id"]: r for r in digest["rules"] if r["event"] in ("adopted", "rejected")}
+    open_rules = {r["id"] for r in digest["rules"] if r["event"] == "proposed"} - set(closing)
+    assert open_rules and all(seen[-1][1][rid] is not None for rid in open_rules)  # unclosed: shown at the last tick
+    for rid, close in closing.items():
+        i = _index(digest, close["t"])
+        assert seen[i][1][rid]["status"] == STATUS[close["event"]]
+        if i + 1 < len(seen):
+            assert seen[i + 1][1][rid] is None  # gone the tick after its closing tick
+    # at its closing tick the counts equal the sim's own logged map
+    for e in _events(viz_town_run):
+        if e.get("type") == "rule" and e.get("event") in ("adopted", "rejected"):
+            info = seen[_index(digest, e["tick"])][1][e["rule_id"]]
+            yes = sum(e["votes"].values())
+            assert [info["yes"], info["no"]] == [yes, len(e["votes"]) - yes], e["rule_id"]
+
+
+@needs_browser
+def test_scrub_back_clears_transients(social_page):
+    """Review Focus 2: back at tick 0 after playing, the page shows exactly the fresh tick-0 state."""
+    assert_clean(social_page["out"])
+    r = social_page["r"]
+    assert r["play"] is True and r["paused"] > 0  # playing got past tick 0
+    fresh, again = json.loads(r["scrub0"]), json.loads(r["scrub0_again"])
+    assert fresh["visible"] > 0 and fresh["piles"]  # tick 0 has bubbles and piles to compare
+    assert again == fresh
+
+
+@needs_browser
+def test_overlay_layers_do_not_eat_clicks(social_page):
+    assert_clean(social_page["out"])
+    layers = json.loads(social_page["r"]["layers"])
+    assert layers["pe"] == ["none"] * 4 and layers["bubblePe"] == "none"
+    assert layers["hit"] is True  # a click at a bubble's centre reaches the canvas
+
+
+# Edits to a copy of the reference run, all checked in one launch: a failed betrayal (tick 4), no
+# conversation at tick 11, pile cases (club_fund with nothing logged or configured, two configured
+# resources without capacity, capacity-only and quantity+capacity set_param shocks) and a proposer
+# who re-votes against their own rule.
+FAILED_BETRAYAL = {"agent": "a00", "ok": False, "reason": "insufficient", "taken": 0.0, "requested": 1.0, "resource": "food"}
+
+
+def _edited_run(viz_town_run: Path, tmp: Path) -> tuple[Path, dict]:
+    run = tmp / "run"
+    shutil.copytree(viz_town_run, run)
+    events = [e for e in _events(run) if not (e.get("type") == "conversation" and e.get("tick") == 11)]
+    custom = {"type": "shock", "shock_type": "custom", "targets": [], "controls": []}
+    _insert_at_tick(events, 4, {"type": "shock", "shock_type": "betrayal", "tick": 4, "day": 1, "targets": [], "controls": [],
+                                "details": FAILED_BETRAYAL})  # fmt: skip
+    for tick, day, effects in ((12, 2, [{"op": "set_param", "resource": "club_fund", "capacity": 1}]),
+                               (13, 2, [{"op": "set_param", "resource": "food", "capacity": 500}]),
+                               (21, 3, [{"op": "set_param", "resource": "food", "capacity": 10}]),
+                               (24, 4, [{"op": "set_param", "resource": "extra40", "quantity": 5, "capacity": 3}])):
+        _insert_at_tick(events, tick, dict(custom, tick=tick, day=day, details={"text": "edit", "effects": effects}))
+    # the proposer of a rule that closes later votes against it before the close
+    rules = [e for e in events if e.get("type") == "rule"]
+    closes = {e["rule_id"]: e for e in rules if e["event"] in ("adopted", "rejected")}
+    rule = next(e for e in rules if e["event"] == "proposed" and e["rule_id"] in closes
+                and closes[e["rule_id"]]["tick"] > e["tick"] + 1)
+    close = closes[rule["rule_id"]]
+    t_revote = rule["tick"] + 1
+    action = {"type": "action", "agent_id": rule["proposer_id"], "tick": t_revote, "location_id": rule["location_id"],
+              "kind": "vote", "ok": True, "reason": "ok", "rule_id": rule["rule_id"],
+              "intent": {"kind": "vote", "rule_id": rule["rule_id"], "vote": False}}
+    k = max(k for k, e in enumerate(events) if e.get("tick") == t_revote)
+    events.insert(k + 1, action)
+    close["votes"] = dict(close["votes"], **{rule["proposer_id"]: False})  # the sim's map: the re-vote replaced the seed
+    _write_events(run, events)
+    # resources: club_fund loses its config and state rows; two unbounded resources are configured
+    config = yaml.safe_load((run / "config.resolved.yaml").read_text(encoding="utf-8"))
+    config["resources"] = [r for r in config["resources"] if r["name"] != "club_fund"] + [
+        {"name": "extra40", "quantity": 40.0, "scope": "town", "scope_id": None, "regen_per_day": 0.0},
+        {"name": "zero", "quantity": 0.0, "scope": "town", "scope_id": None, "regen_per_day": 0.0},
+    ]
+    (run / "config.resolved.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    rows = (run / "resources.jsonl").read_text(encoding="utf-8").splitlines()
+    kept = [line for line in rows if not (json.loads(line).get("type") == "state" and json.loads(line).get("resource") == "club_fund")]
+    (run / "resources.jsonl").write_text("".join(line + "\n" for line in kept), encoding="utf-8")
+    return run, {"rule": rule["rule_id"], "proposer": rule["proposer_id"], "t_revote": t_revote, "t_close": close["tick"],
+                 "close_votes": close["votes"]}
+
+
+@pytest.fixture(scope="module")
+def edited_page(viz_town_run, tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("social_edited")
+    run, edits = _edited_run(viz_town_run, tmp)
+    html = write_html(run, tmp / "edited.html")
+    digest = _digest(html)
+    pile_ticks = [0, 12, 13, 20, 21, 22, 24, 31]
+    piles = f"JSON.stringify({json.dumps(pile_ticks)}.map((i) => (vizTest.setTick(i), ['food', 'club_fund', 'extra40', 'zero']" \
+            ".map((n) => [vizTest.pileStock(n), vizTest.pileHeight(n), vizTest.pileTitle(n)]))))"
+    revote = [_index(digest, t) for t in range(edits["t_revote"] - 1, edits["t_close"] + 1)]
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        ("betrayal", _eval(_at(_index(digest, 4)))),
+        ("quiet", _eval(_at(_index(digest, 11)))),
+        ("piles", _eval(piles)),
+        ("revote", _eval(f"JSON.stringify({json.dumps(revote)}.map((i) => (vizTest.setTick(i),"
+                         f" vizTest.signInfo({json.dumps(edits['rule'])}))))")),
+    ])  # fmt: skip
+    return {"out": out, "r": r, "digest": digest, "edits": edits, "pile_ticks": pile_ticks, "revote": revote}
+
+
+@needs_browser
+def test_failed_betrayal_banner_has_no_marks(edited_page):
+    assert_clean(edited_page["out"])
+    at = json.loads(edited_page["r"]["betrayal"])
+    assert at["banner"].startswith("betrayal · ")
+    assert "ok: false" in at["banner"] and "reason: insufficient" in at["banner"] and "taken: 0" in at["banner"]
+    assert at["marked"] == [] and at["about"] == []  # nothing happened, so nobody is marked
+    quiet = json.loads(edited_page["r"]["quiet"])  # a tick without a conversation
+    assert quiet["visible"] == 0 and quiet["bubbles"] == [] and quiet["arcs"] == 0 and quiet["dom"][0] == 0
+
+
+@needs_browser
+def test_piles_edge_cases(edited_page):
+    """Missing stock stays missing, a configured initial stock scales an unbounded pile, a zero
+    scale gives 0 layers, and capacity-only shocks clamp (derived) only a larger logged stock."""
+    assert_clean(edited_page["out"])
+    seen = dict(zip(edited_page["pile_ticks"], json.loads(edited_page["r"]["piles"]), strict=True))
+    digest = edited_page["digest"]
+    food = next(r for r in digest["resources"] if r["id"] == "food")
+    extra = next(r for r in digest["resources"] if r["id"] == "extra40")
+    for t, (f, club, x40, zero) in seen.items():
+        assert club == [None, None, None], t  # neither a stock point nor an initial stock: no pile
+        assert zero == [0, 0, "initial stock from config"], t  # S = 0: 0 layers, never NaN
+        if t < 24:
+            assert x40 == [40, 8, "initial stock from config"], t  # unbounded, initial only: S = 40
+    assert seen[12][0][0] == seen[13][0][0] == food["shock_stock"][0][1]  # capacity 500 above the stock: unchanged
+    assert seen[20][0][0] == food["states"][1][1] > 10
+    assert seen[21][0][0] == 10 and "derived" in seen[21][0][2] and "capacity 10" in seen[21][0][2]
+    assert seen[22][0][0] == 10  # until the next logged point (the day-end state row at 23)
+    assert extra["shock_stock"] == [[24, 3.0, True]]  # the digest: set_param quantity 5, capacity 3 -> min
+    assert seen[24][2] == [3, round(8 * 3 / 40), "clamped to capacity 3 by a shock (derived)"]
+
+
+@needs_browser
+def test_rule_proposer_revote_counted_once(edited_page):
+    assert_clean(edited_page["out"])
+    digest, edits = edited_page["digest"], edited_page["edits"]
+    proposer = next(k for k, g in enumerate(digest["agents"]) if g["id"] == edits["proposer"])
+    seen = json.loads(edited_page["r"]["revote"])
+    for i, info in zip(edited_page["revote"], seen, strict=True):
+        expected = _signs(digest, i)[edits["rule"]]
+        assert info == expected, i
+        votes = {proposer: True}
+        for v in digest["votes"]:
+            if v["rule"] == edits["rule"] and v["t"] <= digest["ticks"][i]["t"]:
+                votes[v["a"]] = v["yes"]
+        assert info["yes"] + info["no"] == len(votes)  # one entry per agent: never yes and no for one
+    assert seen[0]["yes"] >= 1  # before the re-vote the proposer's seed counts yes
+    yes = sum(edits["close_votes"].values())
+    assert [seen[-1]["yes"], seen[-1]["no"]] == [yes, len(edits["close_votes"]) - yes]  # the sim's map at close
+
+
+@needs_browser
+def test_no_text_detail_shows_omitted(viz_town_run, tmp_path, monkeypatch):
+    from llm_island.viz import build
+
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 1)
+    html = write_html(viz_town_run, tmp_path / "no_text.html")
+    digest = _digest(html)
+    assert digest["meta"]["detail"] == "no_text"
+    excl, rumour = _shocks(digest, "exclusion")[0], _shocks(digest, "rumour")[0]
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        ("excl", _eval(_at(_index(digest, excl["t"])))),
+        ("rumour", _eval(_at(_index(digest, rumour["t"])))),
+        ("note", _eval("(() => { const n = document.getElementById('detail-note'); return [n.textContent, getComputedStyle(n).display]; })()")),
+    ])  # fmt: skip
+    assert_clean(out)
+    for key in ("excl", "rumour"):
+        rec = json.loads(r[key])
+        assert rec["bubbles"] and all(text == OMITTED for text in rec["bubbles"])
+    banner = json.loads(r["excl"])["banner"]
+    assert "agent: a00" in banner and '"id":"g00"' in banner  # non-text details stay
+    assert "resource" not in banner and "claim: a03 took the food" in json.loads(r["rumour"])["banner"]
+    assert "no_text" in r["note"][0] and r["note"][1] != "none"
+
+
+@pytest.fixture(scope="module")
+def hostile_page(viz_hostile_run, tmp_path_factory):
+    from llm_island.chaos.scenario import HOSTILE_TEXT
+
+    tmp = tmp_path_factory.mktemp("social_hostile")
+    html = write_html(viz_hostile_run, tmp / "hostile.html")
+    digest = _digest(html)
+    events = _events(viz_hostile_run)
+    convs = [e for e in events if e.get("type") == "conversation" and e.get("utterances")]
+    t_text0 = next(c["tick"] for c in convs if c["utterances"][-1]["text"] == HOSTILE_TEXT[0])
+    t_long = next(c["tick"] for c in convs if c["utterances"][-1]["text"] == HOSTILE_TEXT[7])
+    # the RTL utterance: show it at the phase where it is due
+    rtl = next(c for c in convs if any(u["text"] == HOSTILE_TEXT[4] for u in c["utterances"]))
+    k = next(k for k, u in enumerate(rtl["utterances"]) if u["text"] == HOSTILE_TEXT[4])
+    phase = 0.4 + 0.6 * (k + 0.5) / len(rtl["utterances"])
+    t_custom = next(s["t"] for s in digest["shocks"] if s["type"] == "custom")
+    label = "document.getElementById('tick-label').textContent"
+    widths = "JSON.stringify([...document.querySelectorAll('#bubbles .bubble')].map((b) => [b.getBoundingClientRect().width," \
+             " getComputedStyle(b).unicodeBidi, b.textContent.length]))"
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        ("custom", _eval(_at(_index(digest, t_custom)))),
+        ("text0", _eval(_at(_index(digest, t_text0)))),
+        ("injected", _eval("document.querySelectorAll('#bubbles img, #bubbles script, #banner img, #banner script,"
+                           " #floaters img, #floaters script, #pile-labels img, #pile-labels script').length")),
+        ("long", _eval(_at(_index(digest, t_long)))),
+        ("widths", _eval(f"(async () => {{ {_FRAMES} return {widths}; }})()")),
+        ("rtl", _eval(f"(async () => {{ vizTest.setTick({_index(digest, rtl['tick'])}); const before = {label};"
+                      f" VIZ.state.phase = {phase}; {_FRAMES}"
+                      f" return JSON.stringify([before, {label}, vizTest.bubbleTexts(), JSON.parse({widths})]); }})()")),
+    ])  # fmt: skip
+    return {"out": out, "r": r, "digest": digest, "rtl_tick": rtl["tick"], "HOSTILE_TEXT": HOSTILE_TEXT}
+
+
+@needs_browser
+def test_hostile_text_inert_in_page(hostile_page):
+    assert_clean(hostile_page["out"])  # a CSP-blocked handler would show as a console error
+    r, hostile = hostile_page["r"], hostile_page["HOSTILE_TEXT"]
+    assert r["injected"] == 0
+    assert "<script>alert(3)</script> the bank failed" in json.loads(r["custom"])["banner"]
+    assert hostile[0] in json.loads(r["text0"])["bubbles"]
+
+
+@needs_browser
+def test_long_and_bidi_text_contained(hostile_page):
+    """Review Focus 3: a 3000-character word wraps inside a bubble at most 320 px wide; an RTL
+    override in an utterance does not flip the tick label."""
+    assert_clean(hostile_page["out"])
+    r, hostile, digest = hostile_page["r"], hostile_page["HOSTILE_TEXT"], hostile_page["digest"]
+    long_text = "A" * 400 + "…"
+    assert long_text in json.loads(r["long"])["bubbles"]
+    widths = json.loads(r["widths"])
+    assert any(n == len(long_text) for _, _, n in widths)
+    assert all(0 < w <= 320 and bidi == "isolate" for w, bidi, _ in widths), widths
+    before, after, texts, rtl_widths = json.loads(r["rtl"])
+    assert hostile[4] in texts
+    assert all(bidi == "isolate" for _, bidi, _ in rtl_widths)
+    i = _index(digest, hostile_page["rtl_tick"])
+    row = digest["ticks"][i]
+    assert before == after == f"tick {row['t']} ({i + 1} of {len(digest['ticks'])}) · {row['time']}"

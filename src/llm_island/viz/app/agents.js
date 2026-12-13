@@ -84,6 +84,13 @@
       return [frame.door[0] + dx * frame.tx + dz * frame.nx, frame.door[1] + dx * frame.tz + dz * frame.nz];
     }
 
+    // The door frame of a location, or null when the layout does not have it: {door: [x, z],
+    // nx, nz (outward normal), tx, tz (along the facade), name}. A copy, so callers cannot move it.
+    VIZ.doorFrame = function (locationId) {
+      const frame = frames.get(locationId);
+      return frame ? Object.assign({}, frame, { door: frame.door.slice() }) : null;
+    };
+
     VIZ.slotWorld = function (locationId, k, count) {
       const frame = frames.get(locationId);
       if (!frame) return null;
