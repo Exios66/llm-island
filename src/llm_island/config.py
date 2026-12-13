@@ -8,7 +8,8 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, get_args
+from types import UnionType
+from typing import Any, Literal, Union, get_args, get_origin
 
 import yaml
 from pydantic import (
@@ -49,6 +50,13 @@ def _has_number(annotation: Any) -> bool:
     return any(_has_number(arg) for arg in get_args(annotation))
 
 
+def _takes_text(annotation: Any) -> bool:
+    """Whether `annotation` has a union that also takes text (a schedule: a name or days)."""
+    if get_origin(annotation) in (Union, UnionType) and str in get_args(annotation):
+        return True
+    return any(_takes_text(arg) for arg in get_args(annotation))
+
+
 def _has_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return True
@@ -72,8 +80,10 @@ class _Strict(BaseModel):
     def _no_booleans_for_numbers(cls, value: Any, info: ValidationInfo) -> Any:
         field = cls.model_fields.get(info.field_name or "")
         if field is not None and _has_number(field.annotation) and _has_bool(value):
-            got = f"{value!r}" if isinstance(value, bool) else f"a boolean in {value!r}"
-            raise ValueError(f"expected a number, got {got}")
+            wanted = ("a list of days or a schedule name" if _takes_text(field.annotation)
+                      else "a number")
+            where = "" if isinstance(value, bool) else f" (in {value!r})"
+            raise ValueError(f"expected {wanted}, not true/false{where}")
         return value
 
 

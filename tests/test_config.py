@@ -235,7 +235,7 @@ def test_structure_spec_values_out_of_range_are_config_errors(smoke_dict, sectio
 @pytest.mark.parametrize("value", [True, False])
 def test_boolean_is_not_a_model_number(smoke_dict, field, value):
     smoke_dict["models"]["mock"][field] = value
-    with pytest.raises(ConfigError, match=rf"models\.mock\.{field}: expected a number"):
+    with pytest.raises(ConfigError, match=rf"models\.mock\.{field}: expected a number, not true/false$"):
         build(smoke_dict)
 
 
@@ -247,14 +247,25 @@ def test_boolean_is_not_a_model_number(smoke_dict, field, value):
     (lambda d: d["structure"]["households"].update(size_range=[True, 3]), r"size_range"),
     (lambda d: d["resources"][0].update(quantity=True), r"resources\.0\.quantity"),
     (lambda d: d["shocks"][0].update(tick=False), r"shocks\.0\.tick"),
-    (lambda d: d["measurement"]["individual"].update(swls=[True]), r"measurement\.individual"),
     (lambda d: d["measurement"]["attitude_probes"][0].update(scale=[True, 7]), r"scale"),
     (lambda d: d["runtime"].update(concurrency=True) if "runtime" in d
      else d.update(runtime={"concurrency": True}), r"runtime\.concurrency"),
 ])
 def test_boolean_is_not_a_number_anywhere(smoke_dict, setup, where):
     setup(smoke_dict)
-    with pytest.raises(ConfigError, match=rf"{where}: expected a number"):
+    with pytest.raises(ConfigError, match=rf"{where}: expected a number, not true/false"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("setup, where", [
+    (lambda d: d["measurement"]["individual"].update(swls=True), r"measurement\.individual"),
+    (lambda d: d["measurement"]["group"].update(cohesion=[1, False]), r"measurement\.group"),
+    (lambda d: d["measurement"]["attitude_probes"][0].update(schedule=True),
+     r"measurement\.attitude_probes\.0\.schedule"),
+])
+def test_boolean_is_not_a_schedule(smoke_dict, setup, where):
+    setup(smoke_dict)
+    with pytest.raises(ConfigError, match=rf"{where}: expected a list of days or a schedule name, not true/false"):
         build(smoke_dict)
 
 
