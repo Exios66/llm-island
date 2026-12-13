@@ -351,7 +351,7 @@ def test_quality_hash_and_sprites_not_tone_mapped(viz_town_run, tmp_path):
     assert tone["toneMapping"] == ACES_FILMIC
     kinds = Counter(kind for kind, _ in tone["sprites"])
     assert kinds["agent"] == len(digest["agents"]) and kinds["vote"] >= 1 and kinds["board"] >= 1, kinds
-    assert set(kinds) == {"agent", "vote", "board"}, kinds  # no sprite of another, unchecked kind
+    assert set(kinds) == {"agent", "vote", "board", "sun-disc", "moon-disc"}, kinds  # no sprite of another, unchecked kind (the sky discs are unlit scenery)
     assert all(flag is False for _, flag in tone["sprites"]), tone["sprites"]
     meshes = Counter(kind for kind, _ in tone["marks"])
     assert meshes["pile"] >= 1 and meshes["arcs"] == 1, meshes
@@ -505,6 +505,23 @@ TICKS_CHECK = """
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
 
+# The animated sky at a night tick and a noon tick (after two frames each), the drift between
+# them, two paused reads of the clouds, and the clouds' quality switch low -> medium -> low.
+ANIMATED_SKY_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const out = {};
+  vizTest.setTick(__NIGHT__); await frames(); out.night = vizTest.sky();
+  vizTest.setTick(__NOON__); await frames(); out.noon = vizTest.sky();
+  await frames(); out.noonAgain = vizTest.sky().cloudX;
+  out.quality = [VIZ.quality()];
+  out.lowClouds = vizTest.sky().cloudsVisible;
+  VIZ.setQuality("medium"); await frames(); out.quality.push(VIZ.quality()); out.mediumClouds = vizTest.sky().cloudsVisible;
+  VIZ.setQuality("low"); await frames(); out.backLow = vizTest.sky().cloudsVisible;
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
 # Pause mid-walk at tick T (phase 0.2): the paused view is phase 1 (positions and, after a frame,
 # sprites at the tick's slots); the next play resumes at 0.2.
 PAUSE_MID_CHECK = """
@@ -642,6 +659,7 @@ def agents_page(viz_town_run, tmp_path_factory):
         ("stable", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => Array.from({ length: vizTest.agentCount() },"
                          " (_, a) => VIZ.agentPositionAt(a, i, 1))))")),
         ("toward", _eval(TOWARD_CHECK)),
+        ("sky", _eval(ANIMATED_SKY_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "t_move": t_move, "first": first, "mixed": mixed, "night": night,
@@ -822,6 +840,37 @@ def test_sky_follows_tick_clock(agents_page):
 
 
 @needs_browser
+@needs_browser
+@pytest.mark.browser_smoke
+def test_animated_sky(agents_page):
+    assert_clean(agents_page["out"])
+    sky = json.loads(agents_page["r"]["sky"])
+    night, noon = sky["night"], sky["noon"]
+    assert night["starsOpacity"] > 0.5 and night["starsVisible"]
+    assert night["sunVisible"] is False and night["moonVisible"] is True
+    assert noon["starsOpacity"] == 0 and noon["sunVisible"] is True and noon["moonVisible"] is False
+    assert noon["cloudX"] == sky["noonAgain"]  # paused: nothing drifts
+    assert night["cloudX"] != noon["cloudX"]  # a different tick is a different playback time
+    assert sky["quality"][0] == "low" and sky["lowClouds"] is False and noon["cloudsVisible"] is False
+    assert sky["mediumClouds"] is True and sky["backLow"] is False  # the optional group follows the level
+    assert 10 <= noon["cloudCount"]
+    assert noon["raycast"] is True  # sky scenery is excluded from picking
+
+
+@needs_browser
+@pytest.mark.browser_smoke
+def test_dome_matches_fog_seam(agents_page):
+    """Fog mixes in after tone mapping, so fully fogged terrain is exactly the fog colour. The
+    dome therefore is not tone mapped either, replaces the raw background, and its horizon
+    vertices are exactly the fog colour: no seam where far terrain meets the sky."""
+    assert_clean(agents_page["out"])
+    noon = json.loads(agents_page["r"]["sky"])["noon"]
+    assert noon["domeToneMapped"] is False and noon["background"] is None
+    assert noon["bottom"] == pytest.approx(noon["fog"], abs=1e-6)
+
+
+@needs_browser
+@pytest.mark.browser_smoke
 def test_mood_tint(agents_page):
     """No esm_affect record yet: no tint. Positive mood tints warm (red over blue), negative cool."""
     assert_clean(agents_page["out"])

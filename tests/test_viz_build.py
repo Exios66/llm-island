@@ -489,6 +489,82 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
         assert out[key] == [{"error": webgl}, False, webgl], key
 
 
+_SKY_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const lum = (hex) => {
+    const c = new THREE.Color(hex);
+    return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+  };
+  const hours = [null, NaN, "x", Infinity, ...Array.from({ length: 49 }, (_, i) => i / 2)];
+  out.exposure = hours.map((h) => VIZ.skyColours(h).exposure);
+  out.stars = [0, 12, 8, 17, 23, null].map((h) => VIZ.skyColours(h).stars);
+  out.nullIsNoon = JSON.stringify(VIZ.skyColours(null)) === JSON.stringify(VIZ.skyColours(12));
+  const noon = VIZ.skyColours(12), night = VIZ.skyColours(0);
+  out.noonZenithBelowHorizon = lum(noon.zenith) < lum(noon.horizon);
+  out.nightBelowNoon = lum(night.horizon) < lum(noon.horizon);
+  out.starsMonotone = [8, 9, 10, 12, 15, 17].every((h) => VIZ.skyColours(h).stars === 0);
+  VIZ.state = { tick: 3, phase: 0.5 };
+  out.time = VIZ.playbackTime();
+  VIZ.state = {};
+  out.timeBad = VIZ.playbackTime();
+  // clouds: deterministic, +0.6 x per unit time, wrapping
+  const a = VIZ.makeClouds(THREE, 12), b = VIZ.makeClouds(THREE, 12);
+  out.count = a.centres(0).length;
+  out.deterministic = JSON.stringify(a.centres(7.5)) === JSON.stringify(b.centres(7.5));
+  const c0 = a.centres(4), c1 = a.centres(14);
+  out.shift = c0.map((p, i) => (((c1[i][0] - p[0]) % a.span) + a.span) % a.span);
+  out.sameYZ = c0.every((p, i) => p[1] === c1[i][1] && p[2] === c1[i][2]);
+  out.heights = c0.map((p) => p[1]);
+  out.inside = a.centres(1234.5).every((p) => Math.abs(p[0]) <= a.span / 2);
+  a.update(14);
+  out.matrixMoved = a.mesh.count > 0 && a.mesh.castShadow === false;
+  out.noRaycast = a.mesh.raycast !== THREE.InstancedMesh.prototype.raycast;
+  const big = VIZ.makeClouds(THREE, 2000);
+  out.bigSpan = big.span;
+  // animate registry: runs only when time changed
+  let calls = 0;
+  VIZ.onAnimate(() => (calls += 1));
+  VIZ.animate(5); VIZ.animate(5); VIZ.animate(6);
+  out.calls = calls;
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_sky(tmp_path):
+    """The sky in node with the real three.js: skyColours is pure and bounded, the playback
+    time is tick plus phase, clouds are seeded and drift +0.6 x per unit time (wrapping), and
+    VIZ.animate only runs its groups when the time changed."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "sky_check.js"
+    script.write_text(_SKY_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert all(0.85 <= e <= 1.1 for e in out["exposure"]), out["exposure"]
+    assert out["stars"] == [1, 0, 0, 0, 1, 0]
+    assert out["nullIsNoon"] and out["noonZenithBelowHorizon"] and out["nightBelowNoon"] and out["starsMonotone"]
+    assert out["time"] == 3.5 and out["timeBad"] == 0
+    assert 10 <= out["count"] <= 16
+    assert out["deterministic"] and out["sameYZ"] and out["inside"] and out["matrixMoved"] and out["noRaycast"]
+    assert all(45 <= h <= 60 for h in out["heights"]), out["heights"]
+    assert all(s == pytest.approx(6.0) for s in out["shift"]), out["shift"]
+    assert out["bigSpan"] <= 1000  # a huge island does not spread the clouds thin
+    assert out["calls"] == 2
+
+
 # look.js in node with the real three.js: the pure pixel-art generator.
 _LOOK_CHECK = r"""
 const fs = require("fs");
