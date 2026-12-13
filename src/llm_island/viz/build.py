@@ -14,7 +14,7 @@ import click
 from llm_island.viz.digest import DETAIL_LEVELS, RunFiles, build_digest, load_run
 from llm_island.viz.vendored import read_three
 
-APP_FILES: tuple[str, ...] = ("util.js", "main.js")
+APP_FILES: tuple[str, ...] = ("util.js", "scene.js", "main.js")
 DIGEST_BUDGET_BYTES = 2_500_000
 HTML_BUDGET_BYTES = 3_500_000
 REFERENCE_HTML_BYTES = 1_200_000

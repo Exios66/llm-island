@@ -49,7 +49,6 @@
   }
 
   function changed(digest) {
-    test.revision = (test.revision || 0) + 1;
     byId("scrub").value = String(state.tick);
     byId("play").textContent = state.playing ? "Pause" : "Play";
     updateLabel(digest);
@@ -143,5 +142,8 @@
     frameLoop(digest);
   }
 
-  boot().catch((err) => VIZ.fatal("Could not start the viewer: " + (err && err.message ? err.message : err)));
+  // A module that already reported why it stopped (e.g. no WebGL) keeps its message.
+  boot().catch((err) => {
+    if (byId("fatal").hidden) VIZ.fatal("Could not start the viewer: " + (err && err.message ? err.message : err));
+  });
 })();

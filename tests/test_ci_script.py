@@ -254,7 +254,7 @@ def test_deep_runs_at_least_two_workers_and_passes_the_scenario_timeout(monkeypa
     monkeypatch.setattr(ci.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0))
     assert ci.main(["deep", "--seed", "5", "--out", str(tmp_path), "--scenario-timeout", "90"]) == 0
     assert ci.main(["deep", "--seed", "5", "--out", str(tmp_path), "--workers", "1"]) == 0
-    timed, untimed = seen
+    timed, untimed = [cmd for cmd in seen if "chaos" in cmd]
     assert timed[timed.index("--workers") + 1] == "2"  # auto on one core: still a worker process
     assert timed[timed.index("--scenario-timeout") + 1] == "90"
     assert untimed[untimed.index("--workers") + 1] == "1" and "--scenario-timeout" not in untimed
@@ -465,3 +465,168 @@ def test_deep_gate_treats_a_should_deep_error_as_a_failure(
     assert out.read_text().strip() == expected_output
     if expected_rc:
         assert f"exit code {code}" in result.stderr
+
+
+# --- browser-test tiering ------------------------------------------------------------------
+
+
+def _load_ci_at(script: Path):
+    """scripts/ci loaded from `script`, so its ROOT is that copy's repository. No bytecode is
+    written (it would be an untracked file in that repository)."""
+    loader = importlib.machinery.SourceFileLoader("scripts_ci_copy", str(script))
+    spec = importlib.util.spec_from_loader("scripts_ci_copy", loader)
+    module = importlib.util.module_from_spec(spec)
+    saved, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = saved
+    return module
+
+
+def test_changed_files_matches_cmd_changed(repo, capsys):
+    copy = _load_ci_at(repo / "scripts" / "ci")
+    assert copy._changed_files(None) == [] == copy._changed_files("HEAD")
+    assert _run(repo, "changed", "--base", "HEAD").stdout == "no\n"
+    (repo / "src" / "pkg.py").write_text("v2\n")
+    (repo / "src" / "new_module.py").write_text("x = 1\n")  # untracked
+    (repo / "docs" / "notes.md").write_text("v2\n")  # not a code path
+    assert copy._changed_files("HEAD") == ["src/new_module.py", "src/pkg.py"] == copy._changed_files(None)
+    assert _run(repo, "changed", "--base", "HEAD").stdout == "yes\n"
+    assert copy._changed_files("no-such-ref") is None
+    assert "assuming a change" in capsys.readouterr().err
+
+
+def test_include_browser(monkeypatch):
+    def changed(files):
+        monkeypatch.setattr(ci, "_changed_files", lambda base: files)
+
+    changed(["src/llm_island/cli.py"])
+    assert ci.include_browser("HEAD", force=True) is True
+    for files in (["src/llm_island/viz/x.js"], ["tests/test_viz_build.py"], ["tests/viz_support.py"],
+                  ["tests/conftest.py"], ["tests/fixtures/viz_town.yaml"], ["tests/fixtures/viz_hostile.yaml"],
+                  ["README.md", "src/llm_island/viz/app/scene.js"]):  # fmt: skip
+        changed(files)
+        assert ci.include_browser("HEAD", force=False) is True, files
+    for files in (["src/llm_island/cli.py"], ["README.md"], [], ["src/llm_island/vizier.py"],
+                  ["tests/fixtures/smoke.yaml"], ["tests/chaos/conftest.py"]):
+        changed(files)
+        assert ci.include_browser("HEAD", force=False) is False, files
+    changed(None)  # git failed: when in doubt, run
+    assert ci.include_browser("HEAD", force=False) is True
+
+
+def test_fast_files_drops_browser_file_unless_included():
+    files = ["tests/test_a.py", ci.VIZ_BROWSER_FILE, "tests/test_viz_build.py"]
+    assert ci.fast_files(files, include=False) == ["tests/test_a.py", "tests/test_viz_build.py"]
+    assert ci.fast_files(files, include=True) == files
+    assert ci.VIZ_BROWSER_FILE == "tests/test_viz_browser.py" and ci.VIZ_BROWSER_FILE in ci._test_files()
+
+
+def _capture_run(seen):
+    def run_processes(cmds, budget_s, grace_s):
+        seen.extend(cmds)
+        return {"outputs": ["1 passed"] * len(cmds), "codes": [0] * len(cmds), "seconds": [1.0] * len(cmds),
+                "wall": 1.0, "stopped": []}  # fmt: skip
+
+    return run_processes
+
+
+def test_fast_skips_browser_tests_for_unrelated_changes(monkeypatch, capsys, two_cores):
+    seen = []
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["README.md", "src/llm_island/cli.py"])
+    monkeypatch.setattr(ci, "run_processes", _capture_run(seen))
+    assert ci.main(["fast", "--base", "origin/staging"]) == 0
+    assert len(seen) == 2 and not any(ci.VIZ_BROWSER_FILE in cmd for cmd in seen)
+    assert "tests/test_viz_build.py" in [arg for cmd in seen for arg in cmd]
+    assert "browser tests: skipped (no viz path changed; use --browser to force)" in capsys.readouterr().out
+
+
+def test_fast_runs_browser_tests_when_viz_changed(monkeypatch, capsys, two_cores):
+    bases, seen = [], []
+    monkeypatch.setattr(ci, "_changed_files", lambda base: bases.append(base) or ["src/llm_island/viz/app/scene.js"])
+    monkeypatch.setattr(ci, "run_processes", _capture_run(seen))
+    assert ci.main(["fast", "--base", "abc123"]) == 0
+    assert bases == ["abc123"]
+    assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1
+    out = capsys.readouterr().out
+    assert "browser tests: included (" in out and "src/llm_island/viz/app/scene.js" in out
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["README.md"])
+    seen.clear()
+    assert ci.main(["fast", "--browser"]) == 0
+    assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1
+    assert "browser tests: included (--browser)" in capsys.readouterr().out
+
+
+@pytest.fixture
+def one_core(monkeypatch):
+    monkeypatch.setattr(ci, "_cpus", lambda: 1)
+
+
+def test_fast_single_process_ignores_browser_file(monkeypatch, one_core):
+    seen = []
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
+    monkeypatch.setattr(ci, "run_processes", _capture_run(seen))
+    assert ci.main(["fast"]) == 0
+    assert len(seen) == 1 and f"--ignore={ci.VIZ_BROWSER_FILE}" in seen[0]
+    seen.clear()
+    assert ci.main(["fast", "--browser"]) == 0
+    assert len(seen) == 1 and not any(arg.startswith("--ignore") for arg in seen[0])
+
+
+def _fake_deep(monkeypatch, chaos_code, browser_code, calls):
+    def run(cmd, **kw):
+        calls.append((cmd, kw))
+        code = browser_code if ci.VIZ_BROWSER_FILE in cmd else chaos_code
+        return subprocess.CompletedProcess(cmd, code)
+
+    monkeypatch.setattr(ci.subprocess, "run", run)
+
+
+@pytest.mark.parametrize(("chaos_code", "browser_code", "expected"), [(0, 0, 0), (1, 0, 1), (0, 1, 1), (3, 1, 3)])
+def test_deep_runs_browser_tests_after_chaos(monkeypatch, tmp_path, chaos_code, browser_code, expected):
+    calls = []
+    _fake_deep(monkeypatch, chaos_code, browser_code, calls)
+    assert ci.main(["deep", "--seed", "5", "--out", str(tmp_path)]) == expected
+    assert len(calls) == 2  # the browser tests run even after a failing chaos run
+    (chaos_cmd, _), (browser_cmd, browser_kw) = calls
+    assert "chaos" in chaos_cmd
+    assert browser_cmd == [sys.executable, "-m", "pytest", "-q", ci.VIZ_BROWSER_FILE]
+    assert browser_kw["cwd"] == ci.ROOT
+
+
+@pytest.mark.parametrize("caller", [None, "0"])
+def test_deep_requires_browser(monkeypatch, tmp_path, caller):
+    if caller is None:
+        monkeypatch.delenv("VIZ_REQUIRE_BROWSER", raising=False)
+    else:
+        monkeypatch.setenv("VIZ_REQUIRE_BROWSER", caller)
+    calls, browser_runs = [], []
+    real_run = subprocess.run
+    no_node = tmp_path / "empty-bin"
+    no_node.mkdir()
+
+    def run(cmd, **kw):
+        calls.append((cmd, kw))
+        if ci.VIZ_BROWSER_FILE not in cmd:
+            return subprocess.CompletedProcess(cmd, 0)  # the chaos run passes
+        if caller is None:  # the environment is checked below; one real run (caller "0") is enough
+            return subprocess.CompletedProcess(cmd, 0)
+        # The real browser run, on a PATH without node, so browser_available() is False there;
+        # only the availability test, to keep this cheap.
+        env = {**kw["env"], "PATH": str(no_node)}
+        result = real_run([*cmd, "-p", "no:cacheprovider", "-k", "test_browser_available_when_required"],
+                          cwd=kw.get("cwd"), env=env, capture_output=True, text=True, check=False)  # fmt: skip
+        browser_runs.append(result)
+        return result
+
+    monkeypatch.setattr(ci.subprocess, "run", run)
+    code = ci.main(["deep", "--seed", "5", "--out", str(tmp_path / "out")])
+    ((_cmd, kw),) = [c for c in calls if ci.VIZ_BROWSER_FILE in c[0]]
+    assert kw["env"]["VIZ_REQUIRE_BROWSER"] == "1"
+    if caller is None:
+        return
+    assert code == 1  # the browser run failed, so deep fails though the chaos run passed
+    (result,) = browser_runs
+    assert "1 failed" in result.stdout and "skipped" not in result.stdout, result.stdout + result.stderr
+    assert "test_browser_available_when_required" in result.stdout

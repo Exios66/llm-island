@@ -301,3 +301,99 @@ def test_viewer_nits_in_source():
     assert "row.t" in main_js and '"tick " + state.tick' not in main_js
     assert "if (state.playing) state.phase = 0" not in main_js and "state.phase >= 1) state.phase = 0" in main_js
     assert "@media" in (APP_DIR / "viz.css").read_text(encoding="utf-8")
+
+
+_SCENE_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, scene, three] = process.argv.slice(2);
+global.window = {};
+const fatal = { textContent: "", hidden: true };
+let context = null; // what canvas.getContext("webgl2") returns
+global.document = {
+  createElement: () => ({ getContext: () => context, addEventListener() {} }),
+  getElementById: (id) => (id === "fatal" ? fatal : null),
+};
+eval(fs.readFileSync(util, "utf8") + "\n" + fs.readFileSync(scene, "utf8") + "; global.VIZ = VIZ;");
+
+const box = (kind, extra) => Object.assign({ kind, x: 8, z: 0, angle: 0, w: 4, d: 4 }, extra);
+const hostile = {
+  radius: 12,
+  square: { x: 0, z: 0, size: 4 },
+  locations: {
+    a: box("home"),
+    b: box("civic", { x: 0, z: 8, angle: 90, w: 6, d: 6 }),
+    c: box("constructor"), d: box("hasOwnProperty"), e: box("toString"), f: box("spaceship"), g: box(null),
+    h: box("home", { w: null }), i: box("workplace", { d: "5" }), j: box("commercial", { w: -3 }),
+    k: box("group_venue", { angle: null }), l: box("home", { x: NaN }), m: null, n: "x", o: [1, 2],
+  },
+  paths: [[[0, 4], [0, 8]], [[1, 2], null, "x", [3], { 0: 1, 1: 2 }], "junk", [[NaN, 1], [2, 2]], null, 7],
+  trees: [[3, 3], [null, 1], "t", [4]],
+};
+const run = (fn) => {
+  try {
+    return { ok: fn() };
+  } catch (err) {
+    return { error: String(err && err.message) };
+  }
+};
+
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const island = VIZ.buildIsland(THREE, hostile);
+  out.kinds = Object.keys(island.built).sort();
+  out.buildings = island.root.children.filter((c) => c.name.startsWith("building:")).map((c) => c.name).sort();
+  out.paths = island.root.getObjectByName("paths").count;
+  out.trunks = island.root.getObjectByName("trunks").count;
+  out.square = Boolean(island.root.getObjectByName("square"));
+  const noSquare = VIZ.buildIsland(THREE, { radius: 12, square: { x: 0, z: 0, size: "8" }, locations: [], paths: { a: 1 } });
+  out.noSquare = [Boolean(noSquare.root.getObjectByName("square")), noSquare.root.getObjectByName("paths").count];
+  out.badRadius = [null, -1, "40", Infinity, undefined].map((r) => run(() => VIZ.buildIsland(THREE, { radius: r }).radius));
+  out.noLayout = run(() => VIZ.buildIsland(THREE, null));
+  // A very large island stays cheap: the terrain is not one object or instance per cell.
+  const t0 = Date.now();
+  const big = VIZ.buildIsland(THREE, { radius: 2000 });
+  out.big = { ms: Date.now() - t0, vertices: 0, instances: 0 };
+  big.root.traverse((o) => {
+    if (o.isMesh) out.big.vertices += o.geometry.attributes.position.count;
+    if (o.isInstancedMesh) out.big.instances += o.count;
+  });
+  // WebGL: a null context, then a context the renderer constructor throws on.
+  for (const [key, ctx] of [["nullContext", null], ["rendererThrows", {}]]) {
+    context = ctx;
+    fatal.textContent = "";
+    fatal.hidden = true;
+    out[key] = [run(() => VIZ.buildScene(THREE, hostile)), fatal.hidden, fatal.textContent];
+  }
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
+    """scene.js with the real three.js in node (no browser): malformed layout entries are
+    skipped, never drawn at an invented size; no radius means no island; no WebGL context, or
+    a renderer constructor that throws, ends in VIZ.fatal with the WebGL message."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "scene_check.js"
+    script.write_text(_SCENE_CHECK, encoding="utf-8")
+    proc = subprocess.run(["node", str(script), str(APP_DIR / "util.js"), str(APP_DIR / "scene.js"), str(three)],
+                          capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["kinds"] == ["civic", "home"]
+    assert out["buildings"] == ["building:a", "building:b"]
+    assert out["paths"] == 5  # only (0,4)-(0,8): z = 4..8 outside the square; every bad point dropped
+    assert out["trunks"] == 1 and out["square"] is True
+    assert out["noSquare"] == [False, 0]
+    island_error = "The island cannot be drawn: the run's layout has no valid radius."
+    assert out["badRadius"] == [{"error": island_error}] * 5 and out["noLayout"] == {"error": island_error}
+    # radius 2000 has about 12.6 million cells; the terrain is built per row (linear in radius)
+    assert out["big"]["instances"] < 1000 and out["big"]["vertices"] < 300_000, out["big"]
+    webgl = "WebGL is not available in this browser; the replay needs WebGL."
+    for key in ("nullContext", "rendererThrows"):
+        assert out[key] == [{"error": webgl}, False, webgl], key

@@ -1,17 +1,29 @@
 #!/usr/bin/env python3
 """The only CI entry point: run it the same way on a laptop, a git hook or any CI service.
 
-    scripts/ci fast                     unit tests + chaos fast tier; fails past FAST_BUDGET_S
+    scripts/ci fast [--base REF] [--browser]
+                                        unit tests + chaos fast tier; fails past FAST_BUDGET_S;
+                                        the browser tests only when viz paths changed since REF
     scripts/ci deep [--budget-minutes 30] [--workers auto] [--out chaos-out] [--seed N]
                     [--scenario-timeout S]
                                         chaos deep tier from a random (printed) seed until
-                                        the budget is spent
+                                        the budget is spent, then the browser tests (required)
     scripts/ci changed --base REF       prints yes/no: did code paths change since REF (exit 0)
     scripts/ci should-deep --since 7d   exit 0 only if src/, tests/chaos/ or scripts/ci changed
                                         in the window (so a scheduled deep run on an idle repo
                                         does nothing)
 
 Standard library only; the repository is the parent of this script's directory.
+
+Browser tests (tests/test_viz_browser.py: Node + Playwright + headless Chromium)
+- deep always runs them, after the chaos run (whatever its exit code), with VIZ_REQUIRE_BROWSER=1
+  in their environment: a missing Node, Playwright or Chromium fails the deep tier instead of
+  skipping. deep exits non-zero if either step failed.
+- fast runs them only when a changed path (`git diff --name-only REF` over the code paths, plus
+  untracked files; no --base means HEAD, i.e. uncommitted changes) starts with one of VIZ_PATHS,
+  when the changed files cannot be listed (when in doubt, run), or with --browser. It prints
+  "browser tests: included (<why>)" or "browser tests: skipped (...)". Every other test file
+  always runs. Without Node or Playwright the browser tests skip in fast.
 
 Fast tier budget (spec §7 and §10.7)
 - FAST_BUDGET_S = 60 s of wall-clock for all of `scripts/ci fast`, on a 2-core machine, with at
@@ -82,10 +94,10 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 FILE_SECONDS = {
     "tests/test_chaos.py": 13.5, "tests/test_chaos_runner.py": 17.0, "tests/test_cli.py": 12.5,
     "tests/test_chaos_stats.py": 5.5, "tests/test_chaos_invariants.py": 5.0, "tests/test_check_pr_body.py": 5.5,
-    "tests/test_ci_script.py": 5.5, "tests/test_chaos_scenario.py": 4.0, "tests/test_runner.py": 3.5,
+    "tests/test_ci_script.py": 7.0, "tests/test_chaos_scenario.py": 4.0, "tests/test_runner.py": 3.5,
     "tests/test_analysis.py": 1.0, "tests/test_audit.py": 1.0, "tests/test_chaos_model.py": 0.5,
     "tests/test_persona_memory.py": 0.5, "tests/test_viz_digest.py": 5.0, "tests/test_viz_vendor.py": 0.4,
-    "tests/test_viz_layout.py": 2.5, "tests/test_viz_build.py": 5.0,
+    "tests/test_viz_layout.py": 2.5, "tests/test_viz_build.py": 5.0, "tests/test_viz_browser.py": 8.0,
 }  # fmt: skip
 DEFAULT_FILE_SECONDS = 0.3
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
@@ -97,6 +109,8 @@ TIMEOUT_CAP_WHY = "each worker arms the faulthandler watchdog with it, which ove
 _POLL_S = 0.05
 SLOWEST_SHOWN = 15
 CHANGED_PATHS = ("src/", "tests/", "configs/", "scripts/", "pyproject.toml")
+VIZ_BROWSER_FILE = "tests/test_viz_browser.py"
+VIZ_PATHS = ("src/llm_island/viz/", "tests/test_viz_", "tests/viz_", "tests/conftest.py", "tests/fixtures/viz_")
 DEEP_PATHS = ("src/", "tests/chaos/", "scripts/ci")
 DEEP_SEED_RANGE = 100_000_000  # a deep run starts at a fresh random seed, printed with the command
 _DURATION_RE = re.compile(r"^(\d+\.\d+)s (call|setup|teardown)\s+(\S.*)$")
@@ -244,10 +258,44 @@ def run_processes(cmds: list[list[str]], budget_s: float, grace_s: float) -> dic
             "seconds": seconds, "wall": time.monotonic() - t0, "stopped": [i + 1 for i in stopped]}  # fmt: skip
 
 
+def fast_files(files: list[str], include: bool) -> list[str]:
+    """`files` without the browser test file, unless `include`."""
+    return list(files) if include else [f for f in files if f != VIZ_BROWSER_FILE]
+
+
+def _browser_why(base: str | None, force: bool) -> str | None:
+    """Why the fast tier runs the browser tests, or None when it skips them."""
+    if force:
+        return "--browser"
+    files = _changed_files(base)
+    if files is None:
+        return "could not list the changed files"
+    viz = [f for f in files if f.startswith(VIZ_PATHS)]
+    if not viz:
+        return None
+    more = f" and {len(viz) - 3} more" if len(viz) > 3 else ""
+    return f"viz paths changed: {', '.join(viz[:3])}{more}"
+
+
+def include_browser(base: str | None, force: bool) -> bool:
+    """Whether the fast tier runs tests/test_viz_browser.py: with `force`, when the changed files
+    cannot be listed, or when a changed path starts with one of VIZ_PATHS."""
+    return _browser_why(base, force) is not None
+
+
 def cmd_fast(args: argparse.Namespace) -> int:
     jobs = max(1, min(FAST_MAX_JOBS, _cpus()))
     base = [sys.executable, "-m", "pytest", "-q", f"--durations={SLOWEST_SHOWN}", "-p", "no:cacheprovider"]
-    parts = _partition(_test_files(), jobs) if jobs > 1 else [[]]  # [] = pytest's own testpaths
+    why = _browser_why(args.base, args.browser)
+    include = why is not None
+    if include:
+        print(f"browser tests: included ({why})")
+    else:
+        print("browser tests: skipped (no viz path changed; use --browser to force)")
+    if jobs > 1:
+        parts = _partition(fast_files(_test_files(), include), jobs)
+    else:  # [] = pytest's own testpaths
+        parts = [[]] if include else [[f"--ignore={VIZ_BROWSER_FILE}"]]
     for i, part in enumerate(parts):
         print(f"[{i + 1}] {len(part) or 'all'} test file(s): {' '.join(part) or 'testpaths'}")
     res = run_processes([base + part for part in parts], FAST_BUDGET_S, FAST_GRACE_S)
@@ -297,29 +345,43 @@ def cmd_deep(args: argparse.Namespace) -> int:
         print(f"{len(failures)} failure file(s) in {shown}. Fix the bugs, then run:")
         print(f"  llm-island chaos promote {shown}")
         print("and commit the new files in tests/chaos/regressions/.")
-    return code if code else (1 if failures else 0)
+    chaos = code if code else (1 if failures else 0)
+    # The browser tests run whatever the chaos run gave, and must not skip: VIZ_REQUIRE_BROWSER=1
+    # turns a missing Node, Playwright or Chromium into a failure.
+    print(f"$ VIZ_REQUIRE_BROWSER=1 python -m pytest -q {VIZ_BROWSER_FILE}", flush=True)
+    browser = subprocess.run([sys.executable, "-m", "pytest", "-q", VIZ_BROWSER_FILE], cwd=ROOT,
+                             env={**os.environ, "VIZ_REQUIRE_BROWSER": "1"}, check=False).returncode  # fmt: skip
+    if browser:
+        print(f"FAIL: the browser tests failed (exit {browser})")
+    return chaos if chaos else (1 if browser else 0)
 
 
 # --- changed / should-deep ----------------------------------------------------------------
+
+
+def _changed_files(base: str | None) -> list[str] | None:
+    """The code paths (CHANGED_PATHS) that differ between `base` (None: HEAD) and the working
+    tree, untracked files included, sorted; None, with a warning on stderr, when git fails."""
+    ref = "HEAD" if base is None else base
+    r = _git("diff", "--name-only", ref, "--", *CHANGED_PATHS)
+    if r.returncode != 0:
+        print(f"warning: git diff against {ref!r} failed, assuming a change: {r.stderr.strip()}",
+              file=sys.stderr)  # fmt: skip
+        return None
+    # git diff leaves out untracked files, so a brand-new source or test file would read as "no".
+    u = _git("ls-files", "--others", "--exclude-standard", "--", *CHANGED_PATHS)
+    if u.returncode != 0:
+        print(f"warning: git ls-files failed, assuming a change: {u.stderr.strip()}", file=sys.stderr)
+        return None
+    return sorted({line for line in (r.stdout + u.stdout).splitlines() if line.strip()})
 
 
 def cmd_changed(args: argparse.Namespace) -> int:
     """`yes` when any code path differs between REF and the working tree (untracked files included); always exit 0.
 
     An unknown REF answers `yes` (with a warning): when in doubt, run the tests."""
-    r = _git("diff", "--name-only", args.base, "--", *CHANGED_PATHS)
-    if r.returncode != 0:
-        print(f"warning: git diff against {args.base!r} failed, assuming a change: {r.stderr.strip()}",
-              file=sys.stderr)  # fmt: skip
-        print("yes")
-        return 0
-    # git diff leaves out untracked files, so a brand-new source or test file would read as "no".
-    u = _git("ls-files", "--others", "--exclude-standard", "--", *CHANGED_PATHS)
-    if u.returncode != 0:
-        print(f"warning: git ls-files failed, assuming a change: {u.stderr.strip()}", file=sys.stderr)
-        print("yes")
-    else:
-        print("yes" if (r.stdout.strip() or u.stdout.strip()) else "no")
+    files = _changed_files(args.base)
+    print("yes" if files is None or files else "no")
     return 0
 
 
@@ -347,7 +409,10 @@ def cmd_should_deep(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="scripts/ci", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("fast", help=f"unit tests and the chaos fast tier, within {FAST_BUDGET_S} s")
+    f = sub.add_parser("fast", help=f"unit tests and the chaos fast tier, within {FAST_BUDGET_S} s")
+    f.add_argument("--base", default=None,
+                   help="git ref the browser-test rule compares with (default: HEAD, i.e. uncommitted changes)")
+    f.add_argument("--browser", action="store_true", help="run the browser tests whatever changed")
     d = sub.add_parser("deep", help="the chaos deep tier until the time budget is spent")
     d.add_argument("--budget-minutes", type=float, default=30.0,
                    help=f"start no scenario after this many minutes (at most {MAX_BUDGET_MINUTES:g})")
