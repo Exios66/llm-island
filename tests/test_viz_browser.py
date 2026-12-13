@@ -244,6 +244,12 @@ def test_page_loads_clean(viz_town_run, tmp_path):
         name = layout["locations"][busiest]["name"]
         expected = f"{sum(counts.values())} agents at {len(counts)} locations, most at {name} ({most})."
         assert expected in a11y[key], (expected, a11y[key])
+        # and, place by place, who is there (12 agents: all named)
+        agents = _digest(html)["agents"]
+        for loc_id in counts:
+            here = ", ".join(agents[a]["name"] for a, x in enumerate(row["loc"]) if x == loc_id)
+            assert f"At {layout['locations'][loc_id]['name']}: {here}." in a11y[key], (loc_id, a11y[key])
+        assert "more." not in a11y[key]
 
 
 @needs_browser
@@ -426,11 +432,18 @@ BEHIND_CHECK = """
 })()
 """
 
+# Per agent: its point on screen, and whether its sprite is drawn (after the frames before this
+# step): visible with every ancestor, an opaque material with a texture, a non-zero scale, and
+# placed at agentWorld. Checked against the pixels the sprites cover, not only the positions.
 SCREEN_CHECK = """
 (() => {
   const c = document.querySelector("#stage canvas").getBoundingClientRect();
+  const drawn = (s) => { let o = s; while (o) { if (!o.visible) return false; o = o.parent; }
+    const m = s.material; return m.visible && m.opacity > 0 && Boolean(m.map) && s.scale.x > 0 && s.scale.y > 0; };
   return JSON.stringify({ rect: [c.left, c.top, c.right, c.bottom],
-    pts: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentScreen(a)) });
+    pts: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentScreen(a)),
+    sprites: VIZ.digest.agents.map((g, a) => { const s = VIZ.world.scene.getObjectByName("agent:" + g.id);
+      return s ? [drawn(s), [s.position.x, s.position.y, s.position.z], vizTest.agentWorld(a)] : null; }) });
 })()
 """
 
@@ -567,6 +580,13 @@ def test_play_pause_scrub(agents_page):
         assert (pt is None) == (row["loc"][a] is None)
         if pt is not None:
             assert left <= pt[0] <= right and top <= pt[1] <= bottom, (a, pt, screen["rect"])
+    # and each located agent's sprite is drawn there (a regression hiding the sprites fails here)
+    for a, sprite in enumerate(screen["sprites"]):
+        assert sprite is not None, a
+        drawn, at, world = sprite
+        assert drawn is (row["loc"][a] is not None), (a, sprite)
+        if drawn:
+            assert at == pytest.approx(world), (a, at, world)
     # agentScreen is null behind the camera and past the far plane, not a mirrored point
     behind = json.loads(r["behind"])
     assert row["loc"][0] is not None
@@ -692,8 +712,14 @@ def test_zero_tick_run_page(tmp_path):
         ("label", _eval("document.getElementById('tick-label').textContent")),
         ("counts", _eval("[vizTest.agentCount(), vizTest.nTicks(), vizTest.tick(), document.getElementById('fatal').hidden]")),
         ("calls", _eval("vizTest.setTick(3); vizTest.play(); [vizTest.tick(), VIZ.state.playing, vizTest.agentWorld(0), vizTest.agentScreen(0)]")),
+        ("toggle", _eval("(() => { const b = document.getElementById('overlay-toggle'); b.click();"
+                         " return [b.hidden, b.disabled, b.title, b.getAttribute('aria-label'), b.getAttribute('aria-pressed')]; })()")),
     ])  # fmt: skip
     assert_clean(out)
+    # no graph snapshot logged: the overlay toggle is shown but disabled, and says why
+    hidden, disabled, title, label, pressed = r["toggle"]
+    assert hidden is False and disabled is True and pressed == "false"
+    assert "No relationship data in this run" in title and "no relationship data in this run" in label
     assert "error" in r["end"] and "persona generation failed" in r["end"]
     assert r["disabled"] == [True, True, True]
     assert r["label"] == "no ticks logged"
@@ -768,6 +794,26 @@ SOCIAL_RECORD = """JSON.stringify({
   dom: ["#bubbles", "#banner", "#floaters"].map((s) => document.querySelector(s).children.length),
   objects: VIZ.world.scene.getObjectByName("social").children.filter((c) => c.visible && (c.count === undefined || c.count > 0)).length,
   positions: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentWorld(a)) })"""
+
+
+# At tick __I__ (paused), pan the camera so the speakers sweep across the view, past its edges;
+# after each move record every shown bubble's anchor and box (vizTest.bubbleBoxes). The orbit
+# target is restored afterwards.
+EDGE_BUBBLES = """(async () => {
+  vizTest.setTick(__I__);
+  const o = VIZ.orbit, keep = o.target.clone(), cam = VIZ.world.camera, out = [];
+  const right = new THREE_V(), fwd = new THREE_V();
+  for (const dx of [-36, -27, -18, -9, 0, 9, 18, 27, 36]) for (const dz of [-24, 0, 24]) {
+    o.target.copy(keep); o.update(); cam.updateMatrixWorld();
+    right.setFromMatrixColumn(cam.matrixWorld, 0).setY(0).normalize();
+    fwd.setFromMatrixColumn(cam.matrixWorld, 2).setY(0).normalize();
+    o.target.addScaledVector(right, dx).addScaledVector(fwd, dz); o.update();
+    __FRAMES__
+    out.push(vizTest.bubbleBoxes());
+  }
+  o.target.copy(keep); o.update(); __FRAMES__
+  return JSON.stringify(out);
+})()""".replace("THREE_V", "VIZ.world.camera.position.constructor").replace("__FRAMES__", _FRAMES)
 
 
 def _at(i: int, phase: float | None = None) -> str:
@@ -911,6 +957,7 @@ def social_page(viz_town_run, tmp_path_factory):
               bubblePe: getComputedStyle(document.querySelector('#bubbles .bubble')).pointerEvents,
               hit: hit === canvas, labels }); })()""".replace("__I__", str(i_excl))
                          .replace("__FRAMES__", _FRAMES))),
+        ("edges", _eval(EDGE_BUBBLES.replace("__I__", str(busy)))),
         ("textures", _eval(f"""(async () => {{ const count = () => VIZ.world.renderer.info.memory.textures, out = [];
             for (const i of [0, {i_excl}, 0, {i_excl}, 0]) {{ vizTest.setTick(i); {_FRAMES} out.push([vizTest.signCount(), count()]); }}
             return out; }})()""")),
@@ -943,6 +990,25 @@ def test_bubbles_match_conversations(social_page):
     first, second, late, end = (texts[[c["id"] for c in digest["conversations"] if c["t"] == conv["t"]].index(conv["id"])]
                                 for texts in json.loads(r["spread"]))
     assert [first, second, late, end] == [conv["u"][0]["text"], conv["u"][1]["text"], conv["u"][-1]["text"], conv["u"][-1]["text"]]
+
+
+@needs_browser
+def test_bubbles_stay_inside_the_view_near_its_edges(social_page):
+    """A speaker near an edge of the view gets its whole bubble on screen (clamped 4 px inside
+    the layer); a speaker off screen keeps its bubble out of view."""
+    assert_clean(social_page["out"])
+    clamped = 0
+    for shot in json.loads(social_page["r"]["edges"]):
+        width, height = shot["size"]
+        for b in shot["boxes"]:
+            (x, y), (left, top, right, bottom) = b["anchor"], b["box"]
+            w, h = right - left, bottom - top
+            if not (0 <= x <= width and 0 <= y <= height):
+                continue
+            assert left >= 4 - 0.6 and top >= 4 - 0.6 and right <= width - 4 + 0.6 and bottom <= height - 4 + 0.6, (b, shot["size"])
+            if x - w / 2 < 4 or x + w / 2 > width - 4 or y - h < 4:
+                clamped += 1
+    assert clamped >= 1  # the sweep did bring speakers to an edge, where an unclamped box would be cut
 
 
 @needs_browser
@@ -1387,6 +1453,34 @@ POSITIONS_CHECK = """(async () => {
   return JSON.stringify(out);
 })()"""
 
+# At tick __T__: the first placed agent that a building hides when the camera looks at it from the
+# far side of its place (low, 22 units away): the island's first hit along the ray to the middle
+# of its figure is a building, nearer than the agent. Sets window.__behind = {a, xy, building}.
+BEHIND_BUILDING = """(async () => {
+  vizTest.setTick(__T__); VIZ.closePanel();
+  const o = VIZ.orbit, cam = VIZ.world.camera;
+  const dir = new (cam.position.constructor)();
+  const loc = VIZ.digest.ticks[__T__].loc;
+  for (let a = 0; a < loc.length; a++) {
+    const w = vizTest.agentWorld(a), f = loc[a] && VIZ.doorFrame(loc[a]);
+    if (!w || !f) continue;
+    o.target.set(w[0], w[1], w[2]); o.azimuth = Math.atan2(-f.nz, -f.nx); o.polar = 1.3; o.distance = 22; o.update();
+    cam.updateMatrixWorld();
+    const mid = [w[0], w[1] + 0.55, w[2]];
+    dir.set(mid[0] - cam.position.x, mid[1] - cam.position.y, mid[2] - cam.position.z);
+    const dist = dir.length(); dir.normalize();
+    const hit = vizTest.raycastIsland([cam.position.x, cam.position.y, cam.position.z], [dir.x, dir.y, dir.z]);
+    if (hit && hit.distance < dist - 0.5 && hit.building) {
+      __FRAMES__
+      const xy = vizTest.agentScreen(a);
+      window.__behind = { a, xy, building: hit.building };
+      return JSON.stringify({ a, xy, building: hit.building, hit: hit.distance, dist,
+        canvas: document.elementFromPoint(xy[0], xy[1]) === document.querySelector('#stage canvas') });
+    }
+  }
+  throw new Error('no agent behind a building at tick __T__');
+})()""".replace("__FRAMES__", _FRAMES)
+
 # The first candidate agent (one alone at its place) with the camera close on it: its screen point.
 _SELECT_SINGLE = """(() => { const canvas = document.querySelector('#stage canvas');
   for (const a of __CANDIDATES__) { const w = vizTest.agentWorld(a); if (!w) continue;
@@ -1485,6 +1579,18 @@ def panel_page(viz_town_run, tmp_path_factory):
                                " document.getElementById('panel-close').focus(); VIZ.openPanel(3);"
                                " const b = [vizTest.panelAgent(), document.activeElement.id]; VIZ.closePanel(); return [a, b]; })()")),
         ("positions", _eval(POSITIONS_CHECK.replace("__T__", str(t_walk)))),
+        # an agent behind a building: the camera on the far side of its place, looking at it
+        ("behind_setup", _eval(BEHIND_BUILDING.replace("__T__", "10"))),
+        ("behind_click", {"do": "click", "js": "window.__behind.xy"}),
+        ("behind_picked", _eval("(async () => { const got = vizTest.panelAgent(); VIZ.closePanel();"
+                                f" VIZ.orbit.target.set(0, 0, 0); VIZ.orbit.update(); {_FRAMES} return got; }})()")),
+        # prefers-reduced-motion: the follow snaps to the agent instead of easing
+        ("reduced", {"do": "emulate", "media": {"reducedMotion": "reduce"}}),
+        ("reduced_follow", _eval(f"(async () => {{ vizTest.setTick({t_move - 1}); VIZ.openPanel({follow_a}); document.getElementById('follow').click(); {_FRAMES}"
+                                 f" vizTest.setTick({t_move}); {_FRAMES} const got = [vizTest.cameraTarget(), vizTest.agentWorld({follow_a}),"
+                                 " document.getElementById('follow').getAttribute('aria-pressed'), matchMedia('(prefers-reduced-motion: reduce)').matches];"
+                                 " VIZ.closePanel(); return got; })()")),
+        ("motion", {"do": "emulate", "media": {"reducedMotion": "no-preference"}}),
         ("controls", _eval("(() => { VIZ.openPanel(1); const r = ['panel-close', 'follow', 'overlay-toggle'].map((id) => document.getElementById(id).tagName);"
                            " const p = document.getElementById('panel'); r.push(p.getAttribute('aria-label')); VIZ.closePanel(); return r; })()")),
     ])  # fmt: skip
@@ -1594,6 +1700,27 @@ def test_overlay_toggle(panel_page):
     assert expected[last] > 0 and digest["ticks"][last]["day"] == 4
     assert r["overlay_walk"] == expected[last]  # mid-walk the lines follow the sprites
     assert r["overlay_off"] == [expected[last], 0, "false"]
+
+
+@needs_browser
+def test_click_on_building_hiding_an_agent_picks_nothing(panel_page):
+    """A sprite behind a building is not picked by a click where the building is drawn over it."""
+    assert_clean(panel_page["out"])
+    r = panel_page["r"]
+    setup = json.loads(r["behind_setup"])
+    assert setup["building"].startswith("building:") and setup["hit"] < setup["dist"] and setup["canvas"] is True
+    assert r["behind_click"] == setup["xy"]
+    assert r["behind_picked"] is None  # the building is nearer: no agent, the panel stays closed
+
+
+@needs_browser
+def test_follow_snaps_with_reduced_motion(panel_page):
+    """With prefers-reduced-motion: reduce, the follow puts the camera on the agent at once (one
+    frame after the tick change), instead of easing; the Follow button still shows it is on."""
+    assert_clean(panel_page["out"])
+    target, world, pressed, reduced = panel_page["r"]["reduced_follow"]
+    assert reduced is True and pressed == "true"
+    assert target == pytest.approx(world, abs=1e-6)
 
 
 @needs_browser

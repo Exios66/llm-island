@@ -29,7 +29,8 @@ Browser tests (tests/test_viz_browser.py: Node + Playwright + headless Chromium)
   always runs. Without Node or Playwright the browser tests skip in fast.
 - fast runs only the SMOKE subset of the file: the tests marked browser_smoke (the availability
   gate, the page load under the CSP with three.js and a rendered frame, and the agent count and
-  playback checks: 2 Chromium launches, about 8 s against 53 s for the file). Every browser test
+  playback checks: 2 Chromium launches, about 8 s against 59 s for the file, which
+  --browser-full partitions by as BROWSER_FULL_SECONDS). Every browser test
   carries the module-wide viz_browser marker, and fast passes `-m "browser_smoke or not
   viz_browser"` to its pytest processes, which keeps every non-browser test and filters only the
   browser file. `--browser-full` drops the filter (the whole file in fast, implying inclusion).
@@ -164,6 +165,10 @@ DEFAULT_FILE_SECONDS = 0.3
 # test_viz_browser.py (Chromium, 1.2) is left to the balance by seconds: it starts no pool, and as
 # a third such file on 2 processes it would force a pair, which can then be the two pool files.
 PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"})
+# The whole of tests/test_viz_browser.py, measured as FILE_SECONDS is (a fresh pytest process on
+# the file alone, without the smoke filter, `taskset -c 0,1`, median of 3 runs of the summed
+# durations): what `_partition` weighs it with under --browser-full, where the whole file runs.
+BROWSER_FULL_SECONDS = 59.3
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
 # that they agree), with why each cap exists.
 MAX_SCENARIO_TIMEOUT_S = 86400.0  # one day
@@ -210,21 +215,29 @@ def _test_files() -> list[str]:
     return sorted(p.relative_to(ROOT).as_posix() for p in found)
 
 
-def _partition(files: list[str], jobs: int) -> list[list[str]]:
+def _partition(files: list[str], jobs: int, full: bool = False) -> list[list[str]]:
     """Whole files over `jobs` processes, balanced by FILE_SECONDS (longest first, each to the
     least loaded process; ties by name). A file stays in one process, so its module and session
-    fixtures are built once. Every file lands in exactly one part; each part is sorted.
+    fixtures are built once. Every file lands in exactly one part; each part is sorted. With
+    `full` (--browser-full) the browser file weighs BROWSER_FULL_SECONDS, the whole file's cost,
+    instead of the smoke subset's.
 
     The PARALLEL_FILES among them go first, each to the process holding the fewest of them
     (then the least loaded): each crowds the other process's core while it runs, two in one
     process crowd it for the length of both, and a split by seconds alone can pair them."""
+
+    def weight(f: str) -> float:
+        if full and f == VIZ_BROWSER_FILE:
+            return BROWSER_FULL_SECONDS
+        return FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS)
+
     parts: list[list[str]] = [[] for _ in range(jobs)]
     load = [0.0] * jobs
     heavy = [0] * jobs
-    for f in sorted(files, key=lambda f: (f not in PARALLEL_FILES, -FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS), f)):
+    for f in sorted(files, key=lambda f: (f not in PARALLEL_FILES, -weight(f), f)):
         k = min(range(jobs), key=lambda j: (heavy[j], load[j], j) if f in PARALLEL_FILES else (load[j], j))
         parts[k].append(f)
-        load[k] += FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS)
+        load[k] += weight(f)
         heavy[k] += f in PARALLEL_FILES
     return [sorted(p) for p in parts if p]
 
@@ -373,7 +386,7 @@ def cmd_fast(args: argparse.Namespace) -> int:
     else:
         print("browser tests: skipped (no viz path changed; use --browser or --browser-full to force)")
     if jobs > 1:
-        parts = _partition(fast_files(_test_files(), include), jobs)
+        parts = _partition(fast_files(_test_files(), include), jobs, full=include and full)
     else:  # [] = pytest's own testpaths
         parts = [[]] if include else [[f"--ignore={VIZ_BROWSER_FILE}"]]
     for i, part in enumerate(parts):
