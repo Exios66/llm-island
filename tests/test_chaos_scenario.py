@@ -1,3 +1,4 @@
+import copy
 import dataclasses
 import functools
 import json
@@ -28,6 +29,21 @@ def _gate(sc):
     validate_run_config(cfg)
 
 
+@functools.cache
+def _made(seed: int, tier: str) -> Scenario:
+    """`generate(seed, tier)`, made once per process: the tests below scan overlapping seed
+    ranges (seeds 0..399 of both tiers), and a scenario is the same however often it is made
+    (`test_generate_is_deterministic` makes them afresh). Never handed to a test: see `_generated`."""
+    return generate(seed, tier)
+
+
+def _generated(seed: int, tier: str) -> Scenario:
+    """`generate(seed, tier)`: a copy of the scenario made once, with a config of its own, so no
+    test can change what another one sees (Scenario is frozen; its config dict is not)."""
+    sc = _made(seed, tier)
+    return dataclasses.replace(sc, config=copy.deepcopy(sc.config))
+
+
 def test_generate_is_deterministic():
     for tier in TIERS:
         for s in range(50):
@@ -37,7 +53,7 @@ def test_generate_is_deterministic():
 def test_roundtrip_bytes():
     for tier in TIERS:
         for s in range(50):
-            sc = generate(s, tier)
+            sc = _generated(s, tier)
             again = Scenario.from_json(sc.to_json())
             assert again == sc or _has_nan(sc.config)  # NaN != NaN, so compare the bytes
             assert again.to_json() == sc.to_json()
@@ -48,7 +64,7 @@ def test_runs_scenarios_validate():
     seen = 0
     for tier in TIERS:
         for s in range(200):
-            sc = generate(s, tier)
+            sc = _generated(s, tier)
             if sc.expect == "runs":
                 _gate(sc)
                 seen += 1
@@ -59,7 +75,7 @@ def test_error_scenarios_rejected():
     seen = 0
     for tier in TIERS:
         for s in range(200):
-            sc = generate(s, tier)
+            sc = _generated(s, tier)
             if sc.expect == "config_error":
                 kind = mutation_kind(sc)
                 with pytest.raises(ConfigError, match=MUTATION_REASONS[kind]):  # its own reason
@@ -70,16 +86,16 @@ def test_error_scenarios_rejected():
 
 def test_every_mutation_kind_has_its_reason():
     assert list(MUTATION_REASONS) == list(MUTATION_KINDS)
-    assert mutation_kind(generate(10, "fast")) == "non_finite_number"
-    assert mutation_kind(generate(0, "fast")) is None  # expect == "runs"
-    sc = generate(10, "fast")
+    assert mutation_kind(_generated(10, "fast")) == "non_finite_number"
+    assert mutation_kind(_generated(0, "fast")) is None  # expect == "runs"
+    sc = _generated(10, "fast")
     suffixed = Scenario.from_json(dataclasses.replace(sc, note=sc.note + "; shrunk from 0123abcd").to_json())
     assert mutation_kind(suffixed) == "non_finite_number"
 
 
 def test_fast_tier_sizes():
     for s in range(200):
-        sc = generate(s, "fast")
+        sc = _generated(s, "fast")
         if sc.expect == "runs":  # mutations may remove or break these fields
             assert sc.config["population"]["size"] <= 6
             assert sc.config["days"] <= 2
@@ -89,17 +105,17 @@ def test_fast_tier_sizes():
 def test_never_raises_concurrency_above_one():
     for tier in TIERS:
         for s in range(100):
-            assert generate(s, tier).config["runtime"]["concurrency"] == 1
+            assert _generated(s, tier).config["runtime"]["concurrency"] == 1
 
 
 def test_concurrency_flag_eligibility():
     for s in range(200):
-        sc = generate(s, "fast")
+        sc = _generated(s, "fast")
         budget = sc.config["budget"].get("max_llm_calls") is not None
         share = max((m.get("chaos", {}).get("permanent_error_share", 0.0)
                      for m in sc.config["models"].values()), default=0.0)
         assert sc.check_concurrency == (not budget and share == 0.0)
-    deep = [generate(s, "deep") for s in range(300)]
+    deep = [_generated(s, "deep") for s in range(300)]
     flagged = [sc for sc in deep if sc.check_concurrency]
     assert flagged
     for sc in flagged:
@@ -108,7 +124,7 @@ def test_concurrency_flag_eligibility():
 
 def test_fast_canary_coverage():
     for s in range(200):
-        sc = generate(s, "fast")
+        sc = _generated(s, "fast")
         if sc.expect != "runs":  # a mutation may plant NaN or infinity in a weight; nothing runs
             continue
         for m in sc.config["models"].values():
@@ -122,7 +138,7 @@ def test_space_coverage():
     shocks, logics, modes, kinds = set(), set(), set(), set()
     budget = hostile = storm = False
     for s in range(300):
-        sc = generate(s, "deep")
+        sc = _generated(s, "deep")
         cfg = sc.config
         shocks |= {x["type"] for x in cfg["shocks"]}
         logics |= {x["logic"] for x in cfg["population"]["mix"]}
@@ -143,7 +159,7 @@ def test_space_coverage():
 
 
 def test_future_version_rejected():
-    data = json.loads(generate(1, "fast").to_json())
+    data = json.loads(_generated(1, "fast").to_json())
     data["harness_version"] = HARNESS_VERSION + 1
     with pytest.raises(ScenarioVersionError) as e:
         Scenario.from_json(json.dumps(data))
@@ -154,7 +170,7 @@ def test_generated_stock_changes_stay_within_capacity():
     checked = 0
     for tier in TIERS:
         for seed in range(400):
-            sc = generate(seed, tier)
+            sc = _generated(seed, tier)
             if sc.expect != "runs":
                 continue
             caps = {r["name"]: r.get("capacity") for r in sc.config.get("resources", [])}
@@ -175,7 +191,7 @@ def test_generated_stock_changes_stay_within_capacity():
     ("harness_version", True), ("note", 5), ("config", []),
 ])
 def test_from_json_rejects_wrong_field_types(field, value):
-    data = json.loads(generate(1, "fast").to_json())
+    data = json.loads(_generated(1, "fast").to_json())
     data[field] = value
     with pytest.raises(TypeError, match=field):
         Scenario.from_json(json.dumps(data))
@@ -192,7 +208,7 @@ def test_job_loss_with_named_agents_is_generated():
     named = shared = 0
     for tier in TIERS:
         for s in range(200):
-            shocks = generate(s, tier).config["shocks"]
+            shocks = _generated(s, tier).config["shocks"]
             named += sum(x["type"] == "job_loss" and "agents" in x["targets"] for x in shocks)
             shared += (len(shocks) >= 2 and shocks[1]["type"] == "job_loss"
                        and "agents" in shocks[1]["targets"] and shocks[1]["targets"] == shocks[0]["targets"])
@@ -218,7 +234,7 @@ def test_generated_note_describes_the_config():
     # too, so the two cannot disagree.
     for tier in TIERS:
         for s in range(50):
-            sc = generate(s, tier)
+            sc = _generated(s, tier)
             if sc.expect == "runs":
                 assert sc.note == describe(sc.config)
             else:
@@ -245,11 +261,10 @@ def _has_nan(node) -> bool:
     return isinstance(node, float) and math.isnan(node)
 
 
-@functools.cache
 def _mutated(kind: str) -> tuple:
-    """The scenarios of seeds 0..399 of both tiers that carry mutation `kind`."""
-    return tuple(sc for tier in TIERS for s in range(400)
-                 if (sc := generate(s, tier)).note.endswith(f"mutation={kind}"))  # fmt: skip
+    """The scenarios of seeds 0..399 of both tiers that carry mutation `kind` (fresh copies)."""
+    return tuple(_generated(s, tier) for tier in TIERS for s in range(400)
+                 if _made(s, tier).note.endswith(f"mutation={kind}"))  # fmt: skip
 
 
 def test_non_finite_number_mutation_plants_nan_or_inf_in_varied_fields():

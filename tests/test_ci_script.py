@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -175,6 +176,20 @@ def test_processes_within_the_budget_finish_normally():
     assert res["stopped"] == [] and res["codes"] == [0, 3] and res["wall"] < 30
 
 
+@pytest.fixture(autouse=True)
+def _fast_tmp_in_tmp_path(monkeypatch, tmp_path):
+    """`cmd_fast` makes its processes' tmp root with `tempfile.mkdtemp`; here it goes under the
+    test's tmp_path, so a root kept after a (stubbed) failing run does not pile up in /tmp."""
+    made = iter(range(1000))
+
+    def mkdtemp(prefix=""):
+        path = tmp_path / f"{prefix}{next(made)}"
+        path.mkdir()
+        return str(path)
+
+    monkeypatch.setattr(ci, "tempfile", types.SimpleNamespace(mkdtemp=mkdtemp))
+
+
 def _fake_run(outputs, codes, stopped=(), wall=40.0):
     def run_processes(cmds, budget_s, grace_s):
         assert len(cmds) == len(outputs)
@@ -247,6 +262,48 @@ def test_partition_balances_by_recorded_seconds(monkeypatch):
     monkeypatch.setattr(ci, "FILE_SECONDS", {"tests/test_a.py": 10.0, "tests/test_b.py": 6.0, "tests/test_c.py": 5.0})
     assert ci._partition(files, 2) == [["tests/test_a.py", "tests/test_d.py"],
                                        ["tests/test_b.py", "tests/test_c.py"]]  # fmt: skip
+
+
+def test_partition_spreads_files_that_run_their_own_worker_processes(monkeypatch):
+    """Balancing by seconds alone put both multi-process chaos files in one process (Task 9:
+    fast --browser 60.8-65.2 s); such files go first, each to the process with the fewest of
+    them, and only then is the rest balanced."""
+    seconds = {"tests/test_runner_pool.py": 13.5, "tests/test_cli.py": 10.5, "tests/test_viz.py": 9.5,
+               "tests/test_pool.py": 8.0, "tests/test_small.py": 1.0}  # fmt: skip
+    monkeypatch.setattr(ci, "FILE_SECONDS", seconds)
+    monkeypatch.setattr(ci, "PARALLEL_FILES", frozenset({"tests/test_runner_pool.py", "tests/test_pool.py"}))
+    parts = ci._partition(sorted(seconds), 2)
+    # By seconds alone: 13.5 | 10.5, then 9.5 to the second and 8.0 back to the first, beside
+    # the other pool file. Now: 13.5 | 8.0 first, then 10.5, 9.5 and 1.0 balanced around them.
+    assert parts == [["tests/test_runner_pool.py", "tests/test_viz.py"],
+                     ["tests/test_cli.py", "tests/test_pool.py", "tests/test_small.py"]]  # fmt: skip
+    # More of them than processes: none gets two before each has one; the third goes to the
+    # less loaded of the two (by seconds alone: 13.5 + 8.0 | 10.5 + 9.5, the pool files paired).
+    three = frozenset({"tests/test_runner_pool.py", "tests/test_pool.py", "tests/test_viz.py"})
+    monkeypatch.setattr(ci, "PARALLEL_FILES", three)
+    assert ci._partition(sorted(seconds), 2) == [["tests/test_cli.py", "tests/test_runner_pool.py"],
+                                                 ["tests/test_pool.py", "tests/test_small.py", "tests/test_viz.py"]]  # fmt: skip
+    # Three processes: one each (by seconds alone 8.0 joins 9.5, and 10.5 has none).
+    assert sorted(len(three & set(p)) for p in ci._partition(sorted(seconds), 3)) == [1, 1, 1]
+
+
+@pytest.mark.parametrize("include", [False, True])
+def test_the_chaos_files_never_share_a_process(monkeypatch, include):
+    """The two files that start worker pools land apart, with or without the browser file, with
+    the recorded table and with any one entry of it re-measured 2 or 3 times higher or lower (the
+    Task 9 situation: one raised entry paired them). Every PARALLEL_FILES entry is a test file."""
+    assert {"tests/test_chaos.py", "tests/test_chaos_runner.py"} <= ci.PARALLEL_FILES <= set(ci._test_files())
+    files = ci.fast_files(ci._test_files(), include)
+    recorded = dict(ci.FILE_SECONDS)
+    tables = [recorded] + [{**recorded, f: recorded.get(f, ci.DEFAULT_FILE_SECONDS) * k}
+                           for f in files for k in (1 / 3, 1 / 2, 2, 3)]  # fmt: skip
+    paired = []
+    for table in tables:
+        monkeypatch.setattr(ci, "FILE_SECONDS", table)
+        parts = ci._partition(files, 2)
+        if any("tests/test_chaos.py" in p and "tests/test_chaos_runner.py" in p for p in parts):
+            paired.append({f: v for f, v in table.items() if v != recorded.get(f)})
+    assert paired == []
 
 
 def test_partition_weighs_the_whole_browser_file_with_browser_full(monkeypatch):
@@ -542,6 +599,86 @@ def test_fast_runs_browser_tests_when_viz_changed(monkeypatch, capsys, two_cores
     assert ci.main(["fast", "--browser"]) == 0
     assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1
     assert "browser tests: included, smoke subset (--browser)" in capsys.readouterr().out
+
+
+def _basetemps(cmd):
+    """The `--basetemp` directories a pytest command names."""
+    return [Path(arg.removeprefix("--basetemp=")) for arg in cmd if arg.startswith("--basetemp=")]
+
+
+@pytest.mark.parametrize("cores", [1, 2])
+def test_fast_gives_each_process_its_own_basetemp(monkeypatch, cores):
+    """Pytest processes sharing the default tmp root race in its cleanup (a PytestWarning from
+    rm_rf in the fast --browser log): each process gets a --basetemp of its own, apart from the
+    others', in a directory that exists while they run and is removed afterwards."""
+    seen, roots_during = [], []
+
+    def run_processes(cmds, budget_s, grace_s):
+        roots_during.extend(t.parent.is_dir() for cmd in cmds for t in _basetemps(cmd))
+        return _capture_run(seen)(cmds, budget_s, grace_s)
+
+    monkeypatch.setattr(ci, "_cpus", lambda: cores)
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
+    monkeypatch.setattr(ci, "run_processes", run_processes)
+    assert ci.main(["fast", "--browser"]) == 0
+    temps = [_basetemps(cmd) for cmd in seen]
+    assert len(seen) == cores and all(len(t) == 1 for t in temps), seen
+    temps = [t for [t] in temps]
+    assert len(set(temps)) == cores
+    assert not any(a != b and (a.is_relative_to(b) or b.is_relative_to(a)) for a in temps for b in temps)
+    assert roots_during == [True] * cores
+    assert not any(t.parent.exists() for t in temps)  # removed after the run
+
+
+def _tmp_roots(cmds):
+    """The one directory that holds every `--basetemp` of the commands."""
+    (root,) = {t.parent for cmd in cmds for t in _basetemps(cmd)}
+    return root
+
+
+def test_fast_counts_the_tmp_cleanup_in_its_budget(monkeypatch, capsys, two_cores):
+    """The tmp roots are removed inside the timed window: a slow cleanup after processes that
+    passed well within the budget pushes the printed wall-clock over it, and the run fails."""
+    seen, events = [], []
+    real_rmtree = ci.shutil.rmtree
+
+    def run_processes(cmds, budget_s, grace_s):
+        events.append("run")
+        seen.extend(cmds)
+        return {"outputs": ["1 passed"] * len(cmds), "codes": [0] * len(cmds), "seconds": [0.0] * len(cmds),
+                "wall": 0.0, "stopped": []}  # fmt: skip
+
+    def slow_rmtree(path, **kw):
+        events.append("rmtree")
+        time.sleep(0.6)
+        real_rmtree(path, **kw)
+
+    monkeypatch.setattr(ci, "FAST_BUDGET_S", 0.5)
+    monkeypatch.setattr(ci, "run_processes", run_processes)
+    monkeypatch.setattr(ci.shutil, "rmtree", slow_rmtree)
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
+    assert ci.main(["fast"]) == 1
+    out = capsys.readouterr().out
+    assert events == ["run", "rmtree"] and not _tmp_roots(seen).exists()
+    wall = float(out.split("===== fast tier: ")[1].split(" s wall-clock")[0])
+    assert wall >= 0.6  # the processes (stubbed) took no time: the cleanup is what is counted
+    assert f"FAIL: the fast tier took {wall:.1f} s, over its budget of 0.5 s." in out
+
+
+@pytest.mark.parametrize("codes, stopped", [([0, 1], []), ([2, 0], [1])])
+def test_fast_keeps_the_tmp_root_of_a_failing_run(monkeypatch, capsys, two_cores, codes, stopped):
+    seen = []
+
+    def run_processes(cmds, budget_s, grace_s):
+        seen.extend(cmds)
+        return _fake_run(["1 failed", "1 passed"], codes, stopped=stopped, wall=1.0)(cmds, budget_s, grace_s)
+
+    monkeypatch.setattr(ci, "run_processes", run_processes)
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
+    assert ci.main(["fast"]) == 1
+    root = _tmp_roots(seen)
+    assert root.is_dir()
+    assert f"tmp files kept in {root} (each process's --basetemp; delete it when done)" in capsys.readouterr().out
 
 
 def _marker_args(cmd):
