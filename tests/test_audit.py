@@ -425,3 +425,17 @@ def test_report_md_run_path_with_html_and_line_breaks_stays_one_code_span():
     assert run_line == "Run: `runs'&lt;img src=y&gt;' ![z](http://e.invalid/z.png)/long_run`"
     assert "<img" not in md
     assert not any(ln.startswith("![") for ln in md.splitlines())  # no line break escapes the span
+
+
+def test_report_json_refuses_non_finite_numbers(smoke_run_dir, monkeypatch, tmp_path):
+    # Every score is range-checked, so report.json is written with allow_nan=False: a value that
+    # slipped past the checks fails the write instead of producing invalid JSON.
+    import shutil
+
+    from llm_island.audit import auditor
+
+    run_dir = tmp_path / "run"
+    shutil.copytree(smoke_run_dir, run_dir)
+    monkeypatch.setattr(auditor, "band_for", lambda score: float("nan"))
+    with pytest.raises(ValueError, match="JSON compliant"):
+        audit_run(run_dir, MockLLM("m", 1))

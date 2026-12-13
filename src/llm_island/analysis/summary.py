@@ -172,7 +172,9 @@ def summarize_run(run_dir: str | Path) -> dict:
                "excluded_agents": sorted(run.excluded_agents), "contagion": cont,
                "headline": headline}
     summary = _clean(summary)
-    _write_text_atomic(out_dir / "summary.json", json.dumps(summary, indent=2, sort_keys=True))
+    # `_clean` nulls every NaN and inf, so a non-finite number here is a bug: fail, not write it.
+    _write_text_atomic(out_dir / "summary.json",
+                       json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return summary
 
 
