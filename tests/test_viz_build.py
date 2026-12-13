@@ -202,6 +202,30 @@ def test_cli_viz_not_a_run(tmp_path):
     assert "error:" in res.stderr
 
 
+def test_cli_viz_unwritable_out(viz_town_run, tmp_path):
+    """An --out that cannot be written is a usage error (exit 2, `error:`), not a traceback."""
+    run = _copy(viz_town_run, tmp_path)
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    res = CliRunner().invoke(main, ["viz", str(run), "--out", str(blocker / "sub" / "v.html")])  # a parent is a file
+    assert res.exit_code == 2, res.output
+    assert res.stderr.startswith("error: ") and "Traceback" not in res.output, res.output
+    assert isinstance(res.exception, SystemExit)
+
+
+def test_logger_leaves_a_viz_html_directory_alone(tmp_path):
+    """The stale-viz.html cleanup ignores a directory of that name, as rmtree(ignore_errors=True)
+    ignores a file named like a derived directory: nothing is raised and nothing is deleted."""
+    from llm_island.sim.logging import RunLogger
+
+    run = tmp_path / "run"
+    (run / "viz.html").mkdir(parents=True)
+    (run / "viz.html" / "keep.txt").write_text("x")
+    (run / "metrics").write_text("a file, not the derived directory")
+    RunLogger(run).close()
+    assert (run / "viz.html" / "keep.txt").read_text() == "x" and (run / "metrics").is_file()
+
+
 def test_rerun_deletes_viz(tmp_path, smoke_dict):
     from llm_island.config import expand_conditions, load_config
     from llm_island.sim.runner import run_single

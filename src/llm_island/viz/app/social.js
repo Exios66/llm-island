@@ -273,7 +273,7 @@
     const marks = VIZ.el("datalist", { attrs: { id: "shock-ticks" } });
     ix.shocks.forEach((s) => {
       const i = ix.ticks.findIndex((row) => row && row.t === s.t);
-      if (i >= 0) marks.appendChild(VIZ.el("option", { attrs: { value: i, label: display(s.type) } }));
+      if (i >= 0) marks.appendChild(VIZ.el("option", { cls: "logtext", attrs: { value: i, label: display(s.type) } }));
     });
     const scrub = document.getElementById("scrub");
     scrub.parentNode.insertBefore(marks, scrub.nextSibling);

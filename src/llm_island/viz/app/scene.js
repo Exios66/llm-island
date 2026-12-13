@@ -680,7 +680,7 @@
     canvas.setAttribute("tabindex", "0");
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", "3D voxel replay of the run's island");
-    const summary = VIZ.el("p", { cls: "sr-only", attrs: { id: "scene-summary" } });
+    const summary = VIZ.el("p", { cls: "sr-only logtext", attrs: { id: "scene-summary" } });
     canvas.setAttribute("aria-describedby", "scene-summary");
     stage.appendChild(canvas);
     stage.appendChild(summary);

@@ -229,7 +229,7 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert r[14] == ["function", True, "function"]
     a11y = json.loads(r[13])
     assert a11y["role"] == "img" and "island" in a11y["label"]
-    assert a11y["cls"] == "sr-only" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden"]
+    assert a11y["cls"] == "sr-only logtext" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden"]
     layout = _layout(html)
     for kind in {loc["kind"] for loc in layout["locations"].values()}:
         n = sum(1 for loc in layout["locations"].values() if loc["kind"] == kind)
@@ -899,6 +899,9 @@ def social_page(viz_town_run, tmp_path_factory):
                         " + '|' + document.getElementById('scrub').getAttribute('list')")),
         ("summary", _eval(f"(async () => {{ vizTest.setTick({i_excl}); {_FRAMES}"
                           " return document.getElementById('scene-summary').textContent; })()")),
+        ("logtext", _eval("JSON.stringify(['#tick-label', '#scene-summary', '#shock-ticks option'].map((s) =>"
+                          " [s, document.querySelector(s).classList.contains('logtext'),"
+                          " getComputedStyle(document.querySelector(s)).unicodeBidi]))")),
         ("layers", _eval("""(async () => { vizTest.setTick(__I__); __FRAMES__
             const b = [...document.querySelectorAll('#bubbles .bubble')].find((n) => !n.hidden).getBoundingClientRect();
             const canvas = document.querySelector('#stage canvas'), view = canvas.getBoundingClientRect();
@@ -972,6 +975,16 @@ def test_shock_banner_and_marks(social_page):
     # the text alternative names the shock and the conversations of the shown tick
     n_conv = sum(c["t"] == excl["t"] for c in digest["conversations"])
     assert f"{n_conv} conversations." in r["summary"] and "Shock: exclusion." in r["summary"]
+
+
+@needs_browser
+def test_log_text_surfaces_are_isolated(social_page):
+    """The tick label (logged time), the scene summary (location names) and the shock marks
+    (shock types) show log text, so they carry the logtext class."""
+    assert_clean(social_page["out"])
+    seen = json.loads(social_page["r"]["logtext"])
+    assert [cls for _, cls, _ in seen] == [True, True, True], seen
+    assert seen[0][2] == "isolate"
 
 
 @needs_browser
