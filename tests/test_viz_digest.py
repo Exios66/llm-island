@@ -965,3 +965,76 @@ def test_nonfinite_raw_values_everywhere_become_none(tmp_path):
     assert d["decisions"][0]["amt"] is None and d["decisions"][0]["cap"] is None
     assert clip_details("custom", {"a": float("nan"), "b": [float("-inf")], "c": 1.5}, "full") == {
         "a": None, "b": [None], "c": 1.5}
+
+
+BAD_TICKS = ["abc", [1], {"a": 1}, float("nan"), float("inf"), -1, True, 2.5, None]
+
+
+def test_wrong_typed_ticks_skip_records(tmp_path):
+    events = [{"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}}]
+    for i, bad in enumerate(BAD_TICKS):
+        events += [
+            decision("a00", bad),
+            {"type": "reflection", "agent_id": "a00", "tick": bad, "text": f"r{i}"},
+            {"type": "rule", "event": "proposed", "rule_id": f"r{i}", "tick": bad},
+            {"type": "action", "agent_id": "a00", "tick": bad, "kind": "vote", "ok": True, "rule_id": "r",
+             "intent": {"vote": True}},
+        ]
+    events += [decision("a00", 4), {"type": "reflection", "agent_id": "a00", "tick": 4, "text": "ok"}]
+    run_dir = write_events(tmp_path / "r", events)
+    lines = [{"type": "state", "tick": b, "resource": "food", "quantity": 1} for b in BAD_TICKS]
+    lines += [{"type": "ledger", "tick": b, "resource": "food", "agent_id": "a00", "op": "take", "amount": 1}
+              for b in BAD_TICKS]
+    (run_dir / "resources.jsonl").write_text("".join(json.dumps(x) + "\\n" for x in lines))
+    (run_dir / "measures.jsonl").write_text("".join(json.dumps(
+        {"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": b,
+         "scores": {"happiness": 5, "anger": 1}}) + "\\n" for b in BAD_TICKS))
+    d = build_digest(load_run(run_dir))
+    assert [r["t"] for r in d["decisions"]] == [4]
+    assert [r["t"] for r in d["reflections"]] == [4]
+    assert d["rules"] == [] and d["votes"] == [] and d["mood"] == []
+    assert d["resources"] == [] or all(r["states"] == [] and r["ledger"] == [] for r in d["resources"])
+    json.dumps(d, allow_nan=False)
+
+
+def test_deep_details_cut_at_the_marked_depth():
+    def nest(n):
+        node: object = "leaf"
+        for _ in range(n):
+            node = {"k": node}
+        return node
+
+    def depth_to_leaf(out):
+        n = 0
+        while isinstance(out, dict):
+            out, n = out["k"], n + 1
+        return out, n
+
+    def digest_for(n, tmp):
+        ev = [{"type": "shock", "shock_type": "custom", "tick": 0, "day": 1, "targets": [], "details": nest(n)}]
+        return build_digest(load_run(write_events(tmp, ev)))["shocks"][0]["details"]
+
+    ok = digest_for(31, tmp_path_factory_dir("a"))
+    assert depth_to_leaf(ok) == ("leaf", 31)
+    cut = digest_for(33, tmp_path_factory_dir("b"))
+    leaf, n = depth_to_leaf(cut)
+    assert leaf == DEEP_MARKER and n == 32
+
+
+def tmp_path_factory_dir(name):
+    import tempfile
+    from pathlib import Path
+    return Path(tempfile.mkdtemp()) / name
+
+
+@pytest.mark.parametrize(("aff", "trust"), [(1e300, 0.5), (-1.5, 0.5), (0.5, 1.01), (0.5, -0.1), (1.0001, 1.0)])
+def test_graph_out_of_range_edges_skipped(viz_town_run, tmp_path, aff, trust):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    path = run_dir / "graph" / "day_01.json"
+    snap = json.loads(path.read_text())
+    n = len(snap["edges"])
+    snap["edges"].append({"source": "a00", "target": "a01", "affinity": aff, "trust": trust, "familiarity": 1})
+    snap["edges"].append({"source": "a00", "target": "a01", "affinity": -1.0, "trust": 1.0, "familiarity": 1})
+    path.write_text(json.dumps(snap))
+    edges = build_digest(load_run(run_dir))["graph"][0]["edges"]
+    assert len(edges) == n + 1 and edges[-1][2:4] == [-100, 100]
