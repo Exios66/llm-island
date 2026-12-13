@@ -80,7 +80,7 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 # or missing entry only unbalances them; every file still runs. test_chaos.py is weighted above
 # its one-process 12 s because its 2 worker processes compete with the other pytest process.
 FILE_SECONDS = {
-    "tests/test_chaos.py": 13.5, "tests/test_chaos_runner.py": 12.0, "tests/test_cli.py": 8.5,
+    "tests/test_chaos.py": 13.5, "tests/test_chaos_runner.py": 12.0, "tests/test_cli.py": 11.0,
     "tests/test_chaos_stats.py": 5.5, "tests/test_chaos_invariants.py": 5.0, "tests/test_check_pr_body.py": 5.5,
     "tests/test_ci_script.py": 4.5, "tests/test_chaos_scenario.py": 4.0, "tests/test_runner.py": 3.5,
     "tests/test_analysis.py": 1.0, "tests/test_audit.py": 1.0, "tests/test_chaos_model.py": 0.5,
