@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.machinery
 import importlib.util
 import os
@@ -559,27 +560,34 @@ def test_fast_single_process_selects_smoke_subset(monkeypatch, one_core):
     assert _marker_args(seen[0]) is None
 
 
-def _collect(*args):
-    r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args],
-                       cwd=ci.ROOT, capture_output=True, text=True, check=False)  # fmt: skip
-    assert r.returncode == 0, r.stdout + r.stderr
-    return [line for line in r.stdout.splitlines() if "::" in line]
+def _browser_tests():
+    """(all test names, smoke test names, module-wide markers) of the browser file, read from its
+    source (no collection: starting a pytest to collect costs about 8 s of the fast tier)."""
+    tree = ast.parse((ci.ROOT / ci.VIZ_BROWSER_FILE).read_text())
+
+    def marks(node):
+        return {ast.unparse(d) for d in node.decorator_list}
+
+    tests = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+    smoke = {n.name for n in tests if f"pytest.mark.{ci.SMOKE_MARK}" in marks(n)}
+    module = {ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign)
+              and any(getattr(t, "id", "") == "pytestmark" for t in n.targets)}  # fmt: skip
+    return {n.name for n in tests}, smoke, module
 
 
 def test_browser_smoke_subset_is_deliberate():
     """New browser tests are full-tier unless someone marks them browser_smoke on purpose: the
     smoke subset must keep the availability gate and the page-load test, and stay small."""
-    browser = ci.VIZ_BROWSER_FILE
-    every = _collect(browser)
-    smoke = _collect(browser, "-m", ci.SMOKE_SELECT)
-    names = {line.split("::")[1].split("[")[0] for line in smoke}
+    every, smoke, module = _browser_tests()
     assert smoke, "the browser smoke subset is empty"
-    assert {"test_browser_available_when_required", "test_page_loads_clean"} <= names
-    assert len(smoke) <= len(every) // 2 + 1, "the smoke subset is meant to stay a small part of the file"
-    assert set(smoke) < set(every)  # and it is a proper subset: deep runs more
-    # the selection filters only the browser file: another file is collected whole
-    other = "tests/test_viz_vendor.py"
-    assert _collect(other, "-m", ci.SMOKE_SELECT) == _collect(other) != []
+    assert {"test_browser_available_when_required", "test_page_loads_clean"} <= smoke
+    assert smoke < every, "deep runs more than the smoke subset"
+    assert len(smoke) <= len(every) // 2, "the smoke subset is meant to stay a small part of the file"
+    # the fast tier's -m expression keeps everything that is not a browser test: that needs the
+    # module-wide marker on this file, and the markers registered (strict markers)
+    assert module == {f"pytest.mark.{ci.BROWSER_MARK}"}
+    registered = (ci.ROOT / "pyproject.toml").read_text()
+    assert f'"{ci.BROWSER_MARK}:' in registered and f'"{ci.SMOKE_MARK}:' in registered
 
 
 def test_deep_does_not_filter_the_browser_tests(monkeypatch, tmp_path):
