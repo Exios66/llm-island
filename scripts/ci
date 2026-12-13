@@ -104,7 +104,7 @@ def _cpus() -> int:
 
 
 def _git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=False)
 
 
 # --- fast ---------------------------------------------------------------------------------
@@ -280,7 +280,7 @@ def cmd_deep(args: argparse.Namespace) -> int:
            "--seed", str(seed), "--out", str(Path(args.out).resolve())]  # fmt: skip
     print(f"$ llm-island chaos run --tier deep --budget-minutes {args.budget_minutes:g} "
           f"--workers {workers} --seed {seed} --out {args.out}", flush=True)  # fmt: skip
-    code = subprocess.run(cmd, cwd=ROOT).returncode
+    code = subprocess.run(cmd, cwd=ROOT, check=False).returncode
     failures = sorted(Path(args.out).resolve().joinpath("failures").glob("*.json"))
     if failures:
         print(f"{len(failures)} failure file(s) in {shown}. Fix the bugs, then run:")

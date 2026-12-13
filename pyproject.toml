@@ -35,3 +35,7 @@ testpaths = ["tests"]
 markers = [
     "chaos_fast: the fast chaos tier (regression corpus replay and fixed-seed sample)",
 ]
+
+[tool.ruff]
+# scripts/ci has no .py extension; lint it with the rest.
+extend-include = ["scripts/ci"]
