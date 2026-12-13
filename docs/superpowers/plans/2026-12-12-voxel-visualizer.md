@@ -481,7 +481,7 @@ def test_no_webgl_fallback(viz_town_run, tmp_path):   # init_script stubs HTMLCa
 def test_sky_follows_clock(viz_town_run, tmp_path)    # eval "VIZ.setSky(23); vizTest.skyLuminance()" < eval "VIZ.setSky(12); vizTest.skyLuminance()"
 ```
 
-- [ ] **Step 2: Run** `pytest tests/test_viz_browser.py -q`. Expected: fail (no scene: `triangles()` undefined), or SKIP if no browser. Under SKIP, stop and report: this environment has the browser.
+- [ ] **Step 2: Run** `pytest tests/test_viz_browser.py -q`. Expected: fail (no scene: `triangles()` undefined), or SKIP if no browser. A SKIP means Node or Playwright was not found; this environment has both, so treat a SKIP as a setup failure: stop and report it.
 - [ ] **Step 3: Implement** `scene.js`, the driver and the support module. Register `scene` in `VIZ.modules`. Render on `requestAnimationFrame`.
 - [ ] **Step 4: Run** `pytest tests/test_viz_browser.py tests/test_viz_build.py -q && pytest -q`. Expected: pass. Check that `test_reference_size` still holds.
 - [ ] **Step 5: Commit**: `git add -A src/llm_island/viz tests && git commit -m "Viz: voxel island, sky, orbit camera; headless browser harness"`
@@ -498,7 +498,7 @@ def test_sky_follows_clock(viz_town_run, tmp_path)    # eval "VIZ.setSky(23); vi
 **Interfaces:**
 - Consumes: `digest.agents`, `households`, `ticks`, `mood`, `layout` (`locations[].door`, `paths`), `VIZ.latestAt`, and the scene from Task 5.
 - Produces, in `agents.js`:
-  - `VIZ.slotOffset(k: int, n: int) -> [dx, dz]`. Position `k` of `n` agents at one place: a ring around the door with radius `0.9 + 0.35 * floor(k / 8)` and 8 slots per ring, offset by half a slot each ring. The order is agent index among those present.
+  - `VIZ.slotOffset(k: int, n: int) -> [dx, dz]`. Position `k` of `n` agents at one place, on rings `i = 0, 1, 2, ...` around the door. Ring `i` has radius `r_i = 1.2 + 1.1 * i` and holds `m_i = floor(pi / asin(0.55 / r_i))` slots (6, 13, 19, 25, ...); slots are filled in order, ring 0 first. Slot `j` of ring `i` is at angle `2 * pi * j / m_i + (pi / m_i) * (i % 2)` (odd rings are offset by half a slot). Any two slots are then at least 1.1 apart (checked for `n` up to 80), which meets the 1.0 minimum of `test_slots_distinct_for_crowds`. The order is agent index among those present.
   - `VIZ.agentPositionAt(a, t, phase) -> [x, y, z]`.
     - For `phase` ∈ [0, 1] within tick `t`: during `phase < 0.4` the agent walks from its tick `t-1` slot via the square to its tick `t` slot, eased; from 0.4 on it stands at its tick `t` slot.
     - At `t = 0`, or when the location is unchanged, it stands still.
