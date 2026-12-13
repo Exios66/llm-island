@@ -41,7 +41,7 @@ body { display: flex; flex-direction: column; }
 #panel .spark-point { fill: #e6edf3; }
 #overlay-toggle { position: absolute; left: 8px; bottom: 8px; }
 #overlay-toggle[hidden] { display: none; }
-#overlay-toggle[aria-pressed="true"], #follow[aria-pressed="true"] { background: #2e9e4a; color: #fff; border-color: #7dff9a; }
+#overlay-toggle[aria-pressed="true"], #follow[aria-pressed="true"] { background: #1d6b34; color: #fff; border-color: #7dff9a; }
 #agent-select { max-width: 14em; unicode-bidi: isolate; } /* the closed list shows an agent's name: log text */
 #fatal { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; background: #10161c; color: #ff9b9b; font-size: 16px; text-align: center; white-space: pre-wrap; }
 #fatal[hidden] { display: none; }
@@ -51,6 +51,8 @@ body { display: flex; flex-direction: column; }
 button, select { font: inherit; }
 button:disabled, input:disabled, select:disabled { opacity: 0.5; }
 .logtext { unicode-bidi: isolate; overflow-wrap: anywhere; white-space: pre-wrap; }
+/* After .logtext, and as specific as both: visually hidden log text stays on one line in its 1px box. */
+.sr-only.logtext { white-space: nowrap; }
 @media (max-width: 640px) {
   #controls { flex-wrap: wrap; }
   #scrub { flex: 1 1 100%; order: 3; }
