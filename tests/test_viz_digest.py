@@ -260,6 +260,8 @@ def test_clip():
 
 
 def test_clip_details_recursive_free_text_only():
+    """Free text is clipped at its level's limit (never blanked); other strings (ids, reason
+    codes) only at the name cap, so a hostile long id cannot pass through whole."""
     jl = clip_details(
         "job_loss",
         {"reason": "R" * 500, "workplaces": {"a01": "w00"}, "not_employed": ["a09"]},
@@ -268,7 +270,10 @@ def test_clip_details_recursive_free_text_only():
     assert jl["reason"] == "R" * 400 + "…"
     assert jl["workplaces"] == {"a01": "w00"} and jl["not_employed"] == ["a09"]
     bt = clip_details("betrayal", {"reason": "insufficient" * 100, "ok": False}, "full")
-    assert bt["reason"] == "insufficient" * 100
+    assert bt["reason"] == ("insufficient" * 100)[:80] + "…"
+    assert clip_details("betrayal", {"reason": "insufficient"}, "no_text") == {"reason": "insufficient"}
+    long_id = clip_details("exclusion", {"agent": "a" * 500, "scope": {"kind": "group", "id": "g" * 500}}, "full")
+    assert long_id == {"agent": "a" * 80 + "…", "scope": {"kind": "group", "id": "g" * 80 + "…"}}
     cu = clip_details(
         "custom",
         {"text": "T" * 500, "effects": [{"op": "set_param", "resource": "food", "text": "U" * 500}]},
@@ -329,6 +334,14 @@ def test_raw_labels_and_ids_clipped(tmp_path):
     assert not any(len(k) > 81 for k in locations)
     assert sum(k.startswith("H" * 80) for k in locations) == 1
     assert len(json.dumps(d)) < 30_000  # no 3000-character value survives anywhere
+
+
+def test_scope_names_from_structure(town):
+    """Group and workplace names by id (for the shock banner's scopes), as structure.json logs them."""
+    run, d = town
+    for key in ("groups", "workplaces"):
+        assert d[key] == [{"id": x["id"], "name": x["name"]} for x in run.structure[key]]
+    assert {"id": "g00", "name": "Garden Club"} in d["groups"]
 
 
 def test_membership_from_structure(town):

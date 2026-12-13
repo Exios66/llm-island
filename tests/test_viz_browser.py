@@ -955,7 +955,10 @@ def test_shock_banner_and_marks(social_page):
     a00, a03 = (next(k for k, g in enumerate(digest["agents"]) if g["id"] == x) for x in ("a00", "a03"))
     at = json.loads(r["excl"])
     assert at["banner"].startswith("exclusion · " + digest["ticks"][social_page["i_excl"]]["time"])
-    assert "agent: a00" in at["banner"] and 'scope: {"id":"g00","kind":"group"}' in at["banner"]
+    # nested details read as names from the digest with the logged ids, never as JSON
+    g00 = next(g["name"] for g in digest["groups"] if g["id"] == "g00")
+    assert f"\nagent: {digest['agents'][a00]['name']} (a00)\n" in at["banner"] + "\n"
+    assert f"\nscope: group {g00} (g00)" in at["banner"] and "{" not in at["banner"]
     assert at["marked"] == sorted(excl["targets"]) and at["about"] == excl["about"] == [a00]
     after = json.loads(r["excl_next"])
     assert after["banner"] is None and after["dom"][1] == 0  # the banner shows only at the shock's tick
@@ -1080,6 +1083,11 @@ def test_overlay_layers_do_not_eat_clicks(social_page):
 # resources without capacity, capacity-only and quantity+capacity set_param shocks) and a proposer
 # who re-votes against their own rule.
 FAILED_BETRAYAL = {"agent": "a00", "ok": False, "reason": "insufficient", "taken": 0.0, "requested": 1.0, "resource": "food"}
+# Nested custom details: a scope with no name in the digest, a named one, an unknown agent, and
+# plain nesting.
+NESTED_DETAILS = {"text": "edit", "effects": [{"op": "remove_member", "scope": {"kind": "group", "id": "g99"}, "agent": "a01"},
+                                              {"op": "set_leader", "scope": {"kind": "workplace", "id": "w01"}, "agent": "nobody"}],
+                  "nested": {"deep": {"x": [1, None, True]}}}  # fmt: skip
 
 
 def _edited_run(viz_town_run: Path, tmp: Path) -> tuple[Path, dict]:
@@ -1094,6 +1102,7 @@ def _edited_run(viz_town_run: Path, tmp: Path) -> tuple[Path, dict]:
                                (21, 3, [{"op": "set_param", "resource": "food", "capacity": 10}]),
                                (24, 4, [{"op": "set_param", "resource": "extra40", "quantity": 5, "capacity": 3}])):
         _insert_at_tick(events, tick, dict(custom, tick=tick, day=day, details={"text": "edit", "effects": effects}))
+    _insert_at_tick(events, 11, dict(custom, tick=11, day=2, details=NESTED_DETAILS))
     # the proposer of a rule that closes later votes against it before the close
     rules = [e for e in events if e.get("type") == "rule"]
     closes = {e["rule_id"]: e for e in rules if e["event"] in ("adopted", "rejected")}
@@ -1178,6 +1187,22 @@ def test_failed_betrayal_banner_has_no_marks(edited_page):
 
 
 @needs_browser
+def test_nested_shock_details_readable(edited_page):
+    """Nested shock details read as text: scopes and agents by their digest names with the id
+    (the id alone when the digest names nothing), other objects as key: value pairs, never JSON."""
+    assert_clean(edited_page["out"])
+    digest = edited_page["digest"]
+    a01 = next(g["name"] for g in digest["agents"] if g["id"] == "a01")
+    w01 = next(w["name"] for w in digest["workplaces"] if w["id"] == "w01")
+    banner = json.loads(edited_page["r"]["quiet"])["banner"]
+    assert banner.split("\n")[1:] == [  # the log writes keys sorted
+        f"effects: (agent: {a01} (a01), op: remove_member, scope: group g99), (agent: nobody, op: set_leader, scope: workplace {w01} (w01))",
+        "nested: deep: (x: 1, none, true)",
+        "text: edit",
+    ]  # fmt: skip
+
+
+@needs_browser
 def test_piles_edge_cases(edited_page):
     """Missing stock stays missing, a configured initial stock scales an unbounded pile, a zero
     scale gives 0 layers, and capacity-only shocks clamp (derived) only a larger logged stock."""
@@ -1256,7 +1281,8 @@ def test_no_text_detail_shows_omitted(viz_town_run, tmp_path, monkeypatch):
         rec = json.loads(r[key])
         assert rec["bubbles"] and all(text == OMITTED for text in rec["bubbles"])
     banner = json.loads(r["excl"])["banner"]
-    assert "agent: a00" in banner and '"id":"g00"' in banner  # non-text details stay
+    a00 = next(g["name"] for g in digest["agents"] if g["id"] == "a00")
+    assert f"agent: {a00} (a00)" in banner and "scope: group Garden Club (g00)" in banner  # non-text details stay
     assert "resource" not in banner and "claim: a03 took the food" in json.loads(r["rumour"])["banner"]
     assert "no_text" in r["note"][0] and r["note"][1] != "none"
 

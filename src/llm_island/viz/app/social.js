@@ -45,6 +45,40 @@
     return v === undefined ? "(not logged)" : JSON.stringify(v);
   }
 
+  // Shock details as readable text, never JSON. Agents and scopes are named from the digest
+  // with the logged id kept ("Ann Lee (a00)", "group Garden Club (g00)"; the id alone when the
+  // digest has no name for it), lists are joined by commas, any other object is shown as
+  // "key: value" pairs (in parentheses when nested). `role` says what a string holds: an agent
+  // id, a workplace id, or plain text; job_loss `workplaces` maps agent ids to workplace ids, and
+  // each leader_change `left` entry is a workplace id with its leader.
+  const AGENT_KEYS = new Set(["agent", "about", "leader", "not_employed"]);
+  function isScope(v) {
+    return v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 2 &&
+      typeof v.kind === "string" && typeof v.id === "string";
+  }
+  function roleOf(key, parent) {
+    if (AGENT_KEYS.has(key)) return "agent";
+    if (key === "workplaces" || key === "left") return key;
+    if (key === "id" && parent === "left") return "workplace";
+    return null;
+  }
+  function detailText(v, role, names) {
+    if (typeof v === "string") return role === "agent" ? names.agent(v) : role === "workplace" ? names.scope("workplace", v) : v;
+    if (v === null || v === undefined) return "none";
+    if (typeof v !== "object") return String(v);
+    if (Array.isArray(v)) return v.length ? v.map((x) => nestedText(x, role, names)).join(", ") : "none";
+    if (isScope(v)) return names.scope(v.kind, v.id);
+    const keys = Object.keys(v);
+    if (!keys.length) return "none";
+    if (role === "workplaces") return keys.map((k) => names.agent(k) + ": " + nestedText(v[k], "workplace", names)).join(", ");
+    return keys.map((k) => k + ": " + nestedText(v[k], roleOf(k, role), names)).join(", ");
+  }
+  function nestedText(v, role, names) {
+    const text = detailText(v, role, names);
+    const pairs = v !== null && typeof v === "object" && !Array.isArray(v) && !isScope(v) && Object.keys(v).length > 0;
+    return pairs ? "(" + text + ")" : text;
+  }
+
   // What a text field shows: omitted at no_text, a marker when the log has none, else the text.
   function shownText(text, detail) {
     if (typeof text !== "string") return NO_TEXT;
@@ -82,6 +116,25 @@
       }
     }
     const lastT = ticks.length && ticks[ticks.length - 1] && finite(ticks[ticks.length - 1].t) ? ticks[ticks.length - 1].t : null;
+
+    // Names for the shock details: agents by id, groups and workplaces by scope id.
+    const agentNames = new Map();
+    for (const g of Array.isArray(digest.agents) ? digest.agents : []) {
+      if (obj(g) && typeof g.id === "string" && typeof g.name === "string" && g.name !== "" && !agentNames.has(g.id)) agentNames.set(g.id, g.name);
+    }
+    const scopeNames = { group: new Map(), workplace: new Map() };
+    for (const kind of Object.keys(scopeNames)) {
+      for (const x of Array.isArray(digest[kind + "s"]) ? digest[kind + "s"] : []) {
+        if (obj(x) && typeof x.id === "string" && typeof x.name === "string" && x.name !== "" && !scopeNames[kind].has(x.id)) {
+          scopeNames[kind].set(x.id, x.name);
+        }
+      }
+    }
+    const named = (name, id) => (name !== undefined && name !== id ? name + " (" + id + ")" : id);
+    const names = {
+      agent: (id) => named(agentNames.get(id), id),
+      scope: (kind, id) => kind + " " + named(Object.prototype.hasOwnProperty.call(scopeNames, kind) ? scopeNames[kind].get(id) : undefined, id),
+    };
 
     // Rule signs: one per rule id that has a `proposed` record, at that record's location, from
     // its tick through the tick of the first closing record after it (else the last tick).
@@ -141,6 +194,7 @@
       n,
       ticks,
       detail: digest.meta && typeof digest.meta.detail === "string" ? digest.meta.detail : "full",
+      names,
       conversations: byT(conversations, (c) => c.t),
       shocks,
       shocksAt: byT(shocks, (s) => s.t),
@@ -203,9 +257,9 @@
       for (const [k, s] of ix.shocksAt.get(T) || []) {
         const lines = [display(s.type) + (view.time ? " · " + view.time : "")];
         if (s.details !== null && typeof s.details === "object" && !Array.isArray(s.details)) {
-          for (const key of Object.keys(s.details)) lines.push(key + ": " + display(s.details[key]));
+          for (const key of Object.keys(s.details)) lines.push(key + ": " + detailText(s.details[key], roleOf(key, null), ix.names));
         } else if (s.details !== null && s.details !== undefined) {
-          lines.push("details: " + display(s.details));
+          lines.push("details: " + detailText(s.details, null, ix.names));
         }
         view.banner.push({ key: "s" + k, lines });
       }

@@ -149,7 +149,8 @@ def load_run(run_dir: Path) -> RunFiles:
 
 
 def clip_details(shock_type: str, details: object, detail: str) -> object:
-    """Clip the free-text strings of shock details recursively; never blank them."""
+    """Clip the strings of shock details recursively (free text at its limit, never blanked;
+    other strings, such as ids, at NAME_MAX)."""
     limit = max(MAX_TEXT[detail], DETAILS_MIN)
     keys = _FREE_TEXT_KEYS + (("reason",) if shock_type == "job_loss" else ())
 
@@ -160,8 +161,8 @@ def clip_details(shock_type: str, details: object, detail: str) -> object:
             return {k: walk(v, k in keys, depth + 1) for k, v in value.items()}
         if isinstance(value, list):
             return [walk(v, free, depth + 1) for v in value]
-        if free and isinstance(value, str):
-            return clip(value, limit)
+        if isinstance(value, str):  # free text at its level's limit; ids and labels like names
+            return clip(value, limit if free else NAME_MAX)
         return _safe_number(value)  # NaN/Infinity and overflowing ints must not reach the embedded JSON
 
     return walk(details, False, 0)
@@ -189,6 +190,11 @@ def _text(x: object, limit: int) -> str | None:
 def _name(x: object) -> str | None:
     """A clipped name; a missing name stays `None`."""
     return None if x is None else clip(x, NAME_MAX)
+
+
+def _named(entries: object) -> list[dict]:
+    """`[{id, name}]` of the structure entries (groups, workplaces), ids and names clipped."""
+    return [{"id": _clipped(x.get("id")), "name": _name(x.get("name"))} for x in _as_list(entries) if isinstance(x, dict)]
 
 
 def _locations(tick_event: dict) -> dict:
@@ -624,6 +630,9 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         },
         "agents": agents,
         "households": [{"id": _clipped(h.get("id")), "home": _clipped(h.get("home_id"))} for h in households],
+        # names by scope id, for the shock banner's scopes ("group Garden Club (g00)")
+        "groups": _named(structure.get("groups")),
+        "workplaces": _named(structure.get("workplaces")),
         "ticks": ticks,
         "conversations": conversations,
         "shocks": shocks,
