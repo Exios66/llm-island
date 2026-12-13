@@ -425,6 +425,32 @@ def collect_media(text: str):
     return images, others
 
 
+REF_IMAGE = re.compile(r"!\[([^\[\]\n]{0,200})\](?:\[([^\[\]\n]{0,200})\])?")
+REF_DEF = re.compile(r"^ {0,3}\[([^\[\]\n]{1,200})\]:[ \t]*<?([^\s>]{1,2048})", re.M)
+QUOTE_PREFIX = re.compile(r"^[ \t]*(?:>[ \t]*)+")
+AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.\-]*:[^\s<>]*>")
+
+
+def _label(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def ref_image_urls(text: str) -> list[str]:
+    """URLs of reference-style images (![alt][label], ![label][], ![label]) whose label is defined."""
+    text = blank_tags(strip_code(text))
+    defs = {}
+    for m in REF_DEF.finditer(text):
+        defs.setdefault(_label(m.group(1)), m.group(2))
+    urls = []
+    for m in REF_IMAGE.finditer(text):
+        if text[m.end() : m.end() + 1] == "(":
+            continue  # inline image, handled by md_images
+        url = defs.get(_label(m.group(2) if m.group(2) else m.group(1)))
+        if url:
+            urls.append(url)
+    return urls
+
+
 def is_test_log(alt: str) -> bool:
     return bool(TEST_COMMAND.search(alt) and TEST_RESULT.search(alt))
 
@@ -451,13 +477,88 @@ def item_matches(listed: str, required: str) -> bool:
     return listed.startswith(base) and not re.match(r"\w", listed[len(base) :])
 
 
+BOT_HEADER = "## **User description**"
+BOT_RULE = "___"
+BOT_TITLE = "## **CodeAnt-AI Description**"
+TOP_HEADING = re.compile(r" {0,3}#{1,2}(\s|$)")
+
+
+def _has_top_heading(lines: list[str]) -> bool:
+    """True if a `#` or `##` line appears outside a closed code fence; fails closed on an unclosed fence."""
+    if any(TOP_HEADING.match(line) and not fenced for line, fenced in iter_lines("\n".join(lines))):
+        return True
+    fence = None
+    for line in lines:  # an unclosed fence at the end hides nothing: scan every line instead
+        if fence:
+            if _fence_closes(line, fence):
+                fence = None
+            continue
+        m = FENCE_OPEN.match(line)
+        if m:
+            fence = m.group(1)
+    return fence is not None and any(TOP_HEADING.match(line) for line in lines)
+
+
+def strip_bot_wrapper(text: str) -> tuple[str, str]:
+    """Split the wrapper the CodeAnt review bot adds off a description: (author text, stripped tail).
+
+    Only two exact shapes are removed: a first line equal to `## **User description**`, and a
+    trailing block that starts with a line equal to `___`, then (after blank lines) a line equal to
+    `## **CodeAnt-AI Description**`, and runs to the end of the body without any further `#` or `##`
+    heading line. The last such pair wins. Anything else (a fake heading mid-body, a block followed
+    by author sections) is left in place and fails as an unknown section. The removed tail is not
+    ignored: check() still scans it for hazards (see check_bot_tail).
+    """
+    lines = text.split("\n")
+    tail: list[str] = []
+    if lines[0] == BOT_HEADER:
+        lines = lines[1:]
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i] != BOT_RULE:
+            continue
+        j = i + 1
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines) and lines[j] == BOT_TITLE:
+            if not _has_top_heading(lines[j + 1 :]):
+                lines, tail = lines[:i], lines[i:]
+            break
+    return "\n".join(lines), "\n".join(tail)
+
+
+def check_bot_tail(tail: str) -> list[str]:
+    """Fail-closed checks for the stripped bot block, which has no checkboxes and no media.
+
+    Works on the raw tail, so a comment or fence cannot hide anything. The session-link scan
+    already covers the whole body.
+    """
+    problems = []
+    for line in tail.split("\n"):
+        if parse_checkbox(line) or parse_checkbox(QUOTE_PREFIX.sub("", line)):
+            problems.append("The CodeAnt block must not contain task-list items; they are not checked there.")
+            break
+    images, others = collect_media(tail)
+    refs = ref_image_urls(tail)
+    urls = [u for _, u in images] + others + refs
+    for url in urls:
+        if not url.lower().startswith("https://"):
+            problems.append(f"Media URL '{url}' must use https.")
+    if urls or "![" in tail:
+        problems.append("The CodeAnt block must not contain images or media.")
+    if AUTOLINK.search(tail):
+        problems.append("The CodeAnt block must not contain autolinks.")
+    return problems
+
+
 def check(body: str, changed_files=None) -> list[str]:
     problems: list[str] = []
     if has_session_link(body):
         problems.append("The description contains a link to an AI assistant coding session; remove it.")
     if changed_files is not None and not changed_files:
         problems.append("The list of changed files is empty; cannot tell whether a test log is required.")
-    text = clean(body.replace("\r\n", "\n").replace("\r", "\n"))
+    author, tail = strip_bot_wrapper(body.replace("\r\n", "\n").replace("\r", "\n"))
+    problems += check_bot_tail(tail)
+    text = clean(author)
     found, sections = split_sections(text)
 
     wanted = [s.lower() for s in SECTIONS]
@@ -488,7 +589,7 @@ def check(body: str, changed_files=None) -> list[str]:
             problems.append(f"Section '{s}' contains only placeholder text.")
 
     all_images, all_others = collect_media(text)
-    for url in [u for _, u in all_images] + all_others:
+    for url in [u for _, u in all_images] + all_others + ref_image_urls(text):
         if not url.lower().startswith("https://"):
             problems.append(f"Media URL '{url}' must use https.")
 
