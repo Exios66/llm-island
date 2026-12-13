@@ -520,6 +520,8 @@ def agents_page(viz_town_run, tmp_path_factory):
         ("walk", _eval(WALK_CHECK.replace("__T__", str(t_move)))),
         *_extra_evidence(ev, busy),
         ("slots", _eval(SLOT_CHECK)),
+        ("stable", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => Array.from({ length: vizTest.agentCount() },"
+                         " (_, a) => VIZ.agentPositionAt(a, i, 1))))")),
         ("toward", _eval(TOWARD_CHECK)),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
     ])  # fmt: skip
@@ -621,6 +623,58 @@ def test_slots_distinct_for_crowds(agents_page):
     for n, offsets in slots["offsets"].items():
         expected = [_expected_slot(k, int(n)) for k in range(int(n))]
         assert offsets == [pytest.approx(list(e)) for e in expected], n
+
+
+def _stable_slots(ticks: list[dict], locations: dict) -> tuple[list[list], dict]:
+    """The slot rule restated: per tick each agent's slot index (None when not placed). A stayer
+    keeps its slot; arrivals, in agent index order, take the lowest free one; leavers free theirs.
+    Also the slots each place's rings are laid out for: the most it uses at any tick."""
+    out, count, before, before_loc = [], {}, [], []
+    for row in ticks:
+        locs = [x if x in locations else None for x in row["loc"]]
+        index = [None] * len(locs)
+        used: dict[str, set] = {}
+        for a, loc in enumerate(locs):
+            if loc is not None and a < len(before_loc) and before_loc[a] == loc:
+                index[a] = before[a]
+                used.setdefault(loc, set()).add(before[a])
+        for a, loc in enumerate(locs):
+            if loc is not None and index[a] is None:
+                index[a] = min(set(range(len(locs) + 1)) - used.get(loc, set()))
+                used.setdefault(loc, set()).add(index[a])
+        for a, loc in enumerate(locs):
+            if loc is not None:
+                count[loc] = max(count.get(loc, 0), index[a] + 1)
+        out.append(index)
+        before, before_loc = index, locs
+    return out, count
+
+
+@needs_browser
+def test_stayers_keep_their_slots(agents_page):
+    """An agent who stays at a place stands still while others arrive or leave (it keeps its slot,
+    the place's rings are laid out for its largest crowd); every position is the restated rule."""
+    assert_clean(agents_page["out"])
+    digest = agents_page["digest"]
+    ticks, locations = digest["ticks"], digest["layout"]["locations"]
+    seen = json.loads(agents_page["r"]["stable"])
+    index, count = _stable_slots(ticks, locations)
+    crowd_changed = 0
+    for i, row in enumerate(ticks):
+        for a, loc in enumerate(row["loc"]):
+            if loc not in locations:
+                assert seen[i][a] is None
+                continue
+            door, phi = locations[loc]["door"], math.radians(locations[loc]["angle"] + 180)
+            nx, nz = math.cos(phi), math.sin(phi)
+            dx, dz = _expected_slot(index[i][a], count[loc])
+            assert seen[i][a] == pytest.approx([door[0] + dx * -nz + dz * nx, 0.05, door[1] + dx * nx + dz * nz]), (i, a)
+            if i and ticks[i - 1]["loc"][a] == loc:
+                assert seen[i][a] == seen[i - 1][a], (i, a)  # a stayer never jumps
+                crowd_changed += Counter(ticks[i - 1]["loc"])[loc] != Counter(row["loc"])[loc]
+        placed = [tuple(p) for p in seen[i] if p is not None]
+        assert len(placed) == len(set(placed)), i  # distinct slots
+    assert crowd_changed  # the reference run has stayers whose crowd changed around them
 
 
 @needs_browser
