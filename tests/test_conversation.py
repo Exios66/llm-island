@@ -11,7 +11,10 @@ from llm_island.config import ConversationConfig
 from llm_island.llm.base import BudgetExhausted, LLMResponse
 from llm_island.llm.mock import MockLLM
 from llm_island.sim.conversation import (
-    Conversation, Utterance, form_conversations, run_conversation,
+    Conversation,
+    Utterance,
+    form_conversations,
+    run_conversation,
 )  # fmt: skip
 from llm_island.sim.tone import rate_conversation
 from llm_island.world.map import Location
@@ -70,7 +73,7 @@ def test_talk_without_target_picks_partner():
     ags = [mk(i) for i in range(3)]
     intents = {"a02": Intent(kind="talk", target="nobody")}
     groups = form_conversations({"square": ags}, intents, graph(ags), CFG, None)
-    assert [a.id for a in groups[0]][0] == "a02" and len(groups[0]) == 2
+    assert groups[0][0].id == "a02" and len(groups[0]) == 2
 
 
 def test_max_participants_respected():

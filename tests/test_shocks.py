@@ -4,8 +4,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from llm_island.config import ConfigError, ExperimentConfig, ResourceConfig, ShockConfig, StructureConfig
-from llm_island.sim.shocks import apply_shock, select_targets
+from llm_island.config import (
+    ConfigError,
+    ExperimentConfig,
+    ResourceConfig,
+    ShockConfig,
+    StructureConfig,
+)
+from llm_island.sim.shocks import TEXT_PARAMS, apply_shock, select_targets
 from llm_island.sim.world_state import World
 from llm_island.world.clock import Clock
 from llm_island.world.map import default_island_map
@@ -503,10 +509,28 @@ def test_job_loss_without_skipped_agents_has_no_not_employed_key():
     assert "not_employed" not in ev["details"]
 
 
+# The text-by-meaning params, written out here so a dropped entry fails: the chaos generator's
+# non_text_param mutation reads TEXT_PARAMS itself and so cannot notice one going missing.
+TEXT_BY_MEANING = {
+    "job_loss": ("reason",),
+    "mugging": ("item", "place"),
+    "resource_scarcity": ("resource",),
+    "rumour": ("claim", "id"),
+    "exclusion": ("text",),
+    "betrayal": ("resource",),
+    "custom": ("text",),
+}
+
+
+def test_text_params_table_is_pinned():
+    assert TEXT_PARAMS == TEXT_BY_MEANING
+
+
 @pytest.mark.parametrize("type, params, key", [
     ("job_loss", {"reason": 5}, "reason"),
     ("mugging", {"item": ["phone"]}, "item"),
     ("mugging", {"place": 3}, "place"),
+    ("rumour", {"claim": True}, "claim"),
     ("rumour", {"claim": "x", "id": 7}, "id"),
     ("exclusion", {"agent": "a0", "scope": {"kind": "group", "id": "g00"}, "text": 1}, "text"),
     ("custom", {"text": 2.5}, "text"),
@@ -516,6 +540,7 @@ def test_job_loss_without_skipped_agents_has_no_not_employed_key():
 def test_text_params_must_be_text(type, params, key):
     # Text by meaning (a reason, an item, a name, an announcement): anything else is a config
     # mistake, caught by validation's dry run instead of crashing or garbling a run.
+    assert key in TEXT_BY_MEANING[type]
     with pytest.raises(ConfigError, match=rf"shock {type!r}: params\.{key}: expected text"):
         apply_shock(make_world(), shock(type, params), 3, rng())
 

@@ -135,7 +135,7 @@ def test_memory_retrieve_prefers_relevant_and_recent():
     new_rel = m.add(9, "Flour shortage at the bakery again", 0.5)
     got = m.retrieve("bakery flour", 3, 10)
     assert got[0] is new_rel
-    assert got.index(new_rel) < got.index(new_irr)
+    assert got.index(new_rel) < got.index(new_irr) and got.index(old_rel) < got.index(new_irr)
     assert len(m) == 3 and m.recent(1) == [new_rel] and len(m.all()) == 3
 
 
@@ -146,7 +146,7 @@ def test_memory_importance_clamp_ties_and_empty_query():
     m = AssociativeMemory()
     a = m.add(2, "same words", 0.5)
     b = m.add(2, "same words", 0.5)
-    assert m.retrieve("", 2, 2)[0] is b  # tie -> later insertion first
+    assert m.retrieve("", 2, 2) == [b, a]  # tie -> later insertion first
     assert m.retrieve("same", 1, 2) == [b]
 
 

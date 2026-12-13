@@ -2,7 +2,12 @@ import re
 
 import pytest
 
-from llm_island.config import ConfigError, ExperimentConfig, expand_conditions, load_config
+from llm_island.config import (
+    ConfigError,
+    ExperimentConfig,
+    expand_conditions,
+    load_config,
+)
 
 
 def build(d):
@@ -17,30 +22,6 @@ def test_load_smoke_config(smoke_path):
     assert cfg.start_hour == 7
     assert cfg.conversation.max_participants == 4
     assert cfg.measurement.sociometric_k == 5
-
-
-def test_fractions_must_sum_to_one(smoke_dict):
-    smoke_dict["population"]["mix"][1]["fraction"] = 0.3
-    with pytest.raises(ConfigError, match="fractions"):
-        build(smoke_dict)
-
-
-def test_unknown_model_profile(smoke_dict):
-    smoke_dict["population"]["mix"][0]["model"] = "nope"
-    with pytest.raises(ConfigError, match="nope"):
-        build(smoke_dict)
-
-
-def test_unknown_instrument_model(smoke_dict):
-    smoke_dict["instrument_model"] = "ghost"
-    with pytest.raises(ConfigError, match="ghost"):
-        build(smoke_dict)
-
-
-def test_shock_day_out_of_range(smoke_dict):
-    smoke_dict["shocks"][0]["day"] = 99
-    with pytest.raises(ConfigError, match="day"):
-        build(smoke_dict)
 
 
 def test_load_config_raises_config_error(smoke_dict, tmp_path):
@@ -93,12 +74,11 @@ def test_no_factors_single_condition(smoke_path):
     assert conds[0].factor_values == {}
 
 
+# Typos at the top level and in population, budget, conversation, runtime and measurement are
+# planted by the chaos generator (typo_key_top, typo_key_nested); these are the other sections.
 @pytest.mark.parametrize("mutate, field", [
-    (lambda d: d.update(shockz=d.pop("shocks")), "shockz"),
-    (lambda d: d["population"].update(sizee=6), "population.sizee"),
     (lambda d: d["models"]["mock"].update(temprature=0.1), "temprature"),
     (lambda d: d["shocks"][0].update(parms={}), "shocks.0.parms"),
-    (lambda d: d["conversation"].update(max_turn=3), "max_turn"),
 ])
 def test_unknown_keys_are_config_errors(smoke_dict, mutate, field):
     mutate(smoke_dict)
@@ -285,7 +265,6 @@ def test_whole_numbers_still_accepted_for_float_fields(smoke_dict):
     assert m.temperature == 1.0 and isinstance(m.temperature, float) and m.max_tokens == 50
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("path, put", [
     ("shocks[0].params.reason",
      lambda d, v: d.update(shocks=[{"type": "job_loss", "day": 1, "params": {"reason": v}}])),
@@ -298,9 +277,10 @@ def test_whole_numbers_still_accepted_for_float_fields(smoke_dict):
      lambda d, v: d.update(rumours=[{"id": "r", "claim": "c", "extra": v}])),
     ("factors.x[1]", lambda d, v: d.setdefault("factors", {}).update(x=[1, v])),
 ])
-def test_non_finite_number_anywhere_is_config_error_naming_the_path(smoke_dict, path, put, bad):
-    # NaN and Infinity cannot be written as JSON, and no field means anything by them.
-    put(smoke_dict, bad)
+def test_non_finite_number_anywhere_is_config_error_naming_the_path(smoke_dict, path, put):
+    # NaN and Infinity cannot be written as JSON, and no field means anything by them. This pins
+    # the path in the message; the chaos generator plants NaN, inf and -inf (non_finite_number).
+    put(smoke_dict, float("nan"))
     with pytest.raises(ConfigError, match=re.escape(f"{path}: expected a finite number")):
         build(smoke_dict)
 

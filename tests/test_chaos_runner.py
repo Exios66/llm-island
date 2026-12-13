@@ -31,7 +31,7 @@ from llm_island.world.resources import Outcome, ResourceSystem
 
 BIG_SEED = 65  # deep: 9 agents, 4 days, shocks rumour + exclusion + job_loss, 3 resources, 8 personas
 BUG_SEED = 0  # fast: with the planted take bug a resource goes negative on day 1
-GATE_SEED = 29  # fast, expect == "config_error": mutation=unknown_resource
+GATE_SEED = 153  # fast, expect == "config_error": mutation=unknown_resource
 
 
 def _take_without_stock_check(self, agent_id, name, amount, day, secret=False, force=False):

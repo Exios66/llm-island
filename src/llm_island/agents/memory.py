@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-STOPWORDS = frozenset(
-    "a an and are as at be but by for from had has have he her his i in is it its me my of on or our "
-    "she so that the their them they this to was we were what when which who will with you your".split()
-)
+STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "had", "has", "have", "he",
+    "her", "his", "i", "in", "is", "it", "its", "me", "my", "of", "on", "or", "our", "she", "so",
+    "that", "the", "their", "them", "they", "this", "to", "was", "we", "were", "what", "when",
+    "which", "who", "will", "with", "you", "your",
+})  # fmt: skip
 _TOKEN = re.compile(r"[a-z0-9]+")
 RECENCY_DECAY = 0.97
 

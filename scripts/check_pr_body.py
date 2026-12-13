@@ -34,34 +34,34 @@ MIN_ALT_WORDS = 3
 GENERIC_ALT = re.compile(
     r"^(screenshot|screen shot|screen recording|image|img|picture|pasted image|untitled)"
     r"[\s\d\-_.:]*(at[\s\d\-_.:]*)?(am|pm)?$",
-    re.I,
+    re.IGNORECASE,
 )
 PLACEHOLDER_LINE = re.compile(
-    r"^(todo|tbd|fixme|wip)\b|^lorem ipsum|^n/?a\.?$|^(\.{2,}|\u2026|-+|x+|\?+|_+)$", re.I
+    r"^(todo|tbd|fixme|wip)\b|^lorem ipsum|^n/?a\.?$|^(\.{2,}|\u2026|-+|x+|\?+|_+)$", re.IGNORECASE
 )
 
-ALT_TOKEN = re.compile(r"\\.|\[|\]", re.S)
+ALT_TOKEN = re.compile(r"\\.|\[|\]", re.DOTALL)
 MAX_ALT, MAX_ALT_DEPTH = 1000, 3
 IMG_URL = re.compile(r"\s*<?([^\s>]{0,2048})")
 TAG_START = re.compile(r"<[a-zA-Z][a-zA-Z0-9]*(?=[\s/>])")
 TAG_DELIM = re.compile(r"[>\"']")
-BARE_ATTACHMENT = re.compile(r"^[ \t]*(https?://github\.com/user-attachments/assets/\S+)[ \t]*$", re.M)
-MEDIA_URL = re.compile(r"\s*<?([^\s>\]]{1,2048}\.(?:mp4|mov|webm|gif))", re.I)
+BARE_ATTACHMENT = re.compile(r"^[ \t]*(https?://github\.com/user-attachments/assets/\S+)[ \t]*$", re.MULTILINE)
+MEDIA_URL = re.compile(r"\s*<?([^\s>\]]{1,2048}\.(?:mp4|mov|webm|gif))", re.IGNORECASE)
 TICK_RUN = re.compile(r"`+")
 RESULT_NUMBER = re.compile(
     r"\b(?!0+\b)\d+\s*/\s*(?!0+\b)\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
     r"|(?<!/)\b(?!0+\b)\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
     r"|\bOK\s*\((?!0+\s)\d+\s+tests?\)"
     r"|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
-    re.I,
+    re.IGNORECASE,
 )
 FRACTION = re.compile(r"(\d+)\s*/\s*(\d+)")
-TEST_COMMAND = re.compile(r"pytest|scripts/ci|unittest", re.I)
+TEST_COMMAND = re.compile(r"pytest|scripts/ci|unittest", re.IGNORECASE)
 TEST_RESULT = re.compile(
     r"\b(?!0+\b)\d+\s+(?:tests?\s+)?passed\b|\b\d+\s+(?:tests?\s+)?failed\b|\bOK\s*\((?!0+\s)\d+\s+tests?\)|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
-    re.I,
+    re.IGNORECASE,
 )
-SESSION_LINK = re.compile(r"claude\.(?:ai|com)/code/session", re.I)
+SESSION_LINK = re.compile(r"claude\.(?:ai|com)/code/session", re.IGNORECASE)
 ZERO_WIDTH = re.compile("[\u200b-\u200d\u2060\ufeff\u00ad]")
 LIST_MARKER = re.compile(r"(?:[-*+]|\d+[.)])")
 FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -427,7 +427,7 @@ def collect_media(text: str):
 
 
 REF_IMAGE = re.compile(r"!\[([^\[\]\n]{0,200})\](?:\[([^\[\]\n]{0,200})\])?")
-REF_DEF = re.compile(r"^ {0,3}\[([^\[\]\n]{1,200})\]:[ \t]*<?([^\s>]{1,2048})", re.M)
+REF_DEF = re.compile(r"^ {0,3}\[([^\[\]\n]{1,200})\]:[ \t]*<?([^\s>]{1,2048})", re.MULTILINE)
 QUOTE_PREFIX = re.compile(r"^[ \t]*(?:>[ \t]*)+")
 AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.\-]*:[^\s<>]*>")
 

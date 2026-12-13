@@ -1,11 +1,10 @@
+import numpy as np
 import pytest
 
 from llm_island.config import ResourceConfig, StructureConfig
 from llm_island.world.map import default_island_map
 from llm_island.world.resources import ResourceSystem, Rule
 from llm_island.world.structure import build_structure
-
-import numpy as np
 
 AGENTS = [f"a{i}" for i in range(6)]
 

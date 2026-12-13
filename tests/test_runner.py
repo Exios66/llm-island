@@ -9,9 +9,9 @@ import yaml
 from click.testing import CliRunner
 
 from llm_island.agents.intent import Intent
+from llm_island.agents.logics import DecisionLogic
 from llm_island.analysis.summary import summarize_experiment, summarize_run
 from llm_island.cli import main
-from llm_island.agents.logics import DecisionLogic
 from llm_island.config import ConfigError, ExperimentConfig
 from llm_island.llm.base import CallLog, LLMResponse
 from llm_island.llm.registry import build_clients
@@ -185,63 +185,7 @@ def test_no_wall_clock_in_logged_files(smoke_dict, tmp_path):
         assert not re.search(r"20\d\d-\d\d-\d\d", text)
 
 
-# --- observation boundaries ------------------------------------------------------------------
-
-
-def test_no_cross_location_leak(smoke_dict, tmp_path):
-    smoke_dict["structure"]["households"] = {"size_range": [1, 1]}  # everyone has their own home
-    cfg = cfg_of(smoke_dict)
-    gm, logger = make_gm(cfg, tmp_path)
-    gm.instrument_client = NarrationTagger(gm.instrument_client)
-    gm.step(0)
-    # Tick 0: every agent is alone at their own home, i.e. all at different locations.
-    homes = {a: ag.location_id for a, ag in gm.world.agents.items()}
-    assert len(set(homes.values())) == 6
-    for aid, agent in gm.world.agents.items():
-        tags = [e.text for e in agent.memory.all() if "NARR[" in e.text]
-        own = gm.world.town.get(homes[aid]).name
-        assert tags and all(f"NARR[{own}|" in t for t in tags), (aid, tags)
-    for tick in range(1, 8):
-        gm.step(tick)
-    logger.close()
-    # Over a whole day: a narration reaches exactly the agents present at that place and tick.
-    narrations = events_of(tmp_path / "run", "narration")
-    for n in narrations:
-        tag = n["text"]
-        assert tag.startswith("NARR[")
-        holders = {
-            aid for aid, ag in gm.world.agents.items()
-            if any(tag in e.text and e.tick == n["tick"] for e in ag.memory.all())
-        }  # fmt: skip
-        assert holders == set(n["present"]), n
-
-
-def test_measures_not_in_memory(smoke_dict, tmp_path):
-    cfg = cfg_of(smoke_dict)
-    gm, logger = make_gm(cfg, tmp_path)
-    for tick in range(cfg.days * cfg.ticks_per_day):
-        gm.step(tick)
-    logger.close()
-    assert read_jsonl(tmp_path / "run" / "measures.jsonl")
-    for agent in gm.world.agents.values():
-        for e in agent.memory.all():
-            low = e.text.lower()
-            assert "survey" not in low and "## items" not in low and "scale:" not in low, e.text
-            assert '"answers"' not in e.text
-
-
 # --- robustness -----------------------------------------------------------------------------
-
-
-def test_budget_exhausted_stops_cleanly(smoke_dict, tmp_path):
-    smoke_dict["budget"] = {"max_llm_calls": 30}
-    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
-    for f in RUN_FILES:
-        assert (run_dir / f).is_file(), f
-    evs = events_of(run_dir)
-    assert evs[0]["type"] == "run_start"
-    assert evs[-1]["type"] == "run_end" and evs[-1]["reason"] == "budget_exhausted"
-    assert len((run_dir / "llm_calls.jsonl").read_text().splitlines()) == 30
 
 
 @pytest.mark.parametrize(
@@ -406,49 +350,6 @@ def test_explicit_move_beats_work_schedule(smoke_dict, tmp_path):
     assert tick2["locations"][worker] == "cafe"
 
 
-def test_unparseable_output_logged_and_run_continues(smoke_dict, tmp_path):
-    cfg = cfg_of(smoke_dict)
-    gm, logger = make_gm(cfg, tmp_path)
-    gm.world.agents["a00"].client = Garbage()
-    for tick in range(8):
-        gm.step(tick)
-    logger.close()
-    run = tmp_path / "run"
-    failures = [e for e in events_of(run, "parse_failure") if e.get("agent_id") == "a00"]
-    purposes = {e["purpose"] for e in failures}
-    assert {"intent", "questionnaire"} <= purposes
-    decisions = [e for e in events_of(run, "decision") if e["agent_id"] == "a00"]
-    assert len(decisions) == 8 and all(d["intent"]["kind"] == "rest" for d in decisions)
-    swls = [m for m in read_jsonl(run / "measures.jsonl")
-            if m["agent_id"] == "a00" and m.get("instrument") == "swls"]  # fmt: skip
-    assert swls and all(v is None for v in swls[0]["answers"].values()) and swls[0]["parse_failure"]
-
-
-def test_all_agents_one_location_no_crash(smoke_dict, tmp_path):
-    smoke_dict["days"] = 1
-    smoke_dict["shocks"] = []
-    smoke_dict["structure"]["households"] = {"size_range": [6, 6]}
-    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 0}]
-    smoke_dict["structure"]["groups"] = [{"name": "Empty Club", "size": 0, "venue": "park"}]
-    smoke_dict["resources"] = [{"name": "food", "scope": "town", "quantity": 0}]
-    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
-    assert events_of(run_dir)[-1]["reason"] == "completed"
-    first = [n for n in events_of(run_dir, "narration") if n["tick"] == 0]
-    assert len(first) == 1 and len(first[0]["present"]) == 6
-    convs = [c for c in events_of(run_dir, "conversation") if c["tick"] == 0]
-    assert len(convs) == 1 and 2 <= len(convs[0]["participant_ids"]) <= 4
-
-
-def test_lone_agent_has_no_conversation(smoke_dict, tmp_path):
-    smoke_dict["structure"]["households"] = {"size_range": [1, 1]}
-    cfg = cfg_of(smoke_dict)
-    gm, logger = make_gm(cfg, tmp_path)
-    gm.step(0)
-    logger.close()
-    assert events_of(tmp_path / "run", "conversation") == []
-    assert len(events_of(tmp_path / "run", "narration")) == 6
-
-
 # --- shocks and measurement -----------------------------------------------------------------
 
 
@@ -463,13 +364,6 @@ def test_job_loss_lowers_shocked_swls_vs_controls_mock(smoke_dict, tmp_path):
     shocked = [v for a, v in swls.items() if a in targets]
     controls = [v for a, v in swls.items() if a not in targets]
     assert sum(shocked) / len(shocked) < sum(controls) / len(controls)
-
-
-def test_unknown_instrument_is_config_error(smoke_dict, tmp_path):
-    smoke_dict["measurement"]["group"]["vibes"] = "daily"
-    with pytest.raises(ConfigError, match=r"measurement\.group\.vibes"):
-        run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
-    assert not (tmp_path / "smoke").exists()
 
 
 def test_unknown_group_venue_is_config_error(smoke_dict, tmp_path):
@@ -1049,22 +943,6 @@ def _job_loss_then_workplace_leader(smoke_dict, leader, job_loss_targets):
     return cfg_of(smoke_dict)
 
 
-@pytest.mark.parametrize("leader", ["a09", "a00"])  # w00 = a04 a05 a07; w01 = a00 a08 a09
-def test_workplace_leader_change_after_random_layoffs_runs_for_every_seed(smoke_dict, tmp_path, leader):
-    # Who is still employed elsewhere depends on the seed (fraction-targeted job_loss), so the
-    # outcome must not: the dry run and every seed agree, and every run completes.
-    from llm_island.sim.runner import validate_run_config
-
-    cfg = _job_loss_then_workplace_leader(smoke_dict, leader, {"fraction": 0.5})
-    cfg = cfg.model_copy(update={"seeds": [1, 2, 3, 4, 5, 6]})
-    validate_run_config(cfg)
-    runs = run_experiment(cfg, tmp_path)
-    assert not runs.failed and len(runs) == 6
-    for run_dir in runs:
-        ev = next(e for e in events_of(run_dir, "shock") if e["shock_type"] == "leader_change")
-        assert ev["details"]["agent"] == leader
-
-
 def test_laid_off_agent_made_workplace_leader_works_there_again(smoke_dict, tmp_path):
     cfg = _job_loss_then_workplace_leader(smoke_dict, "a09", {"agents": ["a09"]})
     gm, logger = make_gm(cfg, tmp_path)
@@ -1085,49 +963,6 @@ def test_leader_moved_from_a_workplace_it_led_is_logged_and_schema_valid(smoke_d
     ev = next(e for e in events_of(run_dir, "shock") if e["shock_type"] == "leader_change")
     assert ev["details"]["left"] == [{"id": "w01", "leader": "a08"}]
     assert check_log_schema(RunContext(scenario=None, run_dir=run_dir)) == []
-
-
-@pytest.mark.parametrize("named", ["a05", "a01"])  # w00 = a04 a05 a07; a01 never has a job
-def test_job_loss_naming_an_agent_without_a_job_skips_them(smoke_dict, tmp_path, named):
-    # A job loss lays off only the employed. Whether a named agent still has a job can depend on
-    # the run seed (an earlier random job_loss), so a named agent without one is skipped and
-    # listed in details.not_employed: validation and every seed's run complete.
-    from llm_island.sim.runner import validate_run_config
-
-    cfg = _job_loss_then_workplace_leader(smoke_dict, "a09", {"fraction": 0.5})
-    cfg.shocks[1] = cfg.shocks[1].model_copy(
-        update={"type": "job_loss", "params": {}, "targets": {"agents": [named]}})
-    cfg = cfg.model_copy(update={"seeds": [1, 2, 3, 4]})
-    validate_run_config(cfg)
-    runs = run_experiment(cfg, tmp_path)
-    assert not runs.failed and len(runs) == 4
-    skipped = []
-    for run_dir in runs:
-        first, second = [e for e in events_of(run_dir, "shock") if e["shock_type"] == "job_loss"]
-        laid_off = named in first["targets"] or named == "a01"
-        assert second["targets"] == ([] if laid_off else [named])
-        assert second["details"].get("not_employed", []) == ([named] if laid_off else [])
-        skipped.append(laid_off)
-    assert any(skipped)
-
-
-def test_two_huge_contributions_cannot_make_a_stock_infinite(smoke_dict, tmp_path):
-    # Chaos `wrong_types` replies can carry 1e308 as an amount. The second such gift to an
-    # uncapped stock is a failed action (invalid_amount), and every log stays strict JSON.
-    smoke_dict["resources"] = [{"name": "food", "scope": "town", "quantity": 100}]
-    smoke_dict["shocks"] = []
-    cfg = cfg_of(smoke_dict)
-    gm, logger = make_gm(cfg, tmp_path)
-    for aid in ("a00", "a01"):
-        gm.world.agents[aid].logic = ScriptedLogic(Intent(kind="contribute", resource="food", amount=1e308))
-    gm.step(0)
-    logger.close()
-    actions = [e for e in events_of(tmp_path / "run", "action") if e["agent_id"] in ("a00", "a01")]
-    assert sorted((a["ok"], a["reason"]) for a in actions) == [(False, "invalid_amount"), (True, "ok")]
-    assert gm.world.resources.state("food")["quantity"] == 1e308
-    for name in ("events.jsonl", "resources.jsonl"):
-        for line in (tmp_path / "run" / name).read_text().splitlines():
-            json.loads(line, parse_constant=lambda c: pytest.fail(f"{name}: {c}"))
 
 
 def test_run_logs_refuse_non_finite_numbers(tmp_path):

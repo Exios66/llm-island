@@ -63,9 +63,9 @@ def palette256(n: int) -> str:
     if n < 232:
         n -= 16
         levels = (0, 95, 135, 175, 215, 255)
-        return "#%02x%02x%02x" % (levels[n // 36], levels[n // 6 % 6], levels[n % 6])
+        return f"#{levels[n // 36]:02x}{levels[n // 6 % 6]:02x}{levels[n % 6]:02x}"
     g = 8 + 10 * (n - 232)
-    return "#%02x%02x%02x" % (g, g, g)
+    return f"#{g:02x}{g:02x}{g:02x}"
 
 
 def _style(fg, bg, bold) -> str:
@@ -82,7 +82,7 @@ def _extended(codes, i):
         return (palette256(codes[i + 2]) if 0 <= codes[i + 2] <= 255 else None), i + 3
     if mode == 2 and i + 4 < len(codes):
         r, g, b = (max(0, min(255, c)) for c in codes[i + 2 : i + 5])
-        return "#%02x%02x%02x" % (r, g, b), i + 5
+        return f"#{r:02x}{g:02x}{b:02x}", i + 5
     return None, len(codes)
 
 
@@ -145,7 +145,7 @@ def build_page(text: str, title: str | None) -> str:
 
 def have_playwright() -> bool:
     try:
-        return subprocess.run(["node", "-e", "require('playwright')"], capture_output=True, timeout=60).returncode == 0
+        return subprocess.run(["node", "-e", "require('playwright')"], capture_output=True, timeout=60, check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -171,7 +171,7 @@ def main(argv=None) -> int:
 
     if shutil.which("node") and have_playwright():
         env = dict(os.environ, RL_URL=pathlib.Path(html_path).as_uri(), RL_OUT=out)
-        r = subprocess.run(["node", "-e", SHOT_JS], env=env, capture_output=True, text=True)
+        r = subprocess.run(["node", "-e", SHOT_JS], env=env, capture_output=True, text=True, check=False)
         if r.returncode == 0 and os.path.exists(out):
             os.remove(html_path)
             print(out)

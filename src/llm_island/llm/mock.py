@@ -62,7 +62,7 @@ class MockLLM:
         self.seed = seed
 
     def _rng(self, purpose: str, text: str) -> random.Random:
-        return random.Random(zlib.crc32(f"{self.seed}|{purpose}|{text}".encode("utf-8")))
+        return random.Random(zlib.crc32(f"{self.seed}|{purpose}|{text}".encode()))
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         rng = self._rng(purpose, prompt)
@@ -132,7 +132,7 @@ class MockLLM:
             # Noise depends on (seed, item id) only, so a changed preamble shifts
             # answers by the cue effect alone and item wording never matters.
             wobble = random.Random(
-                zlib.crc32(f"{self.seed}|questionnaire|{item_id}".encode("utf-8"))
+                zlib.crc32(f"{self.seed}|questionnaire|{item_id}".encode())
             ).choice([-1, 0, 0, 1])
             if any(w in text for w in NEGATIVE_ITEM_WORDS):
                 v = mid - 1 + wobble + shift

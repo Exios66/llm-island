@@ -9,7 +9,12 @@ from pathlib import Path
 import click
 import yaml
 
-from llm_island.config import ConfigError, ExperimentConfig, expand_conditions, load_config
+from llm_island.config import (
+    ConfigError,
+    ExperimentConfig,
+    expand_conditions,
+    load_config,
+)
 
 EXIT_USAGE = 2
 EXIT_RUN_FAILED = 1
@@ -42,7 +47,11 @@ def main() -> None:
               help="Print the LLM-call estimate per condition and for the experiment; write nothing.")
 def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool) -> None:
     """Run every (condition, seed) of an experiment CONFIG."""
-    from llm_island.sim.runner import estimate_calls, run_experiment, validate_run_config
+    from llm_island.sim.runner import (
+        estimate_calls,
+        run_experiment,
+        validate_run_config,
+    )
 
     cfg = _load(config)
     try:
