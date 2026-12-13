@@ -376,7 +376,9 @@ def test_raw_labels_and_ids_clipped(tmp_path):
     assert clipped["loc"] in locations and clipped["home"] in locations
     assert not any(len(k) > 81 for k in locations)
     assert sum(k.startswith("H" * 80) for k in locations) == 1
-    assert len(json.dumps(d)) < 30_000  # no 3000-character value survives anywhere
+    # every string of the digest, keys included, is at most the name cap: one unclipped field fails
+    long_strings = [(path, len(x)) for path, x in _strings(d) if len(x) > NAME_MAX + 1]
+    assert long_strings == []
 
 
 def test_scope_names_from_structure(town):
