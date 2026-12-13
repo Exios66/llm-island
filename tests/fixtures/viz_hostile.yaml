@@ -1,0 +1,27 @@
+name: viz_hostile
+seeds: [1]
+days: 1
+models:
+  mock: {backend: mock}
+instrument_model: mock
+population:
+  size: 4
+  mix:
+    - {fraction: 1.0, model: mock, logic: esa}
+  personas:
+    - {id: a00, name: "<img src=x onerror=alert(1)>"}
+    - {id: a01, name: "Zoe ‮evil‬ é 🧑‍💻"}
+    - {id: a02, name: "</script><script>alert(2)</script>"}
+    - {id: a03, name: "{{APP}}"}
+structure:
+  households: {size_range: [1, 2]}
+  workplaces:
+    - {name: "<b>Shop</b>", size: 3}
+resources:
+  - {name: food, scope: town, quantity: 100, regen_per_day: 10, capacity: 150}
+shocks:
+  - {type: custom, day: 1, tick: 2, params: {text: "<script>alert(3)</script> the bank failed"}}
+measurement:
+  individual: {swls: daily}
+conversation: {}
+budget: {}

@@ -1,0 +1,303 @@
+import base64
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+from click.testing import CliRunner
+
+from llm_island.chaos.scenario import HOSTILE_TEXT
+from llm_island.cli import main
+from llm_island.viz import build
+from llm_island.viz.build import (
+    APP_FILES,
+    REFERENCE_HTML_BYTES,
+    build_html,
+    embed_json,
+    fit_digest,
+    write_html,
+)
+from llm_island.viz.digest import DETAIL_LEVELS, build_digest, load_run
+
+APP_DIR = Path(build.__file__).parent / "app"
+
+
+def _copy(run: Path, tmp_path: Path, name: str = "run") -> Path:
+    dst = tmp_path / name
+    shutil.copytree(run, dst)
+    return dst
+
+
+def _digest_part(html: str) -> str:
+    return html.split('id="viz-digest">', 1)[1].split("</script>", 1)[0]
+
+
+def _rewrite_events(run: Path, fn) -> None:
+    path = run / "events.jsonl"
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    for e in events:
+        fn(e)
+    path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in events), encoding="utf-8")
+
+
+def test_deterministic_bytes(viz_town_run, tmp_path):
+    first = build_html(viz_town_run)
+    assert build_html(viz_town_run) == first
+    other = _copy(viz_town_run, tmp_path, "elsewhere")
+    assert build_html(other) == first
+
+
+def test_reference_size(viz_town_run):
+    html = build_html(viz_town_run).encode()
+    assert len(html) <= REFERENCE_HTML_BYTES and '"detail":"full"' in html.decode()
+
+
+def test_ladder_picks_first_level_that_fits(viz_town_run, tmp_path, monkeypatch, capsys):
+    run = load_run(viz_town_run)
+    full, full_text = fit_digest(run)
+    assert full["meta"]["detail"] == "full"
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", len(full_text) - 1)
+    reduced, _ = fit_digest(run)
+    assert reduced["meta"]["detail"] in DETAIL_LEVELS[1:]
+    for level in DETAIL_LEVELS[1:]:
+        if len(embed_json(build_digest(run, level))) <= len(full_text) - 1:
+            assert reduced["meta"]["detail"] == level
+            break
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 1)
+    lowest, _ = fit_digest(run)
+    assert lowest["meta"]["detail"] == "no_text"
+    for key in ("agents", "ticks", "conversations"):
+        assert len(lowest[key]) == len(full[key])
+    out = write_html(viz_town_run, tmp_path / "small.html")
+    assert out.exists()
+    err = capsys.readouterr().err
+    assert "warning: viz digest is" in err and "no_text" in err and "budget 1)" in err
+    # a separate warning for the HTML budget: the file is still written
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 2_500_000)
+    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", 1)
+    out = write_html(viz_town_run, tmp_path / "small2.html")
+    err = capsys.readouterr().err
+    assert out.exists() and "warning: viz.html is" in err and "digest" not in err
+
+
+def test_large_run_degrades_within_budget(viz_town_run, tmp_path, monkeypatch):
+    run = _copy(viz_town_run, tmp_path)
+    big = "x" * 5000
+
+    def fat(e):
+        for u in e.get("utterances") or []:
+            u["text"] = big
+        if isinstance(e.get("intent"), dict):
+            e["intent"]["text"] = big
+        if isinstance(e.get("trace"), dict):
+            for k, v in list(e["trace"].items()):
+                if isinstance(v, str):
+                    e["trace"][k] = big
+
+    _rewrite_events(run, fat)
+    full_conversations = len(fit_digest(load_run(run))[0]["conversations"])
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 250_000)
+    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", 1_000_000)
+    html = build_html(run)
+    digest = json.loads(_digest_part(html))
+    assert digest["meta"]["detail"] != "full"
+    assert len(html.encode()) <= 1_000_000
+    assert len(digest["conversations"]) == full_conversations
+
+
+def test_template_fill_is_literal(viz_hostile_run):
+    html = build_html(viz_hostile_run)
+    digest = json.loads(_digest_part(html))
+    assert "{{APP}}" in {a["name"] for a in digest["agents"]}
+    # the placeholder inside log data was not expanded: exactly one app script element
+    assert html.count('<script type="text/plain" id="three-src">') == 1
+    assert "\\u003c" in _digest_part(html)
+    assert html.count("const VIZ = ") == 1
+
+
+def test_hostile_text_is_inert_in_html(viz_hostile_run):
+    html = build_html(viz_hostile_run)
+    part = _digest_part(html)
+    assert "<" not in part and ">" not in part and "&" not in part
+    assert html.count("<script") == 3 and "<img" not in html
+    names = {a["name"] for a in json.loads(part)["agents"]}
+    assert "{{APP}}" in names and "<img src=x onerror=alert(1)>" in names
+
+
+def test_title_escaped(viz_hostile_run, tmp_path):
+    run = _copy(viz_hostile_run, tmp_path)
+    _rewrite_events(run, lambda e: e.update(experiment="<x>") if e.get("type") == "run_start" else None)
+    title = re.search(r"<title>(.*?)</title>", build_html(run)).group(1)
+    assert "&lt;x&gt;" in title and "<x>" not in title
+
+
+def _app_sources():
+    files = sorted(APP_DIR.glob("*.js"))
+    assert files
+    return {f.name: f.read_text(encoding="utf-8") for f in files}
+
+
+def test_no_unsafe_dom_sinks():
+    for name, src in _app_sources().items():
+        for token in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
+            assert token not in src, f"{token} in {name}"
+
+
+def test_no_unsafe_attribute_names():
+    bad = {"href", "src", "srcdoc", "style", "formaction"}
+    for name, src in _app_sources().items():
+        for m in re.finditer(r"setAttribute\(\s*([\"'])([^\"']*)\1", src):
+            attr = m.group(2).lower()
+            assert attr not in bad and not attr.startswith("on"), f"setAttribute({attr}) in {name}"
+    util = (APP_DIR / "util.js").read_text(encoding="utf-8")
+    for attr in bad:
+        assert f'"{attr}"' in util
+    assert 'startsWith("on")' in util
+
+
+def test_csp_hash_matches_app(viz_town_run):
+    html = build_html(viz_town_run)
+    csp = re.search(r'http-equiv="Content-Security-Policy" content="([^"]*)"', html).group(1)
+    app = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    expected = base64.b64encode(hashlib.sha256(app.encode("utf-8")).digest()).decode()
+    assert f"'sha256-{expected}'" in csp
+    assert "unsafe-eval" not in csp
+    assert "default-src 'none'" in csp
+
+
+def test_app_files_load_order():
+    assert APP_FILES[0] == "util.js" and APP_FILES[-1] == "main.js"
+    util = (APP_DIR / "util.js").read_text(encoding="utf-8")
+    assert "VIZ.modules" in util and "VIZ.frameHooks" in util
+    assert util.index("VIZ.modules") < util.index("VIZ.frameHooks")
+
+
+def test_cli_viz(viz_town_run, tmp_path):
+    run = _copy(viz_town_run, tmp_path)
+    target = tmp_path / "sub" / "v.html"
+    res = CliRunner().invoke(main, ["viz", str(run), "--out", str(target)])
+    assert res.exit_code == 0, res.output
+    assert target.exists() and str(target) in res.output
+    res = CliRunner().invoke(main, ["viz", str(run)])
+    assert res.exit_code == 0 and (run / "viz.html").exists() and str(run / "viz.html") in res.output
+
+
+def test_cli_viz_not_a_run(tmp_path):
+    res = CliRunner().invoke(main, ["viz", str(tmp_path)])
+    assert res.exit_code == 2
+    assert "error:" in res.stderr
+
+
+def test_rerun_deletes_viz(tmp_path, smoke_dict):
+    from llm_island.config import expand_conditions, load_config
+    from llm_island.sim.runner import run_single
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(smoke_dict))
+    cfg = load_config(cfg_path)
+    cond = expand_conditions(cfg)[0]
+    out = tmp_path / "runs"
+    run = run_single(cond.config, cond.name, cfg.seeds[0], out, factor_values=cond.factor_values)
+    write_html(run)
+    assert (run / "viz.html").exists()
+    run2 = run_single(cond.config, cond.name, cfg.seeds[0], out, factor_values=cond.factor_values)
+    assert run2 == run and not (run / "viz.html").exists()
+
+
+def test_hostile_run_has_visible_planted_text(viz_hostile_run):
+    events = [json.loads(line) for line in (viz_hostile_run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    last = [e["utterances"][-1]["text"] for e in events if e.get("type") == "conversation" and e.get("utterances")]
+    assert len(last) >= 2
+    assert HOSTILE_TEXT[0] in last and HOSTILE_TEXT[7] in last
+
+
+def test_frame_loop_failure_reaches_fatal():
+    main = (APP_DIR / "main.js").read_text(encoding="utf-8")
+    loop = main[main.index("function frame("):]
+    try_block = loop[loop.index("try {") : loop.index("test.ready = true")]
+    assert "VIZ.frameHooks" in try_block and "VIZ.render" in try_block
+    assert "catch (err)" in try_block and "VIZ.fatal(" in try_block and "return;" in try_block
+
+
+def test_missing_run_start_wording(viz_town_run, tmp_path):
+    run = _copy(viz_town_run, tmp_path)
+    path = run / "events.jsonl"
+    lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if '"type": "run_start"' not in ln and '"type":"run_start"' not in ln]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    title = re.search(r"<title>(.*?)</title>", build_html(run)).group(1)
+    assert "no run_start logged" in title
+    assert "None" not in title and "null" not in title
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_viz_el_refuses_forbidden_attributes(tmp_path):
+    script = tmp_path / "el.js"
+    script.write_text(
+        """
+const fs = require("fs");
+global.window = {};
+global.document = { createElement: (tag) => ({ tag, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } }) };
+eval(fs.readFileSync(process.argv[2], "utf8") + "; global.VIZ = VIZ;");
+const out = {};
+for (const name of ["onclick", "ONERROR", "href", "src", "srcdoc", "style", "formaction"]) {
+  try { VIZ.el("div", { attrs: { [name]: "x" } }); out[name] = "allowed"; } catch (e) { out[name] = "refused"; }
+}
+const ok = VIZ.el("div", { cls: "a", attrs: { title: "t" } }, "<b>");
+out.ok = ok.attrs.title === "t" && ok.textContent === "<b>";
+let frozen = true;
+try { VIZ.FORBIDDEN_ATTRS.push("x"); frozen = false; } catch (e) {}
+out.frozen = frozen;
+console.log(JSON.stringify(out));
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(["node", str(script), str(APP_DIR / "util.js")], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    for name in ("onclick", "ONERROR", "href", "src", "srcdoc", "style", "formaction"):
+        assert result[name] == "refused", name
+    assert result["ok"] is True and result["frozen"] is True
+
+
+@pytest.mark.parametrize("name", ["events.jsonl", "structure.json", "personas.json"])
+def test_cli_viz_refuses_to_overwrite_run_files(viz_town_run, tmp_path, name):
+    run = _copy(viz_town_run, tmp_path)
+    target = run / name
+    before = target.read_bytes()
+    for out in (target, run / "graph" / ".." / name):
+        res = CliRunner().invoke(main, ["viz", str(run), "--out", str(out)])
+        assert res.exit_code == 2 and "error:" in res.stderr
+        assert target.read_bytes() == before
+
+
+def test_cli_viz_refuses_symlink_to_run_file(viz_town_run, tmp_path):
+    run = _copy(viz_town_run, tmp_path)
+    link = tmp_path / "link.html"
+    link.symlink_to(run / "events.jsonl")
+    before = (run / "events.jsonl").read_bytes()
+    res = CliRunner().invoke(main, ["viz", str(run), "--out", str(link)])
+    assert res.exit_code == 2 and "error:" in res.stderr
+    assert (run / "events.jsonl").read_bytes() == before
+
+
+def test_write_html_controls_still_work(viz_town_run, tmp_path):
+    run = _copy(viz_town_run, tmp_path)
+    (run / "viz.html").write_text("old")
+    assert write_html(run) == run / "viz.html" and (run / "viz.html").read_text().startswith("<!DOCTYPE")
+    outside = write_html(run, tmp_path / "elsewhere" / "events.jsonl")
+    assert outside.exists()
+    fresh = write_html(run, run / "other.html")  # a new file in the run dir is not an overwrite
+    assert fresh.exists()
+
+
+def test_viewer_nits_in_source():
+    template = (Path(build.__file__).parent / "template.html").read_text(encoding="utf-8")
+    assert re.search(r'<input id="scrub"[^>]*aria-label="[^"]+"', template)
+    main_js = (APP_DIR / "main.js").read_text(encoding="utf-8")
+    assert "row.t" in main_js and '"tick " + state.tick' not in main_js
+    assert "if (state.playing) state.phase = 0" not in main_js and "state.phase >= 1) state.phase = 0" in main_js
+    assert "@media" in (APP_DIR / "viz.css").read_text(encoding="utf-8")

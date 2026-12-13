@@ -31,3 +31,34 @@ def run_fixture(name: str, out_dir: Path) -> Path:
 def viz_town_run(tmp_path_factory) -> Path:
     """Reference town run. Read-only: copy it before writing into it."""
     return run_fixture("viz_town", tmp_path_factory.mktemp("viz_town"))
+
+
+@pytest.fixture(scope="session")
+def viz_hostile_run(tmp_path_factory) -> Path:
+    """Run with hostile text planted in utterances and intents. Read-only: copy it before writing."""
+    import json
+
+    from llm_island.chaos.scenario import HOSTILE_TEXT
+
+    run = run_fixture("viz_hostile", tmp_path_factory.mktemp("viz_hostile"))
+    path = run / "events.jsonl"
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    convs = [e for e in events if e.get("type") == "conversation" and e.get("utterances")]
+    assert len(convs) >= 2
+    # The paused view shows only the last utterance of each conversation, so those get the
+    # first slots (HOSTILE_TEXT[0] and [7] must be visible); the rest follow in order.
+    last = [c["utterances"][-1] for c in convs]
+    last_ids = {id(u) for u in last}
+    slots = last + [u for c in convs for u in c["utterances"] if id(u) not in last_ids]
+    order = (0, 7, 1, 2, 3, 4, 5, 6, 8)
+    for k, u in enumerate(slots):
+        u["text"] = HOSTILE_TEXT[order[k % 9]]
+    k = 0
+    for e in events:
+        if e.get("type") == "decision" and isinstance(e.get("intent"), dict):
+            e["intent"]["text"] = HOSTILE_TEXT[k % 9]
+            k += 1
+    first = next(e for e in events if e.get("type") == "decision" and e.get("agent_id") == "a00" and e.get("tick") == 0)
+    first["intent"]["text"] = "]]></script><!--"
+    path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in events), encoding="utf-8")
+    return run
