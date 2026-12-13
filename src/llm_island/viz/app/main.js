@@ -4,7 +4,7 @@
   const SPEEDS = [0.5, 1, 2, 4, 8]; // the #speed options
 
   const test = (window.vizTest = { ready: false, revision: null });
-  const state = (VIZ.state = { tick: 0, phase: 1, playing: false, speed: 1, count: 0 });
+  const state = (VIZ.state = { tick: 0, phase: 1, playing: false, speed: 1, count: 0, resumePhase: null });
   if (VIZ.render === undefined) VIZ.render = null; // the scene module sets it: () => void
 
   function byId(id) {
@@ -64,16 +64,20 @@
     // input event comes here.
     VIZ.setTick = function (t) {
       state.playing = false;
+      state.resumePhase = null;
       state.tick = Math.min(Math.max(Math.trunc(Number(t)) || 0, 0), Math.max(n - 1, 0));
       state.phase = 1;
       changed(digest);
     };
-    // Start playing; from the last tick, start over at the first. A pause keeps the phase, so a
-    // resume carries on where it stopped; from phase 1 (a scrub, or a fresh load) the current
-    // tick is played from its start.
+    // Start playing. After a pause, carry on from the phase where it stopped; from the last tick
+    // otherwise, start over at the first; from phase 1 (a scrub, a fresh load) the current tick is
+    // played from its start.
     VIZ.play = function () {
       if (!n || state.playing) return;
-      if (state.tick >= n - 1 && state.phase >= 1) {
+      if (state.resumePhase !== null) {
+        state.phase = state.resumePhase;
+        state.resumePhase = null;
+      } else if (state.tick >= n - 1) {
         state.tick = 0;
         state.phase = 1;
       }
@@ -81,9 +85,13 @@
       if (state.phase >= 1) state.phase = 0; // keep progress made before a pause
       changed(digest);
     };
+    // A paused view is always phase 1 (everyone at their slots of the shown tick); the phase
+    // reached is kept for the next play.
     VIZ.pause = function () {
       if (!state.playing) return;
       state.playing = false;
+      state.resumePhase = state.phase < 1 ? state.phase : null;
+      state.phase = 1;
       changed(digest);
     };
     // One of the offered speeds (1 = one tick per 3 s); anything else is refused. Returns whether it was set.

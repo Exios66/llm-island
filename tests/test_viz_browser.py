@@ -7,6 +7,7 @@ import math
 import os
 import shutil
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,7 @@ from viz_support import (
     needs_browser,
 )
 
-from llm_island.viz.build import write_html
+from llm_island.viz.build import embed_json, write_html
 
 KINDS = {"home", "workplace", "civic", "commercial", "group_venue"}
 WEBGL_MESSAGE = "WebGL is not available in this browser; the replay needs WebGL."
@@ -331,7 +332,8 @@ WALK_CHECK = """
     const samples = [];
     for (let k = 0; k <= 200; k++) samples.push(at((0.4 * k) / 200));
     const inSquare = Math.min(...samples.map((p) => Math.max(Math.abs(p[0]), Math.abs(p[2]))));
-    out.moved.push({ a, from: VIZ.agentPositionAt(a, t - 1, 1), p0: at(0), p2: at(0.2), p4: at(0.4), p7: at(0.7), to: at(1), inSquare });
+    out.moved.push({ a, fromLoc: from, toLoc: to, from: VIZ.agentPositionAt(a, t - 1, 1), p0: at(0), p1: at(0.1), p2: at(0.2),
+                     p3: at(0.3), p4: at(0.4), p7: at(0.7), to: at(1), inSquare });
   }
   for (let a = 0; a < ticks[0].loc.length; a++) out.first.push([VIZ.agentPositionAt(a, 0, 0.1), VIZ.agentPositionAt(a, 0, 1)]);
   return JSON.stringify(out);
@@ -381,6 +383,39 @@ TICKS_CHECK = """
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
 
+# Pause mid-walk at tick T (phase 0.2): the paused view is phase 1 (positions and, after a frame,
+# sprites at the tick's slots); the next play resumes at 0.2.
+PAUSE_MID_CHECK = """
+(async () => {
+  const t = __T__, n = vizTest.agentCount();
+  const at = (p) => Array.from({ length: n }, (_, a) => VIZ.agentPositionAt(a, t, p));
+  vizTest.setTick(t); vizTest.play(); VIZ.state.phase = 0.2; vizTest.pause();
+  const out = { phase: VIZ.state.phase, saved: VIZ.state.resumePhase, world: Array.from({ length: n }, (_, a) => vizTest.agentWorld(a)),
+                slots: at(1), walking: at(0.2) };
+  __FRAMES__
+  out.sprites = VIZ.digest.agents.map((g) => { const s = VIZ.world.scene.getObjectByName("agent:" + g.id);
+    return s.visible ? [s.position.x, s.position.y, s.position.z] : null; });
+  vizTest.play(); out.resumed = [VIZ.state.phase, VIZ.state.resumePhase, VIZ.state.playing]; vizTest.pause();
+  out.after = [VIZ.state.phase, VIZ.state.playing];
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
+# agentScreen for agent 0 with the camera turned away from it, then beyond the far plane (1200),
+# then looking at it from 100 units; the orbit camera is restored afterwards.
+BEHIND_CHECK = """
+(() => {
+  const cam = VIZ.world.camera, p = vizTest.agentWorld(0), y = p[1] + 0.55, out = {};
+  cam.position.set(p[0], y, p[2] + 10); cam.lookAt(p[0], y, p[2] + 20); out.behind = vizTest.agentScreen(0);
+  cam.position.set(p[0], y, p[2] + 2000); cam.lookAt(p[0], y, p[2]); out.far = vizTest.agentScreen(0);
+  cam.position.set(p[0], y, p[2] + 100); cam.lookAt(p[0], y, p[2]); out.ahead = vizTest.agentScreen(0);
+  const c = document.querySelector("#stage canvas").getBoundingClientRect();
+  out.centre = [c.left + c.width / 2, c.top + c.height / 2];
+  VIZ.orbit.update();
+  return JSON.stringify(out);
+})()
+"""
+
 SCREEN_CHECK = """
 (() => {
   const c = document.querySelector("#stage canvas").getBoundingClientRect();
@@ -388,6 +423,26 @@ SCREEN_CHECK = """
     pts: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentScreen(a)) });
 })()
 """
+
+
+def _approach(layout: dict, loc_id: str) -> list[list[float]]:
+    """The layout path to a location's door (square edge first, door last)."""
+    door = layout["locations"][loc_id]["door"]
+    paths = [path for path in layout["paths"] if math.dist(path[-1], door) < 1e-6]
+    assert paths, loc_id
+    return [list(q) for q in paths[0]]
+
+
+def _along(route: list[list[float]], s: float) -> tuple[float, float]:
+    """The point at fraction s of the polyline's length."""
+    lengths = [math.dist(a, b) for a, b in pairwise(route)]
+    left = s * sum(lengths)
+    for k, d in enumerate(lengths):
+        if left <= d or k == len(lengths) - 1:
+            f = min(left / d, 1) if d > 0 else 1
+            return route[k][0] + (route[k + 1][0] - route[k][0]) * f, route[k][1] + (route[k + 1][1] - route[k][1]) * f
+        left -= d
+    return route[-1][0], route[-1][1]
 
 
 def _latest_moods(digest: dict, t_value: int) -> dict[int, float]:
@@ -437,10 +492,11 @@ def agents_page(viz_town_run, tmp_path_factory):
         ("counts", _eval("[vizTest.agentCount(), vizTest.nTicks(), vizTest.spriteWidth()]")),
         ("speed", _eval("vizTest.setSpeed(8); vizTest.play(); [VIZ.state.speed, document.getElementById('speed').value]")),
         ("advanced", _eval(f"(async () => {{ {_UNTIL} await until(() => vizTest.tick() > 0, 5000); return vizTest.tick(); }})()")),
-        ("paused", _eval("vizTest.pause(); vizTest.tick()")),
+        ("paused", _eval("vizTest.pause(); [vizTest.tick(), VIZ.state.phase]")),
         ("wait_paused", {"do": "wait", "ms": 400}),
         ("still", _eval("[vizTest.tick(), VIZ.state.playing, document.getElementById('play').textContent]")),
         ("bad_speed", _eval("[vizTest.setSpeed(3), VIZ.state.speed]")),
+        ("pause_mid", _eval(PAUSE_MID_CHECK.replace("__T__", str(t_move)))),
         ("pos0", _eval("vizTest.setTick(0); " + _POSITIONS)),
         ("scrub", _eval(f"document.getElementById('scrub').value = {t_move};"
                         " document.getElementById('scrub').dispatchEvent(new Event('input'));"
@@ -450,6 +506,7 @@ def agents_page(viz_town_run, tmp_path_factory):
         ("frames", _eval(f"(async () => {{ {_AWAIT_FRAMES} return true; }})()")),
         ("shot", {"do": "screenshot", "path": str(ev / "viz-agents.png")}),
         ("screen", _eval(SCREEN_CHECK)),
+        ("behind", _eval(BEHIND_CHECK)),
         ("walk", _eval(WALK_CHECK.replace("__T__", str(t_move)))),
         *_extra_evidence(ev, busy),
         ("slots", _eval(SLOT_CHECK)),
@@ -483,7 +540,8 @@ def test_play_pause_scrub(agents_page):
     assert r["tick0"] == 0
     assert r["speed"] == [8, "8"]
     assert r["advanced"] > 0
-    assert r["still"][0] == r["paused"] and r["still"][1:] == [False, "Play"]  # paused: the tick holds
+    assert r["paused"][1] == 1  # a paused view is phase 1
+    assert r["still"][0] == r["paused"][0] and r["still"][1:] == [False, "Play"]  # paused: the tick holds
     assert r["bad_speed"] == [False, 8]  # a speed that is not offered is refused
     assert r["scrub"] == [t_move, 1, False]  # a scrub sets the tick with phase 1
     before, after = json.loads(r["pos0"]), json.loads(r["pos_move"])
@@ -497,6 +555,24 @@ def test_play_pause_scrub(agents_page):
         assert (pt is None) == (row["loc"][a] is None)
         if pt is not None:
             assert left <= pt[0] <= right and top <= pt[1] <= bottom, (a, pt, screen["rect"])
+    # agentScreen is null behind the camera and past the far plane, not a mirrored point
+    behind = json.loads(r["behind"])
+    assert row["loc"][0] is not None
+    assert behind["behind"] is None and behind["far"] is None
+    assert behind["ahead"] == pytest.approx(behind["centre"], abs=1.0)
+
+
+@needs_browser
+def test_pause_mid_walk_shows_slots(agents_page):
+    """A pause mid-walk shows phase 1 (everyone at the shown tick's slots); play resumes the walk."""
+    assert_clean(agents_page["out"])
+    mid = json.loads(agents_page["r"]["pause_mid"])
+    assert mid["phase"] == 1 and mid["saved"] == pytest.approx(0.2)
+    assert mid["world"] == mid["slots"]
+    assert mid["sprites"] == [None if s is None else pytest.approx(s) for s in mid["slots"]]
+    assert any(w != s for w, s in zip(mid["walking"], mid["slots"], strict=True))  # someone was mid-walk
+    assert mid["resumed"] == [pytest.approx(0.2), None, True]
+    assert mid["after"] == [1, False]
 
 
 @needs_browser
@@ -506,7 +582,15 @@ def test_walk_via_square(agents_page):
     assert_clean(agents_page["out"])
     walk = json.loads(agents_page["r"]["walk"])
     assert walk["moved"] and walk["stayed"]
+    layout = agents_page["digest"]["layout"]
     for m in walk["moved"]:
+        # mid-walk positions lie where the eased walk along the layout paths puts them
+        route = ([m["from"][0::2]] + _approach(layout, m["fromLoc"])[::-1] + _approach(layout, m["toLoc"])
+                 + [m["to"][0::2]])
+        for key, phase in (("p1", 0.1), ("p2", 0.2), ("p3", 0.3)):
+            u = phase / 0.4
+            x, z = _along(route, u * u * (3 - 2 * u))
+            assert m[key] == pytest.approx([x, m["to"][1], z], abs=1e-6), (m["a"], key)
         assert m["p0"] == pytest.approx(m["from"]) and m["p4"] == pytest.approx(m["to"])
         assert m["p7"] == pytest.approx(m["to"])
         assert m["p2"] != pytest.approx(m["from"]) and m["p2"] != pytest.approx(m["to"])
@@ -620,6 +704,16 @@ def test_hidden_when_location_missing(viz_town_run, tmp_path):
     ticks = build_digest(load_run(run))["ticks"]
     assert ticks[5]["loc"][1] is None and ticks[6]["loc"][1] is not None and ticks[4]["loc"][1] is not None
     html = write_html(run, tmp_path / "hidden.html")
+    # Hand-edit the embedded digest (the CSP hash covers only the app script): at tick 10, a02 is
+    # at a location the layout does not have; a03 has a null name.
+    page = html.read_text(encoding="utf-8")
+    head, rest = page.split('id="viz-digest">', 1)
+    _old, tail = rest.split("</script>", 1)
+    digest = _digest(html)
+    assert "not_in_layout" not in digest["layout"]["locations"] and digest["ticks"][10]["loc"][2] is not None
+    digest["ticks"][10]["loc"][2] = "not_in_layout"
+    digest["agents"][3]["name"] = None
+    html.write_text(head + 'id="viz-digest">' + embed_json(digest) + "</script>" + tail, encoding="utf-8")
     sprite = "VIZ.world.scene.getObjectByName('agent:a01').visible"
     out, r = _run_steps(html, [
         ("ready", {"do": "wait_ready"}),
@@ -629,6 +723,8 @@ def test_hidden_when_location_missing(viz_town_run, tmp_path):
         ("at6", _eval(f"(async () => {{ vizTest.setTick(6); {_AWAIT_FRAMES}"
                       f" return [vizTest.agentWorld(1), vizTest.agentScreen(1) !== null, {sprite},"
                       " VIZ.agentPositionAt(1, 6, 0), VIZ.agentPositionAt(1, 6, 0.2)]; })()")),
+        ("at10", _eval("(() => { vizTest.setTick(10); return [vizTest.agentWorld(2), vizTest.agentScreen(2), VIZ.describeAgents(10),"
+                       " vizTest.agentCount()]; })()")),
     ])  # fmt: skip
     assert_clean(out)
     assert r["at5"][:5] == [None, None, False, True, None]
@@ -636,3 +732,8 @@ def test_hidden_when_location_missing(viz_town_run, tmp_path):
     assert world is not None and screen is True and visible is True
     assert p0 == pytest.approx(world) and p2 == pytest.approx(world)  # it appears at its slot; no walk is invented
     assert "1 agent without a logged location" in r["at5"][5]
+    # a logged location the layout lacks: hidden, and not counted as "without a logged location"
+    world2, screen2, sentence, count = r["at10"]
+    assert world2 is None and screen2 is None and count == 12
+    assert "11 agents at" in sentence and "1 agent at a logged location the layout does not have (not shown)." in sentence
+    assert "without a logged location" not in sentence

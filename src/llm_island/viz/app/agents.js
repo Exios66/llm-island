@@ -198,8 +198,15 @@
 
     // --- sprites -----------------------------------------------------------------------------
 
+    // The label of agent a: its name, else its id, else "agent <index>" (never "undefined").
+    function label(agent, a) {
+      if (typeof agent.name === "string" && agent.name !== "") return agent.name;
+      if (typeof agent.id === "string" && agent.id !== "") return agent.id;
+      return "agent " + a;
+    }
+
     function clipName(name) {
-      const cps = [...String(name)];
+      const cps = [...name];
       return cps.length > NAME_MAX ? cps.slice(0, NAME_MAX - 1).join("") + "…" : cps.join("");
     }
 
@@ -228,7 +235,7 @@
       return { lines, px };
     }
 
-    function agentTexture(agent) {
+    function agentTexture(agent, a) {
       const canvas = document.createElement("canvas");
       canvas.width = TEX_W;
       canvas.height = TEX_H;
@@ -252,7 +259,7 @@
       ctx.fillRect(52, 98, 6, 6);
       ctx.fillRect(70, 98, 6, 6);
       // The name above it, on a dark plate.
-      const { lines, px } = nameLines(ctx, clipName(agent.name));
+      const { lines, px } = nameLines(ctx, clipName(label(agent, a)));
       const lineH = px + 4;
       const plateH = lines.length * lineH + 6;
       ctx.fillStyle = "rgba(16, 22, 28, 0.9)";
@@ -270,10 +277,11 @@
 
     const group = new THREE.Group();
     group.name = "agents";
-    const sprites = agents.map((agent, a) => {
-      const material = new THREE.SpriteMaterial({ map: agentTexture(agent), alphaTest: 0.5 });
+    const sprites = agents.map((raw, a) => {
+      const agent = raw && typeof raw === "object" ? raw : {};
+      const material = new THREE.SpriteMaterial({ map: agentTexture(agent, a), alphaTest: 0.5 });
       const sprite = new THREE.Sprite(material);
-      sprite.name = "agent:" + agent.id;
+      sprite.name = "agent:" + (typeof agent.id === "string" ? agent.id : a);
       sprite.userData = { agent: a };
       sprite.center.set(0.5, 0);
       sprite.scale.set(SPRITE_W, SPRITE_H, 1);
@@ -290,7 +298,10 @@
       return VIZ.agentPositionAt(a, state.tick, state.phase);
     };
 
-    // The middle of agent a's figure on screen, in CSS px relative to the viewport; null while hidden.
+    // The middle of agent a's figure on screen, in CSS px relative to the viewport; null while
+    // hidden, and null when that point is behind the camera or outside the near..far range
+    // (projected depth outside [-1, 1]), where the projection would give a meaningless point.
+    // A point beside the view (x or y off screen) gives coordinates outside the canvas rect.
     const projected = new THREE.Vector3();
     VIZ.agentScreen = function (a) {
       const p = VIZ.agentWorld(a);
@@ -298,6 +309,7 @@
       const { camera, renderer } = world;
       camera.updateMatrixWorld();
       projected.set(p[0], p[1] + FIGURE_MID, p[2]).project(camera);
+      if (!(projected.z >= -1 && projected.z <= 1)) return null;
       const rect = renderer.domElement.getBoundingClientRect();
       return [rect.left + ((projected.x + 1) / 2) * rect.width, rect.top + ((1 - projected.y) / 2) * rect.height];
     };
@@ -312,21 +324,25 @@
     VIZ.describeAgents = function (i) {
       if (!ticks[i]) return "";
       const counts = new Map();
-      let missing = 0;
+      let missing = 0; // no logged location
+      let unplaced = 0; // a logged location the layout does not have
       for (let a = 0; a < n; a++) {
+        const logged = Array.isArray(ticks[i].loc) ? ticks[i].loc[a] : null;
         const id = locAt(i, a);
-        if (id === null) missing++;
-        else counts.set(id, (counts.get(id) || 0) + 1);
+        if (id !== null) counts.set(id, (counts.get(id) || 0) + 1);
+        else if (typeof logged === "string") unplaced++;
+        else missing++;
       }
       const plural = (k, word) => k + " " + word + (k === 1 ? "" : "s");
       const parts = [];
       if (counts.size) {
         let busiest = null;
         for (const id of [...counts.keys()].sort()) if (busiest === null || counts.get(id) > counts.get(busiest)) busiest = id;
-        const placed = n - missing;
+        const placed = n - missing - unplaced;
         parts.push(plural(placed, "agent") + " at " + plural(counts.size, "location") + ", most at " + frames.get(busiest).name + " (" + counts.get(busiest) + ").");
       }
       if (missing) parts.push(plural(missing, "agent") + " without a logged location.");
+      if (unplaced) parts.push(plural(unplaced, "agent") + " at a logged location the layout does not have (not shown).");
       return parts.join(" ");
     };
 
