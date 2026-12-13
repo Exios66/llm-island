@@ -1128,3 +1128,16 @@ def test_two_huge_contributions_cannot_make_a_stock_infinite(smoke_dict, tmp_pat
     for name in ("events.jsonl", "resources.jsonl"):
         for line in (tmp_path / "run" / name).read_text().splitlines():
             json.loads(line, parse_constant=lambda c: pytest.fail(f"{name}: {c}"))
+
+
+def test_run_logs_refuse_non_finite_numbers(tmp_path):
+    # Every value reaching the run logs is sanitised (configs, model replies, stocks), so they are
+    # written as strict JSON: a NaN that slipped through fails the write instead of the file.
+    from llm_island.sim.logging import RunLogger, dumps
+
+    with pytest.raises(ValueError, match="JSON compliant"):
+        dumps({"x": float("nan")})
+    logger = RunLogger(tmp_path / "run")
+    with pytest.raises(ValueError, match="JSON compliant"):
+        logger.event({"type": "x", "v": float("inf")})
+    logger.close()

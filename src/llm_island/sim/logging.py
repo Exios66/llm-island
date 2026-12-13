@@ -32,7 +32,10 @@ def _default(obj: Any) -> Any:
 
 
 def dumps(record: Any, **kw: Any) -> str:
-    return json.dumps(record, sort_keys=True, default=_default, **kw)
+    """Strict JSON: every value reaching a run log is sanitised (configs have no non-finite
+    number, model replies are parsed into checked fields, stocks stay finite), so a NaN or
+    infinity here is a bug and raises ValueError instead of writing an invalid line."""
+    return json.dumps(record, sort_keys=True, default=_default, allow_nan=False, **kw)
 
 
 DERIVED_DIRS = ("metrics", "audit")  # outputs computed from a run, stale once it is rerun

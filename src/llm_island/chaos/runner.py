@@ -148,6 +148,10 @@ def write_failure(directory: Path, sc: Scenario, violation: Violation) -> Path:
     data = {"harness_version": HARNESS_VERSION, "scenario": dataclasses.asdict(sc),
             "violation": {"invariant": violation.invariant, "detail": violation.detail}}  # fmt: skip
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")  # workers may write the same name
+    # Deliberately lenient (allow_nan left on), unlike the run logs: a failure file records a
+    # scenario exactly as it was run, and a hand-written one may hold NaN or Infinity (the
+    # config gate rejects them) precisely because that is the failure it reproduces. Scenario
+    # loading reads them back with json.loads, which accepts them.
     tmp.write_text(json.dumps(data, sort_keys=True, indent=1, ensure_ascii=True) + "\n", encoding="ascii")
     os.replace(tmp, path)
     return path
