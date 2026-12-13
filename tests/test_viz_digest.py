@@ -398,7 +398,10 @@ def test_nonfinite_valence_is_none(viz_town_run, tmp_path, bad):
     d = build_digest(load_run(run_dir))
     json.dumps(d, allow_nan=False)
     conv = next(c for c in d["conversations"] if c["id"] == row["conversation_id"])
-    assert any(u["tone"] == row["label"] and u["val"] is None for u in conv["u"])
+    if bad.isdigit():  # a valid but huge int: the rating stays, its valence is unusable
+        assert any(u["tone"] == row["label"] and u["val"] is None for u in conv["u"])
+    else:  # NaN/Infinity tokens make the tone line corrupt: skipped, so the turn is unrated
+        assert load_run(run_dir).skipped_lines == 1
 
 
 @pytest.mark.parametrize(("detail", "limit"), [("full", 400), ("short_text", 120), ("no_thoughts", 120), ("no_text", 0)])
@@ -530,3 +533,76 @@ def test_missing_text_stays_none_but_no_text_omits_present(viz_town_run, tmp_pat
         # present text: kept at full, omitted ("") only at no_text
         assert (a2["worldview"] == "") == (detail == "no_text")
         assert (d["conversations"][0]["u"][1]["text"] == "") == (detail == "no_text")
+
+
+def test_nan_tokens_are_corrupt_lines(tmp_path):
+    run_dir = write_events(
+        tmp_path / "r",
+        [{"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {"a00": "cafe"}}],
+    )
+    with (run_dir / "events.jsonl").open("a") as f:
+        f.write('{"type": "shock", "shock_type": "custom", "tick": 0, "details": {"x": NaN}}\n')
+        f.write('{"type": "shock", "shock_type": "custom", "tick": 0, "details": {"x": -Infinity}}\n')
+    (run_dir / "structure.json").write_text('{"households": [], "x": Infinity}')
+    run = load_run(run_dir)
+    assert run.skipped_lines == 2 and "structure.json" in run.missing
+    d = build_digest(run)
+    assert d["shocks"] == []
+    json.dumps(d, allow_nan=False)
+
+
+def _tone_run(tmp_path, failures, rows):
+    events = [
+        {"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {"a00": "cafe", "a01": "cafe"}},
+        {
+            "type": "conversation",
+            "id": "c1",
+            "tick": 0,
+            "location_id": "cafe",
+            "participant_ids": ["a00", "a01"],
+            "ended_by": "max_turns",
+            "utterances": [{"speaker_id": ["a00", "a01"][t % 2], "text": f"t{t}", "turn": t} for t in range(3)],
+        },
+        *failures,
+    ]
+    run_dir = write_events(tmp_path / "r", events)
+    (run_dir / "tone.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return build_digest(load_run(run_dir))["conversations"][0]["u"]
+
+
+def _row(turn, label="warm", valence=2):
+    return {"conversation_id": "c1", "turn": turn, "speaker_id": "a00", "label": label, "valence": valence}
+
+
+def test_partial_unrated_turns_are_none_not_neutral(tmp_path):
+    failure = {"type": "parse_failure", "purpose": "tone", "tick": 0, "day": 1,
+               "conversation_id": "c1", "partial": True, "unrated_turns": [1]}
+    u = _tone_run(tmp_path, [failure], [_row(0), _row(1, "neutral", 0), _row(2, "hostile", -2)])
+    assert [(x["tone"], x["val"]) for x in u] == [("warm", 2), (None, None), ("hostile", -2)]
+
+
+def test_total_tone_failure_leaves_every_turn_unrated(tmp_path):
+    failure = {"type": "parse_failure", "purpose": "tone", "tick": 0, "day": 1,
+               "conversation_id": "c1", "partial": False}
+    u = _tone_run(tmp_path, [failure], [_row(t, "neutral", 0) for t in range(3)])
+    assert [(x["tone"], x["val"]) for x in u] == [(None, None)] * 3
+
+
+def test_tone_failure_of_other_conversation_and_purpose_ignored(tmp_path):
+    failures = [
+        {"type": "parse_failure", "purpose": "tone", "conversation_id": "c9", "partial": False},
+        {"type": "parse_failure", "purpose": "intent", "conversation_id": "c1", "partial": False},
+        {"type": "parse_failure", "purpose": "tone", "conversation_id": ["c1"], "partial": True, "unrated_turns": [[0], "x"]},
+    ]
+    u = _tone_run(tmp_path, failures, [_row(t, "warm", 1) for t in range(3)])
+    assert [x["tone"] for x in u] == ["warm"] * 3
+
+
+def test_non_string_persona_ids_skipped(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    personas = json.loads((run_dir / "personas.json").read_text())
+    (run_dir / "personas.json").write_text(
+        json.dumps([*personas, {"id": 7, "name": "x"}, {"id": ["a"]}, {"id": ""}, {"id": None}])
+    )
+    d = build_digest(load_run(run_dir))
+    assert len(d["agents"]) == 12 and all(isinstance(a["id"], str) and a["id"] for a in d["agents"])

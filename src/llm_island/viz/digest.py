@@ -51,6 +51,15 @@ class RunFiles:
     skipped_lines: int = 0
 
 
+def _reject_constant(token: str) -> object:
+    """Run logs are written with `allow_nan=False`: NaN and infinities mean a corrupt record."""
+    raise ValueError(f"non-standard JSON constant {token}")
+
+
+def _loads(text: str | bytes) -> object:
+    return json.loads(text, parse_constant=_reject_constant)
+
+
 def read_jsonl_tolerant(path: Path) -> tuple[list[dict], int]:
     """Records in file order and the number of skipped lines.
 
@@ -63,7 +72,7 @@ def read_jsonl_tolerant(path: Path) -> tuple[list[dict], int]:
             if not raw.strip():
                 continue
             try:
-                value = json.loads(raw.decode("utf-8"))
+                value = _loads(raw.decode("utf-8"))
             except (ValueError, RecursionError):  # bad JSON, bad UTF-8, absurd nesting
                 skipped += 1
                 continue
@@ -76,7 +85,7 @@ def read_jsonl_tolerant(path: Path) -> tuple[list[dict], int]:
 
 def _read_json(path: Path) -> object | None:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return _loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -110,7 +119,7 @@ def load_run(run_dir: Path) -> RunFiles:
         missing.append("structure.json")
     personas = _read_json(run_dir / "personas.json")
     if isinstance(personas, list):
-        run.personas = [p for p in personas if isinstance(p, dict) and "id" in p]
+        run.personas = [p for p in personas if isinstance(p, dict) and isinstance(p.get("id"), str) and p["id"]]
     else:
         missing.append("personas.json")
     assignment = _read_json(run_dir / "assignment.json")
@@ -286,6 +295,24 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         k = _key(r.get("conversation_id"), r.get("turn"))
         if k is not None and r.get("label") in LABELS:
             tone[k] = r
+    # The sim logs neutral fallback tone rows for turns the rating reply did not rate and
+    # names them in a `parse_failure` (purpose "tone"): `unrated_turns` for a partial reply,
+    # every turn of the conversation otherwise (sim/game_master.py `_converse`).
+    unrated_all: set = set()
+    unrated_turns: set = set()
+    for e in events:
+        if e.get("type") != "parse_failure" or e.get("purpose") != "tone":
+            continue
+        cid = e.get("conversation_id")
+        if not isinstance(cid, str):
+            continue
+        if e.get("partial") is True:
+            unrated_turns.update(
+                k for t in _as_list(e.get("unrated_turns")) if (k := _key(cid, t)) is not None
+            )
+        else:
+            unrated_all.add(cid)
+
     conversations = []
     for e in events:
         if e.get("type") != "conversation":
@@ -300,6 +327,8 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
                 continue
             k = _key(e.get("id"), u.get("turn"))
             row = tone.get(k) if k is not None else None
+            if row and (e.get("id") in unrated_all or k in unrated_turns):
+                row = None  # a fallback row, not a rating
             utterances.append(
                 {
                     "s": speaker,
