@@ -319,15 +319,16 @@ def _md(text: object) -> str:
 def _markdown(report: dict, rubric: dict, excerpts: dict[str, str]) -> str:
     """`excerpts` maps a dimension set to the excerpt its citations refer to.
 
-    Excerpt lines, rationales and reasons are untrusted (agent and model text), so they are
-    HTML-escaped: a Markdown viewer must not render a tag an agent or the auditor wrote.
+    Excerpt lines, rationales and reasons are untrusted (agent and model text), and so are agent
+    ids (any planted string) and the run path, so all of them go through `_md`: a Markdown viewer
+    must not render a tag, link or image that an agent, the auditor or a config wrote.
     """
     by_ref = {dset: {m.group(1): m.group(0) for m in
                      re.finditer(r"^\[(E\d+)\] .*$", ex, flags=re.MULTILINE)}
               for dset, ex in excerpts.items()}
     comp = report["paper_composite"]
-    lines = ["# Audit report", "", f"Run: `{report['run_dir']}`",
-             f"Sampled agents: {', '.join(report['sampled_agents'])}",
+    lines = ["# Audit report", "", f"Run: {_md(report['run_dir'])}",
+             f"Sampled agents: {', '.join(_md(a) for a in report['sampled_agents'])}",
              f"Paper composite: {'n/a' if comp is None else f'{comp:.1f}'} "
              f"(band: {report['band'] or 'n/a'})",
              f"Incomplete dimensions: {report['n_incomplete']}", "",

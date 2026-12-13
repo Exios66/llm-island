@@ -382,3 +382,25 @@ def test_report_md_does_not_render_markdown_links_or_images(tmp_path):
     assert r"\\\!\[y\]\(https://e.invalid/q.png\)" in md  # a backslash cannot undo the escape
     assert r"see \!\[x\]\(https://e.invalid/r.png\)" in md
     assert "](" not in md.replace(r"\](", "")
+
+
+def test_report_md_escapes_sampled_agent_ids_and_run_path(tmp_path):
+    # Agent ids come from the planted population (any non-empty string), and the run path from
+    # the file system, so both are rendered as inert text like the rest of report.md.
+    hostile = "![x](http://e.invalid/x.png)<img src=x>"
+    parent = tmp_path / "runs`<img src=y>"
+    parent.mkdir()
+    run = _synthetic_run(parent, days=2, shock_day=1, agents=("a00", hostile))
+    (run.run_dir / "assignment.json").write_text(json.dumps({"a00": "m", hostile: "m"}))
+
+    def scores(prompt):
+        ref = next(ln.split("]")[0][1:] for ln in prompt.splitlines() if ln.startswith("[E"))
+        return {i: {"score": 50, "rationale": "r", "citations": [ref]} for i in _dim_ids(prompt)}
+
+    rep = audit_run(run.run_dir, FakeClient(scores), sample_agents=2, seed=0)
+    assert hostile in rep["sampled_agents"]
+    md = (run.run_dir / "audit" / "report.md").read_text()
+    assert r"\!\[x\]\(http://e.invalid/x.png\)&lt;img src=x&gt;" in md
+    assert "&lt;img src=y&gt;" in md
+    assert "<img" not in md
+    assert "](" not in md.replace(r"\](", "")
