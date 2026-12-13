@@ -322,3 +322,40 @@ def test_downsample_keeps_lines_that_fit_around_a_costly_one():
     pick = _downsample([0, 1, 2, 3], [1, 1, 1, 1], [10, 10, 1000, 10], 500)
     assert pick and sum([10, 10, 1000, 10][i] for i in pick) <= 500
     assert sorted(pick) == [0, 1, 3]
+
+
+def test_report_md_escapes_html_from_logs_and_model(tmp_path):
+    run = _synthetic_run(tmp_path, days=2, shock_day=1)
+    (run.run_dir / "assignment.json").write_text(
+        json.dumps({a: "m" for a in ("a00", "a01", "a02", "a03")}))
+    conv = {"type": "conversation", "id": "c1", "day": 2, "tick": 9, "location_id": "cafe",
+            "participant_ids": ["a00", "a01"],
+            "utterances": [{"speaker_id": "a00", "text": "hi <img src=x onerror=alert(1)> & bye"}]}
+    with open(run.run_dir / "events.jsonl", "a") as f:
+        f.write(json.dumps(conv) + "\n")
+
+    def scores(prompt):
+        ref = next(ln.split("]")[0][1:] for ln in prompt.splitlines() if "onerror" in ln)
+        return {i: {"score": 50, "rationale": "<script>alert(2)</script>", "citations": [ref]}
+                for i in _dim_ids(prompt)}
+
+    rep = audit_run(run.run_dir, FakeClient(scores), sample_agents=4, seed=0)
+    assert all(r["status"] == "OK" for r in rep["dimensions"].values())
+    md = (run.run_dir / "audit" / "report.md").read_text()
+    assert "&lt;img src=x onerror=alert(1)&gt; &amp; bye" in md
+    assert "&lt;script&gt;alert(2)&lt;/script&gt;" in md
+    assert "<img" not in md and "<script" not in md
+
+
+def test_report_md_escapes_html_in_status_reasons():
+    from llm_island.audit.auditor import _markdown
+
+    rubric = load_rubric()
+    dims = {d["id"]: {"status": "INCOMPLETE", "reason": "<b>bad</b>"} for d in rubric["dimensions"]}
+    first = rubric["dimensions"][0]
+    dims[first["id"]] = {"status": "OK", "score": 50.0, "rationale": "r", "citations": ["<i>E7</i>"]}
+    report = {"run_dir": "r", "sampled_agents": ["a00"], "dimensions": dims,
+              "paper_composite": None, "band": None, "n_incomplete": 18}
+    md = _markdown(report, rubric, {"paper": "", "group": ""})
+    assert "&lt;b&gt;bad&lt;/b&gt;" in md and "> &lt;i&gt;E7&lt;/i&gt;" in md
+    assert "<b>" not in md and "<i>" not in md

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from importlib import resources
@@ -302,8 +303,17 @@ def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10
     return report
 
 
+def _md(text: object) -> str:
+    """Log text and model output as inert Markdown text: HTML in them is shown, not rendered."""
+    return html.escape(str(text), quote=False)
+
+
 def _markdown(report: dict, rubric: dict, excerpts: dict[str, str]) -> str:
-    """`excerpts` maps a dimension set to the excerpt its citations refer to."""
+    """`excerpts` maps a dimension set to the excerpt its citations refer to.
+
+    Excerpt lines, rationales and reasons are untrusted (agent and model text), so they are
+    HTML-escaped: a Markdown viewer must not render a tag an agent or the auditor wrote.
+    """
     by_ref = {dset: {m.group(1): m.group(0) for m in
                      re.finditer(r"^\[(E\d+)\] .*$", ex, flags=re.MULTILINE)}
               for dset, ex in excerpts.items()}
@@ -317,16 +327,16 @@ def _markdown(report: dict, rubric: dict, excerpts: dict[str, str]) -> str:
     for d in rubric["dimensions"]:
         r = report["dimensions"][d["id"]]
         score = f"{r['score']:.0f}" if r["status"] == "OK" else "-"
-        status = "OK" if r["status"] == "OK" else f"INCOMPLETE ({r['reason']})"
+        status = "OK" if r["status"] == "OK" else f"INCOMPLETE ({_md(r['reason'])})"
         lines.append(f"| {d['name']} | {d['set']} | {score} | {status} |")
     lines += ["", "## Evidence", ""]
     for d in rubric["dimensions"]:
         r = report["dimensions"][d["id"]]
         lines.append(f"### {d['name']}")
         if r["status"] != "OK":
-            lines += [f"INCOMPLETE: {r['reason']}", ""]
+            lines += [f"INCOMPLETE: {_md(r['reason'])}", ""]
             continue
-        lines.append(_flat(r["rationale"]))
-        lines += [f"> {by_ref[d['set']].get(c, c)}" for c in r["citations"]]
+        lines.append(_md(_flat(r["rationale"])))
+        lines += [f"> {_md(by_ref[d['set']].get(c, c))}" for c in r["citations"]]
         lines.append("")
     return "\n".join(lines)
