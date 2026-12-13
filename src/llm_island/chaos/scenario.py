@@ -18,6 +18,7 @@ import numpy as np
 
 from llm_island.chaos import HARNESS_VERSION, MODES
 from llm_island.config import KNOWN_SHOCKS
+from llm_island.measures.instruments import GROUP_INSTRUMENTS, INDIVIDUAL_INSTRUMENTS
 
 # --- generation ranges --------------------------------------------------------------------
 
@@ -30,8 +31,6 @@ RATES = (0.0, 0.1, 0.3, 0.6)
 STORM_RATES = (0.6, 0.9, 1.0)
 QUANTITIES = (0, 1, 1_000_000)
 VENUES = ("park", "community_centre", "town_square", "cafe", "market")
-INDIVIDUAL_INSTRUMENTS = ("swls", "ghq12", "esm_affect", "bfi2s", "mems")
-GROUP_INSTRUMENTS = ("cohesion", "belonging", "intragroup_trust", "perceived_support", "sociometric")
 SCHEDULE_NAMES = ("daily", "twice_daily", "pre_post")
 
 MUTATION_KINDS = (

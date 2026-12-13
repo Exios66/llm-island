@@ -172,3 +172,15 @@ def test_job_loss_with_named_agents_is_generated():
             shared += (len(shocks) >= 2 and shocks[1]["type"] == "job_loss"
                        and "agents" in shocks[1]["targets"] and shocks[1]["targets"] == shocks[0]["targets"])
     assert named >= 5 and shared >= 1
+
+
+
+def test_instrument_lists_come_from_the_instruments_module():
+    # The generator draws the product's instruments, by measurement section, so they cannot drift.
+    from llm_island.chaos import scenario
+    from llm_island.measures import instruments
+
+    assert scenario.INDIVIDUAL_INSTRUMENTS is instruments.INDIVIDUAL_INSTRUMENTS
+    assert scenario.GROUP_INSTRUMENTS is instruments.GROUP_INSTRUMENTS
+    assert set(instruments.INSTRUMENT_NAMES) == set(scenario.INDIVIDUAL_INSTRUMENTS + scenario.GROUP_INSTRUMENTS)
+    assert {instruments.Instrument.load(n).level for n in scenario.INDIVIDUAL_INSTRUMENTS} == {"individual"}
