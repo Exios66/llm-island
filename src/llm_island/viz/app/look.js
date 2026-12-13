@@ -164,18 +164,20 @@
     const pat = pixels(name || "grass").data;
     const n = tile * SIZE;
     const data = new Uint8Array(n * n * 4);
+    // one 16 x 16 block per shade (the pattern times the shade), copied into every cell of that shade
+    const blocks = shades.map((c) => {
+      const rgb = [(c >> 16) & 255, (c >> 8) & 255, c & 255];
+      const block = new Uint8Array(SIZE * SIZE * 4);
+      for (let p = 0; p < block.length; p += 4) {
+        for (let k = 0; k < 3; k++) block[p + k] = Math.round((rgb[k] * pat[p + k]) / 255);
+        block[p + 3] = 255;
+      }
+      return block;
+    });
     for (let j = 0; j < tile; j++) {
       for (let i = 0; i < tile; i++) {
-        const c = shades[Math.min(Math.floor(cellHash(i, j) * shades.length), shades.length - 1)];
-        const rgb = [(c >> 16) & 255, (c >> 8) & 255, c & 255];
-        for (let y = 0; y < SIZE; y++) {
-          for (let x = 0; x < SIZE; x++) {
-            const p = (y * SIZE + x) * 4;
-            const o = ((j * SIZE + y) * n + i * SIZE + x) * 4;
-            for (let k = 0; k < 3; k++) data[o + k] = Math.round((rgb[k] * pat[p + k]) / 255);
-            data[o + 3] = 255;
-          }
-        }
+        const block = blocks[Math.min(Math.floor(cellHash(i, j) * shades.length), shades.length - 1)];
+        for (let y = 0; y < SIZE; y++) data.set(block.subarray(y * SIZE * 4, (y + 1) * SIZE * 4), ((j * SIZE + y) * n + i * SIZE) * 4);
       }
     }
     return { size: n, data };
