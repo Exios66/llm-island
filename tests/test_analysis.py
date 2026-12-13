@@ -305,6 +305,9 @@ def test_shock_cohort_per_type():
     assert shock_cohort(_shock("exclusion", agent="x")) == ["x"]
     assert shock_cohort(_shock("leader_change", agent="lead")) == ["lead"]
     assert shock_cohort(_shock("betrayal", agent="traitor")) == ["traitor"]
+    assert shock_cohort(_shock("betrayal", agent="traitor", ok=True)) == ["traitor"]
+    # A betrayal that took nothing (details.ok false) told nobody and changed nothing.
+    assert shock_cohort(_shock("betrayal", targets=(), agent="traitor", ok=False)) == []
     assert shock_cohort(_shock("rumour", about="subj", id="r1")) == ["subj"]
     assert shock_cohort(_shock("rumour", about=None, id="r1")) == []
     for kind in ("job_loss", "mugging", "resource_scarcity", "custom"):

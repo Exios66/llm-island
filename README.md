@@ -223,7 +223,8 @@ optional selector: `fraction` (random share, using the run seed), `scope: {kind,
 workplace or group), `agents: [ids]`, `exclude: [ids]` (unknown ids are an error). Each shock has
 `day`, optional `tick` (default 0). For analysis the *shocked cohort* is the agent the shock is about
 where there is one (the excluded agent, the new leader, the betrayer, the rumour's subject), else the
-targets; see `shock_cohort` in `analysis/load.py`. The shock event's `controls` are the agents who were
+targets; a betrayal whose take failed (`details.ok` false) has none. See `shock_cohort` in
+`analysis/load.py`. The shock event's `controls` are the agents who were
 eligible for the shock but neither targeted nor its subject: for `job_loss` the employed, for
 `resource_scarcity` and `betrayal` the resource's members, for `exclusion` and `leader_change` the
 scope's members, otherwise everyone. A shock that tells every eligible agent has no controls.

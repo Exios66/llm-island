@@ -18,7 +18,7 @@ from .load import RunData, load_run, read_jsonl
 from .network import network_metrics
 
 # Bump when summary.json's content changes, so cached summaries are recomputed.
-ANALYZER_VERSION = 4
+ANALYZER_VERSION = 5
 
 
 def _clean(v):
