@@ -1,6 +1,7 @@
 import numpy as np
+import pytest
 
-from llm_island.config import StructureConfig
+from llm_island.config import ConfigError, StructureConfig
 from llm_island.world.clock import Clock, weekday
 from llm_island.world.map import default_island_map
 from llm_island.world.structure import build_structure
@@ -88,8 +89,8 @@ def test_size_beats_fraction_and_leader_and_empty_group():
         groups=[{"name": "Empty", "size": 0}])
     s, _ = build(cfg)
     w = s.workplaces[0]
-    assert len(w.member_ids) == 3
-    assert w.leader_id in w.member_ids
+    assert len(w.member_ids) in (3, 4)  # size 3, plus the configured leader if not drawn
+    assert w.leader_id == "a5" and "a5" in w.member_ids
     assert s.groups[0].leader_id is None
 
 
@@ -103,3 +104,21 @@ def test_remove_member_and_set_leader():
     assert ("group", "g00") in s.groups_of("a0")
     s.remove_member("group", "g00", "a0")
     assert s.groups[0].leader_id is None
+
+
+def test_configured_leader_added_to_members_when_not_drawn():
+    for seed in range(5):
+        s, _ = build(StructureConfig(groups=[{"name": "G", "size": 2, "leader": "a11"}]), seed=seed)
+        g = s.groups[0]
+        assert g.leader_id == "a11" and "a11" in g.member_ids
+        assert g.member_ids == sorted(g.member_ids)
+
+
+def test_unknown_explicit_member_or_leader_is_config_error():
+    with pytest.raises(ConfigError, match=r"structure\.groups\[0\]\.members"):
+        build(StructureConfig(groups=[{"name": "G", "members": ["a0", "zz"]}]))
+    with pytest.raises(ConfigError, match=r"structure\.groups\[0\]\.leader"):
+        build(StructureConfig(groups=[{"name": "G", "members": ["a0"], "leader": "zz"}]))
+    with pytest.raises(ConfigError, match=r"structure\.workplaces\[1\]\.leader"):
+        build(StructureConfig(workplaces=[{"name": "A", "size": 12}, {"name": "B", "size": 0,
+                                                                         "leader": "a3"}]))

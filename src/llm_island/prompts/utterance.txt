@@ -3,8 +3,17 @@ You are role-playing a resident of a small island town. Stay in character and sp
 ## Who you are
 $persona
 
+## Your place in town
+$groups_desc
+
 ## How you feel
 $feeling
+
+## What you remember
+$memories
+
+## What just happened
+$recent
 
 ## Situation
 $context

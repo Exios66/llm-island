@@ -32,6 +32,11 @@ class Intent(BaseModel):
             raise ValueError(f"unknown intent kind {v!r}")
         return v
 
+    @field_validator("text", mode="before")
+    @classmethod
+    def _null_text(cls, v: object) -> object:
+        return "" if v is None else v
+
     @field_validator("amount", "cap")
     @classmethod
     def _finite(cls, v: float | None) -> float | None:

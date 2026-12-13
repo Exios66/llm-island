@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 
 class ConfigError(ValueError):
@@ -32,7 +32,13 @@ def _check_schedule(value: Any, where: str) -> None:
         raise ValueError(f"{where}: invalid schedule {value!r}")
 
 
-class ModelProfile(BaseModel):
+class _Strict(BaseModel):
+    """Base for every config model: unknown keys (typos) are errors, not silently ignored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ModelProfile(_Strict):
     backend: Literal["anthropic", "openai_compatible", "mock"]
     model: str = "mock"
     base_url: str | None = None
@@ -41,13 +47,13 @@ class ModelProfile(BaseModel):
     max_tokens: int = 600
 
 
-class PopulationSlice(BaseModel):
+class PopulationSlice(_Strict):
     fraction: float
     model: str
     logic: Literal["minimal", "rational", "esa"]
 
 
-class PopulationConfig(BaseModel):
+class PopulationConfig(_Strict):
     size: int
     persona_seed: int = 0
     persona_cache: str | None = None
@@ -68,13 +74,13 @@ class PopulationConfig(BaseModel):
         return self
 
 
-class StructureConfig(BaseModel):
+class StructureConfig(_Strict):
     households: dict = {}
     workplaces: list[dict] = []
     groups: list[dict] = []
 
 
-class ResourceConfig(BaseModel):
+class ResourceConfig(_Strict):
     name: str
     scope: Literal["household", "workplace", "group", "town"]
     scope_id: str | None = None
@@ -87,7 +93,7 @@ KNOWN_SHOCKS = ("job_loss", "mugging", "resource_scarcity", "rumour", "exclusion
                 "leader_change", "betrayal", "custom")
 
 
-class ShockConfig(BaseModel):
+class ShockConfig(_Strict):
     type: str
     day: int
     tick: int = 0
@@ -95,7 +101,7 @@ class ShockConfig(BaseModel):
     params: dict = {}
 
 
-class AttitudeProbe(BaseModel):
+class AttitudeProbe(_Strict):
     id: str
     question: str
     scale: tuple[int, int]
@@ -109,7 +115,7 @@ class AttitudeProbe(BaseModel):
         return self
 
 
-class MeasurementConfig(BaseModel):
+class MeasurementConfig(_Strict):
     individual: dict[str, str | list[int]] = {}
     group: dict[str, str | list[int]] = {}
     attitude_probes: list[AttitudeProbe] = []
@@ -124,17 +130,17 @@ class MeasurementConfig(BaseModel):
         return self
 
 
-class ConversationConfig(BaseModel):
+class ConversationConfig(_Strict):
     max_conversations_per_location: int = 1
     max_participants: int = 4
     max_turns: int = 6
 
 
-class Budget(BaseModel):
+class Budget(_Strict):
     max_llm_calls: int | None = None
 
 
-class ExperimentConfig(BaseModel):
+class ExperimentConfig(_Strict):
     name: str
     seeds: list[int]
     days: int
@@ -177,6 +183,9 @@ class ExperimentConfig(BaseModel):
         for i, s in enumerate(self.population.mix):
             if s.model not in self.models:
                 raise ValueError(f"population.mix[{i}].model: unknown model profile {s.model!r}")
+        for factor, values in self.factors.items():
+            if not isinstance(values, list) or not values:
+                raise ValueError(f"factors.{factor}: needs a non-empty list of values")
         for i, sh in enumerate(self.shocks):
             if sh.type not in KNOWN_SHOCKS:
                 raise ValueError(

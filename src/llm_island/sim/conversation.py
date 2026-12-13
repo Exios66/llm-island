@@ -13,6 +13,7 @@ from llm_island.world.map import Location
 
 MEMORY_IMPORTANCE = 0.6
 MEMORY_TRANSCRIPT_CHARS = 600
+RECALL_K = 5  # memories retrieved for each utterance
 
 
 @dataclass
@@ -40,9 +41,10 @@ def _affinity(graph, i: str, j: str) -> float:
 
 
 def _form_at_location(
-    agents: list[Agent], intents: dict[str, Intent], graph, cfg: ConversationConfig
+    agents: list[Agent], intents: dict[str, Intent], graph, cfg: ConversationConfig,
+    rank: dict[str, int],
 ) -> list[list[Agent]]:
-    cands = sorted(agents, key=lambda a: a.id)
+    cands = sorted(agents, key=lambda a: (rank.get(a.id, len(rank)), a.id))
     groups: list[list[Agent]] = []
 
     def talks(a: Agent) -> bool:
@@ -64,7 +66,8 @@ def _form_at_location(
             for a in cands:
                 if talks(a):
                     others = [b for b in cands if b.id != a.id]
-                    partner = min(others, key=lambda b: (-_affinity(graph, a.id, b.id), b.id))
+                    partner = min(others, key=lambda b: (-_affinity(graph, a.id, b.id),
+                                                         rank.get(b.id, len(rank)), b.id))
                     group = [a, partner]
                     break
         if group is None:
@@ -92,13 +95,28 @@ def form_conversations(
     graph,
     cfg: ConversationConfig,
     rng=None,
+    *,
+    order: list[str] | None = None,
 ) -> list[list[Agent]]:
-    """Conversation groups per location (sorted ids); lone agents never converse."""
+    """Conversation groups per location (locations in sorted order); lone agents never converse.
+
+    Candidates are scanned in `order` (the tick's seeded permutation), so who initiates and
+    who wins ties does not depend on id. Without `order`, a permutation of the sorted ids
+    is drawn from `rng`; with neither, sorted ids are used.
+
+    Pairing: an agent who wants to talk with someone present gets that person; else a would-be
+    talker gets their highest-affinity partner; else the highest-affinity pair at the place
+    talks (built-in homophily). Other would-be talkers then join, up to `max_participants`.
+    """
+    if order is None:
+        ids = sorted(a.id for agents in location_agents.values() for a in agents)
+        order = [ids[int(i)] for i in rng.permutation(len(ids))] if rng is not None else ids
+    rank = {aid: i for i, aid in enumerate(order)}
     out: list[list[Agent]] = []
     for loc_id in sorted(location_agents):
         agents = location_agents[loc_id]
         if len(agents) >= 2:
-            out.extend(_form_at_location(agents, intents, graph, cfg))
+            out.extend(_form_at_location(agents, intents, graph, cfg, rank))
     return out
 
 
@@ -115,6 +133,19 @@ def _transcript_text(conv: Conversation, names: dict[str, str]) -> str:
     return "\n".join(f"{names[u.speaker_id]}: {u.text}" for u in conv.utterances)
 
 
+def _bullets(lines: list[str], empty: str) -> str:
+    return "\n".join(f"- {t}" for t in lines) if lines else empty
+
+
+def _recall(speaker: Agent, others: list[str], location: Location, conv: Conversation,
+            tick: int) -> str:  # fmt: skip
+    """Memories cued by who is here, where, and the last thing said."""
+    last = conv.utterances[-1].text if conv.utterances else ""
+    query = " ".join([*others, location.name, last])
+    found = speaker.memory.retrieve(query, k=RECALL_K, now_tick=tick)
+    return _bullets([e.text for e in found], "(nothing comes to mind)")
+
+
 def run_conversation(
     participants: list[Agent],
     tick: int,
@@ -124,7 +155,14 @@ def run_conversation(
     context_line: str = "",
     *,
     index: int = 0,
+    groups_desc: dict[str, str] | None = None,
 ) -> Conversation:
+    """Turn-taking talk among `participants`, in their order.
+
+    Each speaker sees their persona, their place in town (`groups_desc[id]`), their feeling,
+    memories cued by the people, place and last utterance, and this tick's observations
+    they have not yet acted on (peeked, not drained), besides the transcript so far.
+    """
     names = {a.id: a.persona.name for a in participants}
     conv = Conversation(
         id=f"c{tick:05d}_{location.id}_{index}",
@@ -139,7 +177,10 @@ def run_conversation(
             prompt = render(
                 "utterance",
                 persona=speaker.describe(),
+                groups_desc=(groups_desc or {}).get(speaker.id) or "(nothing in particular)",
                 feeling=_feeling(speaker),
+                memories=_recall(speaker, others, location, conv, tick),
+                recent=_bullets(list(speaker.pending_observations), "(nothing new)"),
                 context=context_line or f"You are at {location.name}.",
                 present=", ".join(others) or "nobody else",
                 transcript=_transcript_text(conv, names),

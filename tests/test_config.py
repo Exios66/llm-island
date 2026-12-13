@@ -89,3 +89,22 @@ def test_no_factors_single_condition(smoke_path):
     conds = expand_conditions(load_config(smoke_path))
     assert [c.name for c in conds] == ["default"]
     assert conds[0].factor_values == {}
+
+
+@pytest.mark.parametrize("mutate, field", [
+    (lambda d: d.update(shockz=d.pop("shocks")), "shockz"),
+    (lambda d: d["population"].update(sizee=6), "population.sizee"),
+    (lambda d: d["models"]["mock"].update(temprature=0.1), "temprature"),
+    (lambda d: d["shocks"][0].update(parms={}), "shocks.0.parms"),
+    (lambda d: d["conversation"].update(max_turn=3), "max_turn"),
+])
+def test_unknown_keys_are_config_errors(smoke_dict, mutate, field):
+    mutate(smoke_dict)
+    with pytest.raises(ConfigError, match=field.replace(".", r"\.")):
+        build(smoke_dict)
+
+
+def test_empty_factor_values_is_config_error(smoke_dict):
+    smoke_dict["factors"] = {"logic": []}
+    with pytest.raises(ConfigError, match=r"factors\.logic"):
+        build(smoke_dict)
