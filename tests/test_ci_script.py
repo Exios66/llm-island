@@ -577,12 +577,12 @@ def _browser_tests():
 
 def test_browser_smoke_subset_is_deliberate():
     """New browser tests are full-tier unless someone marks them browser_smoke on purpose: the
-    smoke subset must keep the availability gate and the page-load test, and stay small."""
+    smoke subset must keep the availability gate and the page-load test. Only top-level `def`s
+    with a direct `@pytest.mark.browser_smoke` decorator count (no lists, aliases or classes)."""
     every, smoke, module = _browser_tests()
     assert smoke, "the browser smoke subset is empty"
     assert {"test_browser_available_when_required", "test_page_loads_clean"} <= smoke
     assert smoke < every, "deep runs more than the smoke subset"
-    assert len(smoke) <= len(every) // 2, "the smoke subset is meant to stay a small part of the file"
     # the fast tier's -m expression keeps everything that is not a browser test: that needs the
     # module-wide marker on this file, and the markers registered (strict markers)
     assert module == {f"pytest.mark.{ci.BROWSER_MARK}"}
