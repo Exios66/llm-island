@@ -17,7 +17,7 @@ import yaml
 
 from llm_island.analysis.load import NEGATIVE_AFFECT, POSITIVE_AFFECT, shock_cohort
 from llm_island.sim.tone import LABELS
-from llm_island.viz.layout import NAME_MAX, build_layout
+from llm_island.viz.layout import NAME_MAX, build_layout, clip
 
 DIGEST_VERSION = 1
 DETAIL_LEVELS = ("full", "short_text", "no_thoughts", "no_text")
@@ -148,14 +148,6 @@ def load_run(run_dir: Path) -> RunFiles:
     return run
 
 
-def clip(text: object, limit: int) -> str:
-    """Clip to `limit` code points, ending in an ellipsis. `limit == 0` omits (returns "")."""
-    if text is None or limit <= 0:
-        return ""
-    s = text if isinstance(text, str) else str(text)
-    return s if len(s) <= limit else s[:limit] + "…"
-
-
 def clip_details(shock_type: str, details: object, detail: str) -> object:
     """Clip the free-text strings of shock details recursively; never blank them."""
     limit = max(MAX_TEXT[detail], DETAILS_MIN)
@@ -239,6 +231,11 @@ def _num(x: object) -> float | None:
 def _str(x: object, limit: int = NAME_MAX) -> str | None:
     """A clipped string; anything that is not a string counts as absent."""
     return clip(x, limit) if isinstance(x, str) else None
+
+
+def _clipped(x: object) -> object:
+    """A logged label or id clipped like a name when it is a string; any other value as logged."""
+    return clip(x, NAME_MAX) if isinstance(x, str) else x
 
 
 def _scrub(root: object) -> object:
@@ -492,8 +489,8 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         asg = run.assignment.get(aid) if isinstance(run.assignment.get(aid), dict) else {}
         agents.append(
             {
-                "id": aid,
-                "name": clip(p["name"], NAME_MAX) if p.get("name") not in (None, "") else aid,
+                "id": clip(aid, NAME_MAX),
+                "name": clip(p["name"] if p.get("name") not in (None, "") else aid, NAME_MAX),
                 "age": p.get("age"),
                 "occupation": _text(p.get("occupation"), limit),
                 "worldview": _text(p.get("worldview"), limit),
@@ -501,8 +498,8 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
                 "household": household_of.get(aid, -1),
                 "workplace": workplace_of.get(aid),
                 "groups": groups_of.get(aid, []),
-                "model": asg.get("model"),
-                "logic": asg.get("logic"),
+                "model": _clipped(asg.get("model")),
+                "logic": _clipped(asg.get("logic")),
             }
         )
 
@@ -513,9 +510,9 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
             {
                 "t": e["tick"],
                 "day": e.get("day"),
-                "time": e.get("time"),
+                "time": _clipped(e.get("time")),
                 "hour": _hour(e.get("time")),
-                "loc": [locs.get(a) for a in agent_ids],
+                "loc": [_clipped(locs.get(a)) for a in agent_ids],
             }
         )
 
@@ -568,11 +565,11 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
             )
         conversations.append(
             {
-                "id": e.get("id"),
+                "id": _clipped(e.get("id")),
                 "t": e["tick"],
-                "loc": e.get("location_id"),
+                "loc": _clipped(e.get("location_id")),
                 "p": idx(e.get("participant_ids")),
-                "ended_by": e.get("ended_by"),
+                "ended_by": _clipped(e.get("ended_by")),
                 "u": utterances,
             }
         )
@@ -590,7 +587,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
             {
                 "t": e["tick"],
                 "day": e.get("day"),
-                "type": shock_type,
+                "type": _clipped(shock_type),
                 "targets": idx(e.get("targets")),
                 "controls": idx(e.get("controls")),
                 "about": about,
@@ -614,8 +611,8 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
     digest = {
         "v": DIGEST_VERSION,
         "meta": {
-            "experiment": start.get("experiment"),
-            "condition": start.get("condition"),
+            "experiment": _clipped(start.get("experiment")),
+            "condition": _clipped(start.get("condition")),
             "seed": start.get("seed"),
             "factor_values": start.get("factor_values"),
             "end": end,
@@ -626,7 +623,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
             "parse_failures": sum(e.get("type") == "parse_failure" for e in events),
         },
         "agents": agents,
-        "households": [{"id": h.get("id"), "home": h.get("home_id")} for h in households],
+        "households": [{"id": _clipped(h.get("id")), "home": _clipped(h.get("home_id"))} for h in households],
         "ticks": ticks,
         "conversations": conversations,
         "shocks": shocks,

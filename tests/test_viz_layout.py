@@ -321,3 +321,21 @@ def test_layout_finite_with_hostile_numbers(viz_town_run):
     json.dumps(layout, allow_nan=False)
     assert build_layout(structure_of(viz_town_run), RESOURCES, [])["locations"].keys() == layout["locations"].keys()
     assert json.dumps(build_digest(load_run(viz_town_run))["layout"], allow_nan=False)
+
+
+def test_long_names_and_ids_clip_like_the_digest():
+    """Names and location ids clip as the digest's clip does: 80 code points, then `…` (one cap,
+    one helper). A long scope id still resolves to its clipped home, and a clipped extra id that
+    names a known location adds no second building."""
+    from llm_island.viz.digest import clip
+
+    home, hid = "h" * 200, "q" * 200
+    s = {"households": [{"id": hid, "home_id": home}],
+         "workplaces": [{"id": "w1", "location_id": "work_w1", "name": "W" * 200}], "groups": []}
+    res = [{"id": "r", "name": "r", "scope": "household", "scope_id": clip(hid, 80)}]  # as the digest logs it
+    layout = build_layout(s, res, [clip(home, 80), home])
+    locs = layout["locations"]
+    assert locs["work_w1"]["name"] == "W" * 80 + "…" == clip("W" * 200, 80)
+    assert sorted(k for k in locs if k.startswith("h")) == ["h" * 80 + "…"]
+    assert locs["h" * 80 + "…"]["name"] == clip("Home " + hid, 80)
+    assert layout["anchors"] == {"r": "h" * 80 + "…"}

@@ -295,6 +295,42 @@ def test_persona_strings_clipped(viz_town_run, tmp_path):
     assert b["meta"]["detail"] == "no_text"
 
 
+def test_raw_labels_and_ids_clipped(tmp_path):
+    """Hostile long values of logged labels and ids are clipped at the name cap (80 code points
+    and `…`): time, experiment, condition, ids, model, logic, shock type. A clipped location id
+    still names the same building in the layout, so the agent there is still placed."""
+    letters = {"time": "T", "exp": "E", "cond": "C", "agent": "A", "loc": "L", "conv": "V", "shock": "S", "model": "M",
+               "logic": "G", "house": "U", "home": "H"}  # fmt: skip
+    long = {k: c * 3000 for k, c in letters.items()}
+    clipped = {k: v[:80] + "…" for k, v in long.items()}
+    run_dir = write_events(tmp_path / "run", [
+        {"type": "run_start", "experiment": long["exp"], "condition": long["cond"], "seed": 1, "factor_values": {}},
+        {"type": "tick", "tick": 0, "day": 1, "time": "07:00 " + long["time"], "locations": {long["agent"]: long["loc"], "a1": long["home"]}},
+        {"type": "conversation", "tick": 0, "id": long["conv"], "location_id": long["loc"], "participant_ids": [long["agent"]],
+         "ended_by": long["agent"], "utterances": []},
+        {"type": "shock", "shock_type": long["shock"], "tick": 0, "day": 1, "targets": [], "controls": [], "details": {}},
+    ])  # fmt: skip
+    (run_dir / "assignment.json").write_text(json.dumps({long["agent"]: {"model": long["model"], "logic": long["logic"]}}))
+    (run_dir / "structure.json").write_text(json.dumps({
+        "households": [{"id": long["house"], "home_id": long["home"], "member_ids": ["a1"]}], "workplaces": [], "groups": []}))
+    d = build_digest(load_run(run_dir))
+    a = next(g for g in d["agents"] if g["id"] != "a1")
+    assert a["id"] == a["name"] == clipped["agent"] and a["model"] == clipped["model"] and a["logic"] == clipped["logic"]
+    assert d["meta"]["experiment"] == clipped["exp"] and d["meta"]["condition"] == clipped["cond"]
+    assert d["ticks"][0]["time"] == ("07:00 " + long["time"])[:80] + "…" and d["ticks"][0]["hour"] == 7.0
+    assert sorted(d["ticks"][0]["loc"]) == sorted([clipped["loc"], clipped["home"]])
+    c = d["conversations"][0]
+    assert (c["id"], c["loc"], c["ended_by"]) == (clipped["conv"], clipped["loc"], clipped["agent"])
+    assert d["shocks"][0]["type"] == clipped["shock"]
+    assert d["households"] == [{"id": clipped["house"], "home": clipped["home"]}]
+    # the layout keys its locations by the same clipped ids: one building each, nothing doubled
+    locations = d["layout"]["locations"]
+    assert clipped["loc"] in locations and clipped["home"] in locations
+    assert not any(len(k) > 81 for k in locations)
+    assert sum(k.startswith("H" * 80) for k in locations) == 1
+    assert len(json.dumps(d)) < 30_000  # no 3000-character value survives anywhere
+
+
 def test_membership_from_structure(town):
     run, d = town
     st = run.structure
