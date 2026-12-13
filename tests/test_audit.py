@@ -1,5 +1,6 @@
 import json
 import math
+import os
 
 import pytest
 
@@ -386,9 +387,11 @@ def test_report_md_does_not_render_markdown_links_or_images(tmp_path):
 
 def test_report_md_escapes_sampled_agent_ids_and_run_path(tmp_path):
     # Agent ids come from the planted population (any non-empty string), and the run path from
-    # the file system, so both are rendered as inert text like the rest of report.md.
+    # the file system, so both are rendered as inert text like the rest of report.md. The run
+    # directory uses only characters every platform allows in a name (Windows rejects < and >);
+    # test_report_md_run_path_with_html_and_line_breaks_stays_one_code_span covers those.
     hostile = "![x](http://e.invalid/x.png)<img src=x>"
-    parent = tmp_path / "runs`<img src=y>"
+    parent = tmp_path / "runs`&x"
     parent.mkdir()
     run = _synthetic_run(parent, days=2, shock_day=1, agents=("a00", hostile))
     (run.run_dir / "assignment.json").write_text(json.dumps({"a00": "m", hostile: "m"}))
@@ -401,10 +404,24 @@ def test_report_md_escapes_sampled_agent_ids_and_run_path(tmp_path):
     assert hostile in rep["sampled_agents"]
     md = (run.run_dir / "audit" / "report.md").read_text()
     assert r"\!\[x\]\(http://e.invalid/x.png\)&lt;img src=x&gt;" in md
-    assert "&lt;img src=y&gt;" in md
     run_line = next(ln for ln in md.splitlines() if ln.startswith("Run: "))
-    # The run path is one code span again: no backtick inside it can close the span early.
+    # The run path is one code span: no backtick inside it can close the span early.
     assert run_line.startswith("Run: `") and run_line.endswith("`") and run_line.count("`") == 2
-    assert run_line.endswith("/long_run`") and "runs'&lt;img src=y&gt;" in run_line
+    assert run_line.endswith(f"{os.sep}long_run`") and "runs'&amp;x" in run_line
     assert "<img" not in md
     assert "](" not in md.replace(r"\](", "")
+
+
+def test_report_md_run_path_with_html_and_line_breaks_stays_one_code_span():
+    from llm_island.audit.auditor import _markdown
+
+    rubric = load_rubric()
+    dims = {d["id"]: {"status": "INCOMPLETE", "reason": "r"} for d in rubric["dimensions"]}
+    run_dir = "runs`<img src=y>`\n\n![z](http://e.invalid/z.png)/long_run"
+    report = {"run_dir": run_dir, "sampled_agents": ["a00"], "dimensions": dims,
+              "paper_composite": None, "band": None, "n_incomplete": len(dims)}
+    md = _markdown(report, rubric, {"paper": "", "group": ""})
+    run_line = next(ln for ln in md.splitlines() if ln.startswith("Run: "))
+    assert run_line == "Run: `runs'&lt;img src=y&gt;' ![z](http://e.invalid/z.png)/long_run`"
+    assert "<img" not in md
+    assert not any(ln.startswith("![") for ln in md.splitlines())  # no line break escapes the span

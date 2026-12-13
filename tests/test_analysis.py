@@ -526,6 +526,22 @@ def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
     assert isinstance(json.loads(sj.read_text()), dict)
 
 
+@pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "1e400"])
+def test_cached_summary_with_non_finite_number_is_recomputed(tmp_path, raw):
+    # summarize_run writes non-finite values as null, so a cache holding one was not written by it.
+    run = tmp_path / "exp" / "c" / "seed_1"
+    run.mkdir(parents=True)
+    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    (run / "metrics").mkdir()
+    sj = run / "metrics" / "summary.json"
+    sj.write_text('{"analyzer_version": %d, "headline": {"blame_gini": %s}}' % (ANALYZER_VERSION, raw))
+    later = (run / "events.jsonl").stat().st_mtime + 100
+    os.utime(sj, (later, later))  # newer than the run's events, so it would be reused
+    df = summarize_experiment(tmp_path / "exp")
+    assert df["blame_gini"].tolist() == [0.0]
+    assert json.loads(sj.read_text())["headline"]["blame_gini"] == 0.0
+
+
 def test_summary_json_is_written_atomically(tmp_path, monkeypatch):
     import os
 

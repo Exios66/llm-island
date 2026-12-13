@@ -51,10 +51,23 @@ def _write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
+def _finite_float(text: str) -> float:
+    v = float(text)
+    if not math.isfinite(v):  # e.g. 1e400, which float() turns into inf
+        raise ValueError(f"non-finite number {text}")
+    return v
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"non-finite number {name}")
+
+
 def _read_cached_summary(path: Path) -> dict | None:
-    """The parsed summary.json, or None if it cannot be read or is not a JSON object."""
+    """The parsed summary.json, or None if it cannot be read, is not a JSON object, or holds a
+    non-finite number. `summarize_run` writes NaN and infinities as null, so a cache holding
+    NaN, Infinity or an overflowing literal was not written by it and is recomputed."""
     try:
-        cached = json.loads(path.read_text())
+        cached = json.loads(path.read_text(), parse_constant=_reject_constant, parse_float=_finite_float)
     except (OSError, ValueError):
         return None
     return cached if isinstance(cached, dict) else None
