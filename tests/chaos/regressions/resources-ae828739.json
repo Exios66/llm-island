@@ -1,0 +1,113 @@
+{
+ "harness_version": 1,
+ "scenario": {
+  "check_concurrency": false,
+  "check_determinism": false,
+  "config": {
+   "budget": {},
+   "conversation": {
+    "max_turns": 4
+   },
+   "days": 3,
+   "instrument_model": "m0",
+   "measurement": {
+    "attitude_probes": [],
+    "group": {},
+    "individual": {},
+    "sociometric_k": 4
+   },
+   "models": {
+    "m0": {
+     "backend": "chaos",
+     "chaos": {
+      "modes": {
+       "wrong_types": 1.0
+      },
+      "permanent_error_share": 0.2,
+      "rate": 0.9
+     }
+    }
+   },
+   "name": "chaos_deep_2101",
+   "population": {
+    "mix": [
+     {
+      "fraction": 1.0,
+      "logic": "esa",
+      "model": "m0"
+     }
+    ],
+    "persona_seed": 2556,
+    "size": 9
+   },
+   "resources": [
+    {
+     "name": "r0",
+     "quantity": 1,
+     "scope": "town"
+    }
+   ],
+   "runtime": {
+    "concurrency": 1
+   },
+   "seeds": [
+    3607
+   ],
+   "shocks": [],
+   "structure": {
+    "groups": [
+     {
+      "kind": "civic",
+      "meeting_days": [
+       3
+      ],
+      "meeting_tick": 1,
+      "members": [
+       "a03",
+       "a06"
+      ],
+      "name": "Group 0",
+      "venue": "community_centre"
+     },
+     {
+      "kind": "club",
+      "meeting_days": [
+       1,
+       6
+      ],
+      "meeting_tick": 2,
+      "name": "Group 2",
+      "size": 6,
+      "venue": "market"
+     }
+    ],
+    "households": {
+     "size_range": [
+      3,
+      3
+     ]
+    },
+    "workplaces": [
+     {
+      "name": "Work 0",
+      "size": 3
+     },
+     {
+      "name": "Work 1",
+      "size": 8
+     }
+    ]
+   },
+   "ticks_per_day": 8
+  },
+  "expect": "runs",
+  "harness_version": 1,
+  "note": "agents=9; days=3; ticks=8; profiles=1; shocks=none; shrunk from ec9b2ee9",
+  "seed": 2101,
+  "tier": "deep"
+ },
+ "violation": {
+  "detail": "stock not conserved: 'r0' holds inf at the end of day 3, expected 1e+308 (1e+308 after day 2, regen 0, capacity None, net ledger 0)",
+  "invariant": "resources"
+ }
+}

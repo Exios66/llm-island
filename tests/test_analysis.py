@@ -305,6 +305,9 @@ def test_shock_cohort_per_type():
     assert shock_cohort(_shock("exclusion", agent="x")) == ["x"]
     assert shock_cohort(_shock("leader_change", agent="lead")) == ["lead"]
     assert shock_cohort(_shock("betrayal", agent="traitor")) == ["traitor"]
+    assert shock_cohort(_shock("betrayal", agent="traitor", ok=True)) == ["traitor"]
+    # A betrayal that took nothing (details.ok false) told nobody and changed nothing.
+    assert shock_cohort(_shock("betrayal", targets=(), agent="traitor", ok=False)) == []
     assert shock_cohort(_shock("rumour", about="subj", id="r1")) == ["subj"]
     assert shock_cohort(_shock("rumour", about=None, id="r1")) == []
     for kind in ("job_loss", "mugging", "resource_scarcity", "custom"):
@@ -605,3 +608,15 @@ def test_summary_json_gets_the_umask_default_mode(tmp_path, umask):
         os.umask(old)
     mode = stat.S_IMODE((tmp_path / "metrics" / "summary.json").stat().st_mode)
     assert mode == 0o666 & ~umask  # as a plain write gives, not mkstemp's 0600
+
+
+def test_summary_json_refuses_non_finite_numbers(tmp_path, monkeypatch):
+    # `_clean` turns NaN and inf into null, so summary.json is written with allow_nan=False: a
+    # value that slipped past it fails the write instead of producing invalid JSON.
+    from llm_island.analysis import summary as summary_mod
+
+    (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 2}) + "\n")
+    monkeypatch.setattr(summary_mod, "_clean", lambda v: {**v, "planted": float("inf")})
+    with pytest.raises(ValueError, match="JSON compliant"):
+        summary_mod.summarize_run(tmp_path)
+    assert not (tmp_path / "metrics" / "summary.json").exists()  # where summarize_run writes it

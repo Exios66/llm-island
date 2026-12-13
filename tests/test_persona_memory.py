@@ -500,3 +500,12 @@ def test_persona_cache_gets_the_umask_default_mode(tmp_path, umask):
     finally:
         os.umask(old)
     assert stat.S_IMODE(path.stat().st_mode) == 0o666 & ~umask
+
+
+def test_memory_add_stores_non_text_as_text():
+    # Defensive: a non-text observation (e.g. from a config value) is stored as text, not a crash.
+    from llm_island.agents.memory import AssociativeMemory
+
+    m = AssociativeMemory()
+    e = m.add(1, 2.5)
+    assert e.text == "2.5" and m.retrieve("2.5", k=1, now_tick=1)[0].text == "2.5"

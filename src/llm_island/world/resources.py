@@ -110,6 +110,8 @@ class ResourceSystem:
         added = amount if c.capacity is None else min(amount, max(0.0, c.capacity - c.quantity))
         if added <= 0:
             return Outcome(False, "at_capacity")
+        if not math.isfinite(c.quantity + added):  # e.g. two gifts of 1e308 to an uncapped stock
+            return Outcome(False, "invalid_amount")
         c.quantity += added
         self._record("contribute", agent_id, name, added, day, False, False)
         return Outcome(True, "ok", added)
@@ -162,7 +164,10 @@ class ResourceSystem:
     def regenerate(self) -> None:
         for c in self._cfg.values():
             q = c.quantity + c.regen_per_day
-            c.quantity = q if c.capacity is None else min(c.capacity, q)
+            if c.capacity is not None:
+                c.quantity = min(c.capacity, q)  # an overflow to inf is clamped like any other
+            elif math.isfinite(q):  # an uncapped stock at the float limit stops growing
+                c.quantity = q
 
     def set_param(self, name: str, **kw: float) -> None:
         bad = set(kw) - set(SETTABLE)

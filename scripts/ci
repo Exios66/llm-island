@@ -34,21 +34,23 @@ when the branch moved, and CI clones have no reflog. A manual deep run (`scripts
 the workflow's manual dispatch, which skips should-deep) always runs.
 - tests/test_chaos.py::test_fast_sample runs FAST_N = 43 scenarios, fast seeds 0..42
   (FAST_SEED = 0), with 2 worker processes, then the fast statistical checks. Every chaos mode
-  is hit by seed 7, every invariant by seed 3; FAST_N = 43 is the smallest count that also
-  reaches the resources cap check twice (seeds 37 and 42), at about 0.1 s wall per scenario.
+  and every invariant is hit by seed 7 (seed 3 misses only concurrency); FAST_N = 43 is the
+  smallest count that also reaches the resources cap check twice (seeds 37 and 42), at about
+  0.1 s wall per scenario.
 
 Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinned with
 `taskset -c 0,1`:
 - One fast scenario costs 0.19 s CPU on average (median 0.18 s, max 1.16 s on seed 13) over
-  fast seeds 0..299; seeds 0..42 cost 8.8 s CPU in all. Corpus replay: 0 s (empty corpus).
+  fast seeds 0..299; seeds 0..42 cost 8.8 s CPU in all. Corpus replay: 0.13 s (2 files).
 - test_fast_sample alone: 5.3 s wall on 2 cores (the 43 scenarios on 2 workers, about 1 s of
   fast stat checks, the worker start-up); 8.8 s while the other pytest process runs.
 - The suite in one pytest process: before this tier 51-54 s on 2 cores (900 passed,
   1 skipped); with it 60.8 s measured on 4 cores (915 passed, 1 skipped), over the hard
   limit, hence the 2 processes.
-- `scripts/ci fast` (2 processes, files balanced by FILE_SECONDS): 2 cores 36.8 s, 34.0 s and
-  35.1 s wall (the processes within 2 s of each other), so 39-43% headroom under 60 s;
-  4 cores 38.1 s (a noisy run). The earlier test-by-test split gave 40-42 s on 2 cores.
+- `scripts/ci fast` (2 processes, files balanced by FILE_SECONDS), measured when FILE_SECONDS
+  was last refreshed: 2 cores 34-37 s wall (the processes within 2 s of each other); the
+  earlier test-by-test split gave 40-42 s. The same tree runs several seconds slower on a
+  slower or busier box, so the run's own last line is the current figure, not this one.
 """
 
 from __future__ import annotations

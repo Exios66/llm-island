@@ -21,10 +21,12 @@ from llm_island.prompts import render
 from llm_island.world.relationships import RelationshipGraph
 from llm_island.world.structure import SocialStructure
 
-INSTRUMENT_NAMES = (
-    "swls", "ghq12", "esm_affect", "bfi2s", "mems",
-    "cohesion", "belonging", "intragroup_trust", "perceived_support", "sociometric",
-)  # fmt: skip
+# The instruments by the `measurement` section they are documented under (README, configs): the
+# individual questionnaires, and the social ones about the agent's groups and ties. Either section
+# accepts any instrument; how one is administered follows its own `level`.
+INDIVIDUAL_INSTRUMENTS = ("swls", "ghq12", "esm_affect", "bfi2s", "mems")
+GROUP_INSTRUMENTS = ("cohesion", "belonging", "intragroup_trust", "perceived_support", "sociometric")
+INSTRUMENT_NAMES = INDIVIDUAL_INSTRUMENTS + GROUP_INSTRUMENTS
 MEMORY_K = 5
 _INSTRUCTIONS = {
     "individual": (

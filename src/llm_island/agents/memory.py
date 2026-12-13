@@ -34,6 +34,7 @@ class AssociativeMemory:
         return len(self._entries)
 
     def add(self, tick: int, text: str, importance: float = 0.5, kind: str = "observation") -> MemoryEntry:
+        text = str(text)  # defensive: validation keeps non-text out, but a memory must never crash a run
         entry = MemoryEntry(tick, text, min(1.0, max(0.0, float(importance))), kind)
         self._entries.append(entry)
         self._tokens.append(_tokens(text))

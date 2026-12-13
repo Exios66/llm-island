@@ -478,3 +478,49 @@ def test_was_member_tracks_initial_and_added_members():
     w.structure.add_member("group", "g00", "a9")
     w.structure.remove_member("group", "g00", "a9")
     assert w.structure.was_member("group", "g00", "a9")
+
+
+def test_job_loss_skips_named_agents_without_a_job():
+    # targets.agents replaces the eligibility pool; for a job loss only the employed can be laid
+    # off, so a named agent with no employer is skipped (and listed), not a KeyError.
+    w = make_world()
+    on_payroll = sorted(a for wp in w.structure.workplaces for a in wp.member_ids)
+    jobless = sorted(set(IDS) - set(on_payroll))
+    assert jobless
+    named = [jobless[0], on_payroll[0]]
+    ev = apply_shock(w, shock("job_loss", targets={"agents": named}), 9, rng())
+    assert ev["targets"] == [on_payroll[0]]
+    assert ev["details"]["not_employed"] == [jobless[0]]
+    assert not w.agents[jobless[0]].obs and jobless[0] not in ev["controls"]
+    assert not w.agents[on_payroll[0]].employed
+    again = apply_shock(w, shock("job_loss", targets={"agents": [on_payroll[0]]}), 10, rng())
+    assert again["targets"] == [] and again["details"]["not_employed"] == [on_payroll[0]]
+
+
+def test_job_loss_without_skipped_agents_has_no_not_employed_key():
+    w = make_world()
+    ev = apply_shock(w, shock("job_loss", targets={"fraction": 0.5}), 9, rng())
+    assert "not_employed" not in ev["details"]
+
+
+@pytest.mark.parametrize("type, params, key", [
+    ("job_loss", {"reason": 5}, "reason"),
+    ("mugging", {"item": ["phone"]}, "item"),
+    ("mugging", {"place": 3}, "place"),
+    ("rumour", {"claim": "x", "id": 7}, "id"),
+    ("exclusion", {"agent": "a0", "scope": {"kind": "group", "id": "g00"}, "text": 1}, "text"),
+    ("custom", {"text": 2.5}, "text"),
+    ("resource_scarcity", {"resource": ["well"], "quantity": 1}, "resource"),
+    ("betrayal", {"agent": "a0", "resource": {"x": 1}, "amount": 1}, "resource"),
+])
+def test_text_params_must_be_text(type, params, key):
+    # Text by meaning (a reason, an item, a name, an announcement): anything else is a config
+    # mistake, caught by validation's dry run instead of crashing or garbling a run.
+    with pytest.raises(ConfigError, match=rf"shock {type!r}: params\.{key}: expected text"):
+        apply_shock(make_world(), shock(type, params), 3, rng())
+
+
+def test_custom_set_param_resource_must_be_text():
+    effects = [{"op": "set_param", "resource": ["well"], "quantity": 1}]
+    with pytest.raises(ConfigError, match=r"params\.effects\[0\]\.resource: expected text"):
+        apply_shock(make_world(), shock("custom", {"text": "t", "effects": effects}), 3, rng())

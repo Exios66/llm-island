@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import itertools
 import math
+import numbers
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -389,6 +390,17 @@ class ExperimentConfig(_Strict):
         except ValidationError as e:
             raise ConfigError(_format_errors(e)) from e
 
+    @model_validator(mode="before")
+    @classmethod
+    def _finite_numbers(cls, data: Any) -> Any:
+        """No NaN or infinity anywhere in the config, free-form sections included: no field means
+        anything by them, and the run logs (strict JSON) could not record them."""
+        bad = _non_finite(data, "")
+        if bad is not None:
+            path, value = bad
+            raise ValueError(f"{path}: expected a finite number, got {value!r}")
+        return data
+
     @model_validator(mode="after")
     def _check(self) -> ExperimentConfig:
         if self.days < 1:
@@ -423,6 +435,26 @@ class ExperimentConfig(_Strict):
             if not 0 <= sh.tick < self.ticks_per_day:
                 raise ValueError(f"shocks[{i}].tick: {sh.tick} is outside 0..{self.ticks_per_day - 1}")
         return self
+
+
+def _non_finite(value: Any, path: str) -> tuple[str, float] | None:
+    """The first NaN or infinite float in `value` (mappings and lists searched in order), with
+    its path in the style of the other hand-written config errors, like
+    `shocks[0].params.reason`; None if there is none."""
+    if isinstance(value, numbers.Real) and not isinstance(value, (bool, numbers.Integral)):
+        # numpy floats too; integers are finite, and float() of a huge one overflows
+        return None if math.isfinite(float(value)) else (path, float(value))
+    if isinstance(value, dict):
+        for k, v in value.items():
+            found = _non_finite(v, f"{path}.{k}" if path else str(k))
+            if found is not None:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for i, v in enumerate(value):
+            found = _non_finite(v, f"{path}[{i}]")
+            if found is not None:
+                return found
+    return None
 
 
 def _format_errors(e: ValidationError) -> str:

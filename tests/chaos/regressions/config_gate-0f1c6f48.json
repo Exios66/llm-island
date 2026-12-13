@@ -1,0 +1,108 @@
+{
+ "harness_version": 1,
+ "scenario": {
+  "check_concurrency": true,
+  "check_determinism": true,
+  "config": {
+   "budget": {},
+   "conversation": {
+    "max_turns": 1
+   },
+   "days": 1,
+   "instrument_model": "m1",
+   "measurement": {
+    "attitude_probes": [],
+    "group": {},
+    "individual": {},
+    "sociometric_k": 2
+   },
+   "models": {
+    "m0": {
+     "backend": "mock"
+    },
+    "m1": {
+     "backend": "chaos",
+     "chaos": {
+      "modes": {
+       "unicode": 1.0
+      },
+      "permanent_error_share": 0.0,
+      "rate": 0.0
+     }
+    },
+    "m2": {
+     "backend": "mock"
+    }
+   },
+   "name": "chaos_fast_126",
+   "population": {
+    "mix": [
+     {
+      "fraction": 0.5,
+      "logic": "minimal",
+      "model": "m0"
+     },
+     {
+      "fraction": 0.5,
+      "logic": "rational",
+      "model": "m1"
+     }
+    ],
+    "persona_seed": 2223,
+    "size": 3
+   },
+   "resources": [],
+   "runtime": {
+    "concurrency": 1
+   },
+   "seeds": [
+    3093
+   ],
+   "shocks": [
+    {
+     "day": 1,
+     "params": {
+      "reason": "\u202eclosure\u202c"
+     },
+     "targets": {
+      "agents": [
+       "a01",
+       "a02"
+      ]
+     },
+     "tick": 1,
+     "type": "job_loss"
+    }
+   ],
+   "structure": {
+    "groups": [],
+    "households": {
+     "size_range": [
+      2,
+      4
+     ]
+    },
+    "workplaces": [
+     {
+      "name": "Work 0",
+      "size": 1
+     },
+     {
+      "name": "Work 1",
+      "size": 0
+     }
+    ]
+   },
+   "ticks_per_day": 2
+  },
+  "expect": "runs",
+  "harness_version": 1,
+  "note": "agents=3; days=1; ticks=2; profiles=3; shocks=job_loss; shrunk from da0d65f0",
+  "seed": 126,
+  "tier": "fast"
+ },
+ "violation": {
+  "detail": "validation raised something other than ConfigError: KeyError: 'a01'",
+  "invariant": "config_gate"
+ }
+}

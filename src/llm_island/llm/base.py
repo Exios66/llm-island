@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -42,6 +43,18 @@ class BudgetExhausted(RuntimeError):
     """Raised before a call when the run's LLM call budget is used up."""
 
 
+def _count(value: Any) -> int | None:
+    """A token count as logged: an int, else None (a provider's usage figures are not checked
+    for every server, and llm_calls.jsonl is strict JSON)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _seconds(value: Any) -> float | None:
+    """A latency as logged: a finite number of seconds, else None."""
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return float(value) if ok else None
+
+
 class _LoggedClient:
     def __init__(self, inner: LLMClient, log: "CallLog"):
         self._inner = inner
@@ -68,10 +81,10 @@ class _LoggedClient:
             raise
         record = {
             **base,
-            "latency": resp.latency_s,
+            "latency": _seconds(resp.latency_s),
             "model": resp.model,
             "response": resp.text,
-            "tokens": {"input": resp.input_tokens, "output": resp.output_tokens},
+            "tokens": {"input": _count(resp.input_tokens), "output": _count(resp.output_tokens)},
         }
         if resp.retried_errors:
             record["retried_errors"] = list(resp.retried_errors)
@@ -109,7 +122,7 @@ class CallLog:
     def write(self, record: dict[str, Any]) -> None:
         if self.path is None:
             return
-        line = json.dumps(record, sort_keys=True) + "\n"
+        line = json.dumps(record, sort_keys=True, allow_nan=False) + "\n"  # values sanitised above
         with self._lock, self.path.open("a", encoding="utf-8") as f:
             f.write(line)
 
