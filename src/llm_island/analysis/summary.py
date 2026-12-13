@@ -1,0 +1,130 @@
+"""Run-level and experiment-level metric summaries."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import networkx as nx
+import numpy as np
+import pandas as pd
+
+from . import dynamics as dyn
+from .load import RunData, load_run, read_jsonl
+from .network import network_metrics
+
+
+def _clean(v):
+    if isinstance(v, dict):
+        return {str(k): _clean(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple, set)):
+        return [_clean(x) for x in v]
+    if isinstance(v, np.generic):
+        v = v.item()
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        return None
+    return v
+
+
+def _mean_or_none(s: pd.Series) -> float | None:
+    s = s.dropna()
+    return float(s.mean()) if len(s) else None
+
+
+def _network_frame(run: RunData) -> pd.DataFrame:
+    rows = [{"day": d, **network_metrics(g, run.structure_groups)} for d, g in sorted(run.graphs.items())]
+    return pd.DataFrame(rows, columns=["day", *network_metrics(nx.DiGraph()).keys()])
+
+
+def _swls_means(run: RunData, first_shock_day: int | None) -> dict:
+    m = run.measures
+    out = {}
+    if m.empty:
+        sw = m
+    else:
+        sw = m[(m["instrument"] == "swls") & (m["score_name"] == "total")]
+    for cohort, inside in (("shocked", True), ("control", False)):
+        sel = sw[sw["agent_id"].isin(run.shock_targets) == inside] if not sw.empty else sw
+        pre = sel[sel["day"] < first_shock_day] if first_shock_day is not None and not sel.empty else sel
+        post = sel[sel["day"] >= first_shock_day] if first_shock_day is not None and not sel.empty else sel.iloc[0:0]
+        out[f"swls_{cohort}_pre"] = _mean_or_none(pre["value"]) if not pre.empty else None
+        out[f"swls_{cohort}_post"] = _mean_or_none(post["value"]) if not post.empty else None
+    return out
+
+
+def summarize_run(run_dir: str | Path) -> dict:
+    run_dir = Path(run_dir)
+    run = load_run(run_dir)
+    out_dir = run_dir / "metrics"
+    out_dir.mkdir(exist_ok=True)
+
+    shock_days = [int(e["day"]) for e in run.shock_events]
+    first_shock = min(shock_days) if shock_days else None
+
+    net = _network_frame(run)
+    blame = dyn.blame_concentration(run.tone, run.agents or None)
+    ost = (dyn.ostracism_index(run.events, first_shock) if first_shock is not None
+           else pd.DataFrame(columns=["agent_id", "before", "after", "ratio"]))
+    cont = dyn.emotional_contagion(run.measures, run.tone)
+    rates = dyn.conflict_support_rates(run.tone)
+    rum = dyn.rumour_reach(run.tone, run.events)
+    belief = dyn.belief_convergence(run.attitudes, run.structure_groups)
+    res = dyn.resource_behaviour(run.resources, run.agents)
+    traj = dyn.psychometric_trajectories(run.measures, run.shock_targets)
+
+    blame_df = pd.DataFrame([{"agent_id": a, "blame_count": c} for a, c in blame["per_agent"].items()],
+                            columns=["agent_id", "blame_count"])
+    for name, df in (("network", net), ("blame", blame_df), ("ostracism", ost),
+                     ("contagion", pd.DataFrame([cont])), ("conflict_support", rates),
+                     ("rumour_reach", rum), ("belief_convergence", belief),
+                     ("resource_behaviour", res), ("trajectories", traj)):
+        df.to_csv(out_dir / f"{name}.csv", index=False)
+
+    headline: dict = {}
+    if not net.empty:
+        for tag, row in (("first", net.iloc[0]), ("last", net.iloc[-1])):
+            for k, v in row.items():
+                if k != "day":
+                    headline[f"net_{tag}_{k}"] = v
+    headline["blame_gini"] = blame["gini"]
+    headline["contagion_r"] = cont["r"]
+    headline["contagion_p"] = cont["p"]
+    overall = rates[rates["location_id"] == "ALL"] if not rates.empty else rates
+    total_n = overall["n_utterances"].sum() if not overall.empty else 0
+    for key in ("hostile_rate", "supportive_rate"):
+        headline[key] = (float((overall[key] * overall["n_utterances"]).sum() / total_n)
+                         if total_n else None)
+    headline.update(_swls_means(run, first_shock))
+    headline["rumour_max_reach"] = int(rum["reach"].max()) if not rum.empty else None
+    headline["free_rider_index_mean"] = _mean_or_none(res["free_rider_index"]) if not res.empty else None
+    headline["ostracism_ratio_mean"] = _mean_or_none(ost["ratio"].astype(float)) if not ost.empty else None
+    headline["first_shock_day"] = first_shock
+    headline["parse_failures"] = (int((run.events["type"] == "parse_failure").sum())
+                                  if not run.events.empty else 0)
+
+    summary = {"n_agents": len(run.agents), "shock_targets": sorted(run.shock_targets),
+               "excluded_agents": sorted(run.excluded_agents), "contagion": cont,
+               "headline": headline}
+    summary = _clean(summary)
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True))
+    return summary
+
+
+def summarize_experiment(exp_dir: str | Path) -> pd.DataFrame:
+    exp_dir = Path(exp_dir)
+    rows = []
+    for ev in sorted(exp_dir.rglob("events.jsonl")):
+        run_dir = ev.parent
+        sj = run_dir / "metrics" / "summary.json"
+        summary = json.loads(sj.read_text()) if sj.exists() else summarize_run(run_dir)
+        start = next((r for r in read_jsonl(ev) if r.get("type") == "run_start"), {})
+        condition = start.get("condition", run_dir.parent.name)
+        seed = start.get("seed")
+        if seed is None:
+            tail = run_dir.name.replace("seed_", "")
+            seed = int(tail) if tail.isdigit() else None
+        rows.append({"condition": condition, "seed": seed, **summary["headline"]})
+    df = pd.DataFrame(rows, columns=["condition", "seed"] if not rows else None)
+    df.to_csv(exp_dir / "summary.csv", index=False)
+    return df
