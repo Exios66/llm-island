@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from viz_constants import ACES_FILMIC
+from viz_constants import ACES_FILMIC, ROOF_TEXTURE_HASH
 from viz_support import (
     assert_clean,
     browser_available,
@@ -211,12 +211,14 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": A11Y_CHECK},
                        {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden, typeof VIZ.openPanel]"},
                        {"do": "eval", "js": "vizTest.look()"},
-                       {"do": "eval", "js": QUALITY_CONTROL}])  # fmt: skip
+                       {"do": "eval", "js": QUALITY_CONTROL},
+                       {"do": "eval", "js": "vizTest.textureHash('roof')"}])  # fmt: skip
     assert_clean(out)
     r = out["results"]
     # opened at #quality=low (the driver's default): no shadows, no scatter
-    assert r[15] == {"quality": "low", "shadows": False, "textured": False, "scatterCount": 0}
+    assert r[15] == {"quality": "low", "shadows": False, "textured": True, "scatterCount": 0}
     assert r[16] == {"label": "Quality", "value": "low", "options": ["low", "medium", "high"], "inControls": True}
+    assert r[17] == ROOF_TEXTURE_HASH  # the generated pixels are the same in the browser as in node
     assert r[0] is True
     assert r[1] == "170" and r[2] > 1000 and "completed" in r[3]
     assert r[4] < r[5]  # night is darker than noon (the sky follows setSky)

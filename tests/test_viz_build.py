@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
-from viz_constants import ACES_FILMIC
+from viz_constants import ACES_FILMIC, ROOF_TEXTURE_HASH
 
 from llm_island.chaos.scenario import HOSTILE_TEXT
 from llm_island.cli import main
@@ -341,7 +341,7 @@ def test_viewer_nits_in_source():
 _SCENE_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
-const [util, scene, three] = process.argv.slice(2);
+const [util, look, scene, three] = process.argv.slice(2);
 global.window = {};
 const fatal = { textContent: "", hidden: true };
 let context = null; // what canvas.getContext("webgl2") returns
@@ -349,7 +349,7 @@ global.document = {
   createElement: () => ({ getContext: () => context, addEventListener() {} }),
   getElementById: (id) => (id === "fatal" ? fatal : null),
 };
-eval(fs.readFileSync(util, "utf8") + "\n" + fs.readFileSync(scene, "utf8") + "; global.VIZ = VIZ;");
+eval([util, look, scene].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 
 const box = (kind, extra) => Object.assign({ kind, x: 8, z: 0, angle: 0, w: 4, d: 4 }, extra);
 const hostile = {
@@ -393,6 +393,23 @@ import(pathToFileURL(three).href).then((THREE) => {
     if (o.isMesh) out.big.vertices += o.geometry.attributes.position.count;
     if (o.isInstancedMesh) out.big.instances += o.count;
   });
+  // Textures: every lit material of the island has a map, except the water; the square's tiles vary.
+  const maps = { with: 0, without: [] };
+  const square = island.root.getObjectByName("square");
+  island.root.traverse((o) => {
+    if (!o.isMesh) return;
+    for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+      if (!m.isMeshLambertMaterial || o.name === "water") continue;
+      if (m.map) maps.with += 1;
+      else maps.without.push(o.name || o.parent.name);
+    }
+  });
+  out.maps = maps;
+  const tiles = new Set();
+  for (let i = 0; i < square.count; i++) tiles.add(square.instanceColor.getX(i).toFixed(4) + "," + square.instanceColor.getY(i).toFixed(4));
+  out.squareColours = tiles.size;
+  out.bigMap = big.root.getObjectByName("terrain").children.map((m) => [m.material.map.image.width, m.material.map.image.height]);
+  out.textured = island.textured;
   // WebGL: a null context, then a context the renderer constructor throws on.
   for (const [key, ctx] of [["nullContext", null], ["rendererThrows", {}]]) {
     context = ctx;
@@ -416,8 +433,8 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "scene_check.js"
     script.write_text(_SCENE_CHECK, encoding="utf-8")
-    proc = subprocess.run(["node", str(script), str(APP_DIR / "util.js"), str(APP_DIR / "scene.js"), str(three)],
-                          capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     assert out["kinds"] == ["civic", "home"]
@@ -429,19 +446,102 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     assert out["badRadius"] == [{"error": island_error}] * 5 and out["noLayout"] == {"error": island_error}
     # radius 2000 has about 12.6 million cells; the terrain is built per row (linear in radius)
     assert out["big"]["instances"] < 1000 and out["big"]["vertices"] < 300_000, out["big"]
+    assert out["maps"]["with"] > 0 and out["maps"]["without"] == [], out["maps"]  # every lit part has a texture
+    assert out["squareColours"] >= 2 and out["textured"] is True
+    assert all(w <= 1024 and h <= 1024 for w, h in out["bigMap"]), out["bigMap"]  # fixed size, whatever the radius
     webgl = "WebGL is not available in this browser; the replay needs WebGL."
     for key in ("nullContext", "rendererThrows"):
         assert out[key] == [{"error": webgl}, False, webgl], key
+
+
+# look.js in node with the real three.js: the pure pixel-art generator.
+_LOOK_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, three] = process.argv.slice(2);
+global.window = {};
+eval([util, look].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+
+import(pathToFileURL(three).href).then((THREE) => {
+  VIZ.look.use(THREE);
+  const lum = (d, i) => 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+  const out = { names: VIZ.look.NAMES, faces: {}, hashes: {}, repeat: {} };
+  for (const name of VIZ.look.NAMES) {
+    const p = VIZ.look.pixels(name);
+    const d = p.data;
+    let min = 255, alpha = true, all = 0, edge = 0, nEdge = 0, centre = 0, nCentre = 0;
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const i = (y * 16 + x) * 4;
+        min = Math.min(min, d[i], d[i + 1], d[i + 2]);
+        alpha = alpha && d[i + 3] === 255;
+        const l = lum(d, i);
+        all += l;
+        const ring = Math.min(x, y, 15 - x, 15 - y);
+        if (ring <= 1) { edge += l; nEdge += 1; }
+        if (ring >= 4) { centre += l; nCentre += 1; }
+      }
+    }
+    out.faces[name] = { size: p.size, bytes: d.length, isU8: d instanceof Uint8Array, min, alpha, mean: all / 256, ratio: edge / nEdge / (centre / nCentre) };
+    out.hashes[name] = VIZ.look.hash(name);
+  }
+  out.stable = VIZ.look.pixels("brick").data.every((v, i) => v === VIZ.look.pixels("brick").data[i]);
+  out.hashStable = VIZ.look.hash("roof") === VIZ.look.hash("roof");
+  out.roof = VIZ.look.hash("roof");
+  const js = [];
+  for (let x = 0; x < 10; x++) for (let z = 0; z < 10; z++) js.push(VIZ.look.jitter(x, 3, z));
+  out.jitter = { min: Math.min(...js), max: Math.max(...js), distinct: new Set(js).size, again: js.every((v, i) => v === VIZ.look.jitter(Math.floor(i / 10), 3, i % 10)) };
+  out.wild = [VIZ.look.jitter(-1e6, 0.5, 1e9), VIZ.look.jitter(0, 0, 0), VIZ.look.jitter(NaN, 1, 1)];
+  const terrain = VIZ.look.terrainPixels([0x6aa84f, 0x5d9b45], 4);
+  out.terrain = { size: terrain.size, bytes: terrain.data.length };
+  const g = VIZ.look.texture("grass");
+  out.texture = {
+    cached: g === VIZ.look.texture("grass"), other: g !== VIZ.look.texture("sand"), mag: g.magFilter === THREE.NearestFilter,
+    min: g.minFilter === THREE.NearestMipmapLinearFilter, mips: g.generateMipmaps, wrap: g.wrapS === THREE.RepeatWrapping && g.wrapT === THREE.RepeatWrapping,
+    srgb: g.colorSpace === THREE.SRGBColorSpace,
+  };
+  console.log(JSON.stringify(out));
+});
+"""
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_look_textures(tmp_path):
+    """look.js in node: 13 near-white 16x16 patterns that multiply the existing colours, each
+    with darker edges (the baked corner shading), deterministic, with a seeded block jitter
+    in [0.94, 1.06], a terrain atlas of one pattern per cell, and cached nearest-filtered textures."""
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "look_check.js"
+    script.write_text(_LOOK_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    names = ["grass", "grass_side", "sand", "path", "stone", "plank", "plaster", "brick", "roof", "leaves", "bark", "window", "door"]
+    assert out["names"] == names
+    for name, f in out["faces"].items():
+        assert f["size"] == 16 and f["bytes"] == 1024 and f["isU8"] and f["alpha"], (name, f)
+        assert f["min"] >= 120 and f["mean"] >= 190, (name, f)  # near white: it multiplies the colour
+        assert f["ratio"] <= 0.9, (name, f)  # darker edge ring than centre
+    assert out["stable"] and out["hashStable"]
+    assert all(len(h) == 8 and re.fullmatch(r"[0-9a-f]{8}", h) for h in out["hashes"].values())
+    assert len(set(out["hashes"].values())) >= 11, out["hashes"]
+    assert out["roof"] == ROOF_TEXTURE_HASH
+    j = out["jitter"]
+    assert 0.94 <= j["min"] and j["max"] <= 1.06 and j["distinct"] >= 3 and j["again"], j
+    assert all(0.94 <= v <= 1.06 for v in out["wild"]), out["wild"]
+    assert out["terrain"] == {"size": 64, "bytes": 64 * 64 * 4}
+    assert all(out["texture"].values()), out["texture"]
 
 
 # quality.js in node with the real three.js: the pure level logic (no renderer).
 _QUALITY_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
-const [util, scene, quality, three] = process.argv.slice(2);
+const [util, look, scene, quality, three] = process.argv.slice(2);
 global.window = {};
 global.document = { createElement: () => ({}), getElementById: () => null };
-eval([util, scene, quality].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+eval([util, look, scene, quality].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 
 import(pathToFileURL(three).href).then((THREE) => {
   const hashes = ["#quality=high", "#Quality=LOW", "#x=1&quality=medium", "#quality=ultra", "#quality=", "", "#qualityx=high"];
@@ -468,7 +568,7 @@ def test_quality_logic(tmp_path):
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "quality_check.js"
     script.write_text(_QUALITY_CHECK, encoding="utf-8")
-    files = [str(APP_DIR / name) for name in ("util.js", "scene.js", "quality.js")]
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "quality.js")]
     proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])

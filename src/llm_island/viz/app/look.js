@@ -1,0 +1,224 @@
+"use strict";
+// The viewer's pixel-art look: generated 16x16 block textures, a seeded colour jitter per block
+// and a terrain atlas. Everything is computed from typed arrays at load time (no images, no
+// canvas, no clock, no Math.random), so one HTML file always gives the same pixels.
+//
+// The textures are near white (every channel >= 120, mean luminance >= 190): they multiply the
+// colours the scene already has. The outer texels of each face are darker than its centre, which
+// bakes a soft shade into every block's edges and corners.
+(function () {
+  const SIZE = 16;
+  const NAMES = Object.freeze([
+    "grass", "grass_side", "sand", "path", "stone", "plank", "plaster", "brick", "roof", "leaves", "bark", "window", "door",
+  ]);
+  const JITTER = 0.06; // a block's lightness factor is 1 +- JITTER
+
+  // A small integer hash of a cell, for deterministic colour variation.
+  function cellHash(x, z) {
+    let h = (Math.imul(x | 0, 374761393) + Math.imul(z | 0, 668265263)) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  // Seeded noise in [0, 1) for a texel of a named texture.
+  function noise(seed, x, y, salt) {
+    return cellHash(Math.imul(seed, 31) + x * 7 + (salt | 0) * 101, y * 13 + seed);
+  }
+
+  function seedOf(name) {
+    let h = 17;
+    for (let i = 0; i < name.length; i++) h = Math.imul(h ^ name.charCodeAt(i), 16777619);
+    return h | 0;
+  }
+
+  // The base pattern of each texture: a function (x, y, n) -> [r, g, b] (0-255), where n(salt)
+  // is the texel's noise. Kept light so that the colour a part has stays its colour.
+  const grey = (v) => [v, v, v];
+  const PATTERNS = {
+    grass(x, y, n) {
+      const v = n(0);
+      if (v < 0.18) return grey(206 + Math.floor(n(1) * 12));
+      if (v > 0.9) return grey(252);
+      return grey(232 + Math.floor(n(2) * 14));
+    },
+    grass_side(x, y, n) {
+      if (y < 3 + (n(0) < 0.4 ? 1 : 0)) return grey(246 - Math.floor(n(1) * 10));
+      return [214 + Math.floor(n(2) * 14), 206 + Math.floor(n(2) * 14), 196 + Math.floor(n(2) * 12)];
+    },
+    sand(x, y, n) {
+      const v = n(0);
+      if (v < 0.12) return grey(222 + Math.floor(n(1) * 8));
+      if (v > 0.92) return grey(252);
+      return grey(238 + Math.floor(n(2) * 10));
+    },
+    path(x, y, n) {
+      const pebble = n(3) < 0.1;
+      if (pebble) return grey(212 + Math.floor(n(1) * 10));
+      return grey(234 + Math.floor(n(2) * 14) - (n(0) < 0.15 ? 12 : 0));
+    },
+    stone(x, y, n) {
+      const row = y >> 3;
+      const col = (x + (row ? 4 : 0)) & 7;
+      if ((y & 7) === 7 || col === 0) return grey(204 + Math.floor(n(1) * 8));
+      return grey(232 + Math.floor(n(2) * 18) - (n(0) < 0.1 ? 10 : 0));
+    },
+    plank(x, y, n) {
+      if ((y & 3) === 3) return grey(204 + Math.floor(n(1) * 8));
+      const end = (x + (y >> 2) * 5) % 16 === 0;
+      if (end) return grey(208);
+      const grain = (x + (y >> 2) * 3) % 5 === 0 ? 8 : 0;
+      return grey(236 - grain + Math.floor(n(2) * 14) - (n(0) < 0.08 ? 14 : 0));
+    },
+    plaster(x, y, n) {
+      const v = 240 + Math.floor(n(2) * 12);
+      return grey(n(0) < 0.07 ? 222 : v);
+    },
+    brick(x, y, n) {
+      const row = y >> 2;
+      const col = (x + (row & 1 ? 4 : 0)) & 7;
+      if ((y & 3) === 3 || col === 7) return grey(252); // mortar: pale, so the colour shows between the bricks
+      const brickShade = 224 + (cellHash(row, (x + (row & 1 ? 4 : 0)) >> 3) < 0.5 ? 0 : 10);
+      return grey(brickShade + Math.floor(n(2) * 10) - (n(0) < 0.08 ? 12 : 0));
+    },
+    roof(x, y, n) {
+      const row = y >> 2;
+      const edge = (y & 3) === 3;
+      if (edge) return grey(200 + Math.floor(n(1) * 8));
+      const seam = (x + (row & 1 ? 4 : 0)) % 8 === 0;
+      if (seam) return grey(214);
+      return grey(236 + Math.floor(n(2) * 14) - (row & 1 ? 8 : 0));
+    },
+    leaves(x, y, n) {
+      const v = n(0);
+      if (v < 0.2) return grey(190 + Math.floor(n(1) * 14));
+      if (v > 0.78) return grey(252);
+      return grey(226 + Math.floor(n(2) * 18));
+    },
+    bark(x, y, n) {
+      const streak = cellHash(x, 7) < 0.35 ? 18 : 0;
+      const knot = n(0) < 0.05 ? 20 : 0;
+      return grey(238 - streak - knot + Math.floor(n(2) * 10) - (x % 4 === 0 ? 8 : 0));
+    },
+    window(x, y, n) {
+      const frame = x < 2 || y < 2 || x > 13 || y > 13;
+      if (frame) return grey(240);
+      if (x === 7 || x === 8 || y === 7 || y === 8) return grey(236); // muntins
+      return [206 + Math.floor(n(1) * 8), 224 + Math.floor(n(1) * 8), 248]; // pale glass
+    },
+    door(x, y, n) {
+      if (x % 4 === 3) return grey(206); // plank seams
+      if (x === 12 && y >= 7 && y <= 8) return grey(150); // handle
+      const panel = x >= 3 && x <= 12 && y >= 3 && y <= 12;
+      return grey((panel ? 222 : 236) + Math.floor(n(2) * 12));
+    },
+  };
+
+  // The baked shade: the outer texel is darker, the next one a little, the corners a bit more.
+  function edgeShade(x, y) {
+    const d = Math.min(x, y, SIZE - 1 - x, SIZE - 1 - y);
+    let f = d === 0 ? 0.78 : d === 1 ? 0.9 : 1;
+    if (Math.min(x, SIZE - 1 - x) <= 1 && Math.min(y, SIZE - 1 - y) <= 1) f *= 0.93;
+    return f;
+  }
+
+  function pixels(name) {
+    if (!Object.hasOwn(PATTERNS, name)) throw new Error("VIZ.look: unknown texture " + name);
+    const seed = seedOf(name);
+    const pattern = PATTERNS[name];
+    const data = new Uint8Array(SIZE * SIZE * 4);
+    for (let y = 0; y < SIZE; y++) {
+      for (let x = 0; x < SIZE; x++) {
+        const rgb = pattern(x, y, (salt) => noise(seed, x, y, salt));
+        const f = edgeShade(x, y);
+        const i = (y * SIZE + x) * 4;
+        for (let c = 0; c < 3; c++) data[i + c] = Math.min(255, Math.max(0, Math.round(rgb[c] * f)));
+        data[i + 3] = 255;
+      }
+    }
+    return { size: SIZE, data };
+  }
+
+  // FNV-1a of the pixel bytes: a compact way for tests to pin what the generator draws.
+  function hash(name) {
+    let h = 0x811c9dc5;
+    for (const b of pixels(name).data) h = Math.imul(h ^ b, 16777619) >>> 0;
+    return h.toString(16).padStart(8, "0");
+  }
+
+  // A seeded lightness factor in [1 - JITTER, 1 + JITTER] for the block at (x, y, z).
+  function jitter(x, y, z) {
+    const q = (v) => (Number.isFinite(v) ? Math.round(v * 8) | 0 : 0);
+    let h = (Math.imul(q(x), 374761393) + Math.imul(q(y), 668265263) + Math.imul(q(z), 1274126177)) | 0;
+    h = Math.imul(h ^ (h >>> 15), 2246822519);
+    h = Math.imul(h ^ (h >>> 13), 3266489917);
+    const u = ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+    return 1 - JITTER + 2 * JITTER * u;
+  }
+
+  // A texture of tile x tile cells: each cell one of `shades` (chosen by cellHash, as the flat
+  // shade texture did) times the 16x16 pattern `name`. One cell is one 16x16 block.
+  function terrainPixels(shades, tile, name) {
+    const pat = pixels(name || "grass").data;
+    const n = tile * SIZE;
+    const data = new Uint8Array(n * n * 4);
+    for (let j = 0; j < tile; j++) {
+      for (let i = 0; i < tile; i++) {
+        const c = shades[Math.min(Math.floor(cellHash(i, j) * shades.length), shades.length - 1)];
+        const rgb = [(c >> 16) & 255, (c >> 8) & 255, c & 255];
+        for (let y = 0; y < SIZE; y++) {
+          for (let x = 0; x < SIZE; x++) {
+            const p = (y * SIZE + x) * 4;
+            const o = ((j * SIZE + y) * n + i * SIZE + x) * 4;
+            for (let k = 0; k < 3; k++) data[o + k] = Math.round((rgb[k] * pat[p + k]) / 255);
+            data[o + 3] = 255;
+          }
+        }
+      }
+    }
+    return { size: n, data };
+  }
+
+  // --- textures (need three) -----------------------------------------------------------------
+
+  let THREE = null;
+  const textures = new Map();
+
+  function dataTexture(data, size) {
+    const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestMipmapLinearFilter;
+    tex.generateMipmaps = true;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  VIZ.look = {
+    NAMES,
+    SIZE,
+    cellHash,
+    pixels,
+    hash,
+    jitter,
+    terrainPixels,
+    // Bind the three.js module the textures are made with (scene.js does it once it has it).
+    use(three) {
+      if (THREE !== three) textures.clear();
+      THREE = three;
+    },
+    texture(name) {
+      if (!THREE) throw new Error("VIZ.look.texture: call VIZ.look.use(THREE) first");
+      if (!textures.has(name)) {
+        const p = pixels(name);
+        textures.set(name, dataTexture(p.data, p.size));
+      }
+      return textures.get(name);
+    },
+    // The terrain atlas as a texture (not cached: it depends on the shades).
+    terrainTexture(shades, tile, name) {
+      const p = terrainPixels(shades, tile, name);
+      return dataTexture(p.data, p.size);
+    },
+  };
+})();

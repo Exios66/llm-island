@@ -90,7 +90,7 @@
     window.vizTest.look = () => ({
       quality: current,
       shadows: world.renderer.shadowMap.enabled,
-      textured: false,
+      textured: world.textured === true,
       scatterCount: 0,
     });
   });

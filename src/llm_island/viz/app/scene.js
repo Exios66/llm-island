@@ -21,12 +21,8 @@
 
   // --- helpers -----------------------------------------------------------------------------
 
-  // A small integer hash of a cell, for deterministic colour variation.
-  function cellHash(x, z) {
-    let h = (Math.imul(x | 0, 374761393) + Math.imul(z | 0, 668265263)) | 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-  }
+  // A small integer hash of a cell, for deterministic colour variation (look.js).
+  const cellHash = VIZ.look.cellHash;
 
   function finite(v) {
     return typeof v === "number" && Number.isFinite(v);
@@ -54,7 +50,14 @@
     cells.forEach((cell, i) => {
       place(cell, m);
       mesh.setMatrixAt(i, m);
-      if (cell.colour !== undefined) mesh.setColorAt(i, colour.setHex(cell.colour));
+      if (cell.colour !== undefined) {
+        colour.setHex(cell.colour);
+        if (cell.jitter !== undefined) {
+          colour.multiplyScalar(cell.jitter);
+          colour.set(Math.min(colour.r, 1), Math.min(colour.g, 1), Math.min(colour.b, 1));
+        }
+        mesh.setColorAt(i, colour);
+      }
     });
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
@@ -64,8 +67,8 @@
   // --- buildings ---------------------------------------------------------------------------
   // Local frame of a building: +x points away from the island centre (the radial, depth d),
   // z runs along the facade (width w), y is up; the door is on the -x face, toward the square.
-  // Each part is [colour, sx, sy, sz, cx, cy, cz] (size and centre). The first part is the
-  // building's main colour.
+  // Each part is [role, sx, sy, sz, cx, cy, cz] (size and centre); a role is "main", "roof",
+  // "trim", "door" (a palette colour) or "awning". The first part is the main colour.
 
   const PALETTES = {
     home: { main: 0xdcb98a, roof: 0xb5462f, trim: 0x7a4a2a, door: 0x5b3a22 },
@@ -74,6 +77,14 @@
     commercial: { main: 0xe8c14a, roof: 0x9a3b2f, trim: 0xd8453c, door: 0x47332a },
     group_venue: { main: 0x2f9e8f, roof: 0x1f6f66, trim: 0xa8743f, door: 0x6b4a2b },
   };
+
+  const ROLES = Object.freeze({ main: "main", roof: "roof", trim: "trim", door: "door" });
+  const AWNING_COLOUR = 0xf7f3ea;
+  // The texture of a part by its role; the main role depends on the kind of building.
+  const MAIN_TEXTURE = { home: "plaster", workplace: "brick", civic: "stone", commercial: "plaster", group_venue: "plank" };
+  const ROLE_TEXTURE = { roof: "roof", trim: "plank", door: "door", awning: "plaster" };
+  const UNTILED = new Set(["door", "window"]); // drawn once over a face, not once per unit
+  const JITTER_BUCKETS = 5;
 
   const BUILDERS = {
     // A cottage with a stepped gable roof and a chimney.
@@ -135,7 +146,7 @@
       ];
       for (let k = 0; k < 5; k++) {
         const z = -W / 2 + (W / 5) * (k + 0.5);
-        parts.push([k % 2 ? 0xf7f3ea : p.trim, 1.2, 0.2, W / 5, -D / 2 - 0.4, 2.2, z]);
+        parts.push([k % 2 ? "awning" : p.trim, 1.2, 0.2, W / 5, -D / 2 - 0.4, 2.2, z]);
       }
       parts.push([p.roof, 0.3, 1.0, W - 1.0, -D / 2 + 0.4, 3.6, 0]);
       parts.push([p.door, 0.12, 1.6, 1.0, -D / 2 + 0.18, 0.8, 0]);
@@ -171,7 +182,7 @@
   // One building per location. A location of a kind this viewer does not know, or without a
   // finite position, angle and positive width and depth, is skipped: nothing is drawn at a
   // made-up size or place.
-  function buildBuildings(root, layout, cube, material) {
+  function buildBuildings(root, layout, partMaterial, partGeometry) {
     const built = {}; // kind -> {group, colour}
     const locations = isObject(layout.locations) ? layout.locations : {};
     for (const id of Object.keys(locations).sort()) {
@@ -187,10 +198,13 @@
       const group = new THREE.Group();
       group.name = "building:" + id;
       group.userData = { locationId: id, kind };
-      for (const [colour, sx, sy, sz, cx, cy, cz] of builder(w, d, palette)) {
-        const mesh = new THREE.Mesh(cube, material(colour));
+      for (const [role, sx, sy, sz, cx, cy, cz] of builder(w, d, ROLES)) {
+        const texture = role === "main" ? MAIN_TEXTURE[kind] : ROLE_TEXTURE[role];
+        const colour = role === "awning" ? AWNING_COLOUR : palette[role];
+        // a seeded lightness per part, in a few steps so that materials are shared
+        const bucket = Math.round(((VIZ.look.jitter(loc.x + cx, cy, loc.z + cz) - 0.94) / 0.12) * (JITTER_BUCKETS - 1));
+        const mesh = new THREE.Mesh(partGeometry(sx, sy, sz, !UNTILED.has(texture)), partMaterial(colour, bucket, texture));
         mesh.castShadow = mesh.receiveShadow = true;
-        mesh.scale.set(sx, sy, sz);
         mesh.position.set(cx, cy, cz);
         group.add(mesh);
       }
@@ -206,7 +220,7 @@
 
   const GRASS_SHADES = [0x6fb04f, 0x67a649, 0x77b957];
   const SAND_SHADES = [0xe6d49c, 0xdcc88d];
-  const SHADE_TILE = 64; // cells per repeat of the shade texture
+  const SHADE_TILE = 64; // cells per repeat of the terrain texture (64 x 16 = 1024 texels square)
 
   // Largest |x| with x*x + z*z <= r*r (integers), or -1 when row z is outside the disk.
   function halfWidth(r, z) {
@@ -214,29 +228,10 @@
     return r < 0 || v < 0 ? -1 : Math.floor(Math.sqrt(v) + 1e-9);
   }
 
-  // A texture with one texel per cell, each one of `shades` (by cellHash), repeating.
-  function shadeTexture(shades) {
-    const n = SHADE_TILE;
-    const data = new Uint8Array(n * n * 4);
-    for (let j = 0; j < n; j++) {
-      for (let i = 0; i < n; i++) {
-        const c = shades[Math.min(Math.floor(cellHash(i, j) * shades.length), shades.length - 1)];
-        data.set([(c >> 16) & 255, (c >> 8) & 255, c & 255, 255], (j * n + i) * 4);
-      }
-    }
-    const tex = new THREE.DataTexture(data, n, n, THREE.RGBAFormat);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-    tex.magFilter = tex.minFilter = THREE.NearestFilter;
-    tex.generateMipmaps = false;
-    tex.needsUpdate = true;
-    return tex;
-  }
-
   // One mesh of boxes ("slabs") [x0, x1, z]: cells x0..x1 of row z, from `bottom` to `top`.
   // The top and the four sides are drawn (the bottom is under water); texture coordinates are
-  // world units / SHADE_TILE, so one texel covers one cell.
-  function slabMesh(slabs, top, bottom, shades) {
+  // world units / SHADE_TILE, so one cell is one 16 x 16 block.
+  function slabMesh(slabs, top, bottom, shades, name) {
     const pos = [];
     const nor = [];
     const uv = [];
@@ -277,7 +272,7 @@
     geometry.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
     geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
     geometry.setIndex(idx);
-    return new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ map: shadeTexture(shades) }));
+    return new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ map: VIZ.look.terrainTexture(shades, SHADE_TILE, name) }));
   }
 
   function pathCells(layout) {
@@ -301,12 +296,11 @@
 
   // Terrain, square, paths, trees and water. `radius` was checked by buildIsland; a square
   // without a finite position and a positive size is not drawn.
-  function buildGround(root, layout, cube, radius) {
+  function buildGround(root, layout, cube, radius, lit) {
     const sq = layout.square;
     const square = isObject(sq) && finite(sq.x) && finite(sq.z) && positive(sq.size) ? sq : null;
     const half = square ? square.size / 2 : 0;
     const onSquare = (x, z) => square !== null && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= half;
-    const lambert = new THREE.MeshLambertMaterial({ color: 0xffffff });
 
     // Terrain: the cells of the disk, grass inside and a lower sandy rim (the last 3 units).
     // Each row of cells is one slab, so the cost is linear in the radius (at most 3 slabs per
@@ -326,7 +320,7 @@
       if (land > inner) sand.push([-land, -inner - 1, z], [inner + 1, land, z]);
     }
     const terrain = new THREE.Group();
-    terrain.add(slabMesh(grass, 0, -2, GRASS_SHADES), slabMesh(sand, -0.35, -2.35, SAND_SHADES));
+    terrain.add(slabMesh(grass, 0, -2, GRASS_SHADES, "grass"), slabMesh(sand, -0.35, -2.35, SAND_SHADES, "sand"));
     named("terrain", terrain);
 
     // The square: stone tiles; then the paths: dirt tiles (not over the square).
@@ -334,27 +328,32 @@
       const tiles = [];
       for (let x = -half + 0.5; x < half; x++) {
         for (let z = -half + 0.5; z < half; z++) {
-          tiles.push({ x: square.x + x, z: square.z + z, colour: cellHash(x * 2, z * 2) < 0.5 ? 0xb9b4a8 : 0xa9a397 });
+          const tx = square.x + x;
+          const tz = square.z + z;
+          tiles.push({ x: tx, z: tz, colour: cellHash(x * 2, z * 2) < 0.5 ? 0xb9b4a8 : 0xa9a397, jitter: VIZ.look.jitter(tx, 0, tz) });
         }
       }
-      named("square", instanced(cube, lambert, tiles, (c, m) => m.makeScale(1, 0.12, 1).setPosition(c.x, 0.06, c.z)));
+      named("square", instanced(cube, lit("stone"), tiles, (c, m) => m.makeScale(1, 0.12, 1).setPosition(c.x, 0.06, c.z)));
     }
     const dirt = pathCells(layout)
       .filter(([x, z]) => !onSquare(x, z) && Math.hypot(x, z) <= radius - 1)
-      .map(([x, z]) => ({ x, z, colour: cellHash(x, z) < 0.5 ? 0xc9a46b : 0xbf9a62 }));
-    named("paths", instanced(cube, lambert, dirt, (c, m) => m.makeScale(1, 0.08, 1).setPosition(c.x, 0.04, c.z)));
+      .map(([x, z]) => ({ x, z, colour: cellHash(x, z) < 0.5 ? 0xc9a46b : 0xbf9a62, jitter: VIZ.look.jitter(x, 0, z) }));
+    named("paths", instanced(cube, lit("path"), dirt, (c, m) => m.makeScale(1, 0.08, 1).setPosition(c.x, 0.04, c.z)));
 
     // Trees: a trunk and two stacked leaf blocks each.
     const trees = (Array.isArray(layout.trees) ? layout.trees : []).filter(point);
-    const trunk = new THREE.MeshLambertMaterial({ color: 0x7a5232 });
-    named("trunks", instanced(cube, trunk, trees, ([x, z], m) => m.makeScale(0.5, 1.6, 0.5).setPosition(x, 0.8, z))).castShadow = true;
+    const trunks = trees.map(([x, z]) => ({ x, z, colour: 0x7a5232, jitter: VIZ.look.jitter(x, 0.8, z) }));
+    named("trunks", instanced(cube, lit("bark"), trunks, (c, m) => m.makeScale(0.5, 1.6, 0.5).setPosition(c.x, 0.8, c.z))).castShadow = true;
     const leaves = [];
     for (const [x, z] of trees) {
       const v = cellHash(x + 101, z - 57);
       const colour = v < 0.5 ? 0x2f7d3a : 0x3b8f45;
-      leaves.push({ x, z, y: 2.1, s: 1.9, colour }, { x, z, y: 3.2, s: 1.1, colour });
+      leaves.push(
+        { x, z, y: 2.1, s: 1.9, colour, jitter: VIZ.look.jitter(x, 2.1, z) },
+        { x, z, y: 3.2, s: 1.1, colour, jitter: VIZ.look.jitter(x, 3.2, z) }
+      );
     }
-    named("leaves", instanced(cube, lambert, leaves, (c, m) => m.makeScale(c.s, c.s * 0.6 + 0.4, c.s).setPosition(c.x, c.y, c.z))).castShadow = true;
+    named("leaves", instanced(cube, lit("leaves"), leaves, (c, m) => m.makeScale(c.s, c.s * 0.6 + 0.4, c.s).setPosition(c.x, c.y, c.z))).castShadow = true;
 
     // Water: a wide flat sheet below the beach.
     const water = new THREE.Mesh(
@@ -384,15 +383,52 @@
     if (!positive(lay.radius)) throw new Error(ISLAND_MESSAGE);
     const root = new THREE.Group();
     root.name = "island";
+    VIZ.look.use(THREE);
     const cube = new THREE.BoxGeometry(1, 1, 1);
-    const materials = new Map();
-    const material = (colour) => {
-      if (!materials.has(colour)) materials.set(colour, new THREE.MeshLambertMaterial({ color: colour }));
-      return materials.get(colour);
+    // White textured materials for the instanced blocks (their colour is per instance), one per texture.
+    const lits = new Map();
+    const lit = (name) => {
+      if (!lits.has(name)) lits.set(name, new THREE.MeshLambertMaterial({ color: 0xffffff, map: VIZ.look.texture(name) }));
+      return lits.get(name);
     };
-    buildGround(root, lay, cube, lay.radius);
-    const built = buildBuildings(root, lay, cube, material);
-    return { root, built, radius: lay.radius, layout: lay };
+    // Building parts: one material per (colour, jitter step, texture), so at most JITTER_BUCKETS per colour.
+    const materials = new Map();
+    const partMaterial = (colour, bucket, texture) => {
+      const step = Math.min(Math.max(bucket, 0), JITTER_BUCKETS - 1);
+      const key = colour + "|" + step + "|" + texture;
+      if (!materials.has(key)) {
+        const c = new THREE.Color(colour).multiplyScalar(0.94 + (0.12 * step) / (JITTER_BUCKETS - 1));
+        c.set(Math.min(c.r, 1), Math.min(c.g, 1), Math.min(c.b, 1));
+        materials.set(key, new THREE.MeshLambertMaterial({ color: c, map: VIZ.look.texture(texture) }));
+      }
+      return materials.get(key);
+    };
+    // A box of the part's size; its texture repeats once per world unit (whole tiles), unless untiled.
+    const geometries = new Map();
+    const partGeometry = (sx, sy, sz, tiled) => {
+      const key = [sx, sy, sz, tiled].join("|");
+      if (!geometries.has(key)) {
+        const g = new THREE.BoxGeometry(sx, sy, sz);
+        if (tiled) {
+          const faces = [[sz, sy], [sz, sy], [sx, sz], [sx, sz], [sx, sy], [sx, sy]]; // +x -x +y -y +z -z
+          const uv = g.attributes.uv;
+          for (let i = 0; i < uv.count; i++) {
+            const [u, v] = faces[Math.floor(i / 4)];
+            uv.setXY(i, uv.getX(i) * Math.max(1, Math.round(u)), uv.getY(i) * Math.max(1, Math.round(v)));
+          }
+        }
+        geometries.set(key, g);
+      }
+      return geometries.get(key);
+    };
+    buildGround(root, lay, cube, lay.radius, lit);
+    const built = buildBuildings(root, lay, partMaterial, partGeometry);
+    // Every lit surface but the water has a texture.
+    let textured = true;
+    root.traverse((o) => {
+      if (o.isMesh && o.name !== "water" && !(o.material && o.material.map)) textured = false;
+    });
+    return { root, built, radius: lay.radius, layout: lay, textured };
   };
 
   // --- sky ---------------------------------------------------------------------------------
@@ -582,7 +618,7 @@
     const scene = new THREE.Scene();
     scene.fog = new THREE.Fog(SKY_DAY, 160, 420);
     const camera = new THREE.PerspectiveCamera(45, 1, 0.5, 1200);
-    const { root, built, radius, layout: lay } = VIZ.buildIsland(THREE, layout);
+    const { root, built, radius, layout: lay, textured } = VIZ.buildIsland(THREE, layout);
     scene.add(root);
 
     const hemi = new THREE.HemisphereLight(0xdff1ff, 0x5a6b3a, 1);
@@ -606,6 +642,7 @@
       root,
       layout: lay,
       built,
+      textured,
       lights: { hemi, sun },
       dirty: true,
       drawn: { matrix: new THREE.Matrix4(), tick: null, phase: null },
@@ -690,6 +727,7 @@
     test.revision = three.REVISION;
     test.triangles = () => (world ? world.renderer.info.render.triangles : 0);
     test.skyLuminance = skyLuminance;
+    test.textureHash = (name) => VIZ.look.hash(name);
     test.buildingKinds = () => (world ? Object.keys(world.built).sort() : []);
     test.kindSignature = (kind) => {
       const b = world && world.built[kind];
