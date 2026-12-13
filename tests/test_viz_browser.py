@@ -244,6 +244,12 @@ def test_page_loads_clean(viz_town_run, tmp_path):
         name = layout["locations"][busiest]["name"]
         expected = f"{sum(counts.values())} agents at {len(counts)} locations, most at {name} ({most})."
         assert expected in a11y[key], (expected, a11y[key])
+        # and, place by place, who is there (12 agents: all named)
+        agents = _digest(html)["agents"]
+        for loc_id in counts:
+            here = ", ".join(agents[a]["name"] for a, x in enumerate(row["loc"]) if x == loc_id)
+            assert f"At {layout['locations'][loc_id]['name']}: {here}." in a11y[key], (loc_id, a11y[key])
+        assert "more." not in a11y[key]
 
 
 @needs_browser
@@ -426,11 +432,18 @@ BEHIND_CHECK = """
 })()
 """
 
+# Per agent: its point on screen, and whether its sprite is drawn (after the frames before this
+# step): visible with every ancestor, an opaque material with a texture, a non-zero scale, and
+# placed at agentWorld. Checked against the pixels the sprites cover, not only the positions.
 SCREEN_CHECK = """
 (() => {
   const c = document.querySelector("#stage canvas").getBoundingClientRect();
+  const drawn = (s) => { let o = s; while (o) { if (!o.visible) return false; o = o.parent; }
+    const m = s.material; return m.visible && m.opacity > 0 && Boolean(m.map) && s.scale.x > 0 && s.scale.y > 0; };
   return JSON.stringify({ rect: [c.left, c.top, c.right, c.bottom],
-    pts: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentScreen(a)) });
+    pts: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentScreen(a)),
+    sprites: VIZ.digest.agents.map((g, a) => { const s = VIZ.world.scene.getObjectByName("agent:" + g.id);
+      return s ? [drawn(s), [s.position.x, s.position.y, s.position.z], vizTest.agentWorld(a)] : null; }) });
 })()
 """
 
@@ -567,6 +580,13 @@ def test_play_pause_scrub(agents_page):
         assert (pt is None) == (row["loc"][a] is None)
         if pt is not None:
             assert left <= pt[0] <= right and top <= pt[1] <= bottom, (a, pt, screen["rect"])
+    # and each located agent's sprite is drawn there (a regression hiding the sprites fails here)
+    for a, sprite in enumerate(screen["sprites"]):
+        assert sprite is not None, a
+        drawn, at, world = sprite
+        assert drawn is (row["loc"][a] is not None), (a, sprite)
+        if drawn:
+            assert at == pytest.approx(world), (a, at, world)
     # agentScreen is null behind the camera and past the far plane, not a mirrored point
     behind = json.loads(r["behind"])
     assert row["loc"][0] is not None
