@@ -58,8 +58,9 @@ def check_resources(ctx: RunContext) -> list[Violation]:
       their recorded, applied amounts. So
       `q_next == min(capacity, q_prev + regen) - takes + contributions`, within 1e-6 plus
       the rounding of those float additions at the size of their largest operand (a gift of
-      1e308 to a stock of 2 rounds the 2 away; exact arithmetic is not the product's). Days
-      on which a shock set the resource's stock or parameters (resource_scarcity, custom
+      1e308 to a stock of 2 rounds the 2 away; exact arithmetic is not the product's). An
+      uncapped stock whose regrowth would overflow skips it, as in the product. Days on
+      which a shock set the resource's stock or parameters (resource_scarcity, custom
       set_param) are skipped.
 
     A run without any resource record has nothing to check and is unexercised.
@@ -128,6 +129,8 @@ def check_resources(ctx: RunContext) -> list[Violation]:
                 capacity = as_number(prev.get("capacity"))
                 if q_prev is not None:
                     start = q_prev + regen if capacity is None else min(capacity, q_prev + regen)
+                    if capacity is None and not math.isfinite(start):
+                        start = q_prev  # the product skips regrowth that would overflow
                     expected = start + flows[(name, day)]
                     conservation_checks += 1
                     steps = sizes[(name, day)]

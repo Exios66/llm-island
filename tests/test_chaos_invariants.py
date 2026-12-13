@@ -1027,3 +1027,30 @@ def test_resources_conservation_allows_float_rounding_of_huge_flows(tmp_path, qu
     # largest magnitude involved), not to a fixed 1e-6: deep run seed 2820 lost 2 units this way.
     found = inv.check_resources(_huge_flow_run(tmp_path, quantity))
     assert (found == []) == ok, found
+
+
+def _regrowth_run(tmp_path, capacity, day2_quantity):
+    """A stock of 1.5e308 regrowing 1e308 a day: past the float limit by day 2, no ledger."""
+    run_dir = tmp_path / "regrowth"
+    run_dir.mkdir(parents=True)
+    state = {"type": "state", "resource": "food", "scope": "town", "scope_id": None,
+             "regen_per_day": 1e308, "capacity": capacity, "cap": None}  # fmt: skip
+    _write(run_dir / "resources.jsonl", [
+        {**state, "tick": 1, "day": 1, "quantity": 1.5e308},
+        {**state, "tick": 2, "day": 2, "quantity": day2_quantity},
+    ])  # fmt: skip
+    _write(run_dir / "events.jsonl", [])
+    return RunContext(scenario=generate(BASE_SEED, "fast"), run_dir=run_dir)
+
+
+@pytest.mark.parametrize("capacity, quantity, ok", [
+    (None, 1.5e308, True),  # an uncapped stock skips regrowth that would overflow
+    (None, 1e308, False),
+    (1.7e308, 1.7e308, True),  # a capped one is clamped to its capacity
+    (1.7e308, 1.5e308, False),
+])  # fmt: skip
+def test_resources_conservation_follows_regrowth_past_the_float_limit(
+        tmp_path, capacity, quantity, ok):
+    found = inv.check_resources(_regrowth_run(tmp_path, capacity, quantity))
+    assert (found == []) == ok, found
+

@@ -255,3 +255,13 @@ def test_regrowth_that_would_overflow_the_stock_is_skipped():
     r = ResourceSystem([huge], s, AGENTS)
     r.regenerate()
     assert r.state("f")["quantity"] == 1.5e308
+
+
+def test_regrowth_past_the_float_limit_still_fills_a_capped_stock():
+    # Only an uncapped stock skips overflowing regrowth; a capped one is clamped to capacity.
+    s = build_structure(StructureConfig(), AGENTS, default_island_map(), np.random.default_rng(0))
+    huge = ResourceConfig(name="f", scope="town", quantity=1.5e308, regen_per_day=1e308,
+                          capacity=1.7e308)
+    r = ResourceSystem([huge], s, AGENTS)
+    r.regenerate()
+    assert r.state("f")["quantity"] == 1.7e308

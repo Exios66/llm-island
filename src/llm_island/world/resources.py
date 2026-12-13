@@ -164,9 +164,10 @@ class ResourceSystem:
     def regenerate(self) -> None:
         for c in self._cfg.values():
             q = c.quantity + c.regen_per_day
-            if not math.isfinite(q):  # an uncapped stock at the float limit stops growing
-                continue
-            c.quantity = q if c.capacity is None else min(c.capacity, q)
+            if c.capacity is not None:
+                c.quantity = min(c.capacity, q)  # an overflow to inf is clamped like any other
+            elif math.isfinite(q):  # an uncapped stock at the float limit stops growing
+                c.quantity = q
 
     def set_param(self, name: str, **kw: float) -> None:
         bad = set(kw) - set(SETTABLE)
