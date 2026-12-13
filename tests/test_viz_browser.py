@@ -12,7 +12,12 @@ from pathlib import Path
 
 import pytest
 import yaml
-from viz_constants import ACES_FILMIC, ROOF_TEXTURE_HASH
+from viz_constants import (
+    ACES_FILMIC,
+    MOON_SPRITE_HASH,
+    ROOF_TEXTURE_HASH,
+    SUN_SPRITE_HASH,
+)
 from viz_support import (
     assert_clean,
     browser_available,
@@ -212,13 +217,15 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden, typeof VIZ.openPanel]"},
                        {"do": "eval", "js": "vizTest.look()"},
                        {"do": "eval", "js": QUALITY_CONTROL},
-                       {"do": "eval", "js": "vizTest.textureHash('roof')"}])  # fmt: skip
+                       {"do": "eval", "js": "vizTest.textureHash('roof')"},
+                       {"do": "eval", "js": "[VIZ.look.spriteHash('sun'), VIZ.look.spriteHash('moon')]"}])  # fmt: skip
     assert_clean(out)
     r = out["results"]
     # opened at #quality=low (the driver's default): no shadows, no scatter
     assert r[15] == {"quality": "low", "shadows": False, "textured": True, "scatterCount": 0}
     assert r[16] == {"label": "Quality", "value": "low", "options": ["low", "medium", "high"], "inControls": True}
     assert r[17] == ROOF_TEXTURE_HASH  # the generated pixels are the same in the browser as in node
+    assert r[-1] == [SUN_SPRITE_HASH, MOON_SPRITE_HASH]
     assert r[0] is True
     assert r[1] == "170" and r[2] > 1000 and "completed" in r[3]
     assert r[4] < r[5]  # night is darker than noon (the sky follows setSky)
@@ -514,8 +521,8 @@ ANIMATED_SKY_CHECK = """
   out.quality = [VIZ.quality()];
   out.lowClouds = vizTest.sky().cloudsVisible;
   VIZ.setQuality("medium"); await frames(); out.quality.push(VIZ.quality()); out.mediumClouds = vizTest.sky().cloudsVisible;
-  // how much of the sky shows with the orbit camera tilted all the way to the horizon (polar 1.45;
-  // at the default polar 0.9 the view's top edge is 16 degrees below the horizon: no sky at all)
+  // the sky at the DEFAULT camera: a band above the horizon, the whole island in view, and the
+  // sun by day or some stars by night inside the viewport
   const view = () => {
     const cam = VIZ.world.camera, V = cam.position.constructor, o = VIZ.world.sky.objects, v = new V();
     VIZ.orbit.update(); cam.updateMatrixWorld();
@@ -523,14 +530,16 @@ ANIMATED_SKY_CHECK = """
     const pos = o.stars.geometry.attributes.position, p = new V();
     let stars = 0;
     for (let i = 0; i < pos.count; i++) if (inside(p.fromBufferAttribute(pos, i))) stars += 1;
-    return { stars, sun: o.sun.visible && inside(o.sun.position), moon: o.moon.visible && inside(o.moon.position) };
+    const r = VIZ.world.layout.radius;
+    let island = true;
+    for (let k = 0; k < 16; k++) for (const y of [0, 12]) island = island && inside(p.set(Math.cos(k * Math.PI / 8) * r, y, Math.sin(k * Math.PI / 8) * r));
+    const c = cam.position, len = Math.hypot(c.x, c.z);
+    v.set(c.x - (c.x / len) * 1000, c.y, c.z - (c.z / len) * 1000).project(cam); // the horizon, straight ahead
+    return { stars, island, horizon: (1 - v.y) / 2, sun: o.sun.visible && inside(o.sun.position), moon: o.moon.visible && inside(o.moon.position) };
   };
-  const polar = VIZ.orbit.polar;
-  out.defaultPolar = [polar, VIZ.world.camera.fov];
-  vizTest.setTick(__NIGHT__); await frames(); out.night = vizTest.sky();
-  VIZ.orbit.polar = 1.45; out.nightView = view();
+  out.defaultOrbit = [VIZ.orbit.polar, VIZ.world.camera.fov];
+  vizTest.setTick(__NIGHT__); await frames(); out.night = vizTest.sky(); out.nightView = view();
   vizTest.setTick(__NOON__); await frames(); out.noon = vizTest.sky(); out.noonView = view();
-  VIZ.orbit.polar = polar; VIZ.orbit.update();
   await frames(); out.noonAgain = vizTest.sky().cloudX;
   VIZ.setQuality("low"); await frames(); out.backLow = vizTest.sky().cloudsVisible;
   return JSON.stringify(out);
@@ -867,8 +876,11 @@ def test_animated_sky(agents_page):
     assert night["cloudX"] != noon["cloudX"]  # a different tick is a different playback time
     assert sky["quality"] == ["low", "medium"] and sky["lowClouds"] is False and noon["cloudsVisible"] is True
     assert sky["mediumClouds"] is True and sky["backLow"] is False  # the optional group follows the level
-    # a tilted-to-the-horizon camera (the most sky any orbit shows) sees stars and the moon by night, the sun by day
-    assert sky["nightView"]["stars"] >= 10 and sky["nightView"]["moon"] is True, sky["nightView"]
+    # the default camera: the horizon 10-22% down from the top, the whole island in view, and the
+    # sun by day, the moon and some stars by night, inside the viewport
+    for key in ("nightView", "noonView"):
+        assert sky[key]["island"] is True and 0.10 <= sky[key]["horizon"] <= 0.22, sky[key]
+    assert sky["nightView"]["stars"] >= 5 and sky["nightView"]["moon"] is True, sky["nightView"]
     assert sky["noonView"]["sun"] is True and sky["noonView"]["moon"] is False, sky["noonView"]
     assert 10 <= noon["cloudCount"]
     assert noon["raycast"] is True  # sky scenery is excluded from picking
@@ -1901,10 +1913,12 @@ def panel_page(viz_town_run, tmp_path_factory):
     t_walk = next(i for i in range(1, len(ticks)) if ticks[i]["t"] > digest["graph"][0]["from_t"] and ticks[i]["loc"] != ticks[i - 1]["loc"])
     counts = Counter(ticks[t_move - 1]["loc"])
     single = [a for a, loc in enumerate(ticks[t_move - 1]["loc"]) if a != follow_a and loc and counts[loc] == 1]
+    # The crowd checks keep the old steeper view (polar 0.9): from the new, flatter default (1.31) trees
+    # and houses hide the back of a crowd, and they test picking, not the framing.
     crowd_steps = []
     for a in crowd:
         crowd_steps += [
-            (f"crowd_prep_{a}", _eval(f"(async () => {{ VIZ.closePanel(); vizTest.setTick({crowd_i}); {_FRAMES} return true; }})()")),
+            (f"crowd_prep_{a}", _eval(f"(async () => {{ VIZ.closePanel(); VIZ.orbit.polar = 0.9; vizTest.setTick({crowd_i}); {_FRAMES} return true; }})()")),
             (f"crowd_mid_click_{a}", {"do": "click", "js": f"vizTest.agentScreen({a})"}),
             (f"crowd_mid_{a}", _eval("vizTest.panelAgent()")),
             (f"crowd_click_{a}", {"do": "click", "js": _PLATE.replace("__A__", str(a))}),
@@ -1912,6 +1926,7 @@ def panel_page(viz_town_run, tmp_path_factory):
             (f"crowd_esc_{a}", {"do": "key", "key": "Escape"}),
             (f"crowd_closed_{a}", _eval("[vizTest.panelAgent(), getComputedStyle(document.getElementById('panel')).display]")),
         ]  # fmt: skip
+    crowd_steps.append(("crowd_camera_back", _eval(f"(async () => {{ VIZ.orbit.polar = 1.31; {_FRAMES} return true; }})()")))
     ev = evidence_dir(tmp)
     toggle = "document.getElementById('overlay-toggle')"
     out, r = _run_steps(html, [

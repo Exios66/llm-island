@@ -9,7 +9,12 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
-from viz_constants import ACES_FILMIC, ROOF_TEXTURE_HASH
+from viz_constants import (
+    ACES_FILMIC,
+    MOON_SPRITE_HASH,
+    ROOF_TEXTURE_HASH,
+    SUN_SPRITE_HASH,
+)
 
 from llm_island.chaos.scenario import HOSTILE_TEXT
 from llm_island.cli import main
@@ -539,7 +544,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   });
   // golden hour: warmer horizon (red over blue) and cloud tint at 07:00 and 19:00 than at noon
   const rb = (hex) => ((hex >> 16) & 255) / Math.max(hex & 255, 1);
-  out.warm = [7, 19].map((h) => [rb(VIZ.skyColours(h).horizon) / rb(noon.horizon), rb(VIZ.skyColours(h).cloud) / rb(noon.cloud)]);
+  out.warm = [7, 19].map((h) => [rb(VIZ.skyColours(h).horizon), rb(VIZ.skyColours(h).cloud), rb(noon.horizon)]);
   out.daylightFlat = [VIZ.daylight(7), VIZ.daylight(12), VIZ.daylight(19), VIZ.skyColours(19).exposure === VIZ.skyColours(12).exposure];
   // stars: a good share 5-35 degrees up, none under the horizon, drawn at least 2 css px
   const sky = VIZ.buildSky(THREE, 12);
@@ -598,11 +603,11 @@ def test_sky(tmp_path):
     for least, zone, span in out["zone"]:
         assert least >= zone >= 150, (least, zone)  # no cluster ever drifts through the camera's orbit
         assert span <= 1000
-    assert all(h > 1.15 and c > 1.1 for h, c in out["warm"]), out["warm"]  # golden hour is warmer than noon
+    assert all(h > 1.15 and c > 1.1 and noon_h < 1 for h, c, noon_h in out["warm"]), out["warm"]  # R > B at dusk and dawn; noon stays blue (B > R)
     assert out["daylightFlat"] == [1, 1, 1, True]  # daylight() and exposure are untouched
     st = out["starField"]
     assert st["count"] == 600 and st["low"] >= 200 and st["min"] >= 2 and st["size"] >= 2 and st["attenuation"] is False, st
-    assert all(2 <= e <= 12 for e in out["discs"]["sun"]) and all(8 <= e <= 12 for e in out["discs"]["moon"]), out["discs"]
+    assert all(2 <= e <= 8 for e in out["discs"]["sun"]) and all(4 <= e <= 8 for e in out["discs"]["moon"]), out["discs"]
     assert out["discs"]["distinctSun"] == 6
     assert out["hidden"] == [True, True, True]
 
@@ -641,6 +646,27 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.stable = VIZ.look.pixels("brick").data.every((v, i) => v === VIZ.look.pixels("brick").data[i]);
   out.hashStable = VIZ.look.hash("roof") === VIZ.look.hash("roof");
   out.roof = VIZ.look.hash("roof");
+  // the sun and moon sprites: 16x16 RGBA discs, transparent outside the circle
+  out.sprites = {};
+  for (const name of VIZ.look.SPRITES) {
+    const d = VIZ.look.spritePixels(name).data, px = (x, y) => Array.from(d.slice((y * 16 + x) * 4, (y * 16 + x) * 4 + 4));
+    const lum = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    const all = [];
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) all.push([x, y, px(x, y)]);
+    const opaque = all.filter(([, , c]) => c[3] === 255), centre = px(7, 7);
+    const rim = all.filter(([x, y, c]) => c[3] > 0 && Math.hypot(x - 7.5, y - 7.5) > 5.3);
+    out.sprites[name] = {
+      hash: VIZ.look.spriteHash(name), stable: VIZ.look.spriteHash(name) === VIZ.look.spriteHash(name),
+      corners: [px(0, 0)[3], px(15, 0)[3], px(0, 15)[3], px(15, 15)[3]], centre: centre,
+      transparent: all.filter(([, , c]) => c[3] === 0).length, opaque: opaque.length,
+      minChannel: Math.min(...opaque.map(([, , c]) => Math.min(c[0], c[1], c[2]))),
+      rimBrighter: rim.some(([, , c]) => lum(c) > lum(centre) + 8),
+      darker: opaque.filter(([, , c]) => lum(c) < lum(centre) - 25).length,
+    };
+    const t = VIZ.look.spriteTexture(name);
+    out.sprites[name].texture = [t === VIZ.look.spriteTexture(name), t.magFilter === THREE.NearestFilter, t.minFilter === THREE.NearestFilter, t.generateMipmaps === false, t.colorSpace === THREE.SRGBColorSpace];
+  }
+  out.sprites.differ = VIZ.look.spriteHash("sun") !== VIZ.look.spriteHash("moon");
   const js = [];
   for (let x = 0; x < 10; x++) for (let z = 0; z < 10; z++) js.push(VIZ.look.jitter(x, 3, z));
   out.jitter = { min: Math.min(...js), max: Math.max(...js), distinct: new Set(js).size, again: js.every((v, i) => v === VIZ.look.jitter(Math.floor(i / 10), 3, i % 10)) };
@@ -689,6 +715,14 @@ def test_look_textures(tmp_path):
     assert all(len(h) == 8 and re.fullmatch(r"[0-9a-f]{8}", h) for h in out["hashes"].values())
     assert len(set(out["hashes"].values())) >= 11, out["hashes"]
     assert out["roof"] == ROOF_TEXTURE_HASH
+    sun, moon = out["sprites"]["sun"], out["sprites"]["moon"]
+    assert out["sprites"]["differ"] and sun["hash"] == SUN_SPRITE_HASH and moon["hash"] == MOON_SPRITE_HASH
+    for sprite in (sun, moon):
+        assert sprite["stable"] and sprite["corners"] == [0, 0, 0, 0] and sprite["centre"][3] == 255, sprite
+        assert sprite["transparent"] >= 40 and sprite["opaque"] >= 80, sprite  # a round disc, not a square
+        assert all(sprite["texture"]), sprite["texture"]
+    assert sun["centre"][0] > sun["centre"][2] + 80 and sun["rimBrighter"] is True, sun  # warm, with a lighter rim
+    assert moon["minChannel"] >= 120 and 2 <= moon["darker"] <= 6, moon  # pale, with a few crater texels
     j = out["jitter"]
     assert 0.94 <= j["min"] and j["max"] <= 1.06 and j["distinct"] >= 3 and j["again"], j
     assert j["min"] <= 0.96 and j["max"] >= 1.04, j  # the grid spans the range, not one value

@@ -140,11 +140,13 @@
   }
 
   // FNV-1a of the pixel bytes: a compact way for tests to pin what the generator draws.
-  function hash(name) {
+  function fnv(bytes) {
     let h = 0x811c9dc5;
-    for (const b of pixels(name).data) h = Math.imul(h ^ b, 16777619) >>> 0;
+    for (const b of bytes) h = Math.imul(h ^ b, 16777619) >>> 0;
     return h.toString(16).padStart(8, "0");
   }
+  const hash = (name) => fnv(pixels(name).data);
+  const spriteHash = (name) => fnv(spritePixels(name).data);
 
   // A seeded lightness factor in [1 - JITTER, 1 + JITTER] for the block at (x, y, z).
   function jitter(x, y, z) {
@@ -179,6 +181,54 @@
     return { size: n, data };
   }
 
+  // --- sprites: coloured discs with an alpha edge (the sun and the moon) ----------------------
+  // Not multiplied by a colour like the block textures: they carry their own colours.
+  const SPRITES = Object.freeze(["sun", "moon"]);
+  const SPRITE_PATTERNS = {
+    // a round warm disc, a lighter rim and a faint glow ring
+    sun(x, y, d, n) {
+      if (d <= 5.2) return [255, 196 + Math.floor(n(1) * 24), 64 + Math.floor(n(2) * 24), 255];
+      if (d <= 6.6) return [255, 238 - Math.floor(n(1) * 8), 160 + Math.floor(n(2) * 12), 255];
+      if (d <= 7.7) return [255, 232, 150, 90];
+      return [0, 0, 0, 0];
+    },
+    // a pale round disc with a few darker crater texels
+    moon(x, y, d, n, craters) {
+      if (d > 6.6) return [0, 0, 0, 0];
+      const shade = Math.floor(n(1) * 8);
+      if (craters.has(y * SIZE + x)) return [176, 186, 206, 255];
+      return d > 5.6 ? [228 - shade, 234 - shade, 248, 255] : [236 - shade, 240 - shade, 252, 255];
+    },
+  };
+
+  // Three seeded crater texels well inside the moon, no two touching.
+  function craterTexels(seed) {
+    const found = [];
+    for (let k = 0; found.length < 3 && k < 200; k++) {
+      const x = 3 + Math.floor(noise(seed, k, 1, 5) * 10);
+      const y = 3 + Math.floor(noise(seed, k, 2, 5) * 10);
+      const r = Math.hypot(x - 7.5, y - 7.5);
+      if (r > 4.2 || r < 2.2) continue; // not at the centre
+      if (found.some(([a, b]) => Math.abs(a - x) <= 1 && Math.abs(b - y) <= 1)) continue;
+      found.push([x, y]);
+    }
+    return new Set(found.map(([x, y]) => y * SIZE + x));
+  }
+
+  function spritePixels(name) {
+    if (!Object.hasOwn(SPRITE_PATTERNS, name)) throw new Error("VIZ.look: unknown sprite " + name);
+    const seed = seedOf(name);
+    const craters = craterTexels(seed);
+    const data = new Uint8Array(SIZE * SIZE * 4);
+    for (let y = 0; y < SIZE; y++) {
+      for (let x = 0; x < SIZE; x++) {
+        const d = Math.hypot(x - 7.5, y - 7.5);
+        data.set(SPRITE_PATTERNS[name](x, y, d, (salt) => noise(seed, x, y, salt), craters), (y * SIZE + x) * 4);
+      }
+    }
+    return { size: SIZE, data };
+  }
+
   // --- textures (need three) -----------------------------------------------------------------
 
   let THREE = null;
@@ -197,6 +247,24 @@
 
   VIZ.look = {
     NAMES,
+    SPRITES,
+    spritePixels,
+    spriteHash,
+    // A sun or moon sprite as a texture: nearest-filtered, no mipmaps, clamped at the edge.
+    spriteTexture(name) {
+      if (!THREE) throw new Error("VIZ.look.spriteTexture: call VIZ.look.use(THREE) first");
+      const key = "sprite|" + name;
+      if (!textures.has(key)) {
+        const p = spritePixels(name);
+        const tex = new THREE.DataTexture(p.data, p.size, p.size, THREE.RGBAFormat);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.magFilter = tex.minFilter = THREE.NearestFilter;
+        tex.generateMipmaps = false;
+        tex.needsUpdate = true;
+        textures.set(key, tex);
+      }
+      return textures.get(key);
+    },
     SIZE,
     cellHash,
     pixels,

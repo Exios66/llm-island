@@ -467,7 +467,7 @@
       target: new THREE.Vector3(0, 0, 0),
       distance: Math.min(Math.max(radius * 2.3, ZOOM_MIN), ZOOM_MAX),
       azimuth: Math.PI / 4,
-      polar: 0.9,
+      polar: 1.31, // 75 degrees from vertical: the horizon about 17% down from the top, the sky a band above it
       update() {
         orbit.distance = Math.min(Math.max(orbit.distance, ZOOM_MIN), ZOOM_MAX);
         orbit.polar = Math.min(Math.max(orbit.polar, 0.12), 1.45);

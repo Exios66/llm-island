@@ -17,9 +17,9 @@
   const CLOUD_NIGHT = 0x2e3550;
   const CLOUD_DAY = 0xffffff;
   const CLOUD_TWILIGHT = 0xffc9a0;
-  const HORIZON_GOLD = 0xf4b06a; // the golden hour's tint of the horizon, at both ends of the day
-  const CLOUD_GOLD = 0xffd2a0;
-  const GOLD_WEIGHT = 0.5;
+  const HORIZON_GOLD = 0xf08a50; // the golden hour's orange horizon band, at both ends of the day
+  const ZENITH_GOLD = 0x6a5aa0; // and a little rose-violet higher up
+  const CLOUD_GOLD = 0xffae88;
   const CLOUD_CELL = 12; // a cloud is a flat cluster of CLOUD_CELL x (CLOUD_CELL / 3) x CLOUD_CELL cubes
   // Clouds drift along x at |z| >= CLOUD_ZONE: never within 150 of the island's centre, so none
   // passes through the default orbit (the camera sits about 70 out) or fills the view.
@@ -43,11 +43,11 @@
     return (ch(16) << 16) | (ch(8) << 8) | ch(0);
   }
 
-  // Golden-hour weight: 1 from 05:00 to 06:00 and 20:00 to 21:00, fading to 0 by 08:00 and 18:00.
+  // Golden-hour weight: 1 from 05:00 to 06:30 and 19:30 to 21:00, easing to 0 by 08:30 and 17:30
+  // (0.75 at 07:00 and 19:00).
   function golden(h) {
-    if (h >= 5 && h <= 6) return 1;
-    if (h > 6 && h < 8) return (8 - h) / 2;
-    if (h > 18 && h <= 20) return (h - 18) / 2;
+    if (h >= 5 && h < 8.5) return Math.min((8.5 - h) / 2, 1);
+    if (h > 17.5 && h <= 20) return Math.min((h - 17.5) / 2, 1);
     return h > 20 && h <= 21 ? 1 : 0;
   }
 
@@ -61,9 +61,9 @@
     if (h > 4 && h < 8) stars = (8 - h) / 4;
     else if (h >= 8 && h <= 17) stars = 0;
     else if (h > 17 && h < 22) stars = (h - 17) / 5;
-    const gold = GOLD_WEIGHT * golden(h) * f; // warmth fades with the light, daylight() itself is untouched
+    const gold = golden(h) * f; // warmth fades with the light, daylight() itself is untouched
     return {
-      zenith: mixHex(mixHex(ZENITH_NIGHT, ZENITH_DAY, f), ZENITH_TWILIGHT, 0.35 * twilight),
+      zenith: mixHex(mixHex(mixHex(ZENITH_NIGHT, ZENITH_DAY, f), ZENITH_GOLD, 0.35 * gold), ZENITH_TWILIGHT, 0.35 * twilight),
       horizon: mixHex(mixHex(mixHex(SKY_NIGHT, SKY_DAY, f), HORIZON_GOLD, gold), SKY_TWILIGHT, 0.45 * twilight),
       cloud: mixHex(mixHex(mixHex(CLOUD_NIGHT, CLOUD_DAY, f), CLOUD_GOLD, gold), CLOUD_TWILIGHT, 0.6 * twilight),
       stars,
@@ -96,7 +96,7 @@
 
   // Where the sun and moon discs sit (unit vectors). They are scenery, not the lights: a camera
   // tilted toward the horizon only sees the lowest 15 degrees of sky, so the discs stay low
-  // (sun 3-11 degrees, moon 10) and sweep across the default orbit's forward view, from the
+  // (sun 2-7 degrees, moon 6) and sweep across the default orbit's forward view, from the
   // east side at 06:00 to the west side at 20:00. The lights keep their own direction.
   const FORWARD = [-Math.SQRT1_2, -Math.SQRT1_2]; // x, z the default orbit (azimuth pi/4) looks along
   const SIDE = [Math.SQRT1_2, -Math.SQRT1_2];
@@ -109,8 +109,8 @@
     const h = finite(hour) ? ((hour % 24) + 24) % 24 : 12;
     const a = (Math.PI * Math.min(Math.max(h - 6, 0), 14)) / 14; // 0 at sunrise, pi at sunset
     return {
-      sun: direction((0.5 - a / Math.PI) * 80 * RAD, (3 + 8 * Math.sin(a)) * RAD),
-      moon: direction(-12 * RAD, 10 * RAD),
+      sun: direction((0.5 - a / Math.PI) * 80 * RAD, (2 + 5 * Math.sin(a)) * RAD),
+      moon: direction(-12 * RAD, 6 * RAD),
     };
   };
 
@@ -136,8 +136,17 @@
       clusters.push(c);
       cells.push(...c.cells.map((p) => [i, p]));
     }
-    const material = new three.MeshBasicMaterial({ color: CLOUD_DAY, transparent: true, opacity: 0.9, fog: false, toneMapped: false });
-    const mesh = new three.InstancedMesh(new three.BoxGeometry(1, 1, 1), material, cells.length);
+    // The undersides are shaded (and so warmer-looking at dusk, when the tint is orange).
+    const box = new three.BoxGeometry(1, 1, 1);
+    const shade = new Float32Array(box.attributes.position.count * 3);
+    for (let v = 0; v < box.attributes.position.count; v++) {
+      const y = box.attributes.position.getY(v);
+      const f = box.attributes.normal.getY(v) < -0.5 ? 0.74 : box.attributes.normal.getY(v) > 0.5 ? 1 : 0.9 + 0.04 * (y > 0 ? 1 : 0);
+      shade.set(box.attributes.normal.getY(v) < -0.5 ? [f, f * 0.93, f * 0.95] : [f, f, f], v * 3);
+    }
+    box.setAttribute("color", new three.BufferAttribute(shade, 3));
+    const material = new three.MeshBasicMaterial({ color: CLOUD_DAY, vertexColors: true, transparent: true, opacity: 0.9, fog: false, toneMapped: false });
+    const mesh = new three.InstancedMesh(box, material, cells.length);
     mesh.name = "clouds";
     mesh.castShadow = false;
     mesh.receiveShadow = false;
@@ -175,6 +184,7 @@
   // The sky objects: an inside-out vertex-coloured dome (replacing scene.background), sun and
   // moon discs, 600 stars. All of it is scenery: no fog, no raycast, drawn before the island.
   VIZ.buildSky = function (three, radius) {
+    VIZ.look.use(three); // the discs are look.js sprites
     const geometry = new three.SphereGeometry(DOME_RADIUS, 24, 12);
     geometry.setAttribute("color", new three.BufferAttribute(new Float32Array(geometry.attributes.position.count * 3), 3));
     // Not tone mapped, like the fog it must meet: fog mixes in after tone mapping, so a fully
@@ -185,22 +195,23 @@
     dome.renderOrder = -100;
     dome.frustumCulled = false;
     dome.raycast = noRaycast;
-    const disc = (name, colour, size) => {
-      const sprite = new three.Sprite(new three.SpriteMaterial({ color: colour, fog: false, depthWrite: false, toneMapped: false }));
+    const disc = (name, size) => {
+      const map = VIZ.look.spriteTexture(name.split("-")[0]); // pixel-art sun and moon (look.js)
+      const sprite = new three.Sprite(new three.SpriteMaterial({ map, transparent: true, fog: false, depthWrite: false, toneMapped: false }));
       sprite.name = name;
       sprite.scale.set(size, size, 1);
       sprite.renderOrder = -90;
       sprite.raycast = noRaycast;
       return sprite;
     };
-    const sun = disc("sun-disc", 0xfff4e0, 80);
-    const moon = disc("moon-disc", 0xdfe8ff, 55);
+    const sun = disc("sun-disc", 80);
+    const moon = disc("moon-disc", 55);
     const positions = new Float32Array(STAR_COUNT * 3);
     for (let i = 0; i < STAR_COUNT; i++) {
       const az = cellHash(i, 101) * Math.PI * 2;
-      // 60% of the stars 5-35 degrees up, where a camera tilted to the horizon sees them; the
+      // 60% of the stars 3-20 degrees up, where the default camera (it sees the lowest 8) can; the
       // rest spread over the whole upper dome (sin of the elevation uniform)
-      const y = cellHash(i, 303) < 0.6 ? Math.sin((5 + 30 * cellHash(i, 202)) * RAD) : 0.08 + 0.92 * cellHash(i, 202);
+      const y = cellHash(i, 303) < 0.6 ? Math.sin((3 + 17 * cellHash(i, 202)) * RAD) : 0.08 + 0.92 * cellHash(i, 202);
       const r = Math.sqrt(1 - y * y);
       positions.set([Math.cos(az) * r * 880, y * 880, Math.sin(az) * r * 880], i * 3);
     }
