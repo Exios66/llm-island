@@ -453,6 +453,9 @@ def test_warm_cache_loads_from_a_read_only_directory(tmp_path):
     import os
     import stat
 
+    # Windows has no os.geteuid, and chmod there does not stop writes to a directory.
+    if not hasattr(os, "geteuid") or os.name != "posix":
+        pytest.skip("needs POSIX directory permissions")
     if os.geteuid() == 0:
         pytest.skip("root ignores directory permissions")
     d, path, first = _warm_cache(tmp_path)
