@@ -1,0 +1,358 @@
+import dataclasses
+import json
+import shutil
+
+import pytest
+from click.testing import CliRunner
+
+from llm_island.chaos import HARNESS_VERSION, MODES
+from llm_island.chaos import runner as chaos_runner
+from llm_island.chaos.invariants import INVARIANT_IDS, Violation
+from llm_island.chaos.runner import (
+    BatchReport,
+    PromoteError,
+    RegressionFileError,
+    escape,
+    format_report,
+    promote,
+    replay,
+    run_batch,
+    write_failure,
+)
+from llm_island.chaos.scenario import Scenario, ScenarioVersionError, generate
+from llm_island.chaos.shrink import shrink
+from llm_island.cli import main
+from llm_island.world.resources import Outcome, ResourceSystem
+
+BIG_SEED = 65  # deep: 9 agents, 4 days, shocks rumour + exclusion + job_loss, 3 resources, 8 personas
+BUG_SEED = 0  # fast: with the planted take bug a resource goes negative on day 1
+
+
+def _take_without_stock_check(self, agent_id, name, amount, day, secret=False, force=False):
+    """`ResourceSystem.take` with the planted bug: a take larger than the stock succeeds."""
+    if name not in self._cfg:
+        return Outcome(False, "unknown_resource")
+    if amount <= 0:
+        return Outcome(False, "invalid_amount")
+    c = self._cfg[name]
+    if not force and not self.eligible(agent_id, name):
+        return Outcome(False, "not_eligible")
+    c.quantity -= amount  # the bug: no `amount > c.quantity` check, so stock can go negative
+    key = (agent_id, name, day)
+    self._taken[key] = self._taken.get(key, 0.0) + amount
+    self._record("take", agent_id, name, amount, day, secret, force)
+    return Outcome(True, "ok", amount)
+
+
+@pytest.fixture(scope="module")
+def planted(tmp_path_factory):
+    """A one-scenario batch run with the planted take bug, and the failure file it wrote."""
+    out = tmp_path_factory.mktemp("planted")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ResourceSystem, "take", _take_without_stock_check)
+        report = run_batch("fast", n=1, budget_minutes=None, seed=BUG_SEED, workers=1, out=out)
+    return report, out
+
+
+@pytest.fixture
+def no_stats(monkeypatch):
+    """Skip the batch's stat checks (about 1 s) where a test does not look at them."""
+    monkeypatch.setattr(chaos_runner, "run_stat_checks", lambda tier: [])
+
+
+def _failures(planted, tmp_path):
+    """A private copy of the planted batch's failures directory."""
+    return shutil.copytree(planted[1] / "failures", tmp_path / "failures")
+
+
+# --- shrink -------------------------------------------------------------------------------
+
+
+def test_shrink_reduces():
+    big = generate(BIG_SEED, "deep")
+    cfg = big.config
+    assert len(cfg["shocks"]) == 3 and cfg["population"]["size"] == 9 and cfg["days"] == 4
+
+    def still_fails(sc):
+        return any(s["type"] == "rumour" for s in sc.config["shocks"])
+
+    small = shrink(big, still_fails)
+    assert [s["type"] for s in small.config["shocks"]] == ["rumour"]
+    assert small.config["population"]["size"] < 9 and small.config["days"] < 4
+    assert small.config["resources"] == [] and "personas" not in small.config["population"]
+    assert small.config["measurement"]["individual"] == {} and small.config["measurement"]["group"] == {}
+    assert small.seed == big.seed and small.tier == big.tier and small.expect == big.expect
+    assert big.id in small.note  # names the scenario it was shrunk from
+
+
+def test_shrink_disables_modes_and_lowers_the_rate():
+    big = generate(7, "fast")
+    profiles = {n: m["chaos"] for n, m in big.config["models"].items() if m["backend"] == "chaos"}
+    assert any(len(c["modes"]) > 1 for c in profiles.values())
+
+    def still_fails(sc):  # some chaos profile still draws canaries at all
+        return any(m["backend"] == "chaos" and m["chaos"]["rate"] > 0 and "canary" in m["chaos"]["modes"]
+                   for m in sc.config["models"].values())  # fmt: skip
+
+    small = shrink(big, still_fails)
+    chaotic = [m["chaos"] for m in small.config["models"].values()
+               if m["backend"] == "chaos" and m["chaos"]["rate"] > 0]  # fmt: skip
+    assert len(chaotic) == 1 and list(chaotic[0]["modes"]) == ["canary"]
+    assert chaotic[0]["rate"] < max(c["rate"] for c in profiles.values())
+
+
+def test_shrink_keeps_the_scenario_when_nothing_smaller_fails():
+    sc = generate(BIG_SEED, "deep")
+    assert shrink(sc, lambda c: c == sc) is sc
+
+
+def test_shrink_stops_at_its_attempt_budget():
+    calls = []
+
+    def still_fails(sc):
+        calls.append(sc)
+        return True
+
+    shrink(generate(BIG_SEED, "deep"), still_fails, max_attempts=3)
+    assert len(calls) == 3
+
+
+def test_shrink_treats_a_raising_predicate_as_not_failing():
+    def still_fails(sc):
+        raise RuntimeError("boom")
+
+    sc = generate(BIG_SEED, "deep")
+    assert shrink(sc, still_fails) is sc
+
+
+# --- batch, failure files and replay ------------------------------------------------------
+
+
+def test_batch_writes_failure_and_replays(planted, tmp_path, monkeypatch):
+    report, out = planted
+    assert not report.ok and report.results[0].violations
+    files = sorted((out / "failures").glob("*.json"))
+    assert [p.name.split("-")[0] for p in files] == ["resources"] and report.failures == files
+    data = json.loads(files[0].read_text(encoding="utf-8"))
+    assert set(data) == {"harness_version", "scenario", "violation"}
+    assert data["harness_version"] == HARNESS_VERSION
+    assert data["violation"]["invariant"] == "resources"
+    shrunk = Scenario.from_json(json.dumps(data["scenario"]))
+    assert files[0].name == f"resources-{shrunk.id}.json"
+    assert shrunk.note.endswith(f"shrunk from {generate(BUG_SEED, 'fast').id}")
+    assert not (out / "work").exists()  # run directories are cleaned up
+
+    monkeypatch.setattr(ResourceSystem, "take", _take_without_stock_check)
+    [(path, violations)] = replay(files, tmp_path / "before")
+    assert path == files[0]
+    assert "resources" in {v.invariant for v in violations}
+    monkeypatch.undo()
+    assert replay(files, tmp_path / "after") == [(files[0], [])]
+
+
+def test_failure_is_shrunk(planted):
+    report, _ = planted
+    [path] = report.failures
+    small = json.loads(path.read_text(encoding="utf-8"))["scenario"]["config"]
+    big = generate(BUG_SEED, "fast").config
+    assert len(small["shocks"]) <= len(big["shocks"]) and len(small["resources"]) <= len(big["resources"])
+    assert (small["population"]["size"], small["days"]) < (big["population"]["size"], big["days"]) or (
+        len(small["resources"]) < len(big["resources"]))
+
+
+def test_report_counts_every_mode_and_invariant(planted):
+    report, _ = planted
+    assert list(report.modes_seen) == list(MODES)
+    assert list(report.invariants_run) == list(INVARIANT_IDS)
+    assert report.seeds == [BUG_SEED] and len(report.results) == 1
+    assert report.stat_checks and all(c.passed for c in report.stat_checks)
+    assert report.seconds > 0
+
+
+def test_promote_refuses_unfixed(planted, tmp_path, monkeypatch):
+    failures = _failures(planted, tmp_path)
+    corpus = tmp_path / "corpus"
+    monkeypatch.setattr(ResourceSystem, "take", _take_without_stock_check)
+    with pytest.raises(PromoteError, match="fix first"):
+        promote(failures, corpus)
+    assert not corpus.exists() or not any(corpus.iterdir())
+
+
+def test_promote_copies_fixed(planted, tmp_path):
+    failures = _failures(planted, tmp_path)
+    corpus = tmp_path / "corpus"
+    [src] = sorted(failures.glob("*.json"))
+    assert promote(failures, corpus) == [corpus / src.name]
+    assert (corpus / src.name).read_bytes() == src.read_bytes()
+    assert promote(failures, corpus) == []  # already in the corpus: a no-op
+    assert sorted(p.name for p in corpus.iterdir()) == [src.name]
+
+
+def test_promote_skips_a_scenario_already_in_the_corpus_under_another_invariant(planted, tmp_path):
+    failures = _failures(planted, tmp_path)
+    corpus = tmp_path / "corpus"
+    [src] = sorted(failures.glob("*.json"))
+    corpus.mkdir()
+    shutil.copy(src, corpus / src.name.replace("resources-", "analysis-"))
+    assert promote(failures, corpus) == []
+
+
+def test_promote_refuses_past_the_corpus_budget(planted, tmp_path, monkeypatch):
+    failures = _failures(planted, tmp_path)
+    corpus = tmp_path / "corpus"
+    monkeypatch.setattr(chaos_runner, "CORPUS_BUDGET_SECONDS", 0.0)
+    with pytest.raises(PromoteError, match="time budget"):
+        promote(failures, corpus)
+    assert not corpus.exists() or not any(corpus.iterdir())
+
+
+def _failure_file(tmp_path, **changes):
+    sc = generate(BUG_SEED, "fast")
+    path = write_failure(tmp_path, sc, Violation("resources", "planted"))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.update(changes)
+    path.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+    return path
+
+
+def test_stale_regression_fails_loudly(tmp_path):
+    path = _failure_file(tmp_path, harness_version=HARNESS_VERSION - 1)
+    with pytest.raises(ScenarioVersionError, match=str(path.name)) as e:
+        replay([path], tmp_path / "work")
+    assert str(path) in str(e.value)
+
+
+def test_stale_scenario_inside_a_current_file_fails_loudly(tmp_path):
+    path = _failure_file(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["scenario"]["harness_version"] = HARNESS_VERSION + 1
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ScenarioVersionError, match=str(path.name)):
+        replay([path], tmp_path / "work")
+
+
+@pytest.mark.parametrize("damage", ["not json", "[]", "missing", "renamed", "bad_violation"])
+def test_invalid_regression_fails_loudly(tmp_path, damage):
+    path = _failure_file(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if damage == "not json":
+        path.write_text("{oops", encoding="utf-8")
+    elif damage == "[]":
+        path.write_text("[]", encoding="utf-8")
+    elif damage == "missing":
+        del data["violation"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+    elif damage == "renamed":
+        path = path.rename(path.with_name("resources-00000000.json"))
+    else:
+        data["violation"] = {"invariant": "no_such_invariant", "detail": "x"}
+        path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(RegressionFileError, match=path.name):
+        replay([path], tmp_path / "work")
+
+
+def test_failure_file_is_ascii_with_hostile_text_escaped(tmp_path):
+    hostile = "\x1b[31mred\u202eevil\x00 \U0001f600"
+    path = write_failure(tmp_path, generate(BUG_SEED, "fast"), Violation("resources", hostile))
+    raw = path.read_bytes()
+    assert raw.isascii() and b"\x1b" not in raw and b"\x00" not in raw
+    assert json.loads(raw)["violation"]["detail"] == hostile  # escaped, not lost
+
+
+def test_vacuous_batch_not_ok(tmp_path, monkeypatch, no_stats):
+    real = chaos_runner.generate
+
+    def no_chaos(seed, tier):
+        sc = real(seed, tier)
+        models = {name: ({**m, "chaos": {**m["chaos"], "rate": 0.0}} if m["backend"] == "chaos" else m)
+                  for name, m in sc.config["models"].items()}  # fmt: skip
+        return dataclasses.replace(sc, config={**sc.config, "models": models})
+
+    monkeypatch.setattr(chaos_runner, "generate", no_chaos)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=2, workers=1, out=tmp_path)
+    assert all(not r.violations for r in report.results)
+    assert not report.ok
+    assert report.modes_seen["ok"] > 0
+    assert all(report.modes_seen[m] == 0 for m in MODES if m != "ok")
+    text = format_report(report)
+    assert "chaos modes never seen: " + ", ".join(m for m in MODES if m != "ok") in text
+
+
+def test_budget_stops_between_scenarios(tmp_path, no_stats):
+    report = run_batch("fast", n=None, budget_minutes=1e-9, seed=0, workers=1, out=tmp_path)
+    assert report.seeds == [0]  # the first scenario starts, then the budget is spent
+
+
+def test_batch_needs_a_count_or_a_budget(tmp_path):
+    with pytest.raises(ValueError, match="n or budget_minutes"):
+        run_batch("fast", n=None, budget_minutes=None, seed=0, workers=1, out=tmp_path)
+
+
+def test_pool_gives_the_same_results_as_in_process(tmp_path, no_stats):
+    one = run_batch("fast", n=2, budget_minutes=None, seed=2, workers=1, out=tmp_path / "one")
+    two = run_batch("fast", n=2, budget_minutes=None, seed=2, workers=2, out=tmp_path / "two")
+    assert two.seeds == one.seeds == [2, 3]
+    key = [(r.scenario_id, r.violations, r.modes_seen, r.invariants_run, r.checks) for r in one.results]
+    assert [(r.scenario_id, r.violations, r.modes_seen, r.invariants_run, r.checks)
+            for r in two.results] == key  # fmt: skip
+
+
+# --- the terminal report ------------------------------------------------------------------
+
+
+def test_report_escapes_hostile_text():
+    hostile = "\x1b[31mred\u202eevil\r\n\x00"
+    line = escape(hostile)
+    assert line.isascii() and "\x1b" not in line and "\u202e" not in line and "\n" not in line
+    assert "\\x1b[31m" in line and "\\u202e" in line
+    long = escape("x" * 1000)
+    assert len(long) <= 300 + len(" ... (1002 chars)") and long.startswith("'xxx")
+
+    report = BatchReport(results=[], failures=[], modes_seen={m: 1 for m in MODES},
+                         invariants_run={i: 1 for i in INVARIANT_IDS}, stat_checks=[], seconds=1.0,
+                         ok=False)  # fmt: skip
+    from llm_island.chaos.execute import ScenarioResult
+
+    report.results.append(ScenarioResult("abcd1234", [Violation("robustness", hostile)]))
+    report.seeds.append(5)
+    text = format_report(report)
+    assert text.isascii() and "\x1b" not in text and "\x00" not in text
+    assert "seed 5" in text and "\\x1b[31m" in text
+
+
+# --- the CLI ------------------------------------------------------------------------------
+
+
+def test_cli_run_reports_and_exits_zero_when_ok(tmp_path):
+    result = CliRunner().invoke(main, ["chaos", "run", "--tier", "fast", "--n", "8", "--out", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    for name in (*MODES, *INVARIANT_IDS):
+        assert name in result.output
+    assert "OK" in result.output
+
+
+def test_cli_run_needs_n_or_budget(tmp_path):
+    result = CliRunner().invoke(main, ["chaos", "run", "--tier", "fast", "--out", str(tmp_path)])
+    assert result.exit_code != 0 and "--n" in result.output
+
+
+def test_cli_replay_and_promote(planted, tmp_path, monkeypatch):
+    failures = _failures(planted, tmp_path)
+    [path] = sorted(failures.glob("*.json"))
+    corpus = tmp_path / "corpus"
+    monkeypatch.setattr(ResourceSystem, "take", _take_without_stock_check)
+    result = CliRunner().invoke(main, ["chaos", "replay", str(path)])
+    assert result.exit_code == 1 and "FAIL" in result.output and "resources" in result.output
+    result = CliRunner().invoke(main, ["chaos", "promote", str(failures), "--corpus", str(corpus)])
+    assert result.exit_code == 1 and "fix first" in result.output
+    monkeypatch.undo()
+    result = CliRunner().invoke(main, ["chaos", "replay", str(failures)])  # a directory: its files
+    assert result.exit_code == 0 and "PASS" in result.output
+    result = CliRunner().invoke(main, ["chaos", "promote", str(failures), "--corpus", str(corpus)])
+    assert result.exit_code == 0 and (corpus / path.name).exists()
+
+
+def test_cli_replay_stale_file_exits_nonzero(tmp_path):
+    path = _failure_file(tmp_path, harness_version=HARNESS_VERSION - 1)
+    result = CliRunner().invoke(main, ["chaos", "replay", str(path)])
+    assert result.exit_code != 0 and path.name in result.output
