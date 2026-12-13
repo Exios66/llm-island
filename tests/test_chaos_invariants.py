@@ -266,6 +266,8 @@ def test_parse_check_is_not_vacuous_for_any_purpose(purpose, tmp_path):
     """Guards drift between `PARSE_CHECKED`/`_retry_suffix` and the product's re-ask prompts."""
     assert set(PARSE_SEEDS) == set(inv.PARSE_CHECKED)
     ctx = build_context(generate(PARSE_SEEDS[purpose], "fast"), tmp_path, only={"robustness"})
+    # robustness compares gave-up calls with parse_failure events only in a completed run
+    assert json.loads(_lines(ctx.run_dir / "events.jsonl")[-1])["reason"] == "completed"
     gave_up = inv.gave_up_calls(inv.call_records(ctx.run_dir))
     assert sum(n for (p, _), n in gave_up.items() if p == purpose) > 0
     assert inv.check_robustness(ctx) == []

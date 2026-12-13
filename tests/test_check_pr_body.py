@@ -309,11 +309,13 @@ LINEAR_UNITS = [
 ]
 
 
-# Growing an input LINEAR_GROWTH times costs about LINEAR_GROWTH times as much in a linear scan,
-# and its square (64x) in a quadratic one, such as a regex that backtracks over the rest of the
-# text from every start. A ratio measured within one process does not depend on how loaded the
-# machine is, so small inputs suffice; the limit sits between the two, with room on both sides.
-LINEAR_SMALL, LINEAR_GROWTH = 2_000, 8
+# Growing an input LINEAR_GROWTH times costs about LINEAR_GROWTH times as much in a linear scan
+# (up to about 28x measured, with allocation and cache effects), and its square (256x) in a quadratic
+# one, such as a regex that backtracks over the rest of the text from every start. A ratio measured
+# within one process does not depend on how loaded the machine is, so small inputs suffice. The
+# limit sits between the two: a scan fails it once a quadratic part costs more than about 10-13% of
+# it at LINEAR_SMALL chars (a planted one at a sixth of the heaviest units' cost measured 74-81).
+LINEAR_SMALL, LINEAR_GROWTH = 2_000, 16
 LINEAR_MAX_RATIO = 3 * LINEAR_GROWTH
 
 
@@ -332,28 +334,33 @@ def _scan_calls(text):
     )
 
 
-def _fastest(call, reps):
-    best = math.inf
-    for _ in range(reps):
-        start = time.perf_counter()
-        call()
-        best = min(best, time.perf_counter() - start)
-    return best
+def _growth(unit, padded, small_reps, big_reps):
+    """Per scanning call, how many times slower the LINEAR_GROWTH times longer input is.
 
-
-def _growth(unit, padded, reps):
-    """Per scanning call, how many times slower the LINEAR_GROWTH times longer input is (fastest of `reps`)."""
+    Compares the fastest runs of each. The small and big runs alternate, so a change in machine load
+    during the measurement slows both rather than only one.
+    """
     small = _scan_calls(_unit_text(unit, LINEAR_SMALL, padded))
     big = _scan_calls(_unit_text(unit, LINEAR_SMALL * LINEAR_GROWTH, padded))
-    return [_fastest(b, reps) / _fastest(s, reps) for s, b in zip(small, big, strict=True)]
+    ratios = []
+    for calls in zip(small, big, strict=True):
+        best = [math.inf, math.inf]
+        for i in range(max(small_reps, big_reps)):
+            for k, reps in enumerate((small_reps, big_reps)):
+                if i < reps:
+                    start = time.perf_counter()
+                    calls[k]()
+                    best[k] = min(best[k], time.perf_counter() - start)
+        ratios.append(best[1] / best[0])
+    return ratios
 
 
 @pytest.mark.parametrize("unit", LINEAR_UNITS, ids=[repr(u) for u in LINEAR_UNITS])
 def test_scanning_is_linear(unit):
     for padded in (False, True):
-        ratios = _growth(unit, padded, reps=3)
+        ratios = _growth(unit, padded, small_reps=3, big_reps=2)
         if max(ratios) > LINEAR_MAX_RATIO:  # measure again, longer, so one descheduling cannot fail it
-            ratios = _growth(unit, padded, reps=7)
+            ratios = _growth(unit, padded, small_reps=7, big_reps=7)
         assert max(ratios) <= LINEAR_MAX_RATIO, (padded, ratios)
 
 
