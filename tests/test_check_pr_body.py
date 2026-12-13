@@ -325,9 +325,8 @@ def files_with_host_url(root: Path, git: str | None) -> list[str]:
     for path in repo_files(root, git):
         rel = path.relative_to(root).as_posix()
         text = _text_of(path) if path.is_file() else None
-        if text is not None:
-            if any(n in text.lower() for n in HOST_NEEDLES):
-                found.append(rel)
+        if text is not None and any(n in text.lower() for n in HOST_NEEDLES):
+            found.append(rel)
     return found
 
 
