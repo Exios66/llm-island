@@ -3,11 +3,29 @@
 `run_batch` runs `generate(seed + i, tier)` for i = 0, 1, ... through `run_scenario`, in this
 process (`workers == 1`) or in a `multiprocessing` pool, until `n` scenarios have run or the
 time budget is spent (checked before each scenario after the first starts; a running one
-finishes). A failing
-scenario is shrunk against its first violated invariant and written to
+finishes). It first empties `out/failures`, so that directory holds only this batch's files.
+A failing scenario is shrunk against its first violation and written to
 `out/failures/<invariant>-<sha8>.json` (`write_failure`). Then the tier's statistical checks
-run once. The batch is ok only with no violation, every stat check passed, and every chaos
-mode and every invariant id exercised at least once (the spec's anti-goal: no vacuous pass).
+run once. The batch is ok only with no violation, no harness error, every stat check passed,
+and every chaos mode and every invariant id exercised at least once (the spec's anti-goal:
+no vacuous pass).
+
+Shrinking must keep the regression's meaning: it fails before the fix and passes after it.
+
+- A shrink candidate counts as still failing only when it shows the *same failure*: a
+  violation with the same `failure_signature` (invariant id plus the detail with quoted
+  text and numbers masked). Otherwise a shrink could hop to a different bug under the same
+  invariant id, e.g. a gate that wrongly rejects a valid config shrinking into the
+  `_job_loss` KeyError, and the saved file would fail even after the first bug is fixed.
+- Scenarios with `expect == "config_error"` are never shrunk. Their defect is a single
+  planted mutation (`scenario._mutate`) that the shrinker cannot tell apart from the rest of
+  the config; dropping it (a shock, an instrument) leaves a valid config that "fails"
+  `config_gate` with the same fixed text whatever the gate does, so the file could never
+  pass. They need no shrinking either: a correct gate rejects them before any model call.
+
+A harness error (an exception escaping a scenario's run, its shrink, its failure file or
+its worker) is recorded in `BatchReport.harness_errors`, never raised: a long deep batch
+keeps its other results and its report.
 
 Failure and regression files hold `{"harness_version", "scenario", "violation"}` as ASCII
 JSON, so hostile text in a violation is escaped. `replay` loads them strictly: a file from
@@ -48,8 +66,25 @@ from llm_island.chaos.scenario import Scenario, ScenarioVersionError, generate
 from llm_island.chaos.shrink import shrink
 from llm_island.chaos.stats import StatCheck, run_stat_checks
 
-CORPUS_DIR = Path("tests/chaos/regressions")
-CORPUS_BUDGET_SECONDS = 10.0  # replay time the corpus may take; see `promote`
+
+def _corpus_dir() -> Path:
+    """`tests/chaos/regressions` of the source checkout this package runs from, whatever
+    the working directory; relative to the working directory for an installed package."""
+    root = Path(__file__).resolve().parents[3]  # src/llm_island/chaos/runner.py -> checkout
+    if (root / "pyproject.toml").is_file() and (root / "src" / "llm_island").is_dir():
+        return root / "tests" / "chaos" / "regressions"
+    return Path("tests/chaos/regressions")
+
+
+CORPUS_DIR = _corpus_dir()
+CORPUS_BUDGET_SECONDS = 10.0
+"""Seconds the whole corpus replay may take, as timed by `promote` on the machine that runs it.
+
+It is a local guard against obvious growth, a sixth of the fast tier's 60 s; a CI runner
+(2 cores) may be slower than the promoting machine. The authority is the fast tier's own
+time budget check in `scripts/ci fast` (Task 7), which fails CI when the corpus replay plus
+the rest of the fast tier outgrow 60 s.
+"""
 REPORT_DETAIL = 300  # characters of an escaped violation detail in the terminal report
 FILE_KEYS = ("harness_version", "scenario", "violation")
 _NAME_RE = re.compile(r"(?P<invariant>[a-z_]+)-(?P<sha8>[0-9a-f]{8})")
@@ -76,6 +111,7 @@ class BatchReport:
     seeds: list[int] = field(default_factory=list)  # results[i] is the scenario of seeds[i]
     checks: dict[str, int] = field(default_factory=dict)  # summed ScenarioResult.checks
     tier: str = "fast"
+    harness_errors: list[str] = field(default_factory=list)  # "seed <s>: ..." per harness error
 
     def problems(self) -> list[str]:
         """Why the batch is not ok (empty when it is)."""
@@ -83,6 +119,8 @@ class BatchReport:
         n = sum(len(r.violations) for r in self.results)
         if n:
             out.append(f"{n} violation(s) in {sum(bool(r.violations) for r in self.results)} scenario(s)")
+        if self.harness_errors:
+            out.append(f"{len(self.harness_errors)} harness error(s)")
         failed = [c for c in self.stat_checks if not c.passed]
         if failed:
             out.append(f"{len(failed)} stat check(s) failed")
@@ -218,8 +256,23 @@ def promote(failures_dir: Path, corpus_dir: Path = CORPUS_DIR) -> list[Path]:
 # --- the batch ----------------------------------------------------------------------------
 
 
+_QUOTED_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
+_NUMBER_RE = re.compile(r"\d+")
+
+
+def failure_signature(v: Violation) -> tuple[str, str]:
+    """What makes two violations the same failure: the invariant id and the detail with
+    quoted text (names, ids, log snippets) and numbers (counts, days, line numbers) masked."""
+    return v.invariant, _NUMBER_RE.sub("#", _QUOTED_RE.sub("?", v.detail))
+
+
 def _shrink_failure(sc: Scenario, violation: Violation, work: Path) -> tuple[Scenario, Violation]:
-    """`sc` shrunk against `violation.invariant`, and the violation its shrunk form shows."""
+    """`sc` shrunk while it shows the same failure as `violation`, and that violation as its
+    shrunk form shows it. `expect == "config_error"` scenarios are returned as they are (see
+    the module docstring)."""
+    if sc.expect == "config_error":
+        return sc, violation
+    target = failure_signature(violation)
     found: dict[str, Violation] = {}
     counter = itertools.count()
 
@@ -229,7 +282,7 @@ def _shrink_failure(sc: Scenario, violation: Violation, work: Path) -> tuple[Sce
             result = run_scenario(candidate, d, only={violation.invariant})
         finally:
             shutil.rmtree(d, ignore_errors=True)
-        hit = next((v for v in result.violations if v.invariant == violation.invariant), None)
+        hit = next((v for v in result.violations if failure_signature(v) == target), None)
         if hit is not None:
             found[candidate.id] = hit
         return hit is not None
@@ -238,29 +291,53 @@ def _shrink_failure(sc: Scenario, violation: Violation, work: Path) -> tuple[Sce
     return small, found.get(small.id, violation)
 
 
-def run_one(seed: int, tier: str, out: Path) -> tuple[ScenarioResult, list[Path]]:
-    """Run scenario `generate(seed, tier)`; on a violation shrink it and write its failure file."""
+def _error(seed: int, what: str, e: BaseException) -> str:
+    return f"seed {seed}: {what}: {type(e).__name__}: {e}"
+
+
+def run_one(seed: int, tier: str, out: Path) -> tuple[ScenarioResult, list[Path], list[str]]:
+    """Run scenario `generate(seed, tier)`; on a violation shrink it and write its failure file.
+
+    Returns the result, the failure files written and the harness errors met (exceptions are
+    recorded, not raised). If shrinking fails the unshrunk scenario is saved instead.
+    """
     out = Path(out)
     work = out / "work" / f"{tier}-{seed}"
+    errors: list[str] = []
     try:
         sc = generate(seed, tier)
         result = run_scenario(sc, work / "run")
     except Exception as e:  # noqa: BLE001 - a harness crash must fail the batch, not kill it
         shutil.rmtree(work, ignore_errors=True)
-        detail = f"the harness could not run {tier} seed {seed}: {type(e).__name__}: {e}"
-        return ScenarioResult(scenario_id=f"seed-{seed}", violations=[Violation("robustness", detail)]), []
+        return ScenarioResult(scenario_id=f"seed-{seed}"), [], [_error(seed, "the harness could not run it", e)]
     shutil.rmtree(work / "run", ignore_errors=True)
     failures = []
     if result.violations:
-        small, violation = _shrink_failure(sc, result.violations[0], work)
-        failures.append(write_failure(out / "failures", small, violation))
+        first = result.violations[0]
+        try:
+            small, violation = _shrink_failure(sc, first, work)
+        except Exception as e:  # noqa: BLE001 - keep the unshrunk failure rather than lose it
+            errors.append(_error(seed, "shrinking failed, the unshrunk scenario is saved", e))
+            small, violation = sc, first
+        try:
+            failures.append(write_failure(out / "failures", small, violation))
+        except Exception as e:  # noqa: BLE001 - reported in the batch, never raised
+            errors.append(_error(seed, "the failure file could not be written", e))
     shutil.rmtree(work, ignore_errors=True)
-    return result, failures
+    return result, failures, errors
 
 
-def _task(args: tuple[int, str, str]) -> tuple[ScenarioResult, list[Path]]:
+def _task(args: tuple[int, str, str]) -> tuple[ScenarioResult, list[Path], list[str]]:
     seed, tier, out = args
     return run_one(seed, tier, Path(out))
+
+
+def _collect(seed: int, pending) -> tuple[ScenarioResult, list[Path], list[str]]:
+    """A finished pool task's outcome; a worker that raised (or died) becomes a harness error."""
+    try:
+        return pending.get()
+    except Exception as e:  # noqa: BLE001 - reported in the batch, never raised
+        return ScenarioResult(scenario_id=f"seed-{seed}"), [], [_error(seed, "the worker failed", e)]
 
 
 def run_batch(tier: str, *, n: int | None, budget_minutes: float | None, seed: int, workers: int,
@@ -279,13 +356,14 @@ def run_batch(tier: str, *, n: int | None, budget_minutes: float | None, seed: i
         raise ValueError("workers must be >= 1")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(out / "failures", ignore_errors=True)  # only this batch's failures remain
     t0 = time.monotonic()
     deadline = None if budget_minutes is None else t0 + budget_minutes * 60
 
     def more(i: int) -> bool:  # the first scenario always starts
         return (n is None or i < n) and (i == 0 or deadline is None or time.monotonic() < deadline)
 
-    done: dict[int, tuple[ScenarioResult, list[Path]]] = {}
+    done: dict[int, tuple[ScenarioResult, list[Path], list[str]]] = {}
     if workers == 1:
         i = 0
         while more(i):
@@ -305,7 +383,7 @@ def run_batch(tier: str, *, n: int | None, budget_minutes: float | None, seed: i
                     pending[min(pending)].wait(_POLL_S)
                     continue
                 for k in ready:
-                    done[k] = pending.pop(k).get()
+                    done[k] = _collect(seed + k, pending.pop(k))
     shutil.rmtree(out / "work", ignore_errors=True)
     order = sorted(done)
     results = [done[k][0] for k in order]
@@ -319,7 +397,7 @@ def run_batch(tier: str, *, n: int | None, budget_minutes: float | None, seed: i
         seeds=[seed + k for k in order],
         checks={key: sum(r.checks.get(key, 0) for r in results)
                 for key in sorted({key for r in results for key in r.checks})},
-        tier=tier,
+        tier=tier, harness_errors=[e for k in order for e in done[k][2]],
     )  # fmt: skip
     report.ok = not report.problems()
     return report
@@ -361,6 +439,9 @@ def format_report(report: BatchReport) -> str:
     for s, r in bad:
         for v in r.violations:
             lines.append(f"  seed {s} scenario {r.scenario_id}: {v.invariant}: {escape(v.detail)}")
+    if report.harness_errors:
+        lines.append(f"harness errors: {len(report.harness_errors)}")
+        lines += [f"  harness error: {escape(e)}" for e in report.harness_errors]
     lines.append(f"failures:    {len(report.failures) or 'none'}")
     lines += [f"  {shown_path(p)}" for p in report.failures]
     if report.failures:

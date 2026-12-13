@@ -19,7 +19,8 @@ class LLMResponse:
     output_tokens: int
     latency_s: float
     # Transient errors the client's own retries absorbed before this answer ("Type: message"),
-    # logged on the call's record so they are not invisible. Empty for most clients.
+    # logged on the call's record so they are not invisible. Empty for most clients. A client
+    # whose call fails in the end may set the same attribute on the exception it raises.
     retried_errors: tuple[str, ...] = ()
 
 
@@ -59,8 +60,11 @@ class _LoggedClient:
             )
         except Exception as exc:
             log.release()  # a failed call does not use up the budget
-            log.write({**base, "error": f"{type(exc).__name__}: {exc}",
-                       "latency": time.perf_counter() - t0})  # fmt: skip
+            record = {**base, "error": f"{type(exc).__name__}: {exc}", "latency": time.perf_counter() - t0}
+            retried = getattr(exc, "retried_errors", ())
+            if retried:  # transient errors retried before this one (see LLMResponse)
+                record["retried_errors"] = list(retried)
+            log.write(record)
             raise
         record = {
             **base,

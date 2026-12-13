@@ -1,6 +1,8 @@
+import copy
 import dataclasses
 import json
 import shutil
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -22,10 +24,14 @@ from llm_island.chaos.runner import (
 from llm_island.chaos.scenario import Scenario, ScenarioVersionError, generate
 from llm_island.chaos.shrink import shrink
 from llm_island.cli import main
+from llm_island.config import ConfigError, ExperimentConfig
+from llm_island.sim import shocks
+from llm_island.sim.runner import _dry_world, agent_ids
 from llm_island.world.resources import Outcome, ResourceSystem
 
 BIG_SEED = 65  # deep: 9 agents, 4 days, shocks rumour + exclusion + job_loss, 3 resources, 8 personas
 BUG_SEED = 0  # fast: with the planted take bug a resource goes negative on day 1
+GATE_SEED = 29  # fast, expect == "config_error": mutation=unknown_resource
 
 
 def _take_without_stock_check(self, agent_id, name, amount, day, secret=False, force=False):
@@ -276,6 +282,8 @@ def test_vacuous_batch_not_ok(tmp_path, monkeypatch, no_stats):
     assert all(report.modes_seen[m] == 0 for m in MODES if m != "ok")
     text = format_report(report)
     assert "chaos modes never seen: " + ", ".join(m for m in MODES if m != "ok") in text
+    assert report.invariants_run["locality"] == report.invariants_run["measurement_isolation"] == 0
+    assert "invariants never exercised: locality, measurement_isolation" in text  # no canary to follow
 
 
 def test_budget_stops_between_scenarios(tmp_path, no_stats):
@@ -323,12 +331,31 @@ def test_report_escapes_hostile_text():
 # --- the CLI ------------------------------------------------------------------------------
 
 
-def test_cli_run_reports_and_exits_zero_when_ok(tmp_path):
-    result = CliRunner().invoke(main, ["chaos", "run", "--tier", "fast", "--n", "8", "--out", str(tmp_path)])
-    assert result.exit_code == 0, result.output
+def test_cli_run_prints_the_report_and_exits_by_ok(tmp_path, no_stats):
+    """Seeds 0..1 make no chaos call, so the batch is not ok; the report still lists every count."""
+    result = CliRunner().invoke(main, ["chaos", "run", "--tier", "fast", "--n", "2", "--out", str(tmp_path)])
+    assert result.exit_code == 1, result.output
     for name in (*MODES, *INVARIANT_IDS):
         assert name in result.output
-    assert "OK" in result.output
+    assert "NOT OK: chaos modes never seen" in result.output
+
+
+def test_cli_run_passes_its_options_and_exits_zero_when_ok(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake(tier, **kw):
+        seen.update(tier=tier, **kw)
+        return BatchReport(results=[], failures=[], modes_seen={m: 1 for m in MODES},
+                           invariants_run={i: 1 for i in INVARIANT_IDS}, stat_checks=[], seconds=0.0,
+                           ok=True)  # fmt: skip
+
+    monkeypatch.setattr(chaos_runner, "run_batch", fake)
+    args = ["chaos", "run", "--tier", "deep", "--budget-minutes", "2.5", "--seed", "7", "--workers", "3",
+            "--out", str(tmp_path)]  # fmt: skip
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert seen == {"tier": "deep", "n": None, "budget_minutes": 2.5, "seed": 7, "workers": 3, "out": tmp_path}
+    assert result.output.rstrip().endswith("OK")
 
 
 def test_cli_run_needs_n_or_budget(tmp_path):
@@ -356,3 +383,160 @@ def test_cli_replay_stale_file_exits_nonzero(tmp_path):
     path = _failure_file(tmp_path, harness_version=HARNESS_VERSION - 1)
     result = CliRunner().invoke(main, ["chaos", "replay", str(path)])
     assert result.exit_code != 0 and path.name in result.output
+
+
+def test_cli_replay_of_an_empty_corpus_exits_zero(tmp_path):
+    corpus = tmp_path / "regressions"
+    corpus.mkdir()
+    (corpus / ".gitkeep").touch()
+    result = CliRunner().invoke(main, ["chaos", "replay", str(corpus)])
+    assert result.exit_code == 0, result.output
+    assert "0 file(s) replayed" in result.output
+
+
+def test_corpus_dir_is_the_checkout_corpus_whatever_the_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert chaos_runner.CORPUS_DIR == Path(__file__).resolve().parent / "chaos" / "regressions"
+    assert chaos_runner.CORPUS_DIR.is_dir()
+
+
+# --- shrink drift (review C1, M1) ---------------------------------------------------------
+
+
+def _lenient_scarcity(world, shock, tick, rng):
+    """The planted gate bug: a resource_scarcity shock naming an unknown resource is accepted."""
+    try:
+        return REAL_SCARCITY(world, shock, tick, rng)
+    except ConfigError:
+        return [], {"resource": shock.params.get("resource")}, []
+
+
+REAL_SCARCITY = shocks.SHOCKS["resource_scarcity"]
+
+
+def test_config_error_failure_keeps_its_mutation(tmp_path, monkeypatch, no_stats):
+    """A gate that accepts a bad config: the saved file still holds the bad shock, fails
+    with the bug and passes once the bug is removed."""
+    original = generate(GATE_SEED, "fast")
+    assert original.expect == "config_error" and "mutation=unknown_resource" in original.note
+    monkeypatch.setitem(shocks.SHOCKS, "resource_scarcity", _lenient_scarcity)
+    report = run_batch("fast", n=1, budget_minutes=None, seed=GATE_SEED, workers=1, out=tmp_path / "out")
+    [path] = report.failures
+    assert path.name.startswith("config_gate-")
+    saved = json.loads(path.read_text(encoding="utf-8"))["scenario"]
+    assert saved == dataclasses.asdict(original)  # not shrunk: the mutation is still there
+    assert any(s["params"].get("resource") == "no_such_resource" for s in saved["config"]["shocks"])
+    [(_, before)] = replay([path], tmp_path / "before")
+    assert "config_gate" in {v.invariant for v in before}
+    monkeypatch.undo()
+    assert replay([path], tmp_path / "after") == [(path, [])]
+
+
+def _two_job_losses() -> Scenario:
+    """Fast seed 0 over 3 days with two job losses: an employed agent on day 2, then everyone on
+    day 3. Valid; but squeezed into fewer days the second one fires first, and the first then
+    names an unemployed agent, which hits the known `_job_loss` KeyError (Task 8)."""
+    sc = generate(BUG_SEED, "fast")
+    cfg = copy.deepcopy(sc.config)
+    exp = ExperimentConfig.model_validate(cfg)
+    world = _dry_world(exp, agent_ids(exp))
+    employed = sorted(a for a in world.agents if world.agents[a].employed)
+    tpd = cfg["ticks_per_day"]
+    cfg["days"] = 3
+    cfg["shocks"] = [
+        {"type": "job_loss", "day": 2, "tick": tpd - 1, "targets": {"agents": [employed[0]]}, "params": {}},
+        {"type": "job_loss", "day": 3, "tick": 0, "targets": {}, "params": {}},
+    ]
+    return dataclasses.replace(sc, config=cfg)
+
+
+def test_shrink_does_not_hop_to_another_bug(tmp_path, monkeypatch, no_stats):
+    """A planted gate bug (two job losses rejected) must not shrink into the `_job_loss`
+    KeyError: that file would still fail after the planted bug is fixed."""
+    from llm_island.chaos import execute
+
+    real_gate = execute.validate_run_config
+
+    def planted_gate(cfg):
+        real_gate(cfg)
+        if sum(s.type == "job_loss" for s in cfg.shocks) >= 2:
+            raise ConfigError("planted: two job losses are rejected")
+
+    big = _two_job_losses()
+    monkeypatch.setattr(chaos_runner, "generate", lambda seed, tier: big)
+    monkeypatch.setattr(execute, "validate_run_config", planted_gate)
+    report = run_batch("fast", n=1, budget_minutes=None, seed=0, workers=1, out=tmp_path / "out")
+    [path] = report.failures
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["violation"]["detail"] == "unexpected ConfigError: planted: two job losses are rejected"
+    assert data["scenario"]["config"]["days"] == 3  # fewer days would hit the KeyError instead
+    assert {v.invariant for _, vs in replay([path], tmp_path / "before") for v in vs} == {"config_gate"}
+    monkeypatch.undo()
+    assert replay([path], tmp_path / "after") == [(path, [])]
+
+
+def test_failure_signature_ignores_numbers_and_quoted_text():
+    from llm_island.chaos.runner import failure_signature
+
+    a = Violation("resources", "negative or invalid stock: 'r0' holds -2.0 at the end of day 1")
+    b = Violation("resources", "negative or invalid stock: 'r1' holds -7.5 at the end of day 2")
+    c = Violation("resources", "stock not conserved: 'r0' holds 1 at the end of day 1")
+    d = Violation("config_gate", "validation raised something other than ConfigError: KeyError: 'a00'")
+    e = Violation("config_gate", "unexpected ConfigError: planted: two job losses are rejected")
+    assert failure_signature(a) == failure_signature(b)
+    assert len({failure_signature(x) for x in (a, c, d, e)}) == 4
+
+
+# --- harness errors (review M4, M6) -------------------------------------------------------
+
+
+def test_batch_clears_old_failures(planted, tmp_path, no_stats):
+    out = tmp_path / "out"
+    shutil.copytree(planted[1] / "failures", out / "failures")
+    report = run_batch("fast", n=1, budget_minutes=None, seed=2, workers=1, out=out)
+    assert report.failures == [] and list((out / "failures").glob("*.json")) == []
+
+
+def test_unwritable_failure_is_reported_not_raised(tmp_path, monkeypatch, no_stats):
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ResourceSystem, "take", _take_without_stock_check)
+    monkeypatch.setattr(chaos_runner, "write_failure", broken)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=BUG_SEED, workers=1, out=tmp_path)
+    assert report.seeds == [0, 1] and not report.ok and report.failures == []
+    assert report.harness_errors and all("disk full" in e for e in report.harness_errors)
+    assert report.harness_errors[0].startswith("seed 0:")
+    assert "harness error" in format_report(report)
+
+
+def test_failing_shrink_saves_the_unshrunk_scenario(tmp_path, monkeypatch, no_stats):
+    def broken(*args, **kwargs):
+        raise RuntimeError("shrinker bug")
+
+    monkeypatch.setattr(ResourceSystem, "take", _take_without_stock_check)
+    monkeypatch.setattr(chaos_runner, "shrink", broken)
+    report = run_batch("fast", n=1, budget_minutes=None, seed=BUG_SEED, workers=1, out=tmp_path)
+    assert [p.name for p in report.failures] == [f"resources-{generate(BUG_SEED, 'fast').id}.json"]
+    assert len(report.harness_errors) == 1 and "shrinker bug" in report.harness_errors[0]
+
+
+def test_a_worker_exception_is_reported_not_raised():
+    class Failed:
+        def get(self):
+            raise EOFError("worker died")
+
+    result, failures, errors = chaos_runner._collect(5, Failed())
+    assert result.scenario_id == "seed-5" and result.violations == [] and failures == []
+    assert errors == ["seed 5: the worker failed: EOFError: worker died"]
+
+
+def test_a_scenario_that_cannot_run_is_reported_not_raised(tmp_path, monkeypatch, no_stats):
+    def broken(seed, tier):
+        raise KeyError("generator bug")
+
+    monkeypatch.setattr(chaos_runner, "generate", broken)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=1, out=tmp_path)
+    assert report.seeds == [0, 1] and not report.ok
+    assert report.harness_errors == [f"seed {s}: the harness could not run it: KeyError: 'generator bug'"
+                                     for s in (0, 1)]  # fmt: skip

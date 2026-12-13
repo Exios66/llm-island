@@ -209,16 +209,16 @@ def chaos_run(tier: str, n: int | None, budget_minutes: float | None, seed: int,
 @chaos.command("replay")
 @click.argument("paths", nargs=-1, required=True, type=click.Path(exists=True))
 def chaos_replay(paths: tuple[str, ...]) -> None:
-    """Replay failure or regression files (a directory means its *.json files); exit 1 on a
-    violation."""
+    """Replay failure or regression files; exit 1 on a violation.
+
+    A directory means its *.json files; an empty one (the corpus starts with only .gitkeep)
+    replays nothing and passes."""
     import tempfile
 
     from llm_island.chaos.runner import RegressionFileError, escape, replay, shown_path
     from llm_island.chaos.scenario import ScenarioVersionError
 
     files = [f for p in map(Path, paths) for f in (sorted(p.glob("*.json")) if p.is_dir() else [p])]
-    if not files:
-        _fail("no *.json files to replay")
     try:
         with tempfile.TemporaryDirectory(prefix="chaos-replay-") as tmp:
             results = replay(files, Path(tmp))
@@ -230,6 +230,7 @@ def chaos_replay(paths: tuple[str, ...]) -> None:
         for v in violations:
             click.echo(f"  {v.invariant}: {escape(v.detail)}")
         failed += bool(violations)
+    click.echo(f"{len(results)} file(s) replayed, {failed} failed")
     if failed:
         click.echo(f"error: {failed} of {len(results)} file(s) failed", err=True)
         sys.exit(EXIT_RUN_FAILED)
@@ -237,11 +238,12 @@ def chaos_replay(paths: tuple[str, ...]) -> None:
 
 @chaos.command("promote")
 @click.argument("failures_dir", type=click.Path(exists=True, file_okay=False))
-@click.option("--corpus", default="tests/chaos/regressions", show_default=True,
-              help="Regression corpus directory.")
-def chaos_promote(failures_dir: str, corpus: str) -> None:
+@click.option("--corpus", default=None,
+              help="Regression corpus directory [default: tests/chaos/regressions of this checkout].")
+def chaos_promote(failures_dir: str, corpus: str | None) -> None:
     """Copy fixed failures from FAILURES_DIR into the regression corpus; exit 1 if refused."""
     from llm_island.chaos.runner import (
+        CORPUS_DIR,
         PromoteError,
         RegressionFileError,
         escape,
@@ -250,8 +252,9 @@ def chaos_promote(failures_dir: str, corpus: str) -> None:
     )
     from llm_island.chaos.scenario import ScenarioVersionError
 
+    corpus_dir = CORPUS_DIR if corpus is None else Path(corpus)
     try:
-        added = promote(Path(failures_dir), Path(corpus))
+        added = promote(Path(failures_dir), corpus_dir)
     except PromoteError as e:
         click.echo(f"error: {e}", err=True)
         sys.exit(EXIT_RUN_FAILED)
@@ -259,7 +262,7 @@ def chaos_promote(failures_dir: str, corpus: str) -> None:
         _fail(escape(str(e), limit=1000))
     for p in added:
         click.echo(shown_path(p))
-    click.echo(f"{len(added)} file(s) promoted to {corpus}")
+    click.echo(f"{len(added)} file(s) promoted to {shown_path(corpus_dir)}")
 
 
 if __name__ == "__main__":
