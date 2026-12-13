@@ -271,7 +271,10 @@ def test_template_checklist_matches_required_items():
 
 
 HOST_NEEDLES = ("claude." + "ai/code/" + "session", "claude." + "ai/", "//claude." + "ai")  # built from parts
-TEXT_SUFFIXES = {".md", ".py", ".yml", ".yaml", ".txt", ".toml", ".js", ".html", ".css"}
+# Every tracked text format: data files (.json, .jsonl, .csv) can carry a URL as well as code and
+# docs can. Nothing is excluded: the vendored three.js (.js) holds no such URL.
+TEXT_SUFFIXES = {".md", ".py", ".yml", ".yaml", ".txt", ".toml", ".cfg", ".ini", ".js", ".mjs", ".html", ".css",
+                 ".json", ".jsonl", ".csv", ".sh"}  # fmt: skip
 
 
 def _ignored(rel: str, patterns: list[str]) -> bool:
@@ -335,7 +338,9 @@ def test_host_url_scan_covers_tracked_files_only(tmp_path):
     (tmp_path / "notes" / "local.md").write_text(url)  # ignored: never scanned
     (tmp_path / "run.log").write_text(url)
     (tmp_path / "src" / "bad.js").write_text(url)
-    assert files_with_host_url(tmp_path, None) == ["src/bad.js"]
+    for suffix in (".json", ".jsonl", ".cfg"):  # data and config files are text too
+        (tmp_path / "src" / f"data{suffix}").write_text(url)
+    assert sorted(files_with_host_url(tmp_path, None)) == ["src/bad.js", "src/data.cfg", "src/data.json", "src/data.jsonl"]
     git = shutil.which("git")
     if git is None:
         return
@@ -343,8 +348,8 @@ def test_host_url_scan_covers_tracked_files_only(tmp_path):
     subprocess.run([git, "init", "-q"], cwd=tmp_path, check=True, env=env)
     subprocess.run([git, "add", ".gitignore", "src/ok.py"], cwd=tmp_path, check=True, env=env)
     assert files_with_host_url(tmp_path, git) == []  # bad.js is untracked
-    subprocess.run([git, "add", "src/bad.js"], cwd=tmp_path, check=True, env=env)
-    assert files_with_host_url(tmp_path, git) == ["src/bad.js"]  # tracked (staged) files are scanned
+    subprocess.run([git, "add", "src/bad.js", "src/data.json"], cwd=tmp_path, check=True, env=env)
+    assert sorted(files_with_host_url(tmp_path, git)) == ["src/bad.js", "src/data.json"]  # tracked (staged) files are scanned
 
 
 def test_cli_tty_without_input_exits_2(monkeypatch, capsys):
