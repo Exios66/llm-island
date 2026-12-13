@@ -210,6 +210,9 @@ def build_structure(cfg: StructureConfig, agent_ids: list[str], town: TownMap,
     # Workplaces (exclusive membership)
     wspecs = cfg.workplaces or DEFAULT_WORKPLACES
     unassigned = list(agents)
+    # Configured leaders are reserved for their own workplace: an earlier workplace's random draw
+    # never takes them, so whether the config is valid does not depend on `persona_seed`.
+    reserved = {spec.leader for spec in wspecs if spec.leader is not None}
     workplaces: list[Workplace] = []
     for i, spec in enumerate(wspecs):
         wid = f"w{i:02d}"
@@ -217,7 +220,8 @@ def build_structure(cfg: StructureConfig, agent_ids: list[str], town: TownMap,
         town.add(Location(id=loc_id, name=spec.name, kind="workplace",
                           description=f"{spec.name}, a workplace."))
         where = f"structure.workplaces[{i}]"
-        members = _draw(unassigned, _count(spec, n), rng)
+        pool = [a for a in unassigned if a not in reserved or a == spec.leader]
+        members = _draw(pool, _count(spec, n), rng)
         given = spec.leader
         if given is not None and given in known and given not in unassigned:
             raise ConfigError(f"{where}.leader: {given!r} already works at another workplace")

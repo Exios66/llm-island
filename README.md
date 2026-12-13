@@ -155,7 +155,8 @@ structure:
     - {name: "Garden Club", kind: club, size: 8, venue: park, meeting_days: [2, 5], meeting_tick: 3,
        members: [a00, a01, a02], leader: a01, norms: "..."}   # `members` overrides `size`/`fraction`
   # A configured `leader` who was not drawn as a member is added to the members; unknown ids in
-  # `members` or `leader` are a ConfigError.
+  # `members` or `leader` are a ConfigError. A workplace's configured leader is never drawn into
+  # another workplace; naming one agent as the leader of two workplaces is a ConfigError.
   # Omit workplaces/groups to get the built-in defaults. venue: town_square, community_centre,
   # clinic, place_of_worship, park, cafe, market. meeting_days: 0 = Monday (day 1 is a Monday).
 
