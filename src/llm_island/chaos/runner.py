@@ -1,14 +1,17 @@
 """Batches of chaos scenarios: run, shrink and save failures, replay and promote them.
 
 `run_batch` runs `generate(seed + i, tier)` for i = 0, 1, ... through `run_scenario`, in this
-process (`workers == 1`) or in a `multiprocessing` pool, until `n` scenarios have run or the
+process (`workers == 1`) or in a pool of worker processes, until `n` scenarios have run or the
 time budget is spent (checked before each scenario after the first starts; a running one
-finishes). It first empties `out/failures`, so that directory holds only this batch's files.
-A failing scenario is shrunk against its first violation and written to
-`out/failures/<invariant>-<sha8>.json` (`write_failure`). Then the tier's statistical checks
-run once. The batch is ok only with no violation, no harness error, every stat check passed,
-and every chaos mode and every invariant id exercised at least once (the spec's anti-goal:
-no vacuous pass).
+finishes). In a worker, a scenario that runs past the per-scenario time limit (its run, shrink
+and failure file together) is stopped, and a worker process that dies (killed, crashed or
+exited) costs only the scenario it was running; either is a harness error of that seed, and
+the batch goes on in a fresh pool (see `_run_pool`). It first empties `out/failures`, so that
+directory holds only this batch's files. A failing scenario is shrunk against its first
+violation and written to `out/failures/<invariant>-<sha8>.json` (`write_failure`). Then the
+tier's statistical checks run once. The batch is ok only with no violation, no harness error,
+every stat check passed, and every chaos mode and every invariant id exercised at least once
+(the spec's anti-goal: no vacuous pass).
 
 Shrinking must keep the regression's meaning: it fails before the fix and passes after it.
 
@@ -24,8 +27,9 @@ Shrinking must keep the regression's meaning: it fails before the fix and passes
   pass. They need no shrinking either: a correct gate rejects them before any model call.
 
 A harness error (an exception escaping a scenario's run, its shrink, its failure file or
-its worker) is recorded in `BatchReport.harness_errors`, never raised: a long deep batch
-keeps its other results and its report.
+its worker, a worker process that died, or a scenario past the time limit) is recorded in
+`BatchReport.harness_errors`, never raised: a long deep batch keeps its other results and its
+report.
 
 Failure and regression files hold `{"harness_version", "scenario", "violation"}` as ASCII
 JSON, so hostile text in a violation is escaped. The name and `violation` record how the failure
@@ -56,8 +60,11 @@ import multiprocessing
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,6 +74,7 @@ from llm_island.chaos.invariants import INVARIANT_IDS, Violation
 from llm_island.chaos.scenario import Scenario, ScenarioVersionError, generate
 from llm_island.chaos.shrink import shrink
 from llm_island.chaos.stats import StatCheck, run_stat_checks
+from llm_island.chaos.worker import hang_file, read_hang, run_watched
 
 
 def _corpus_dir() -> Path:
@@ -87,6 +95,11 @@ It is a local guard against obvious growth, a sixth of the fast tier's 60 s; a C
 time budget check in `scripts/ci fast` (Task 7), which fails CI when the corpus replay plus
 the rest of the fast tier outgrow 60 s.
 """
+SCENARIO_TIMEOUT_S = 300.0
+"""Default wall-clock limit, in seconds, for one scenario in a worker process: its run, its shrink
+(which stops itself after 120 s) and its failure file. A fast scenario takes about 0.2 s and a deep
+one a few seconds, so only a hang reaches it; it bounds how far a hung scenario can carry a deep
+batch past its budget. Scenarios run in this process (`workers == 1`) have no limit."""
 REPORT_DETAIL = 300  # characters of an escaped violation detail in the terminal report
 FILE_KEYS = ("harness_version", "scenario", "violation")
 _NAME_RE = re.compile(r"(?P<invariant>[a-z_]+)-(?P<sha8>[0-9a-f]{8})")
@@ -333,26 +346,139 @@ def run_one(seed: int, tier: str, out: Path) -> tuple[ScenarioResult, list[Path]
     return result, failures, errors
 
 
-def _task(args: tuple[int, str, str]) -> tuple[ScenarioResult, list[Path], list[str]]:
-    seed, tier, out = args
-    return run_one(seed, tier, Path(out))
+Outcome = tuple[ScenarioResult, list[Path], list[str]]  # what `run_one` returns
 
 
-def _collect(seed: int, pending) -> tuple[ScenarioResult, list[Path], list[str]]:
-    """A finished pool task's outcome; a worker that raised (or died) becomes a harness error."""
+def _collect(seed: int, future) -> Outcome:
+    """A finished task's outcome. An exception raised in the worker (or in sending its result
+    back) becomes a harness error; a worker process that died is `_run_pool`'s to handle (the
+    future then holds BrokenProcessPool)."""
     try:
-        return pending.get()
+        return future.result()
     except Exception as e:  # noqa: BLE001 - reported in the batch, never raised
         return ScenarioResult(scenario_id=f"seed-{seed}"), [], [_error(seed, "the worker failed", e)]
 
 
+def _lost(seed: int, why: str) -> Outcome:
+    return ScenarioResult(scenario_id=f"seed-{seed}"), [], [f"seed {seed}: {why}"]
+
+
+def _start_pool(workers: int, context) -> ProcessPoolExecutor:
+    """A pool whose `workers` processes are all running and watched.
+
+    With a spawn context, concurrent.futures starts a worker at each submit, and it wakes its
+    manager thread before it adds the new process to the ones whose deaths the manager waits
+    on; a worker started that way can die unnoticed until some other task completes (seen on
+    Python 3.13: a hung scenario's stopped worker went unnoticed for as long as its neighbour
+    ran). Starting every worker with a no-op task, and waiting for those, means the manager
+    watches them all before any scenario runs. A pool whose workers cannot start raises.
+    """
+    pool = ProcessPoolExecutor(workers, mp_context=context)
+    try:
+        for f in [pool.submit(os.getpid) for _ in range(workers)]:
+            f.result()
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    return pool
+
+
+def _run_pool(seed: int, tier: str, out: Path, workers: int, more, timeout: float) -> dict[int, Outcome]:
+    """Run scenarios `seed + k` (k = 0, 1, ... while `more(k)`) in spawned worker processes, at
+    most `workers` at once, each through `run_one` under `worker.run_watched`; returns
+    k -> outcome for every k started.
+
+    A worker process that dies breaks the whole pool (concurrent.futures): every scenario in
+    flight is lost, and a new pool takes over. The seed to blame is settled the same way
+    whatever the scheduling, so the same seeds give the same report:
+
+    - A lost seed whose `worker.hang_file` holds stacks ran past `timeout` and its watchdog
+      stopped its worker: a harness error naming the limit. The seeds lost with it run again.
+    - Otherwise a worker died (killed, crashed or exited). If one seed was lost, that seed gets
+      the harness error. If several were, each runs again on its own, so the one whose worker
+      dies is identified and the others get their real results.
+
+    Seeds run again whatever the budget: they started before it ran out.
+    """
+    done: dict[int, Outcome] = {}
+    retry: list[int] = []  # lost when another seed's worker was stopped: run again
+    alone: list[int] = []  # lost together when a worker died: each runs again on its own
+    next_k = 0
+    context = multiprocessing.get_context("spawn")
+    while retry or alone or more(next_k):
+        pool = _start_pool(workers, context)
+        running: dict[Future, int] = {}
+        solo = False  # the seed in flight is one of `alone`: start nothing beside it
+        try:
+            while True:
+                while not solo and len(running) < workers:
+                    if alone:
+                        if running:
+                            break
+                        k, solo = alone.pop(0), True
+                    elif retry:
+                        k = retry.pop(0)
+                    elif more(next_k):
+                        k, next_k = next_k, next_k + 1
+                    else:
+                        break
+                    hang_file(out, tier, seed + k).unlink(missing_ok=True)
+                    # run_one is looked up here, so a test's stand-in reaches the worker by name
+                    running[pool.submit(run_watched, run_one, seed + k, tier, str(out), timeout)] = k
+                if not running:
+                    break
+                finished, _ = wait(running, timeout=_POLL_S, return_when=FIRST_COMPLETED)
+                if any(isinstance(f.exception(), BrokenProcessPool) for f in finished):
+                    _settle_broken(pool, running, done, retry, alone, seed, tier, out, timeout)
+                    break  # a new pool for the rest
+                for f in finished:
+                    k = running.pop(f)
+                    done[k] = _collect(seed + k, f)
+                    solo = False
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+    return done
+
+
+def _settle_broken(pool: ProcessPoolExecutor, running: dict[Future, int], done: dict[int, Outcome],
+                   retry: list[int], alone: list[int], seed: int, tier: str, out: Path,
+                   timeout: float) -> None:  # fmt: skip
+    """Record what a broken pool's scenarios came to, and queue the ones to run again (see
+    `_run_pool`)."""
+    pool.shutdown(wait=True)  # every future in flight is settled once the pool has stopped
+    lost = []
+    for f, k in sorted(running.items(), key=lambda item: item[1]):
+        if isinstance(f.exception(), BrokenProcessPool):
+            lost.append(k)
+        else:
+            done[k] = _collect(seed + k, f)
+    running.clear()
+    stacks = {k: read_hang(out, tier, seed + k) for k in lost}
+    timed_out = [k for k in lost if stacks[k]]
+    died = [k for k in lost if not stacks[k]]
+    for k in timed_out:
+        print(f"chaos: seed {seed + k} ran past its limit of {timeout:g} s; the stacks when it was "
+              f"stopped:\n{stacks[k]}", file=sys.stderr, flush=True)  # fmt: skip
+        done[k] = _lost(seed + k, f"did not finish within the per-scenario limit of {timeout:g} s; "
+                                  "its worker process was stopped")  # fmt: skip
+    if timed_out:
+        retry[:0] = died
+    elif len(died) == 1:
+        done[died[0]] = _lost(seed + died[0], "its worker process died while running it "
+                                              "(killed, crashed or exited)")  # fmt: skip
+    else:
+        alone[:0] = died
+
+
 def run_batch(tier: str, *, n: int | None, budget_minutes: float | None, seed: int, workers: int,
-              out: Path) -> BatchReport:  # fmt: skip
+              out: Path, scenario_timeout: float = SCENARIO_TIMEOUT_S) -> BatchReport:  # fmt: skip
     """Run scenarios `seed`, `seed + 1`, ... of `tier` until `n` ran or the budget is spent.
 
-    `workers == 1` runs in this process (so a test's monkeypatch reaches it, Ruling R4);
-    more use a spawn-context `multiprocessing` pool with at most `workers` scenarios in
-    flight. Results are in seed order whatever the order of completion.
+    `workers == 1` runs in this process (so a test's monkeypatch reaches it, Ruling R4), with
+    no time limit. More use spawned worker processes with at most `workers` scenarios in
+    flight, each stopped after `scenario_timeout` seconds; a stopped scenario or a dead worker
+    is a harness error of its seed (`_run_pool`). Results are in seed order whatever the order
+    of completion, and a seed's outcome does not depend on which seeds shared the pool with it.
     """
     if tier not in ("fast", "deep"):
         raise ValueError(f"tier must be 'fast' or 'deep', got {tier!r}")
@@ -360,6 +486,8 @@ def run_batch(tier: str, *, n: int | None, budget_minutes: float | None, seed: i
         raise ValueError("run_batch needs n or budget_minutes")
     if workers < 1:
         raise ValueError("workers must be >= 1")
+    if not scenario_timeout > 0:
+        raise ValueError(f"scenario_timeout must be > 0, got {scenario_timeout!r}")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(out / "failures", ignore_errors=True)  # only this batch's failures remain
@@ -369,27 +497,14 @@ def run_batch(tier: str, *, n: int | None, budget_minutes: float | None, seed: i
     def more(i: int) -> bool:  # the first scenario always starts
         return (n is None or i < n) and (i == 0 or deadline is None or time.monotonic() < deadline)
 
-    done: dict[int, tuple[ScenarioResult, list[Path], list[str]]] = {}
+    done: dict[int, Outcome] = {}
     if workers == 1:
         i = 0
         while more(i):
             done[i] = run_one(seed + i, tier, out)
             i += 1
     else:
-        with multiprocessing.get_context("spawn").Pool(workers) as pool:
-            pending, i = {}, 0
-            while True:
-                while len(pending) < workers and more(i):
-                    pending[i] = pool.apply_async(_task, ((seed + i, tier, str(out)),))
-                    i += 1
-                if not pending:
-                    break
-                ready = [k for k, r in pending.items() if r.ready()]
-                if not ready:
-                    pending[min(pending)].wait(_POLL_S)
-                    continue
-                for k in ready:
-                    done[k] = _collect(seed + k, pending.pop(k))
+        done = _run_pool(seed, tier, out, workers, more, scenario_timeout)
     shutil.rmtree(out / "work", ignore_errors=True)
     order = sorted(done)
     results = [done[k][0] for k in order]

@@ -248,6 +248,24 @@ def test_partition_balances_by_recorded_seconds(monkeypatch):
                                        ["tests/test_b.py", "tests/test_c.py"]]  # fmt: skip
 
 
+def test_deep_runs_at_least_two_workers_and_passes_the_scenario_timeout(monkeypatch, tmp_path, capsys):
+    seen = []
+    monkeypatch.setattr(ci, "_cpus", lambda: 1)
+    monkeypatch.setattr(ci.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    assert ci.main(["deep", "--seed", "5", "--out", str(tmp_path), "--scenario-timeout", "90"]) == 0
+    assert ci.main(["deep", "--seed", "5", "--out", str(tmp_path), "--workers", "1"]) == 0
+    timed, untimed = seen
+    assert timed[timed.index("--workers") + 1] == "2"  # auto on one core: still a worker process
+    assert timed[timed.index("--scenario-timeout") + 1] == "90"
+    assert untimed[untimed.index("--workers") + 1] == "1" and "--scenario-timeout" not in untimed
+    assert "--workers 2 --scenario-timeout 90 --seed 5 --out" in capsys.readouterr().out
+
+
+def test_deep_rejects_a_scenario_timeout_that_is_not_positive():
+    with pytest.raises(SystemExit):
+        ci.main(["deep", "--scenario-timeout", "0"])
+
+
 # --- changed / should-deep on a scratch repository ----------------------------------------
 
 

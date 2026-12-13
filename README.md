@@ -76,7 +76,7 @@ llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `a
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |
-| `llm-island chaos run --tier fast\|deep (--n N \| --budget-minutes M) [--seed N] [--workers N] [--out chaos-out]` | Runs generated chaos scenarios `seed`, `seed + 1`, ... through the real runner and checks every invariant; failures are shrunk and written to `OUT/failures/`. Prints a report and exits with code 1 unless the batch is ok. See [Testing](#testing). |
+| `llm-island chaos run --tier fast\|deep (--n N \| --budget-minutes M) [--seed N] [--workers N] [--scenario-timeout S] [--out chaos-out]` | Runs generated chaos scenarios `seed`, `seed + 1`, ... through the real runner and checks every invariant; failures are shrunk and written to `OUT/failures/`. With more than one worker, a scenario that takes longer than `--scenario-timeout` seconds (default 300) is stopped, and it and any scenario whose worker process dies are reported as harness errors of their seeds while the batch goes on; with `--workers 1` scenarios run in-process, with no time limit. Prints a report and exits with code 1 unless the batch is ok. See [Testing](#testing). |
 | `llm-island chaos replay PATH...` | Replays failure or regression files (a directory means its `*.json`); exits with code 1 if any still fails. |
 | `llm-island chaos promote FAILURES_DIR [--corpus DIR]` | Copies fixed failure files into the regression corpus (default `tests/chaos/regressions/`); refuses, with exit code 1, while any still fails or when the corpus replay would outgrow its share of the fast tier's budget. |
 | `llm-island validate CONFIG` | Checks the config (schema, instruments, venues, factors, explicit members and leaders, resource scopes, rumours, and every shock dry-applied to the town's structure) without any LLM call, and prints the conditions. `run` makes the same checks first. |
@@ -452,7 +452,12 @@ scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or 
   On Windows, which has no process groups, a stopped pytest is terminated rather than
   interrupted, so its durations may not be printed and workers it started are not killed.
 - **Deep**: `llm-island chaos run --tier deep` on random seeds until the time budget is spent (a
-  running scenario finishes), then the deep statistical checks. Failures are shrunk and written to
+  running scenario finishes), then the deep statistical checks. Scenarios run in worker processes
+  (`--workers auto`: one per core, at least 2). One that hangs is stopped after
+  `--scenario-timeout` seconds (default 300; its stacks are printed). If a worker process dies
+  (killed, crashed or exited), the scenarios in flight with it are run again one at a time to find
+  the one that kills it. Either becomes a harness error naming its seed and the run goes on, so it
+  still stops near its budget and prints its report. Failures are shrunk and written to
   `chaos-out/failures/`, and the command to promote them is printed; it exits nonzero.
 
 **When to run them** (guidance for any CI service; `.github/workflows/ci.yml` is one optional

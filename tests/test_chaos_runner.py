@@ -4,6 +4,7 @@ import json
 import shutil
 from pathlib import Path
 
+import chaos_pool_tasks
 import pytest
 from click.testing import CliRunner
 
@@ -356,11 +357,21 @@ def test_cli_run_passes_its_options_and_exits_zero_when_ok(tmp_path, monkeypatch
 
     monkeypatch.setattr(chaos_runner, "run_batch", fake)
     args = ["chaos", "run", "--tier", "deep", "--budget-minutes", "2.5", "--seed", "7", "--workers", "3",
-            "--out", str(tmp_path)]  # fmt: skip
+            "--scenario-timeout", "90", "--out", str(tmp_path)]  # fmt: skip
     result = CliRunner().invoke(main, args)
     assert result.exit_code == 0, result.output
-    assert seen == {"tier": "deep", "n": None, "budget_minutes": 2.5, "seed": 7, "workers": 3, "out": tmp_path}
+    assert seen == {"tier": "deep", "n": None, "budget_minutes": 2.5, "seed": 7, "workers": 3, "out": tmp_path,
+                    "scenario_timeout": 90.0}  # fmt: skip
     assert result.output.rstrip().endswith("OK")
+    seen.clear()
+    result = CliRunner().invoke(main, ["chaos", "run", "--tier", "fast", "--n", "1", "--out", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert seen["scenario_timeout"] == chaos_runner.SCENARIO_TIMEOUT_S
+
+
+def test_cli_run_help_states_the_scenario_timeout_default():
+    result = CliRunner().invoke(main, ["chaos", "run", "--help"])
+    assert f"[default: {chaos_runner.SCENARIO_TIMEOUT_S:g}]" in " ".join(result.output.split())
 
 
 def test_cli_run_needs_n_or_budget(tmp_path):
@@ -546,12 +557,42 @@ def test_failing_shrink_saves_the_unshrunk_scenario(tmp_path, monkeypatch, no_st
 
 def test_a_worker_exception_is_reported_not_raised():
     class Failed:
-        def get(self):
-            raise EOFError("worker died")
+        def result(self):
+            raise EOFError("the result could not be read back")
 
     result, failures, errors = chaos_runner._collect(5, Failed())
     assert result.scenario_id == "seed-5" and result.violations == [] and failures == []
-    assert errors == ["seed 5: the worker failed: EOFError: worker died"]
+    assert errors == ["seed 5: the worker failed: EOFError: the result could not be read back"]
+
+
+def test_a_worker_that_dies_is_a_harness_error_of_its_seed_only(tmp_path, monkeypatch, no_stats):
+    """Seed 1's worker calls os._exit while seed 0 runs beside it: the pool loses both, each
+    runs again on its own, and only seed 1 is a harness error; the batch completes."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.dies_on_seed_1)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.seeds == [0, 1]
+    assert [r.scenario_id for r in report.results] == ["stub-0", "seed-1"]
+    assert report.harness_errors == ["seed 1: its worker process died while running it (killed, crashed or exited)"]
+    assert not report.ok and "harness error" in format_report(report)
+
+
+def test_a_scenario_past_the_time_limit_is_stopped_and_a_harness_error(tmp_path, monkeypatch, no_stats, capfd):
+    """Seed 0 hangs: its worker is stopped after the limit, and seed 1, lost with the pool
+    while it ran, runs again and keeps its real result; the batch completes promptly."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.hangs_on_seed_0)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=1.0)
+    assert report.seeds == [0, 1]
+    assert [r.scenario_id for r in report.results] == ["seed-0", "stub-1"]
+    assert report.harness_errors == [
+        "seed 0: did not finish within the per-scenario limit of 1 s; its worker process was stopped"]
+    assert not (tmp_path / "seed-1-was-not-stopped").exists()  # stopped with the pool, not waited for
+    err = capfd.readouterr().err
+    assert "seed 0 ran past its limit of 1 s" in err and "hangs_on_seed_0" in err  # where it hung
+
+
+def test_scenario_timeout_must_be_positive(tmp_path):
+    with pytest.raises(ValueError, match="scenario_timeout"):
+        run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=0)
 
 
 def test_a_scenario_that_cannot_run_is_reported_not_raised(tmp_path, monkeypatch, no_stats):
