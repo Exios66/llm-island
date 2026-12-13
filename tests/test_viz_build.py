@@ -341,7 +341,7 @@ def test_viewer_nits_in_source():
 _SCENE_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
-const [util, look, scene, three] = process.argv.slice(2);
+const [util, look, scene, sky, three] = process.argv.slice(2);
 global.window = {};
 const fatal = { textContent: "", hidden: true };
 let context = null; // what canvas.getContext("webgl2") returns
@@ -349,7 +349,7 @@ global.document = {
   createElement: () => ({ getContext: () => context, addEventListener() {} }),
   getElementById: (id) => (id === "fatal" ? fatal : null),
 };
-eval([util, look, scene].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+eval([util, look, scene, sky].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 
 const box = (kind, extra) => Object.assign({ kind, x: 8, z: 0, angle: 0, w: 4, d: 4 }, extra);
 const hostile = {
@@ -462,7 +462,7 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "scene_check.js"
     script.write_text(_SCENE_CHECK, encoding="utf-8")
-    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js")]
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js")]
     proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -494,10 +494,10 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
 _SKY_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
-const [util, look, scene, three] = process.argv.slice(2);
+const [util, look, scene, sky, three] = process.argv.slice(2);
 global.window = {};
 global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
-eval([util, look, scene].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+eval([util, look, scene, sky].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 import(pathToFileURL(three).href).then((THREE) => {
   const out = {};
   const lum = (hex) => {
@@ -551,7 +551,7 @@ def test_sky(tmp_path):
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "sky_check.js"
     script.write_text(_SKY_CHECK, encoding="utf-8")
-    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js")]
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js")]
     proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -665,10 +665,10 @@ def test_look_textures(tmp_path):
 _QUALITY_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
-const [util, look, scene, quality, three] = process.argv.slice(2);
+const [util, look, scene, sky, quality, three] = process.argv.slice(2);
 global.window = {};
 global.document = { createElement: () => ({}), getElementById: () => null };
-eval([util, look, scene, quality].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+eval([util, look, scene, sky, quality].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 
 import(pathToFileURL(three).href).then((THREE) => {
   const hashes = ["#quality=high", "#Quality=LOW", "#x=1&quality=medium", "#quality=ultra", "#quality=", "", "#qualityx=high"];
@@ -695,7 +695,7 @@ def test_quality_logic(tmp_path):
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "quality_check.js"
     script.write_text(_QUALITY_CHECK, encoding="utf-8")
-    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "quality.js")]
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "quality.js")]
     proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
