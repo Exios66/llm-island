@@ -1,0 +1,41 @@
+# Mixed-model town: half the agents run on a hosted model (Claude) and half on a local open model served at
+# an OpenAI-compatible endpoint (gemma-3-27b at http://localhost:8000/v1; change base_url/model to taste).
+# A resource_scarcity shock hits on day 5. Crossed with the three decision logics via `factors`.
+# Look at: assignment.json (who runs which model), then split the per-agent trajectories by model;
+# compare hostile_rate / free_rider_index_mean across conditions. Needs the [anthropic] and [openai] extras.
+
+name: mixed_models
+seeds: [1, 2, 3]
+days: 10
+models:
+  claude: {backend: anthropic, model: claude-sonnet-5-5}
+  gemma: {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
+  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+instrument_model: instruments
+population:
+  size: 20
+  persona_seed: 0
+  persona_cache: personas/mixed_models.json
+  mix:
+    - {fraction: 0.5, model: claude, logic: esa}
+    - {fraction: 0.5, model: gemma, logic: esa}
+structure:
+  households: {size_range: [1, 4]}
+  workplaces:
+    - {name: "Harbour Logistics", size: 6}
+    - {name: "Island Clinic", size: 5}
+    - {name: "Island Market Co-op", size: 5}
+  groups:
+    - {name: "Community Garden Club", kind: club, size: 8, venue: park, meeting_days: [2, 5], meeting_tick: 3}
+    - {name: "Neighbourhood Association", kind: civic, size: 8, venue: community_centre, meeting_days: [3], meeting_tick: 6}
+resources:
+  - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
+shocks:
+  - {type: resource_scarcity, day: 5, tick: 0, params: {resource: garden, quantity: 30, regen_per_day: 3}}
+measurement:
+  individual: {swls: daily, ghq12: daily, esm_affect: twice_daily, bfi2s: pre_post, mems: pre_post}
+  group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: pre_post, sociometric: pre_post}
+  attitude_probes:
+    - {id: fairness, question: "How fair is it that everyone may take as much of the garden harvest as they like?", scale: [1, 7], schedule: daily}
+factors:
+  logic: [minimal, rational, esa]

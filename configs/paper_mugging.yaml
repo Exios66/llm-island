@@ -1,0 +1,44 @@
+# Replication-style manipulation from the Concordia Island paper (arXiv:2612.16981): on day 6,
+# half the town is mugged (targets.fraction 0.5; the rest are controls). Crossed with the three decision
+# logics (minimal, rational, esa) via `factors`, so each logic is one condition x 3 seeds.
+# Look at: swls_shocked_pre/post vs swls_control_pre/post (shocked vs control cohorts),
+# the trajectories.csv and network.csv in metrics/, contagion_r / contagion_p (does distress
+# spread to non-targets?), hostile_rate vs supportive_rate (conflict vs support), and the
+# difference between conditions (summary.csv) for minimal / rational / esa logics.
+
+name: paper_mugging
+seeds: [1, 2, 3]
+days: 12
+models:
+  agents: {backend: anthropic, model: claude-sonnet-5-5}
+  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  # A local model behind an OpenAI-compatible server (vLLM, Ollama, ...) is declared the same way:
+  #   gemma: {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
+  # Point a population slice at it (see mixed_models.yaml).
+instrument_model: instruments
+population:
+  size: 20
+  persona_seed: 0
+  persona_cache: personas/paper_mugging.json
+  mix:
+    - {fraction: 1.0, model: agents, logic: minimal}   # overwritten by `factors.logic` below
+structure:
+  households: {size_range: [1, 4]}
+  workplaces:
+    - {name: "Harbour Logistics", size: 6}
+    - {name: "Island Clinic", size: 5}
+    - {name: "Island Market Co-op", size: 5}
+  groups:
+    - {name: "Community Garden Club", kind: club, size: 8, venue: park, meeting_days: [2, 5], meeting_tick: 3}
+    - {name: "Neighbourhood Association", kind: civic, size: 8, venue: community_centre, meeting_days: [3], meeting_tick: 6}
+resources:
+  - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
+shocks:
+  - {type: mugging, day: 6, tick: 0, targets: {fraction: 0.5}, params: {item: phone, place: town_square}}
+measurement:
+  individual: {swls: daily, ghq12: daily, esm_affect: twice_daily, bfi2s: pre_post, mems: pre_post}
+  group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: pre_post, sociometric: pre_post}
+  attitude_probes:
+    - {id: trust, question: "How much do you trust the people of this town?", scale: [1, 7], schedule: daily}
+factors:
+  logic: [minimal, rational, esa]

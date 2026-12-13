@@ -1,0 +1,103 @@
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+from click.testing import CliRunner
+
+from llm_island.cli import main
+from llm_island.config import expand_conditions, load_config
+from llm_island.sim.runner import run_single
+
+CONFIGS = Path(__file__).parent.parent / "configs"
+EXAMPLES = sorted(CONFIGS.glob("*.yaml"))
+EXPECTED = {"smoke_mock", "baseline", "paper_job_loss", "paper_mugging", "scarcity", "rumour",
+            "exclusion", "leader_change", "betrayal", "mixed_models"}
+
+
+def test_all_expected_examples_exist():
+    assert {p.stem for p in EXAMPLES} == EXPECTED
+
+
+@pytest.mark.parametrize("path", EXAMPLES, ids=lambda p: p.stem)
+def test_validate_all_example_configs(path):
+    cfg = load_config(path)
+    assert cfg.name == path.stem
+    assert expand_conditions(cfg)
+
+
+@pytest.mark.parametrize("path", [p for p in EXAMPLES if p.stem != "smoke_mock"], ids=lambda p: p.stem)
+def test_example_configs_build_with_mock(path, tmp_path):
+    """Planted personas, shocks and structure in each example are valid: run it on the mock backend."""
+    raw = yaml.safe_load(path.read_text())
+    raw["models"] = {name: {"backend": "mock"} for name in raw["models"]}
+    raw["days"] = max([s["day"] for s in raw.get("shocks", [])] + [1])
+    raw["seeds"] = [1]
+    raw["population"].pop("persona_cache", None)
+    from llm_island.config import ExperimentConfig
+
+    cfg = ExperimentConfig.model_validate(raw)
+    cond = expand_conditions(cfg)[0]
+    run_dir = run_single(cond.config, cond.name, 1, tmp_path, factor_values=cond.factor_values)
+    events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
+    assert events[-1]["type"] == "run_end" and events[-1]["reason"] == "completed"
+    shocks = [e for e in events if e["type"] == "shock"]
+    assert len(shocks) == len(cfg.shocks)
+    for shock in shocks:
+        assert shock["targets"], shock  # every example manipulation reaches somebody
+
+
+def test_cli_run_smoke_then_analyze_then_audit(tmp_path):
+    runner = CliRunner()
+    r = runner.invoke(main, ["run", str(CONFIGS / "smoke_mock.yaml"), "--out", str(tmp_path)])
+    assert r.exit_code == 0, r.output
+    run_dir = Path(r.output.strip().splitlines()[-1])
+    assert (run_dir / "events.jsonl").exists()
+
+    r = runner.invoke(main, ["analyze", str(run_dir)])
+    assert r.exit_code == 0, r.output
+    assert (run_dir / "metrics" / "summary.json").exists()
+
+    r = runner.invoke(main, ["analyze", str(tmp_path / "smoke_mock")])
+    assert r.exit_code == 0, r.output
+    assert "1 rows" in r.output
+    assert (tmp_path / "smoke_mock" / "summary.csv").exists()
+
+    r = runner.invoke(main, ["audit", str(run_dir), "--sample-agents", "3"])
+    assert r.exit_code == 0, r.output
+    assert "band" in r.output
+    assert (run_dir / "audit" / "report.md").exists()
+    assert (run_dir / "audit" / "llm_calls.jsonl").exists()
+
+
+def test_cli_validate_ok_lists_conditions():
+    r = CliRunner().invoke(main, ["validate", str(CONFIGS / "paper_job_loss.yaml")])
+    assert r.exit_code == 0, r.output
+    assert "3 condition(s)" in r.output and "logic=esa" in r.output
+
+
+def test_cli_validate_bad_config_exit_2(tmp_path):
+    bad = yaml.safe_load((CONFIGS / "smoke_mock.yaml").read_text())
+    bad["shocks"][0]["day"] = 99
+    p = tmp_path / "bad.yaml"
+    p.write_text(yaml.safe_dump(bad))
+    r = CliRunner().invoke(main, ["validate", str(p)])
+    assert r.exit_code == 2
+    assert "shocks[0].day" in r.output  # click mixes stderr into output
+
+
+def test_dry_run_prints_estimate_no_files(tmp_path):
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(CONFIGS / "paper_job_loss.yaml"), "--out", str(out), "--dry-run"])
+    assert r.exit_code == 0, r.output
+    est = json.loads(r.output)
+    assert set(est) == {"logic=minimal", "logic=rational", "logic=esa"}
+    assert est["logic=esa"]["total"] > est["logic=minimal"]["total"] > 0
+    assert not out.exists()
+
+
+def test_run_unknown_condition_exit_2(tmp_path):
+    r = CliRunner().invoke(main, ["run", str(CONFIGS / "smoke_mock.yaml"), "--out", str(tmp_path),
+                                  "--condition", "nope"])
+    assert r.exit_code == 2
+    assert not list(tmp_path.iterdir())

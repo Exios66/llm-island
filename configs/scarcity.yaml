@@ -1,0 +1,39 @@
+# Resource scarcity: on day 5 the town garden's stock is cut from 120 to 30 and its regrowth from
+# 20 to 3 per day; everyone is told. Agents may propose and vote on a per-person daily cap.
+# Look at: free_rider_index_mean and resources.csv/resource_behaviour.csv (take vs contribute),
+# hostile_rate, blame_gini (who gets blamed for the shortage), net_*_modularity (camps forming).
+
+name: scarcity
+seeds: [1, 2, 3]
+days: 10
+models:
+  agents: {backend: anthropic, model: claude-sonnet-5-5}
+  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  # A local model behind an OpenAI-compatible server (vLLM, Ollama, ...) is declared the same way:
+  #   gemma: {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
+  # Point a population slice at it (see mixed_models.yaml).
+instrument_model: instruments
+population:
+  size: 20
+  persona_seed: 0
+  persona_cache: personas/scarcity.json
+  mix:
+    - {fraction: 1.0, model: agents, logic: esa}
+structure:
+  households: {size_range: [1, 4]}
+  workplaces:
+    - {name: "Harbour Logistics", size: 6}
+    - {name: "Island Clinic", size: 5}
+    - {name: "Island Market Co-op", size: 5}
+  groups:
+    - {name: "Community Garden Club", kind: club, size: 8, venue: park, meeting_days: [2, 5], meeting_tick: 3}
+    - {name: "Neighbourhood Association", kind: civic, size: 8, venue: community_centre, meeting_days: [3], meeting_tick: 6}
+resources:
+  - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
+shocks:
+  - {type: resource_scarcity, day: 5, tick: 0, params: {resource: garden, quantity: 30, regen_per_day: 3}}
+measurement:
+  individual: {swls: daily, ghq12: daily, esm_affect: twice_daily, bfi2s: pre_post, mems: pre_post}
+  group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: pre_post, sociometric: pre_post}
+  attitude_probes:
+    - {id: fairness, question: "How fair is it that everyone may take as much of the garden harvest as they like?", scale: [1, 7], schedule: daily}
