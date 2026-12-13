@@ -1,0 +1,31 @@
+name: viz_town
+seeds: [1]
+days: 4
+models:
+  mock: {backend: mock}
+instrument_model: mock
+population:
+  size: 12
+  mix:
+    - {fraction: 0.5, model: mock, logic: minimal}
+    - {fraction: 0.5, model: mock, logic: esa}
+structure:
+  households: {size_range: [1, 4]}
+  workplaces:
+    - {name: "Harbour", size: 5}
+    - {name: "Clinic", size: 4}
+  groups:
+    - {name: "Garden Club", kind: club, size: 6, venue: park, meeting_days: [1, 3], meeting_tick: 3}
+    - {name: "Neighbourhood Assoc", kind: civic, size: 5, venue: community_centre, meeting_days: [2], meeting_tick: 6}
+resources:
+  - {name: food, scope: town, quantity: 100, regen_per_day: 10, capacity: 150}
+  - {name: club_fund, scope: group, scope_id: g00, quantity: 50}
+shocks:
+  - {type: resource_scarcity, day: 2, tick: 0, params: {resource: food, quantity: 30}}
+  - {type: exclusion, day: 3, tick: 2, params: {agent: a00, scope: {kind: group, id: g00}}}
+  - {type: rumour, day: 3, tick: 4, targets: {agents: [a01, a02]}, params: {about: a03, id: r1, claim: "a03 took the food"}}
+measurement:
+  individual: {swls: daily, esm_affect: twice_daily}
+  group: {cohesion: daily}
+conversation: {}
+budget: {}
