@@ -491,6 +491,12 @@ base=$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD~1)
 4. Commit the new regression files with the fix. Every fast run replays them from then on. A file
    from another harness version, or one that no longer loads, fails loudly; migrate or delete it.
 
+A regression file's name records the invariant that caught the failure when it was found, not the
+one that catches it today. A replay checks every invariant, so the file still guards its fix when a
+later change makes the same scenario fail another way: with its fix reverted,
+`log_schema-a49e0e7a.json` now fails as `robustness`, because the strict log writers turn the NaN
+into a run error instead of an invalid log line.
+
 **Stress your own config.** Set a model profile's `backend: chaos` and the run uses a seeded model
 that misbehaves on purpose (malformed and off-protocol replies, wrong types, oversized and Unicode
 text, prompt injection, canary tokens, provider errors) on top of the mock:

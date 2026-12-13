@@ -28,7 +28,9 @@ its worker) is recorded in `BatchReport.harness_errors`, never raised: a long de
 keeps its other results and its report.
 
 Failure and regression files hold `{"harness_version", "scenario", "violation"}` as ASCII
-JSON, so hostile text in a violation is escaped. `replay` loads them strictly: a file from
+JSON, so hostile text in a violation is escaped. The name and `violation` record how the failure
+was found; a replay applies every invariant, so after later changes the same scenario may fail
+under another invariant and the file still guards its fix. `replay` loads them strictly: a file from
 another harness version raises `ScenarioVersionError`, any other bad file
 `RegressionFileError`, both naming the file; nothing is skipped.
 
