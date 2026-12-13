@@ -372,9 +372,7 @@ def psychometric_trajectories(measures_df: pd.DataFrame, shocked: set[str]) -> p
     cols = ["day", "instrument", "score_name", "cohort", "mean", "sd", "n"]
     if measures_df.empty:
         return pd.DataFrame(columns=cols)
-    df = measures_df[(measures_df["level"] == "individual")
-                     & ~((measures_df["instrument"] == "esm_affect")
-                         & (measures_df["score_name"] == "total"))].copy()
+    df = measures_df[measures_df["level"] == "individual"].copy()
     if df.empty:
         return pd.DataFrame(columns=cols)
     df["cohort"] = np.where(df["agent_id"].isin(shocked), "shocked", "control")

@@ -537,11 +537,14 @@ class GameMaster:
                 speaker = participants[len(conv.utterances) % len(participants)].id
                 self._parse_failure("utterance", tick, day, conversation_id=conv.id,
                                     agent_id=speaker)  # fmt: skip
-            ratings, ok = rate_conversation(
+            ratings, ok, unrated = rate_conversation(
                 self.instrument_client, conv, names, w.rumours,
                 max_tokens=self.structured_tokens[self.cfg.instrument_model])  # fmt: skip
             if not ok:
-                self._parse_failure("tone", tick, day, conversation_id=conv.id)
+                partial = len(unrated) < len(conv.utterances)
+                extra = {"unrated_turns": unrated} if partial else {}
+                self._parse_failure("tone", tick, day, conversation_id=conv.id, partial=partial,
+                                    **extra)  # fmt: skip
             for r in ratings:
                 listeners = [p for p in conv.participant_ids if p != r.speaker_id]
                 self.logger.tone({"conversation_id": conv.id, "tick": tick, "day": day,

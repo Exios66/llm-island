@@ -5,10 +5,12 @@ source: >-
   Emotion lexicon in the style of the Discrete Emotions Questionnaire (Harmon-Jones,
   Bastian & Harmon-Jones, 2016, PLoS ONE 11(8): e0159915), extended with loneliness for
   experience sampling. Items are our own wording. Every item is keyed "+" so each
-  subscale is that emotion's intensity; the total is overall emotional intensity.
+  subscale is that emotion's intensity. The emotions are distinct constructs, so there is no
+  total.
 scale: [1, 7]
 anchors: {lo: not at all, hi: extremely}
 level: individual
+total: false
 items:
   - {id: anger_1, subscale: anger, keyed: "+", text: "Right now I feel angry."}
   - {id: anger_2, subscale: anger, keyed: "+", text: "Right now I feel irritated, full of anger."}

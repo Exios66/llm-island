@@ -661,6 +661,37 @@ def test_partial_questionnaire_logged_as_partial_parse_failure(smoke_dict, tmp_p
     assert all(m["missing_items"] == [] for m in others)
 
 
+class RatesFirstTurnOnly:
+    """Mock-backed instrument client whose tone replies rate only the first utterance."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = inner.name
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        resp = self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id)
+        if purpose == "tone":
+            ratings = json.loads(resp.text)["ratings"][:1]
+            resp = LLMResponse(json.dumps({"ratings": ratings}), "stub", 1, 1, 0.0)
+        return resp
+
+
+def test_partial_tone_rating_logged_as_partial_parse_failure(smoke_dict, tmp_path):
+    smoke_dict["structure"]["households"] = {"size_range": [6, 6]}  # everyone together at tick 0
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    gm.instrument_client = RatesFirstTurnOnly(gm.instrument_client)
+    for tick in range(8):
+        gm.step(tick)
+    logger.close()
+    convs = {e["id"]: e for e in events_of(tmp_path / "run", "conversation")}
+    fails = [e for e in events_of(tmp_path / "run", "parse_failure") if e["purpose"] == "tone"]
+    multi = [c for c in convs.values() if len(c["utterances"]) > 1]
+    assert multi and len(fails) == len(multi)
+    for e in fails:
+        n = len(convs[e["conversation_id"]]["utterances"])
+        assert e["partial"] is True and e["unrated_turns"] == list(range(1, n))
+
+
 # --- order, secrecy, conversation context ------------------------------------------------
 
 

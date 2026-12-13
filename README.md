@@ -236,7 +236,10 @@ instrument; answers are logged to `measures.jsonl` and never written to agent me
 stored as data in `src/llm_island/measures/data/*.yaml`, each with its source citation. Answers given as
 whole-number floats or numeric strings are accepted; missing, non-numeric or out-of-range answers become
 `null` and are listed in the record's `missing_items`. Any missing answer logs a `parse_failure` event
-(`partial: true` if the rest of the reply parsed).
+(`partial: true` if the rest of the reply parsed). Scores are the mean of the (reverse-keyed) answers per
+subscale and in total; `bfi2s` and `esm_affect` have subscale scores only, since their subscales are
+distinct constructs. Tone ratings work the same way: an utterance the rater skipped is rated neutral and
+logged in a `parse_failure` event (`purpose: tone`, `partial: true`, `unrated_turns`).
 
 | Instrument (`measurement` key) | Construct | Level | Scale | Source |
 |---|---|---|---|---|

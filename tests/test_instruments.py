@@ -1,6 +1,8 @@
 import json
+from importlib import resources
 
 import pytest
+import yaml
 
 from llm_island.agents.agent import Agent
 from llm_island.agents.logics import make_logic
@@ -455,3 +457,23 @@ def test_due_instruments_schedules():
     assert due_instruments({"x": "twice_daily"}, 1, 5, 12, None, 5) == ["x"]
     assert due_instruments({"x": "twice_daily"}, 1, 11, 12, None, 5) == ["x"]
     assert due_instruments({}, 1, 7, 8, None, 5) == []
+
+
+@pytest.mark.parametrize("name", ["bfi2s", "esm_affect"])
+def test_instruments_of_distinct_constructs_have_no_total(name):
+    inst = Instrument.load(name)
+    scores = inst.score({it.id: 3 for it in inst.items})
+    assert "total" not in scores and scores  # subscales only
+
+
+@pytest.mark.parametrize("name", ["swls", "ghq12", "mems", "cohesion"])
+def test_single_construct_instruments_keep_total(name):
+    inst = Instrument.load(name)
+    assert inst.score({it.id: 3 for it in inst.items})["total"] is not None
+
+
+def test_instrument_total_flag_must_be_bool():
+    d = yaml.safe_load(resources.files("llm_island.measures").joinpath("data", "swls.yaml").read_text())
+    d["total"] = "no"
+    with pytest.raises(ValueError, match="total"):
+        Instrument.from_dict(d)

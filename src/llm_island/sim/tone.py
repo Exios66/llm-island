@@ -31,6 +31,8 @@ class ToneRating:
 
 
 def _valence(v) -> int:
+    if isinstance(v, bool):  # JSON true/false is not a valence (bool is an int subclass)
+        return 0
     try:
         f = float(v)
     except (TypeError, ValueError):
@@ -87,12 +89,21 @@ def rate_conversation(
     rumours: list[dict],
     *,
     max_tokens: int | None = None,
-) -> tuple[list[ToneRating], bool]:
-    """One rating per utterance; `ok` is False when the reply could not be parsed or matched."""
+) -> tuple[list[ToneRating], bool, list[int]]:
+    """One rating per utterance, plus `ok` and the turns left unrated.
+
+    An utterance the reply does not rate gets a neutral rating and is listed in the unrated
+    turns; `ok` is True only when every utterance was rated.
+    """
     if not conv.utterances:
-        return [], True
+        return [], True, []
     neutral = [ToneRating(u.turn, u.speaker_id) for u in conv.utterances]
-    by_name = {n.strip().lower(): i for i, n in names.items()}
+    every_turn = [u.turn for u in conv.utterances]
+    # Names that collide after trimming and lowercasing are ambiguous and map to no one.
+    by_name: dict[str, str | None] = {}
+    for aid, n in sorted(names.items()):
+        key = n.strip().lower()
+        by_name[key] = None if key in by_name else aid
     known_rumours = {str(r["id"]) for r in rumours}
 
     def to_id(v) -> str | None:
@@ -104,11 +115,11 @@ def rate_conversation(
     data = complete_json(client, prompt, purpose="tone", required=("ratings",),
                          max_tokens=max_tokens)  # fmt: skip
     if data is None or not isinstance(data["ratings"], list):
-        return neutral, False
+        return neutral, False, every_turn
 
-    raw = _match(data["ratings"], [u.turn for u in conv.utterances])
+    raw = _match(data["ratings"], every_turn)
     if not raw:
-        return neutral, False
+        return neutral, False, every_turn
 
     out: list[ToneRating] = []
     for base in neutral:
@@ -135,4 +146,5 @@ def rate_conversation(
                 else [],
             )
         )
-    return out, True
+    unrated = [t for t in every_turn if t not in raw]
+    return out, not unrated, unrated

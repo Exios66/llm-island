@@ -279,13 +279,16 @@ def test_psychometric_trajectories_cohorts():
         {"type": "measure", "agent_id": a, "day": 1, "tick": 7, "instrument": "swls",
          "level": "individual", "scores": {"total": v}} for a, v in [("a", 2), ("b", 4), ("c", 6)]
     ] + [{"type": "measure", "agent_id": "a", "day": 1, "tick": 3, "instrument": "esm_affect",
-          "level": "individual", "scores": {"anger": 2, "anxiety": 4, "happiness": 6, "total": 9}}])
+          "level": "individual", "scores": {"anger": 2, "anxiety": 4, "happiness": 6}}]
+      + [{"type": "measure", "agent_id": "a", "day": 1, "tick": 7, "instrument": "bfi2s",
+          "level": "individual", "scores": {"extraversion": 3.0}}])
     out = psychometric_trajectories(m, {"a", "b"})
     sw = out[out["instrument"] == "swls"].set_index("cohort")
     assert sw.loc["shocked", "mean"] == 3 and sw.loc["shocked", "n"] == 2
     assert sw.loc["control", "mean"] == 6
     assert "negative_affect" in set(out["score_name"]) and "total" not in set(
         out[out["instrument"] == "esm_affect"]["score_name"])
+    assert set(out[out["instrument"] == "bfi2s"]["score_name"]) == {"extraversion"}
     assert psychometric_trajectories(measures_to_long([]), set()).empty
 
 
