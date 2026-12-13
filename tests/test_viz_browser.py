@@ -790,6 +790,26 @@ SOCIAL_RECORD = """JSON.stringify({
   positions: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentWorld(a)) })"""
 
 
+# At tick __I__ (paused), pan the camera so the speakers sweep across the view, past its edges;
+# after each move record every shown bubble's anchor and box (vizTest.bubbleBoxes). The orbit
+# target is restored afterwards.
+EDGE_BUBBLES = """(async () => {
+  vizTest.setTick(__I__);
+  const o = VIZ.orbit, keep = o.target.clone(), cam = VIZ.world.camera, out = [];
+  const right = new THREE_V(), fwd = new THREE_V();
+  for (const dx of [-36, -27, -18, -9, 0, 9, 18, 27, 36]) for (const dz of [-24, 0, 24]) {
+    o.target.copy(keep); o.update(); cam.updateMatrixWorld();
+    right.setFromMatrixColumn(cam.matrixWorld, 0).setY(0).normalize();
+    fwd.setFromMatrixColumn(cam.matrixWorld, 2).setY(0).normalize();
+    o.target.addScaledVector(right, dx).addScaledVector(fwd, dz); o.update();
+    __FRAMES__
+    out.push(vizTest.bubbleBoxes());
+  }
+  o.target.copy(keep); o.update(); __FRAMES__
+  return JSON.stringify(out);
+})()""".replace("THREE_V", "VIZ.world.camera.position.constructor").replace("__FRAMES__", _FRAMES)
+
+
 def _at(i: int, phase: float | None = None) -> str:
     """JS: show tick index i (paused, phase 1, or the given phase) and record the social layer."""
     set_phase = "" if phase is None else f" VIZ.state.phase = {phase};"
@@ -931,6 +951,7 @@ def social_page(viz_town_run, tmp_path_factory):
               bubblePe: getComputedStyle(document.querySelector('#bubbles .bubble')).pointerEvents,
               hit: hit === canvas, labels }); })()""".replace("__I__", str(i_excl))
                          .replace("__FRAMES__", _FRAMES))),
+        ("edges", _eval(EDGE_BUBBLES.replace("__I__", str(busy)))),
         ("textures", _eval(f"""(async () => {{ const count = () => VIZ.world.renderer.info.memory.textures, out = [];
             for (const i of [0, {i_excl}, 0, {i_excl}, 0]) {{ vizTest.setTick(i); {_FRAMES} out.push([vizTest.signCount(), count()]); }}
             return out; }})()""")),
@@ -963,6 +984,25 @@ def test_bubbles_match_conversations(social_page):
     first, second, late, end = (texts[[c["id"] for c in digest["conversations"] if c["t"] == conv["t"]].index(conv["id"])]
                                 for texts in json.loads(r["spread"]))
     assert [first, second, late, end] == [conv["u"][0]["text"], conv["u"][1]["text"], conv["u"][-1]["text"], conv["u"][-1]["text"]]
+
+
+@needs_browser
+def test_bubbles_stay_inside_the_view_near_its_edges(social_page):
+    """A speaker near an edge of the view gets its whole bubble on screen (clamped 4 px inside
+    the layer); a speaker off screen keeps its bubble out of view."""
+    assert_clean(social_page["out"])
+    clamped = 0
+    for shot in json.loads(social_page["r"]["edges"]):
+        width, height = shot["size"]
+        for b in shot["boxes"]:
+            (x, y), (left, top, right, bottom) = b["anchor"], b["box"]
+            w, h = right - left, bottom - top
+            if not (0 <= x <= width and 0 <= y <= height):
+                continue
+            assert left >= 4 - 0.6 and top >= 4 - 0.6 and right <= width - 4 + 0.6 and bottom <= height - 4 + 0.6, (b, shot["size"])
+            if x - w / 2 < 4 or x + w / 2 > width - 4 or y - h < 4:
+                clamped += 1
+    assert clamped >= 1  # the sweep did bring speakers to an edge, where an unclamped box would be cut
 
 
 @needs_browser
