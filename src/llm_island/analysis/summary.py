@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import os
+import uuid
 from pathlib import Path
 
 import networkx as nx
@@ -15,7 +18,7 @@ from .load import RunData, load_run, read_jsonl
 from .network import network_metrics
 
 # Bump when summary.json's content changes, so cached summaries are recomputed.
-ANALYZER_VERSION = 3
+ANALYZER_VERSION = 4
 
 
 def _clean(v):
@@ -28,6 +31,46 @@ def _clean(v):
     if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
         return None
     return v
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write via a temp file and `os.replace`, so an interrupted write leaves the old file whole.
+
+    The temp file is created with mode 0o666 less the umask, as a plain write would be (mkstemp
+    would make it 0600), so other users and tools can read the result as before.
+    """
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _finite_float(text: str) -> float:
+    v = float(text)
+    if not math.isfinite(v):  # e.g. 1e400, which float() turns into inf
+        raise ValueError(f"non-finite number {text}")
+    return v
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"non-finite number {name}")
+
+
+def _read_cached_summary(path: Path) -> dict | None:
+    """The parsed summary.json, or None if it cannot be read, is not a JSON object, or holds a
+    non-finite number. `summarize_run` writes NaN and infinities as null, so a cache holding
+    NaN, Infinity or an overflowing literal was not written by it and is recomputed."""
+    try:
+        cached = json.loads(path.read_text(), parse_constant=_reject_constant, parse_float=_finite_float)
+    except (OSError, ValueError):
+        return None
+    return cached if isinstance(cached, dict) else None
 
 
 def _mean_or_none(s: pd.Series) -> float | None:
@@ -129,16 +172,16 @@ def summarize_run(run_dir: str | Path) -> dict:
                "excluded_agents": sorted(run.excluded_agents), "contagion": cont,
                "headline": headline}
     summary = _clean(summary)
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True))
+    _write_text_atomic(out_dir / "summary.json", json.dumps(summary, indent=2, sort_keys=True))
     return summary
 
 
 def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.DataFrame:
     """One row per run below `exp_dir`, written to `summary.csv`.
 
-    A run's `metrics/summary.json` is reused unless it is missing, older than the run's
-    `events.jsonl`, written by another `ANALYZER_VERSION`, or `force` is set; then the run
-    is summarised again.
+    A run's `metrics/summary.json` is reused unless it is missing, unreadable, older than the
+    run's `events.jsonl`, written by another `ANALYZER_VERSION`, or `force` is set; then the
+    run is summarised again.
     """
     exp_dir = Path(exp_dir)
     rows = []
@@ -147,8 +190,9 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
         sj = run_dir / "metrics" / "summary.json"
         summary = None
         if not force and sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime:
-            cached = json.loads(sj.read_text())
-            if cached.get("analyzer_version") == ANALYZER_VERSION:
+            cached = _read_cached_summary(sj)
+            if (cached is not None and cached.get("analyzer_version") == ANALYZER_VERSION
+                    and isinstance(cached.get("headline"), dict)):
                 summary = cached
         if summary is None:
             summary = summarize_run(run_dir)

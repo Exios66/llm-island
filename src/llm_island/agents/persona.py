@@ -6,10 +6,11 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
-import tempfile
 import threading
 import time
+import uuid
 import warnings
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -72,11 +73,14 @@ class Persona:
 
     @classmethod
     def from_dict(cls, d: dict) -> Persona:
+        traits = {k: float(v) for k, v in d["traits"].items()}
+        if not all(math.isfinite(v) for v in traits.values()):
+            raise ValueError(f"non-finite trait in persona {d['id']!r}")
         return cls(
             id=d["id"],
             name=d["name"],
             age=int(d["age"]),
-            traits={k: float(v) for k, v in d["traits"].items()},
+            traits=traits,
             worldview=d.get("worldview", ""),
             reaction_style=d.get("reaction_style", ""),
             formative_memories=list(d.get("formative_memories", [])),
@@ -313,13 +317,15 @@ def _read_cache(cache_path: Path, key: dict) -> list[Persona] | None:
         blob = json.loads(cache_path.read_text(encoding="utf-8"))
         if all(blob.get(k) == v for k, v in key.items()):
             return [Persona.from_dict(d) for d in blob["personas"]]
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         pass  # unreadable cache: regenerate
     return None
 
 
 def _write_atomic(path: Path, text: str) -> None:
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    # Mode 0o666 less the umask, as a plain write would give (mkstemp would make it 0600).
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)

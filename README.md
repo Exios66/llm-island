@@ -299,7 +299,9 @@ shock: `shock_type`, `day`, `tick`, `n_targets`, `ok`, and for a betrayal the am
 `shock_targets` (everyone any shock targeted), `shocked_cohort` (see the shock reference), `control_cohort` and `excluded_agents`. The
 headline keys are the columns of `summary.csv`. Cohort comparisons (`swls_*`, `trajectories.csv`)
 compare the shocked cohort with the control cohort: every agent a shock logged as a control (eligible
-but not targeted), minus the shocked cohort; everyone when the run had no shock. Agents in neither
+but not targeted), minus the shocked cohort and minus every agent any shock targeted (in a multi-shock
+run, the agents told by an exclusion, leader change, betrayal or rumour are exposed even though they
+are not its shocked cohort); everyone when the run had no shock. Agents in neither
 cohort (for a job loss, those who never had a job) are left out.
 
 | Headline key | Group phenomenon it indexes |
