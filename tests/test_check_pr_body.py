@@ -152,6 +152,15 @@ FIXES = [
     ("16 zero of five is no result", body(How_it_was_verified="- `python -m pytest -q`: 0/5 passed"), SRC, "number"),
     ("16 five of zero is no result", body(How_it_was_verified="- `python -m pytest -q`: 5/0 passed"), SRC, "number"),
     ("16 three of five ok", body(How_it_was_verified="- `python -m pytest -q`: 3/5 passed"), SRC, None),
+    ("17 bracketed alt text is an image", body(Evidence="![Run view [new] of the whole thing after the change](https://x.io/a.png)\n" + LOG_IMG), SRC, None),
+    ("17 escaped bracket in alt is an image", body(Evidence="![Run view a \\] b after the change](https://x.io/a.png)\n" + LOG_IMG), SRC, None),
+    ("17 deeply nested alt is not an image", body(Evidence="![a [[[[b]]]] c](https://x.io/a.png)\n" + LOG_IMG), SRC, "behaviour screenshot"),
+    ("18 heading indented by three spaces", body(Summary="Text\n   ## Extra"), SRC, "Unknown section"),
+    ("18 heading indented by four spaces is not one", body(Summary="Text\n    ## Extra"), SRC, None),
+    ("18 tab indented heading is not one", body(Summary="Text\n\t## Extra"), SRC, None),
+    ("19 OK zero tests is no result", body(How_it_was_verified="- `python -m unittest`: OK (0 tests)"), SRC, "number"),
+    ("19 OK ten tests is a result", body(How_it_was_verified="- `python -m unittest`: OK (10 tests)"), SRC, None),
+    ("19 OK zero tests alt is no log", body(Evidence=BEHAVIOUR_IMG + "\n![unittest: OK (0 tests)](https://x.io/b.png)"), SRC, "test-log screenshot"),
     ("14 failed only alt is a test log", body(Evidence=BEHAVIOUR_IMG + "\n![pytest -q: 3 failed](https://x.io/b.png)"), SRC, None),
     # 15: comment markers inside code are literal text
     ("15 open marker in inline code", body(Summary="The `<!--` token."), SRC, None),
@@ -278,7 +287,7 @@ def test_cli_env_and_changed_files(tmp_path):
 LINEAR_UNITS = [
     "<a ", '<a "', "<a '", "<a \"x\" '", "<a href='x' <b ", "` ", "`` ` ", "<!-- ` ", "`<!--\n", "```\n<!--\n~~~\n",
     "` <!--", "`\n", "<!-- ", "![", "![a](", "![a](b ", "![a](b", "](a.mp4", "](a.mp4)", "](aaa", "\n", "## ", "## a ",
-    "- [x] a ", "- [", "[x] ", "] ", "1 ", "1/", "exit ", "\\`", "\\", "&#x", "%2", "\u200b",
+    "- [x] a ", "- [", "![[]", "![a [b] ", "![\\]", "![[[[[]", "[x] ", "] ", "1 ", "1/", "exit ", "\\`", "\\", "&#x", "%2", "\u200b",
     "https://github.com/user-attachments/assets/a \t", "\t ", "- [x] x\n",
 ]
 
@@ -313,6 +322,8 @@ def test_single_huge_whitespace_runs_are_linear():
 def test_media_scanners_match_documented_semantics():
     assert checker.md_images("x ![alt text](<https://a.io/i.png> \"t\") y") == [(2, 39, "alt text", "https://a.io/i.png")]
     assert checker.md_images("![a](") == []
+    assert checker.md_images("![a [b] c](u)")[0][2:] == ("a [b] c", "u")
+    assert checker.md_images("![a \\] c](u)")[0][2:] == ("a \\] c", "u")
     assert checker.media_links("[v](https://a.io/v.mp4?x=1) [w](https://a.io/w.txt)") == ["https://a.io/v.mp4"]
     assert checker.code_spans("a `b` ``c ` d`` e `f") == [(2, 5), (6, 15)]
 

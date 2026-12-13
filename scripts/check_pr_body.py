@@ -40,6 +40,8 @@ PLACEHOLDER_LINE = re.compile(
     r"^(todo|tbd|fixme|wip)\b|^lorem ipsum|^n/?a\.?$|^(\.{2,}|\u2026|-+|x+|\?+|_+)$", re.I
 )
 
+ALT_TOKEN = re.compile(r"\\.|\[|\]", re.S)
+MAX_ALT, MAX_ALT_DEPTH = 1000, 3
 IMG_URL = re.compile(r"\s*<?([^\s>]{0,2048})")
 TAG_START = re.compile(r"<[a-zA-Z][a-zA-Z0-9]*(?=[\s/>])")
 TAG_DELIM = re.compile(r"[>\"']")
@@ -49,13 +51,13 @@ TICK_RUN = re.compile(r"`+")
 RESULT_NUMBER = re.compile(
     r"\b(?!0+\b)\d+\s*/\s*(?!0+\b)\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
     r"|(?<!/)\b(?!0+\b)\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
-    r"|\bOK\s*\(\d+\s+tests?\)"
+    r"|\bOK\s*\((?!0+\s)\d+\s+tests?\)"
     r"|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
     re.I,
 )
 TEST_COMMAND = re.compile(r"pytest|scripts/ci|unittest", re.I)
 TEST_RESULT = re.compile(
-    r"\b(?!0+\b)\d+\s+(?:tests?\s+)?passed\b|\b\d+\s+(?:tests?\s+)?failed\b|\bOK\s*\(\d+\s+tests?\)|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
+    r"\b(?!0+\b)\d+\s+(?:tests?\s+)?passed\b|\b\d+\s+(?:tests?\s+)?failed\b|\bOK\s*\((?!0+\s)\d+\s+tests?\)|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
     re.I,
 )
 SESSION_LINK = re.compile(r"claude\.(?:ai|com)/code/session", re.I)
@@ -238,18 +240,32 @@ def code_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _alt_end(text: str, start: int) -> int:
+    """Index of the ']' closing alt text that begins at start, or -1. Allows balanced [..] (depth <= 3) and
+    backslash escapes; alt text is capped at 1000 characters. Cost is bounded per call."""
+    depth = 0
+    for m in ALT_TOKEN.finditer(text, start, start + MAX_ALT + 1):
+        t = m.group()
+        if t == "[":
+            depth += 1
+            if depth > MAX_ALT_DEPTH:
+                return -1
+        elif t == "]":
+            if depth == 0:
+                return m.start()
+            depth -= 1
+    return -1
+
+
 def md_images(text: str):
-    """Markdown images ![alt](url ...) as (start, end, alt, url); url is capped at 2048 characters. Linear."""
-    found, pos, rb, cp = [], 0, -1, -1
+    """Markdown images ![alt](url ...) as (start, end, alt, url); url is capped at 2048 characters."""
+    found, pos, cp = [], 0, -1
     while True:
         i = text.find("![", pos)
         if i < 0:
             break
-        if rb < i + 2:
-            rb = text.find("]", i + 2)
-            if rb < 0:
-                break
-        if text[rb + 1 : rb + 2] != "(":
+        rb = _alt_end(text, i + 2)
+        if rb < 0 or text[rb + 1 : rb + 2] != "(":
             pos = i + 1
             continue
         if cp < rb + 2:
@@ -311,9 +327,10 @@ def parse_checkbox(line: str):
 
 def parse_heading(line: str):
     """Lower-cased name of a '## Name' heading (closing #s dropped), else None. Linear."""
-    if not line.startswith("##"):
+    indent = len(line) - len(line.lstrip(" "))
+    if indent > 3 or not line[indent:].startswith("##"):
         return None
-    rest = line[2:]
+    rest = line[indent + 2 :]
     body = rest.lstrip(" \t")
     k = len(rest) - len(body)
     if k == 0:
