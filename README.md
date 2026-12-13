@@ -229,7 +229,7 @@ scope's members, otherwise everyone. A shock that tells every eligible agent has
 
 | Type | `params` | Who observes | What it manipulates |
 |---|---|---|---|
-| `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice ("you no longer work there"); removed from their workplace; `employed=false`; anyone at the workplace goes home at that tick (paper manipulation) |
+| `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice ("you no longer work there"); removed from their workplace; `employed=false`; anyone at the workplace goes home at that tick (paper manipulation). An agent named in `targets.agents` who has no job at that tick is skipped and listed in `details.not_employed` (whether they still have one can depend on the run seed) |
 | `mugging` | `item` (default `phone`), `place` | Targeted agents | Item removed from their possessions; acute personal event (paper manipulation) |
 | `resource_scarcity` | `resource` (required), `quantity`, `regen_per_day` | Targets among the resource's eligible members | Stock and/or regrowth cut; scarcity becomes public knowledge |
 | `rumour` | `claim` (required), `about` (agent id), `id` | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |

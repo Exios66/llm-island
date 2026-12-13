@@ -159,3 +159,16 @@ def test_from_json_rejects_wrong_field_types(field, value):
 def test_from_json_rejects_a_non_object():
     with pytest.raises(TypeError, match="JSON object"):
         Scenario.from_json("[1, 2]")
+
+
+def test_job_loss_with_named_agents_is_generated():
+    # Task 8 fixed the `_job_loss` KeyError for named agents without a job, so the generator no
+    # longer avoids `targets.agents` on job losses, alone or shared from the shock before.
+    named = shared = 0
+    for tier in TIERS:
+        for s in range(200):
+            shocks = generate(s, tier).config["shocks"]
+            named += sum(x["type"] == "job_loss" and "agents" in x["targets"] for x in shocks)
+            shared += (len(shocks) >= 2 and shocks[1]["type"] == "job_loss"
+                       and "agents" in shocks[1]["targets"] and shocks[1]["targets"] == shocks[0]["targets"])
+    assert named >= 5 and shared >= 1

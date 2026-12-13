@@ -1085,3 +1085,27 @@ def test_leader_moved_from_a_workplace_it_led_is_logged_and_schema_valid(smoke_d
     ev = next(e for e in events_of(run_dir, "shock") if e["shock_type"] == "leader_change")
     assert ev["details"]["left"] == [{"id": "w01", "leader": "a08"}]
     assert check_log_schema(RunContext(scenario=None, run_dir=run_dir)) == []
+
+
+@pytest.mark.parametrize("named", ["a05", "a01"])  # w00 = a04 a05 a07; a01 never has a job
+def test_job_loss_naming_an_agent_without_a_job_skips_them(smoke_dict, tmp_path, named):
+    # A job loss lays off only the employed. Whether a named agent still has a job can depend on
+    # the run seed (an earlier random job_loss), so a named agent without one is skipped and
+    # listed in details.not_employed: validation and every seed's run complete.
+    from llm_island.sim.runner import validate_run_config
+
+    cfg = _job_loss_then_workplace_leader(smoke_dict, "a09", {"fraction": 0.5})
+    cfg.shocks[1] = cfg.shocks[1].model_copy(
+        update={"type": "job_loss", "params": {}, "targets": {"agents": [named]}})
+    cfg = cfg.model_copy(update={"seeds": [1, 2, 3, 4]})
+    validate_run_config(cfg)
+    runs = run_experiment(cfg, tmp_path)
+    assert not runs.failed and len(runs) == 4
+    skipped = []
+    for run_dir in runs:
+        first, second = [e for e in events_of(run_dir, "shock") if e["shock_type"] == "job_loss"]
+        laid_off = named in first["targets"] or named == "a01"
+        assert second["targets"] == ([] if laid_off else [named])
+        assert second["details"].get("not_employed", []) == ([named] if laid_off else [])
+        skipped.append(laid_off)
+    assert any(skipped)

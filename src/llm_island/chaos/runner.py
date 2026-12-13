@@ -15,8 +15,8 @@ Shrinking must keep the regression's meaning: it fails before the fix and passes
 - A shrink candidate counts as still failing only when it shows the *same failure*: a
   violation with the same `failure_signature` (invariant id plus the detail with quoted
   text and numbers masked). Otherwise a shrink could hop to a different bug under the same
-  invariant id, e.g. a gate that wrongly rejects a valid config shrinking into the
-  `_job_loss` KeyError, and the saved file would fail even after the first bug is fixed.
+  invariant id, e.g. a gate that wrongly rejects a valid config shrinking into a crash in
+  a shock handler, and the saved file would fail even after the first bug is fixed.
 - Scenarios with `expect == "config_error"` are never shrunk. Their defect is a single
   planted mutation (`scenario._mutate`) that the shrinker cannot tell apart from the rest of
   the config; dropping it (a shock, an instrument) leaves a valid config that "fails"

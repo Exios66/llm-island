@@ -478,3 +478,26 @@ def test_was_member_tracks_initial_and_added_members():
     w.structure.add_member("group", "g00", "a9")
     w.structure.remove_member("group", "g00", "a9")
     assert w.structure.was_member("group", "g00", "a9")
+
+
+def test_job_loss_skips_named_agents_without_a_job():
+    # targets.agents replaces the eligibility pool; for a job loss only the employed can be laid
+    # off, so a named agent with no employer is skipped (and listed), not a KeyError.
+    w = make_world()
+    on_payroll = sorted(a for wp in w.structure.workplaces for a in wp.member_ids)
+    jobless = sorted(set(IDS) - set(on_payroll))
+    assert jobless
+    named = [jobless[0], on_payroll[0]]
+    ev = apply_shock(w, shock("job_loss", targets={"agents": named}), 9, rng())
+    assert ev["targets"] == [on_payroll[0]]
+    assert ev["details"]["not_employed"] == [jobless[0]]
+    assert not w.agents[jobless[0]].obs and jobless[0] not in ev["controls"]
+    assert not w.agents[on_payroll[0]].employed
+    again = apply_shock(w, shock("job_loss", targets={"agents": [on_payroll[0]]}), 10, rng())
+    assert again["targets"] == [] and again["details"]["not_employed"] == [on_payroll[0]]
+
+
+def test_job_loss_without_skipped_agents_has_no_not_employed_key():
+    w = make_world()
+    ev = apply_shock(w, shock("job_loss", targets={"fraction": 0.5}), 9, rng())
+    assert "not_employed" not in ev["details"]

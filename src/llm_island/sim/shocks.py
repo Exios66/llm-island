@@ -176,7 +176,14 @@ def _job_loss(world: World, shock: ShockConfig, tick: int, rng):
         for a in w.member_ids:
             employer.setdefault(a, w)
     pool = [a for a in sorted(world.agents) if world.agents[a].employed and a in employer]
-    targets = select_targets(world, shock.targets, rng, pool)
+    # `targets.agents` replaces the pool, but only the employed can be laid off. A named agent
+    # without a job is skipped and listed, not an error: whether they still have one can depend
+    # on the run seed (an earlier random job_loss), which validation's dry run cannot know.
+    selector = dict(shock.targets or {})
+    not_employed = sorted({a for a in selector.get("agents") or [] if a not in pool})
+    if not_employed:
+        selector["agents"] = [a for a in selector["agents"] if a in pool]
+    targets = select_targets(world, selector, rng, pool)
     for a in targets:
         w = employer[a]
         world.agents[a].employed = False
@@ -185,7 +192,10 @@ def _job_loss(world: World, shock: ShockConfig, tick: int, rng):
             tick, f"You received a termination notice from {w.name}: you have been laid off "
                   f"and your role has been replaced by {reason}. You no longer work there.",
             IMPORTANCE["job_loss"])
-    return targets, {"reason": reason, "workplaces": {a: employer[a].id for a in targets}}, pool
+    details: dict[str, Any] = {"reason": reason, "workplaces": {a: employer[a].id for a in targets}}
+    if not_employed:
+        details["not_employed"] = not_employed
+    return targets, details, pool
 
 
 def _mugging(world: World, shock: ShockConfig, tick: int, rng):

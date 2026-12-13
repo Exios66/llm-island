@@ -236,10 +236,8 @@ def _resources(rng: np.random.Generator, n_groups: int) -> list[dict]:
     return out
 
 
-def _targets(rng: np.random.Generator, n: int, n_groups: int, *, allow_agents: bool = True) -> dict:
+def _targets(rng: np.random.Generator, n: int, n_groups: int) -> dict:
     kind = _pick(rng, ("all", "fraction", "agents", "scope", "exclude"))
-    if kind == "agents" and not allow_agents:
-        kind = "all"
     if kind == "fraction":
         return {"fraction": float(_pick(rng, (0.0, 0.3, 0.5, 1.0)))}
     if kind == "agents":
@@ -294,10 +292,7 @@ def _shock(rng: np.random.Generator, kind: str, n: int, n_groups: int, resources
         if _chance(rng, 0.4):
             effects.append({"op": "set_leader", "scope": group_scope, "agent": agent})
         params = {"text": _pick(rng, HOSTILE_TEXT), "effects": effects}
-    # Known product bug (reported, not fixed here): `job_loss` with `targets.agents` naming an agent
-    # who is not employed crashes with KeyError, because select_targets ignores the employed pool
-    # for explicit agent lists. Until it is fixed, generated job_loss shocks avoid `agents` targets.
-    targets = _targets(rng, n, n_groups, allow_agents=kind != "job_loss")
+    targets = _targets(rng, n, n_groups)
     return {"type": kind, "day": day, "tick": tick, "targets": targets, "params": params}
 
 
@@ -313,8 +308,7 @@ def _shocks(rng: np.random.Generator, n: int, days: int, tpd: int, n_groups: int
         elif when == "same_tick" and out:
             day, tick = out[-1]["day"], out[-1]["tick"]
         out.append(_shock(rng, kind, n, n_groups, resources, day, tick))
-    if (len(out) >= 2 and _chance(rng, 0.3)  # shocks that share a target
-            and (out[1]["type"] != "job_loss" or "agents" not in out[0]["targets"])):
+    if len(out) >= 2 and _chance(rng, 0.3):  # shocks that share a target
         out[1]["targets"] = copy.deepcopy(out[0]["targets"])
     return out
 
