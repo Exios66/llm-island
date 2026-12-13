@@ -79,9 +79,48 @@ def test_clean_scenario_has_no_violations(seed, tmp_path):
     assert result.seconds > 0
 
 
-def test_base_scenario_exercises_every_invariant(base):
-    assert inv.check_locality(base) == [] and inv.check_measurement_isolation(base) == []
-    assert base.unexercised == frozenset()
+def test_base_scenario_exercises_every_invariant(base, tmp_path):
+    from llm_island.chaos.execute import check
+
+    ctx = _copy(base, tmp_path)
+    assert check(ctx, ALL_IDS) == []
+    assert ctx.unexercised == frozenset()
+    assert ctx.checks["locality.comparisons"] > 0
+    assert ctx.checks["resources.conservation_checks"] > 0
+
+
+def test_scenario_result_reports_check_counts(tmp_path):
+    result = run_scenario(generate(BASE_SEED, "fast"), tmp_path, only={"locality", "resources"})
+    assert set(result.checks) == {"locality.comparisons", "resources.cap_checks",
+                                  "resources.conservation_checks"}  # fmt: skip
+    assert result.checks["locality.comparisons"] > 0
+    assert result.checks["resources.cap_checks"] == 0  # no rule is ever adopted in this run
+
+
+def test_read_events_names_the_file_and_read_records_skips_bad_lines(tmp_path):
+    path = tmp_path / "x.jsonl"
+    path.write_text('{"a": 1}\n{broken\n\n[1, 2]\n{"b": NaN}\n', encoding="utf-8")
+    records, problems = inv.read_events(path)
+    assert len(records) == 2 and len(problems) == 2
+    assert problems[0].startswith("x.jsonl line 2 is not valid JSON")
+    assert problems[1].startswith("x.jsonl line 4 is not a JSON object")
+    assert inv.read_records(path) == records
+    assert inv.read_records(tmp_path / "missing.jsonl") == []
+
+
+def test_audit_and_analysis_leave_the_logs_unchanged(base, tmp_path):
+    """They write only `audit/` and `metrics/`, so no other checker sees their output."""
+    ctx = _copy(base, tmp_path)
+
+    def snapshot():
+        return {p.relative_to(ctx.run_dir).as_posix(): p.read_bytes()
+                for p in sorted(ctx.run_dir.rglob("*")) if p.is_file()}  # fmt: skip
+
+    before = snapshot()
+    assert inv.check_audit(ctx) == [] and inv.check_analysis(ctx) == []
+    after = snapshot()
+    assert {k: v for k, v in after.items() if k in before} == before
+    assert {k.split("/")[0] for k in set(after) - set(before)} == {"audit", "metrics"}
 
 
 def test_unexercised_invariants_are_not_counted_as_run(tmp_path):
@@ -604,6 +643,17 @@ def test_locality_ignores_canaries_already_in_prompts(base, tmp_path):
     assert inv.check_locality(ctx) == []
 
 
+def test_locality_unexercised_when_no_comparison_runs(base, tmp_path):
+    """A spoken canary with no later prompt of its tick to compare against checks nothing."""
+    ctx = _copy(base, tmp_path)
+    calls = _records(ctx.run_dir / "llm_calls.jsonl")
+    i, _ = _introduced(calls, "narration")
+    _write(ctx.run_dir / "llm_calls.jsonl", calls[: i + 1])
+    assert inv.check_locality(ctx) == []
+    assert ctx.checks["locality.comparisons"] == 0
+    assert "locality" in ctx.unexercised
+
+
 def test_locality_unexercised_without_spoken_canaries(base, tmp_path):
     ctx = _copy(base, tmp_path)
     path = ctx.run_dir / "llm_calls.jsonl"
@@ -695,6 +745,7 @@ def test_resources_cap_binds_from_the_tick_after_adoption(base, tmp_path, offset
     found = inv.check_resources(ctx)
     assert bool(found) == breach
     assert all(v.detail.startswith("cap breach") for v in found)
+    assert ctx.checks["resources.cap_checks"] == int(breach)  # the one take, if a cap was in force
 
 
 def test_resources_conservation_starts_from_the_configured_stock(base, tmp_path):
@@ -902,18 +953,20 @@ def test_audit_sampling(base, tmp_path, monkeypatch, tier, seed, only, audited):
 # --- analysis ------------------------------------------------------------------------------
 
 
-def test_analysis_detects_nonfinite(base, monkeypatch):
-    assert inv.check_analysis(base) == []
+def test_analysis_detects_nonfinite(base, tmp_path, monkeypatch):
+    ctx = _copy(base, tmp_path)
+    assert inv.check_analysis(ctx) == []
     monkeypatch.setattr(inv, "summarize_run", lambda run_dir: {
         "x": float("nan"), "headline": {"y": [1.0, float("inf"), 10**400, None, True]}})
-    found = inv.check_analysis(base)
+    found = inv.check_analysis(ctx)
     assert [v.detail for v in found] == ["non-finite number summary.headline.y[1] = inf",
                                          "non-finite number summary.x = nan"]
 
 
-def test_analysis_raising_is_a_violation(base, monkeypatch):
+def test_analysis_raising_is_a_violation(base, tmp_path, monkeypatch):
     def boom(run_dir):
         raise ValueError("planted")
 
     monkeypatch.setattr(inv, "summarize_run", boom)
-    assert inv.check_analysis(base) == [Violation("analysis", "summarize_run raised ValueError: planted")]
+    found = inv.check_analysis(_copy(base, tmp_path))
+    assert found == [Violation("analysis", "summarize_run raised ValueError: planted")]

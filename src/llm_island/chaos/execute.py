@@ -30,6 +30,7 @@ class ScenarioResult:
     modes_seen: dict[str, int] = field(default_factory=dict)
     invariants_run: list[str] = field(default_factory=list)
     seconds: float = 0.0
+    checks: dict[str, int] = field(default_factory=dict)  # comparisons made, see RunContext.checks
 
 
 def selected(only: set[str] | None) -> list[str]:
@@ -169,4 +170,5 @@ def run_scenario(sc: Scenario, workdir: Path, only: set[str] | None = None) -> S
         violations += [Violation("log_schema", f"modes_seen: {p}") for p in problems]
     run = [name for name in names if name not in ctx.unexercised]
     return ScenarioResult(scenario_id=sc.id, violations=violations, modes_seen=modes,
-                          invariants_run=run, seconds=time.perf_counter() - t0)  # fmt: skip
+                          invariants_run=run, seconds=time.perf_counter() - t0,
+                          checks=dict(sorted(ctx.checks.items())))  # fmt: skip

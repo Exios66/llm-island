@@ -6,6 +6,11 @@ Checkers must never report a violation on a correct run: where an invariant cann
 exactly from the logs, the checker implements a weaker sound version and says so. A checker
 with nothing to check in a run (no run directory, no canary to follow, an audit outside the
 sample) records itself in `RunContext.unexercised` and is not counted as run.
+
+`audit` and `analysis` run product code that writes `audit/` and `metrics/` into the run
+directory. Neither writes a `.jsonl` file or touches the streams `determinism` and
+`concurrency` compare, so the checkers' order does not matter
+(`test_audit_and_analysis_leave_the_logs_unchanged`).
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ import numbers
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from llm_island.analysis.load import load_run
@@ -98,6 +103,9 @@ class RunContext:
     # Selected invariants that found nothing to check in this run (e.g. no canary to follow);
     # they are not counted as run, so a batch where one is never exercised is caught.
     unexercised: frozenset[str] = frozenset()
+    # How many comparisons some checkers made ("<invariant>.<what>" -> n), so a batch can tell
+    # whether a branch (e.g. a cap check) is ever reached by real runs.
+    checks: dict[str, int] = field(default_factory=dict)
 
 
 Checker = Callable[[RunContext], list[Violation]]
@@ -133,7 +141,8 @@ def read_jsonl(path: Path) -> list[dict]:
 
 
 def read_events(path: Path) -> tuple[list[dict], list[str]]:
-    """The event objects of `events.jsonl`, plus a problem description per unusable line."""
+    """The JSON objects of a JSONL file such as `events.jsonl`, plus a problem description
+    (naming the file) per unusable line."""
     events, problems = [], []
     for no, line in enumerate(path.read_text(encoding="utf-8", errors="replace").split("\n"), 1):
         if not line:
@@ -141,13 +150,19 @@ def read_events(path: Path) -> tuple[list[dict], list[str]]:
         try:
             rec = json.loads(line)
         except ValueError as e:
-            problems.append(f"events.jsonl line {no} is not valid JSON ({e}): {snippet(line)!r}")
+            problems.append(f"{path.name} line {no} is not valid JSON ({e}): {snippet(line)!r}")
             continue
         if isinstance(rec, dict):
             events.append(rec)
         else:
-            problems.append(f"events.jsonl line {no} is not a JSON object: {snippet(line)!r}")
+            problems.append(f"{path.name} line {no} is not a JSON object: {snippet(line)!r}")
     return events, problems
+
+
+def read_records(path: Path) -> list[dict]:
+    """The JSON objects of a JSONL file, skipping lines that are not one (`log_schema`
+    reports those), or [] if the file is missing."""
+    return read_events(path)[0] if path.exists() else []
 
 
 def call_records(run_dir: Path, name: str = "llm_calls.jsonl") -> list[dict]:
@@ -283,22 +298,9 @@ def not_exercised(ctx: RunContext, name: str) -> list[Violation]:
     return []
 
 
-def read_records(path: Path) -> list[dict]:
-    """The JSON objects of a JSONL file, skipping lines that are not one (`log_schema`
-    reports those), or [] if the file is missing."""
-    if not path.exists():
-        return []
-    out = []
-    for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(rec, dict):
-            out.append(rec)
-    return out
+def tally(ctx: RunContext, key: str, n: int) -> None:
+    """Record that a checker made `n` comparisons of kind `key` (replacing an earlier count)."""
+    ctx.checks = {**ctx.checks, key: n}
 
 
 def capped(name: str, details: list[str]) -> list[Violation]:
@@ -400,7 +402,9 @@ def check_locality(ctx: RunContext) -> list[Violation]:
     holds it (for an utterance, else the speaker's location). Allowed to see it: everyone at
     that place, and for an utterance the conversation's participants. No call of the same
     tick after the origin may carry the canary in the prompt of any other agent (calls with
-    an `agent_id`). A run where no such canary was introduced has nothing to check.
+    an `agent_id`). Each such call is one comparison (`checks["locality.comparisons"]`); a
+    run with none (no such canary, or none with an outsider's call later in its tick) has
+    checked nothing and is unexercised.
     """
     if ctx.run_dir is None:
         return not_exercised(ctx, "locality")
@@ -435,20 +439,25 @@ def check_locality(ctx: RunContext) -> list[Violation]:
             continue
         allowed |= {a for a, loc in locations.items() if loc == place}
         spread[c] = (phases[i], place, allowed, tick_ev)
-    found = []
+    found, compared = [], 0
     for j, rec in enumerate(calls):
         agent = rec.get("agent_id")
         if agent is None:
             continue
-        for c in sorted(prompts[j] & spread.keys()):
-            phase, place, allowed, tick_ev = spread[c]
+        for c, (phase, place, allowed, tick_ev) in spread.items():
             if phases[j] != phase or j <= followed[c] or agent in allowed:
+                continue
+            compared += 1  # an outsider's prompt in the canary's tick: it must not hold it
+            if c not in prompts[j]:
                 continue
             where = _locations(tick_ev).get(agent)
             found.append(f"canary {c} from the {calls[followed[c]]['purpose']} at {place!r} (day "
                          f"{tick_ev.get('day')}, tick {tick_ev.get('tick')}) reached the "
                          f"{snippet(str(rec.get('purpose')))} prompt of {snippet(str(agent))!r} "
                          f"(call {j + 1}), who was at {where!r}")  # fmt: skip
+    tally(ctx, "locality.comparisons", compared)
+    if not compared:
+        return not_exercised(ctx, "locality")
     return capped("locality", found)
 
 
@@ -531,6 +540,7 @@ def check_resources(ctx: RunContext) -> list[Violation]:
     adopted = [(e.get("tick"), e.get("resource"), _number(e.get("max_take_per_agent_per_day")))
                for e in events if e.get("type") == "rule" and e.get("event") == "adopted"]  # fmt: skip
     taken: dict[tuple, float] = defaultdict(float)
+    cap_checks = conservation_checks = 0
     flows: dict[tuple, float] = defaultdict(float)  # (resource, day) -> contributions - takes
     for r in records:
         if r.get("type") != "ledger":
@@ -553,6 +563,7 @@ def check_resources(ctx: RunContext) -> list[Violation]:
         taken[key] += amount
         caps = [cap for t, res, cap in adopted if res == name and isinstance(t, int)
                 and isinstance(tick, int) and t < tick and cap is not None]  # fmt: skip
+        cap_checks += bool(caps)
         if caps and taken[key] > caps[-1] + STOCK_TOLERANCE:
             found.append(f"cap breach: {snippet(str(key[0]))!r} took {taken[key]:g} {name!r} on day "
                          f"{day} without force, over the adopted cap of {caps[-1]:g} in force at "
@@ -575,12 +586,15 @@ def check_resources(ctx: RunContext) -> list[Violation]:
                 if q_prev is not None:
                     start = q_prev + regen if capacity is None else min(capacity, q_prev + regen)
                     expected = start + flows[(name, day)]
+                    conservation_checks += 1
                     if abs(q - expected) > STOCK_TOLERANCE:
                         found.append(f"stock not conserved: {name!r} holds {q:g} at the end of day "
                                      f"{day}, expected {expected:g} ({q_prev:g} after day {day - 1}, "
                                      f"regen {regen:g}, capacity {capacity!r}, net ledger "
                                      f"{flows[(name, day)]:g})")  # fmt: skip
             prev = row
+    tally(ctx, "resources.cap_checks", cap_checks)
+    tally(ctx, "resources.conservation_checks", conservation_checks)
     return capped("resources", found)
 
 
