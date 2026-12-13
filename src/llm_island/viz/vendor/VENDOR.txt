@@ -1,0 +1,11 @@
+Vendored file: three.module.min.js (+ three.LICENSE)
+Package: three
+Version: 0.170.0
+Tarball: https://registry.npmjs.org/three/-/three-0.170.0.tgz
+Tarball sha256: 4a608a355dcaba72e0e5383cdc814303f5b6060b43c238cdf6932dceb699238d
+File: package/build/three.module.min.js (691648 bytes)
+File sha256: 08fd7545d13d2c7fb65ab691530a802dafefd638596501854f267d0fb13c39e7
+Licence file: package/LICENSE (three.LICENSE)
+Licence sha256: 4c40a1ef62450b857c3b2aaf294936304cd552d965fbcd9d32d4c5bcf4ba4454
+Why r170: the last release with a single-file, import-free ES module build (r171+ split it).
+Do not edit the vendored file; the build checks its sha256 on every run.
