@@ -245,11 +245,41 @@ def test_cache_key_changes_with_generator_sampling_settings(smoke_dict):
 
     base = ExperimentConfig.model_validate(smoke_dict)
     keys = {persona_generator(base)}
-    for field, value in (("temperature", 0.0), ("base_url", "http://x/v1"), ("backend", "chaos")):
+    changes = (("temperature", 0.0), ("base_url", "http://x/v1"), ("backend", "chaos"),
+               ("max_tokens", 50), ("chaos", {"rate": 0.5}), ("chaos", {"rate": 0.9}),
+               ("chaos", {"rate": 0.5, "modes": {"malformed": 1}}))
+    for field, value in changes:
         d = json.loads(json.dumps(smoke_dict))
         d["models"]["mock"][field] = value
         keys.add(persona_generator(ExperimentConfig.model_validate(d)))
-    assert len(keys) == 4
+    assert len(keys) == 1 + len(changes)
+
+
+@pytest.mark.parametrize("field, value", [("api_key_env", "SOME_KEY"), ("structured_max_tokens", 99)])
+def test_cache_key_ignores_settings_persona_generation_does_not_use(smoke_dict, field, value):
+    from llm_island.config import ExperimentConfig
+    from llm_island.sim.runner import persona_generator
+
+    base = persona_generator(ExperimentConfig.model_validate(smoke_dict))
+    smoke_dict["models"]["mock"][field] = value
+    assert persona_generator(ExperimentConfig.model_validate(smoke_dict)) == base
+
+
+def test_max_tokens_change_regenerates_cached_personas(smoke_dict, tmp_path):
+    from llm_island.config import ExperimentConfig
+    from llm_island.sim.runner import persona_generator
+
+    path = tmp_path / "personas.json"
+    c = CountingClient(MockLLM("m", 1))
+    a = ExperimentConfig.model_validate(smoke_dict)
+    load_or_generate_personas(a.population, c, np.random.default_rng(0), path,
+                              generator_model=persona_generator(a))  # fmt: skip
+    n = c.calls
+    smoke_dict["models"]["mock"]["max_tokens"] = 40
+    b = ExperimentConfig.model_validate(smoke_dict)
+    load_or_generate_personas(b.population, c, np.random.default_rng(0), path,
+                              generator_model=persona_generator(b))  # fmt: skip
+    assert c.calls > n
 
 
 def test_temperature_change_regenerates_cached_personas(smoke_dict, tmp_path):

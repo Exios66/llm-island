@@ -175,11 +175,15 @@ def persona_generator(cfg: ExperimentConfig) -> str:
     """The instrument profile that writes personas (part of the persona cache key).
 
     Canonical JSON of the profile name and the settings that change what it writes:
-    backend, base_url, model and temperature.
+    backend, base_url, model, temperature, max_tokens (the output limit of persona calls, which
+    can truncate them) and the chaos settings (what a chaos backend returns). Not api_key_env,
+    nor structured_max_tokens, which persona generation does not use.
     """
     p = cfg.models[cfg.instrument_model]
+    chaos = None if p.chaos is None else p.chaos.model_dump(mode="json")
     return json.dumps({"profile": cfg.instrument_model, "backend": p.backend, "base_url": p.base_url,
-                       "model": p.model, "temperature": p.temperature},
+                       "model": p.model, "temperature": p.temperature, "max_tokens": p.max_tokens,
+                       "chaos": chaos},
                       sort_keys=True, separators=(",", ":"))  # fmt: skip
 
 
