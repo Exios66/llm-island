@@ -193,6 +193,11 @@ def test_browser_available_when_required():
     assert browser_available(), "VIZ_REQUIRE_BROWSER=1 but node + require('playwright') is not available"
 
 
+DPR_CHECK = """(() => { const c = document.querySelector('#stage canvas');
+  return { dpr: window.devicePixelRatio, cssW: c.clientWidth, cssH: c.clientHeight,
+           bufferW: c.width, bufferH: c.height }; })()"""
+
+
 @needs_browser
 @pytest.mark.browser_smoke
 def test_page_loads_clean(viz_town_run, tmp_path):
@@ -218,14 +223,18 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": "vizTest.look()"},
                        {"do": "eval", "js": QUALITY_CONTROL},
                        {"do": "eval", "js": "vizTest.textureHash('roof')"},
-                       {"do": "eval", "js": "[VIZ.look.spriteHash('sun'), VIZ.look.spriteHash('moon')]"}])  # fmt: skip
+                       {"do": "eval", "js": "[VIZ.look.spriteHash('sun'), VIZ.look.spriteHash('moon')]"},
+                       {"do": "eval", "js": DPR_CHECK}], dpr=2)  # fmt: skip
     assert_clean(out)
     r = out["results"]
+    # the one smoke check at device pixel ratio 2 (the other browser tests run at 1): the drawing
+    # buffer is twice the canvas's CSS size, so a DPR-dependent bug still shows up in fast
+    assert r[-1]["dpr"] == 2 and r[-1]["bufferW"] == 2 * r[-1]["cssW"] and r[-1]["bufferH"] == 2 * r[-1]["cssH"] > 0
     # opened at #quality=low (the driver's default): no shadows, no scatter
     assert r[15] == {"quality": "low", "shadows": False, "textured": True, "scatterCount": 0}
     assert r[16] == {"label": "Quality", "value": "low", "options": ["low", "medium", "high"], "inControls": True}
     assert r[17] == ROOF_TEXTURE_HASH  # the generated pixels are the same in the browser as in node
-    assert r[-1] == [SUN_SPRITE_HASH, MOON_SPRITE_HASH]
+    assert r[-2] == [SUN_SPRITE_HASH, MOON_SPRITE_HASH]
     assert r[0] is True
     assert r[1] == "170" and r[2] > 1000 and "completed" in r[3]
     assert r[4] < r[5]  # night is darker than noon (the sky follows setSky)
@@ -1999,6 +2008,7 @@ def panel_page(viz_town_run, tmp_path_factory):
         # follow: on, then the agent walks to its next place
         ("follow_on", _eval(f"(async () => {{ vizTest.setTick({t_move - 1}); VIZ.openPanel({follow_a}); document.getElementById('follow').click(); {_FRAMES}"
                             " return [document.getElementById('follow').getAttribute('aria-pressed'), vizTest.followAgent()]; })()")),
+        ("follow_settle", {"do": "wait", "ms": 1500}),  # the camera eases by wall-clock time: let it reach the agent (frames are fast at dpr 1)
         ("follow_move", _eval(f"(() => {{ const before = vizTest.cameraTarget(); vizTest.setTick({t_move}); return [before, vizTest.agentWorld({follow_a})]; }})()")),
         ("follow_wait", {"do": "wait", "ms": 1500}),
         ("followed", _eval(f"[vizTest.cameraTarget(), vizTest.agentWorld({follow_a}), vizTest.followAgent()]")),

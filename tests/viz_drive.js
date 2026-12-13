@@ -1,7 +1,8 @@
-// Browser driver for the viz tests: node tests/viz_drive.js <html_path> <steps.json> [quality]
+// Browser driver for the viz tests: node tests/viz_drive.js <html_path> <steps.json> [quality] [dpr]
 //
 // Opens the page over file:// at #quality=<quality> (default low) in headless Chromium (viewport
-// 1280x800, deviceScaleFactor 2) with its CSP enforced (no bypassCSP), runs the steps in order
+// 1280x800, deviceScaleFactor <dpr>, default 1: renders are fill-bound under SwiftShader, so 2 costs 4x; pass 2 for evidence
+// screenshots or a DPR-dependent check) with its CSP enforced (no bypassCSP), runs the steps in order
 // and prints one JSON object on stdout:
 //   {results: [one per step], consoleErrors, pageErrors, dialogs, blockedRequests}
 // Every request whose URL is not file:, blob: or data: is aborted and listed. Dialogs are
@@ -35,10 +36,10 @@ async function waitReady(page) {
   }
 }
 
-async function run(htmlPath, steps, quality, out) {
+async function run(htmlPath, steps, quality, dpr, out) {
   const browser = await chromium.launch();
   try {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: dpr });
     await context.route(
       () => true,
       (route) => {
@@ -118,15 +119,16 @@ async function run(htmlPath, steps, quality, out) {
 }
 
 async function main() {
-  const [htmlPath, stepsPath, quality = "low"] = process.argv.slice(2);
-  if (!htmlPath || !stepsPath) {
-    process.stderr.write("usage: node tests/viz_drive.js <html_path> <steps.json> [quality]\n");
+  const [htmlPath, stepsPath, quality = "low", dprArg = "1"] = process.argv.slice(2);
+  const dpr = Number(dprArg);
+  if (!htmlPath || !stepsPath || !(dpr > 0)) {
+    process.stderr.write("usage: node tests/viz_drive.js <html_path> <steps.json> [quality] [dpr]\n");
     process.exit(2);
   }
   const steps = JSON.parse(fs.readFileSync(stepsPath, "utf8"));
   const out = { results: [], consoleErrors: [], pageErrors: [], dialogs: [], blockedRequests: [] };
   try {
-    await run(htmlPath, steps, quality, out);
+    await run(htmlPath, steps, quality, dpr, out);
   } catch (err) {
     process.stderr.write("viz_drive: " + (err && err.stack ? err.stack : err) + "\n" + JSON.stringify(out) + "\n");
     process.exit(1);
