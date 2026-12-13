@@ -181,7 +181,7 @@ def test_browser_available_when_required():
 def test_page_loads_clean(viz_town_run, tmp_path):
     """Under the enforced CSP: the app script's hash is accepted (else vizTest never exists and
     wait_ready fails), three.js loads from its blob: URL (revision), a frame is rendered, and the
-    social layer is loaded (the only smoke check that notices it missing from the page)."""
+    social layer and the panel are loaded (the only smoke checks that notice them missing)."""
     html = write_html(viz_town_run, tmp_path / "town.html")
     out = drive(html, [{"do": "wait_ready"},
                        {"do": "eval", "js": "vizTest.revision"},
@@ -197,7 +197,7 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": SKY_CHECK},
                        {"do": "eval", "js": KEY_CHECK},
                        {"do": "eval", "js": A11Y_CHECK},
-                       {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden]"}])  # fmt: skip
+                       {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden, typeof VIZ.openPanel]"}])  # fmt: skip
     assert_clean(out)
     r = out["results"]
     assert r[0] is True
@@ -225,8 +225,8 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert keys["shift"] is True and keys["panned"] is True and keys["panKeepsAzimuth"] is True
     assert keys["panFar"] == pytest.approx(keys["clamp"])
     assert keys["other"] == [False, False, False]  # Tab, space and letters keep their default
-    # the social layer loaded, and the viewer is still running
-    assert r[14] == ["function", True]
+    # the social layer and the panel loaded, and the viewer is still running
+    assert r[14] == ["function", True, "function"]
     a11y = json.loads(r[13])
     assert a11y["role"] == "img" and "island" in a11y["label"]
     assert a11y["cls"] == "sr-only" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden"]
@@ -1308,3 +1308,376 @@ def test_long_and_bidi_text_contained(hostile_page):
     i = _index(digest, hostile_page["rtl_tick"])
     row = digest["ticks"][i]
     assert before == after == f"tick {row['t']} ({i + 1} of {len(digest['ticks'])}) · {row['time']}"
+
+
+# --- Task 9: the agent panel, follow camera and relationship overlay ------------------------------
+
+THOUGHT_OMITTED = "omitted (run too large)"
+NO_SNAPSHOT = "no snapshot until end of day 1"
+NO_MOOD = "no affect measure yet"
+
+# What the panel shows now, as JSON (vizTest.panelAgent() first: it brings the panel up to the tick).
+PANEL = """JSON.stringify((() => {
+  const agent = vizTest.panelAgent(), p = document.getElementById('panel'), q = (s) => p.querySelector(s);
+  const txt = (s) => (q(s) ? q(s).innerText : null);
+  return { agent, shown: getComputedStyle(p).display !== 'none', name: q('#panel-name') && q('#panel-name').textContent,
+    persona: txt('#panel-persona'), now: txt('#panel-now'), thought: txt('#panel-thought'), rel: txt('#panel-rel'),
+    mood: txt('#panel-mood'), ties: [...p.querySelectorAll('#panel-rel [data-agent]')].map((n) => Number(n.getAttribute('data-agent'))),
+    points: p.querySelectorAll('#panel-mood svg circle').length, follow: q('#follow') && q('#follow').getAttribute('aria-pressed') };
+})())"""
+
+
+def _panel_at(a: int, i: int) -> str:
+    """JS: open the panel on agent a at tick index i and record it."""
+    return f"(() => {{ VIZ.openPanel({a}); vizTest.setTick({i}); return {PANEL}; }})()"
+
+
+def _latest_decision(digest: dict, a: int, t_value: int) -> dict | None:
+    rows = sorted((d for d in digest["decisions"] if d["a"] == a and d["t"] <= t_value), key=lambda d: d["t"])
+    return rows[-1] if rows else None
+
+
+def _snapshot(digest: dict, t_value: int) -> dict | None:
+    shown = [g for g in digest["graph"] if g["from_t"] <= t_value]
+    return max(shown, key=lambda g: g["from_t"]) if shown else None
+
+
+def _ties(digest: dict, a: int, t_value: int) -> list[int] | None:
+    """The panel's relationship rows for agent a: top 3 then bottom 3 outgoing affinity (each
+    edge once when there are 6 or fewer, highest first); None before any snapshot."""
+    snap = _snapshot(digest, t_value)
+    if snap is None:
+        return None
+    order = sorted((e for e in snap["edges"] if e[0] == a), key=lambda e: (-e[2], e[1]))
+    rows = order if len(order) <= 6 else order[:3] + list(reversed(order[-3:]))
+    return [e[1] for e in rows]
+
+
+def _overlay_count(digest: dict, i: int) -> int:
+    """Unordered pairs of the visible snapshot with max(|aff_ij|, |aff_ji|) >= 20, both agents placed."""
+    snap = _snapshot(digest, digest["ticks"][i]["t"])
+    if snap is None:
+        return 0
+    placed = {a for a, loc in enumerate(digest["ticks"][i]["loc"]) if loc in digest["layout"]["locations"]}
+    pairs: dict[frozenset, list[int]] = {}
+    for src, dst, aff, _trust, _fam in snap["edges"]:
+        if src != dst:
+            pairs.setdefault(frozenset((src, dst)), []).append(aff)
+    return sum(1 for pair, affs in pairs.items() if pair <= placed and max(abs(x) for x in affs) >= 20)
+
+
+# Every tick with the panel on agent __A__: what the time-dependent sections show.
+TIMELINE_CHECK = """JSON.stringify(VIZ.digest.ticks.map((_, i) => { VIZ.openPanel(__A__); vizTest.setTick(i); return JSON.parse(__PANEL__); }))"""
+
+# The first candidate agent (one alone at its place) with the camera close on it: its screen point.
+_SELECT_SINGLE = """(() => { const canvas = document.querySelector('#stage canvas');
+  for (const a of __CANDIDATES__) { const w = vizTest.agentWorld(a); if (!w) continue;
+    VIZ.orbit.target.set(w[0], w[1], w[2]); VIZ.orbit.distance = 30; VIZ.orbit.update(); const p = vizTest.agentScreen(a);
+    if (p && document.elementFromPoint(p[0], p[1]) === canvas) { window.__pick = a; return p; } }
+  throw new Error('no single agent on screen'); })()"""
+
+# The middle of agent a's name plate on screen (1.68 above the feet: inside a one- or two-line plate).
+_PLATE = "(() => { const w = vizTest.agentWorld(__A__); return VIZ.project(w[0], w[1] + 1.68, w[2]); })()"
+# A canvas point away from every agent: the top-left corner of the canvas (sea and sky).
+_CORNER = "(() => { const r = document.querySelector('#stage canvas').getBoundingClientRect(); return [r.left + 30, r.top + 30]; })()"
+
+
+@pytest.fixture(scope="module")
+def panel_page(viz_town_run, tmp_path_factory):
+    """One Chromium launch on the reference town for picking, the panel over time, follow,
+    the overlay and the keyboard path."""
+    tmp = tmp_path_factory.mktemp("panel")
+    html = write_html(viz_town_run, tmp / "town.html")
+    digest = _digest(html)
+    ticks = digest["ticks"]
+    crowd_i = next(i for i, row in enumerate(ticks) if max(Counter(x for x in row["loc"] if x).values()) >= 4)
+    crowd_loc = max(sorted(Counter(x for x in ticks[crowd_i]["loc"] if x).items()), key=lambda kv: kv[1])[0]
+    crowd = [a for a, loc in enumerate(ticks[crowd_i]["loc"]) if loc == crowd_loc]
+    follow_a = 3
+    t_move = next(i for i in range(1, len(ticks)) if ticks[i]["loc"][follow_a] != ticks[i - 1]["loc"][follow_a])
+    counts = Counter(ticks[t_move - 1]["loc"])
+    single = [a for a, loc in enumerate(ticks[t_move - 1]["loc"]) if a != follow_a and loc and counts[loc] == 1]
+    crowd_steps = []
+    for a in crowd:
+        crowd_steps += [
+            (f"crowd_prep_{a}", _eval(f"(async () => {{ VIZ.closePanel(); vizTest.setTick({crowd_i}); {_FRAMES} return true; }})()")),
+            (f"crowd_mid_click_{a}", {"do": "click", "js": f"vizTest.agentScreen({a})"}),
+            (f"crowd_mid_{a}", _eval("vizTest.panelAgent()")),
+            (f"crowd_click_{a}", {"do": "click", "js": _PLATE.replace("__A__", str(a))}),
+            (f"crowd_{a}", _eval("vizTest.panelAgent()")),
+            (f"crowd_esc_{a}", {"do": "key", "key": "Escape"}),
+            (f"crowd_closed_{a}", _eval("[vizTest.panelAgent(), getComputedStyle(document.getElementById('panel')).display]")),
+        ]  # fmt: skip
+    ev = evidence_dir(tmp)
+    overlay_shot = []  # viz-overlay.png (evidence only): day 4 at noon, the day-3 snapshot's lines
+    if os.environ.get("VIZ_EVIDENCE_DIR"):
+        noon4 = next(i for i, row in enumerate(ticks) if row["day"] == 4 and row["hour"] is not None and row["hour"] >= 12)
+        overlay_shot = [
+            ("overlay_frames", _eval(f"(async () => {{ vizTest.setTick({noon4}); VIZ.orbit.target.set(0, 0, 0); VIZ.orbit.distance = 70;"
+                                     f" VIZ.orbit.update(); {_FRAMES} return true; }})()")),
+            ("overlay_shot", {"do": "screenshot", "path": str(ev / "viz-overlay.png")}),
+        ]
+    toggle = "document.getElementById('overlay-toggle')"
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        ("at10", _eval(f"(async () => {{ vizTest.setTick(10); {_FRAMES} return vizTest.panelAgent(); }})()")),
+        ("click", {"do": "click", "js": "vizTest.agentScreen(3)"}),
+        ("clicked", _eval(PANEL)),
+        ("shot_frames", _eval(f"(async () => {{ {_FRAMES} return true; }})()")),
+        ("shot", {"do": "screenshot", "path": str(ev / "viz-panel.png")}),
+        ("miss", {"do": "click", "js": _CORNER}),
+        ("missed", _eval(f"(() => {{ const p = {_CORNER}; return [vizTest.panelAgent(),"
+                         " document.elementFromPoint(p[0], p[1]) === document.querySelector('#stage canvas')]; })()")),
+        *crowd_steps,
+        ("timeline", _eval(TIMELINE_CHECK.replace("__A__", "3").replace("__PANEL__", PANEL))),
+        # follow: on, then the agent walks to its next place
+        ("follow_on", _eval(f"(async () => {{ vizTest.setTick({t_move - 1}); VIZ.openPanel({follow_a}); document.getElementById('follow').click(); {_FRAMES}"
+                            " return [document.getElementById('follow').getAttribute('aria-pressed'), vizTest.followAgent()]; })()")),
+        ("follow_move", _eval(f"(() => {{ const before = vizTest.cameraTarget(); vizTest.setTick({t_move}); return [before, vizTest.agentWorld({follow_a})]; }})()")),
+        ("follow_wait", {"do": "wait", "ms": 1500}),
+        ("followed", _eval(f"[vizTest.cameraTarget(), vizTest.agentWorld({follow_a}), vizTest.followAgent()]")),
+        # an orbit key ends it, and the camera then stays where it is
+        ("key_focus", _eval("document.querySelector('#stage canvas').focus(); document.activeElement.tagName")),
+        ("key_left", {"do": "key", "key": "ArrowLeft"}),
+        ("key_ended", _eval(f"(async () => {{ const f = [vizTest.followAgent(), document.getElementById('follow').getAttribute('aria-pressed')];"
+                            f" const before = vizTest.cameraTarget(); vizTest.setTick({t_move - 1}); await new Promise((r) => setTimeout(r, 400));"
+                            " return [f, before, vizTest.cameraTarget(), vizTest.panelAgent()]; })()")),
+        # a drag ends it too, and neither opens nor closes the panel (Chromium fires a click after it)
+        ("drag_on", _eval(f"(async () => {{ document.getElementById('follow').click(); vizTest.setTick({t_move}); {_FRAMES}"
+                          " return [vizTest.followAgent(), VIZ.orbit.azimuth]; })()")),
+        ("drag", {"do": "drag", "js": f"vizTest.agentScreen({follow_a})", "dx": -120, "dy": 0}),
+        ("dragged", _eval("[vizTest.followAgent(), vizTest.panelAgent(), VIZ.orbit.azimuth, VIZ.orbit.dragged]")),
+        # a click with 2 px of jitter is still a click: it opens the agent under it
+        ("jitter", {"do": "drag", "js": _SELECT_SINGLE.replace("__CANDIDATES__", json.dumps(single)), "dx": 2, "dy": 1}),
+        ("jittered", _eval("[vizTest.panelAgent(), window.__pick, VIZ.orbit.dragged]")),
+        # the wheel, and closing the panel, end it
+        ("wheel", _eval(f"(() => {{ VIZ.openPanel({follow_a}); document.getElementById('follow').click(); const on = vizTest.followAgent();"
+                        " document.querySelector('#stage canvas').dispatchEvent(new WheelEvent('wheel', { deltaY: 50, cancelable: true, bubbles: true }));"
+                        " return [on, vizTest.followAgent()]; })()")),
+        ("close", _eval("(() => { document.getElementById('follow').click(); const on = vizTest.followAgent(); VIZ.closePanel();"
+                        " return [on, vizTest.followAgent(), vizTest.panelAgent()]; })()")),
+        # the overlay
+        ("overlay_0", _eval(f"(() => {{ vizTest.setTick(0); {toggle}.click(); return [vizTest.overlayLines(), {toggle}.getAttribute('aria-pressed'), {toggle}.hidden]; }})()")),
+        ("overlay_all", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => (vizTest.setTick(i), vizTest.overlayLines())))")),
+        ("overlay_walk", _eval(f"(() => {{ vizTest.setTick({len(ticks) - 1}); VIZ.state.phase = 0.2; const n = vizTest.overlayLines(); VIZ.state.phase = 1; return n; }})()")),
+        *overlay_shot,
+        ("overlay_off", _eval(f"(() => {{ vizTest.setTick({len(ticks) - 1}); const on = vizTest.overlayLines(); {toggle}.click();"
+                              f" return [on, vizTest.overlayLines(), {toggle}.getAttribute('aria-pressed')]; }})()")),
+        # the keyboard path: the agent list opens the panel, Escape closes it and focus goes back
+        ("select", _eval("(() => { const s = document.getElementById('agent-select'); s.focus(); s.value = '5'; s.dispatchEvent(new Event('change'));"
+                         " return [vizTest.panelAgent(), [...s.options].map((o) => o.textContent), s.getAttribute('aria-label')]; })()")),
+        ("focus_follow", _eval("document.getElementById('follow').focus(); document.activeElement.id")),
+        ("escape", {"do": "key", "key": "Escape"}),
+        ("escaped", _eval("[vizTest.panelAgent(), document.activeElement.id, document.getElementById('agent-select').value]")),
+        ("controls", _eval("(() => { VIZ.openPanel(1); const r = ['panel-close', 'follow', 'overlay-toggle'].map((id) => document.getElementById(id).tagName);"
+                           " const p = document.getElementById('panel'); r.push(p.getAttribute('aria-label')); VIZ.closePanel(); return r; })()")),
+    ])  # fmt: skip
+    return {"out": out, "r": r, "digest": digest, "crowd_i": crowd_i, "crowd": crowd, "t_move": t_move, "follow_a": follow_a,
+            "single": single}
+
+
+@needs_browser
+def test_click_agent_shows_details(panel_page):
+    assert_clean(panel_page["out"])
+    r, digest = panel_page["r"], panel_page["digest"]
+    assert r["at10"] is None  # no panel before the click
+    got = r["clicked"]
+    got = json.loads(got)
+    agent = digest["agents"][3]
+    assert got["agent"] == 3 and got["shown"] is True
+    assert got["name"].startswith(agent["name"]) and agent["id"] in got["name"]
+    assert agent["occupation"] in got["persona"] and agent["worldview"] in got["persona"]
+    assert "at run start" in got["persona"] and agent["workplace"] in got["persona"]
+    assert all(g in got["persona"] for g in agent["groups"])
+    assert digest["households"][agent["household"]]["id"] in got["persona"]
+    assert f"{agent['model']} / {agent['logic']}" in got["persona"]
+    latest = _latest_decision(digest, 3, digest["ticks"][10]["t"])
+    assert latest["kind"] in got["now"] and latest["text"] in got["now"]
+    assert got["points"] >= 1 and got["ties"]  # the evidence screenshot has a sparkline and relationships
+    # a click that hits no agent closes the panel
+    assert r["missed"] == [None, True]
+
+
+@needs_browser
+def test_crowd_agents_are_clickable(panel_page):
+    """Review Focus 5: every agent of the busiest place at the first crowded tick can be clicked.
+    A click picks the agent drawn at that point: the transparent pixels around a front figure do
+    not take it, its opaque pixels do. At the default camera a back agent's body can sit behind
+    a front agent's body, but its name plate stays above the front sprite, and a click there
+    opens it."""
+    assert_clean(panel_page["out"])
+    r, crowd = panel_page["r"], panel_page["crowd"]
+    assert len(crowd) >= 4
+    assert [r[f"crowd_{a}"] for a in crowd] == crowd  # a click on each name plate opened that agent
+    # a click at each figure's middle opens an agent of the crowd (the one drawn there): 3+ distinct
+    middles = [r[f"crowd_mid_{a}"] for a in crowd]
+    assert set(middles) <= set(crowd) and len(set(middles)) >= 3, middles
+    for a in crowd:
+        assert r[f"crowd_closed_{a}"] == [None, "none"]  # Escape closed it
+
+
+@needs_browser
+def test_panel_is_time_faithful(panel_page):
+    assert_clean(panel_page["out"])
+    digest = panel_page["digest"]
+    seen = json.loads(panel_page["r"]["timeline"])
+    mood = [m for m in digest["mood"] if m[1] == 3]
+    for i, (row, got) in enumerate(zip(digest["ticks"], seen, strict=True)):
+        t_value = row["t"]
+        assert got["agent"] == 3, i
+        points = sum(1 for m in mood if m[0] <= t_value)
+        assert got["points"] == points, i
+        assert (NO_MOOD in got["mood"]) == (points == 0), i
+        ties = _ties(digest, 3, t_value)
+        assert got["ties"] == (ties or []), i
+        assert (NO_SNAPSHOT in got["rel"]) == (ties is None), i
+        latest = _latest_decision(digest, 3, t_value)
+        assert f"tick {latest['t']}" in got["now"] and latest["kind"] in got["now"], i
+    assert NO_MOOD in seen[0]["mood"] and NO_SNAPSHOT in seen[0]["rel"]
+    assert seen[7]["points"] >= 1 and seen[7]["ties"]  # day 1 ends at tick 7: its snapshot and a mood point
+    # the rows name each tie, with its affinity and trust as logged (x 100 in the digest)
+    snap = _snapshot(digest, 7)
+    dst, aff, trust = next((e[1], e[2], e[3]) for e in snap["edges"] if e[0] == 3 and e[1] == seen[7]["ties"][0])
+    assert digest["agents"][dst]["name"] in seen[7]["rel"]
+    assert f"affinity {aff / 100:.2f}" in seen[7]["rel"] and f"trust {trust / 100:.2f}" in seen[7]["rel"]
+
+
+@needs_browser
+def test_follow_moves_camera(panel_page):
+    assert_clean(panel_page["out"])
+    r, a = panel_page["r"], panel_page["follow_a"]
+    assert r["follow_on"] == ["true", a]
+    before, there = r["follow_move"]
+    assert math.dist(before, there) > 4  # the agent walks somewhere else
+    target, world, following = r["followed"]
+    assert following == a and math.dist(target, world) < 2
+    # an orbit key ends the follow; the camera then stays put while the agent moves
+    assert r["key_focus"] == "CANVAS"
+    (f, kept_before, kept_after, still) = r["key_ended"]
+    assert f == [None, "false"] and math.dist(kept_before, kept_after) < 1e-9 and still == a
+    # a drag ends it, rotates the camera, and keeps the panel on the same agent
+    on, azimuth = r["drag_on"]
+    following, panel_agent, azimuth_after, dragged = r["dragged"]
+    assert on == a and following is None and panel_agent == a and dragged is True
+    assert azimuth_after != pytest.approx(azimuth)
+    # a click with 2 px of jitter is a click
+    picked, expected, dragged = r["jittered"]
+    assert picked == expected and expected in panel_page["single"] and dragged is False
+    assert r["wheel"] == [a, None]
+    assert r["close"] == [a, None, None]
+
+
+@needs_browser
+def test_overlay_toggle(panel_page):
+    assert_clean(panel_page["out"])
+    r, digest = panel_page["r"], panel_page["digest"]
+    assert r["overlay_0"] == [0, "true", False]  # on, but no snapshot is visible at tick 0
+    expected = [_overlay_count(digest, i) for i in range(len(digest["ticks"]))]
+    assert json.loads(r["overlay_all"]) == expected
+    last = len(digest["ticks"]) - 1
+    assert expected[last] > 0 and digest["ticks"][last]["day"] == 4
+    assert r["overlay_walk"] == expected[last]  # mid-walk the lines follow the sprites
+    assert r["overlay_off"] == [expected[last], 0, "false"]
+
+
+@needs_browser
+def test_panel_keyboard_path(panel_page):
+    assert_clean(panel_page["out"])
+    r, digest = panel_page["r"], panel_page["digest"]
+    agent, options, label = r["select"]
+    assert agent == 5 and label
+    assert all(any(o.startswith(g["name"]) for o in options) for g in digest["agents"])
+    assert r["focus_follow"] == "follow"
+    assert r["escaped"] == [None, "agent-select", ""]  # Escape closed it; focus is back on the list
+    assert r["controls"] == ["BUTTON", "BUTTON", "BUTTON", "Agent details"]
+
+
+def _decision_edits(viz_town_run: Path, tmp: Path) -> tuple[Path, dict]:
+    """A copy of the reference run with four decisions edited: a failed target, a take with no
+    amount, one whose action line is dropped, and one whose reply failed to parse (its
+    destination not in the layout)."""
+    run = tmp / "run"
+    shutil.copytree(viz_town_run, run)
+    events = _events(run)
+
+    def pair(agent: str, tick: int) -> tuple[dict, dict]:
+        d = next(e for e in events if e.get("type") == "decision" and e["agent_id"] == agent and e["tick"] == tick)
+        a = next(e for e in events if e.get("type") == "action" and e["agent_id"] == agent and e["tick"] == tick)
+        return d, a
+
+    _, act = pair("a01", 5)
+    act.update(ok=False, reason="target_not_present")
+    dec, act = pair("a02", 6)
+    dec["intent"].update(kind="take", amount=None, resource="food")
+    act.update(kind="take", ok=False, reason="invalid_amount")
+    _, act = pair("a04", 9)
+    events.remove(act)
+    dec, _ = pair("a05", 12)
+    dec["intent"].update(kind="rest", text="parse_failure", destination="nowhere_land")
+    k = events.index(dec)
+    events.insert(k + 1, {"type": "parse_failure", "purpose": "intent", "agent_id": "a05", "tick": 12, "day": 2, "fallback": "rest"})
+    _write_events(run, events)
+    return run, {"target": ("a01", 5), "amount": ("a02", 6), "dropped": ("a04", 9), "parse": ("a05", 12)}
+
+
+@needs_browser
+def test_panel_outcomes_verbatim(viz_town_run, tmp_path):
+    run, edits = _decision_edits(viz_town_run, tmp_path)
+    html = write_html(run, tmp_path / "outcomes.html")
+    digest = _digest(html)
+    index = {g["id"]: k for k, g in enumerate(digest["agents"])}
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        *[(name, _eval(_panel_at(index[aid], _index(digest, t)))) for name, (aid, t) in edits.items()],
+    ])  # fmt: skip
+    assert_clean(out)
+    now = {name: json.loads(r[name])["now"] for name in edits}
+    assert "failed: target_not_present" in now["target"]
+    assert "failed: invalid_amount" in now["amount"] and "take" in now["amount"] and "food" in now["amount"]
+    assert "no outcome logged" in now["dropped"] and "failed" not in now["dropped"]
+    assert "(reply could not be parsed: fell back to rest)" in now["parse"]
+    assert "nowhere_land" in now["parse"]  # a destination the layout does not have, as logged
+
+
+@needs_browser
+def test_panel_no_text_detail(viz_town_run, tmp_path, monkeypatch):
+    from llm_island.viz import build
+
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 1)
+    html = write_html(viz_town_run, tmp_path / "no_text.html")
+    digest = _digest(html)
+    assert digest["meta"]["detail"] == "no_text"
+    out, r = _run_steps(html, [("ready", {"do": "wait_ready"}), ("panel", _eval(_panel_at(0, 10)))])
+    assert_clean(out)
+    got = json.loads(r["panel"])
+    assert OMITTED in got["now"] and THOUGHT_OMITTED in got["thought"]
+    assert OMITTED in got["persona"]  # occupation, worldview, reaction style
+    assert got["name"].startswith(digest["agents"][0]["name"])  # a name is clipped, never omitted
+
+
+@needs_browser
+def test_panel_hostile_name_isolated(viz_hostile_run, tmp_path):
+    """Review Focus 3: hostile names and intents stay text in the panel and the agent list."""
+    html = write_html(viz_hostile_run, tmp_path / "hostile.html")
+    digest = _digest(html)
+    name = "<img src=x onerror=alert(1)>"
+    a = next(k for k, g in enumerate(digest["agents"]) if g["name"] == name)
+    label = "document.getElementById('tick-label').textContent"
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        ("panel", _eval(_panel_at(a, 0))),
+        ("isolated", _eval("[getComputedStyle(document.getElementById('panel-name')).unicodeBidi,"
+                           " document.querySelectorAll('#panel img, #panel script, #agent-select img').length]")),
+        ("each", _eval(f"JSON.stringify(VIZ.digest.agents.map((_, k) => {{ const before = {label}; VIZ.openPanel(k); vizTest.panelAgent();"
+                       f" return [document.getElementById('panel-name').textContent, document.querySelectorAll('#panel img, #panel script').length,"
+                       f" before === {label}]; }}))")),
+        ("options", _eval("[...document.querySelectorAll('#agent-select option')].map((o) => o.textContent)")),
+    ])  # fmt: skip
+    assert_clean(out)  # a CSP-blocked onerror handler would show as a console error
+    got = json.loads(r["panel"])
+    assert got["name"].startswith(name)
+    assert "]]></script><!--" in got["now"]  # a00's tick-0 intent text, verbatim
+    assert r["isolated"] == ["isolate", 0]
+    for k, (shown, injected, same_label) in enumerate(json.loads(r["each"])):
+        assert shown.startswith(digest["agents"][k]["name"]) and injected == 0 and same_label, k
+    assert all(any(o.startswith(g["name"]) for o in r["options"]) for g in digest["agents"])

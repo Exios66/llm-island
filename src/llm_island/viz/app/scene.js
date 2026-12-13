@@ -7,6 +7,7 @@
   const ISLAND_MESSAGE = "The island cannot be drawn: the run's layout has no valid radius.";
   const ZOOM_MIN = 15;
   const ZOOM_MAX = 200;
+  const DRAG_SLOP = 5; // CSS px a pointer must move from where it went down before it drags the camera
   const SKY_NIGHT = 0x0b1230;
   const SKY_DAY = 0x8fd0f0;
   const SKY_TWILIGHT = 0xf2a65a;
@@ -463,10 +464,20 @@
       orbit.distance = Math.min(Math.max(orbit.distance * factor, ZOOM_MIN), ZOOM_MAX);
     };
 
-    let drag = null; // {mode: "rotate"|"pan", x, y}
+    // Orbit input (a drag past DRAG_SLOP, the wheel, an orbit key) calls every function in
+    // orbit.inputHooks, e.g. to end a follow. orbit.dragged says whether the last pointer gesture
+    // moved past DRAG_SLOP: such a gesture is a drag, not a click (its click event is ignored).
+    orbit.inputHooks = [];
+    orbit.dragged = false;
+    const input = () => {
+      for (const hook of orbit.inputHooks) hook();
+    };
+
+    let drag = null; // {mode: "rotate"|"pan", x, y, x0, y0, moving}
     element.addEventListener("contextmenu", (e) => e.preventDefault());
     element.addEventListener("pointerdown", (e) => {
-      drag = { mode: e.button === 2 || e.shiftKey ? "pan" : "rotate", x: e.clientX, y: e.clientY };
+      drag = { mode: e.button === 2 || e.shiftKey ? "pan" : "rotate", x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, moving: false };
+      orbit.dragged = false;
       try {
         element.setPointerCapture(e.pointerId);
       } catch (err) {
@@ -475,12 +486,20 @@
     });
     element.addEventListener("pointermove", (e) => {
       if (!drag) return;
+      // Until the pointer is DRAG_SLOP px from where it went down, the camera stays put: a click
+      // with a little jitter does not move it. Past that, the drag moves it from the start.
+      if (!drag.moving) {
+        if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < DRAG_SLOP) return;
+        drag.moving = true;
+        orbit.dragged = true;
+      }
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
       drag.x = e.clientX;
       drag.y = e.clientY;
       if (drag.mode === "rotate") orbit.rotate(dx * 0.008, -dy * 0.006);
       else orbit.pan(dx, dy);
+      input();
     });
     const end = () => {
       drag = null;
@@ -492,6 +511,7 @@
       (e) => {
         e.preventDefault();
         orbit.zoom(Math.exp(Math.max(Math.min(e.deltaY, 200), -200) * 0.0015));
+        input();
       },
       { passive: false }
     );
@@ -512,6 +532,7 @@
       const actions = KEYS[e.key];
       (e.shiftKey && actions[1] ? actions[1] : actions[0])();
       e.preventDefault();
+      input();
     });
     orbit.update();
     return orbit;

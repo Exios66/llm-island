@@ -8,7 +8,10 @@
 // "wait_ready" polls page.evaluate("vizTest.ready") every 100 ms instead.
 //
 // Steps: {do: "init_script", js} (before page load; only at the start), {do: "wait_ready"},
-// {do: "eval", js}, {do: "click", x, y}, {do: "wait", ms}, {do: "screenshot", path}.
+// {do: "eval", js}, {do: "click", x, y}, {do: "drag", x, y, dx, dy}, {do: "key", key},
+// {do: "wait", ms}, {do: "screenshot", path}. A click or drag may give `js` instead of x and y:
+// it is evaluated in the page for the [x, y] to use (in CSS px), which the step returns.
+// A drag presses the left button at (x, y), moves by (dx, dy) in 4 steps and releases it.
 // A failed step (or a page that never gets ready) exits 1 with the partial report on stderr.
 "use strict";
 const fs = require("fs");
@@ -67,8 +70,23 @@ async function run(htmlPath, steps, out) {
         case "eval":
           result = await page.evaluate(step.js);
           break;
-        case "click":
-          await page.mouse.click(step.x, step.y);
+        case "click": {
+          const [x, y] = step.js ? await page.evaluate(step.js) : [step.x, step.y];
+          await page.mouse.click(x, y);
+          result = [x, y];
+          break;
+        }
+        case "drag": {
+          const [x, y] = step.js ? await page.evaluate(step.js) : [step.x, step.y];
+          await page.mouse.move(x, y);
+          await page.mouse.down();
+          await page.mouse.move(x + step.dx, y + step.dy, { steps: 4 });
+          await page.mouse.up();
+          result = [x, y];
+          break;
+        }
+        case "key":
+          await page.keyboard.press(step.key);
           break;
         case "wait":
           await page.waitForTimeout(step.ms);

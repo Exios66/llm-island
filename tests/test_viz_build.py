@@ -101,11 +101,13 @@ def test_large_run_degrades_within_budget(viz_town_run, tmp_path, monkeypatch):
     _rewrite_events(run, fat)
     full_conversations = len(fit_digest(load_run(run))[0]["conversations"])
     monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 250_000)
-    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", 1_000_000)
+    # 1.1 MB: the 250 KB digest, three.js (692 KB) and the app, its CSS and the template (about
+    # 120 KB with the panel; the plan allows up to about 350 KB for app and CSS).
+    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", 1_100_000)
     html = build_html(run)
     digest = json.loads(_digest_part(html))
     assert digest["meta"]["detail"] != "full"
-    assert len(html.encode()) <= 1_000_000
+    assert len(html.encode()) <= 1_100_000
     assert len(digest["conversations"]) == full_conversations
 
 
