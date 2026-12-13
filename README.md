@@ -76,6 +76,9 @@ llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `a
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |
+| `llm-island chaos run --tier fast\|deep (--n N \| --budget-minutes M) [--seed N] [--workers N] [--out chaos-out]` | Runs generated chaos scenarios `seed`, `seed + 1`, ... through the real runner and checks every invariant; failures are shrunk and written to `OUT/failures/`. Prints a report and exits with code 1 unless the batch is ok. See [Testing](#testing). |
+| `llm-island chaos replay PATH...` | Replays failure or regression files (a directory means its `*.json`); exits with code 1 if any still fails. |
+| `llm-island chaos promote FAILURES_DIR [--corpus DIR]` | Copies fixed failure files into the regression corpus (default `tests/chaos/regressions/`); refuses, with exit code 1, while any still fails or when the corpus replay would outgrow its share of the fast tier's budget. |
 | `llm-island validate CONFIG` | Checks the config (schema, instruments, venues, factors, explicit members and leaders, resource scopes, rumours, and every shock dry-applied to the town's structure) without any LLM call, and prints the conditions. `run` makes the same checks first. |
 
 An invalid config prints `error: <message naming the field>` on stderr and exits with code 2.
@@ -200,9 +203,15 @@ Notes:
   sets `id` (an `id` that repeats another agent's id is a ConfigError). Reference
   them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.
   An explicit persona with `worldview` and `formative_memories` costs no persona LLM calls.
+- **Formative memories**: the prompt asks for 3 to 5. A reply with fewer than 3 counts as a failed
+  parse and is asked again, like an unparseable one: at most 2 more calls per persona, after which
+  the longest reply is kept. `--dry-run` counts first attempts only.
 - The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the
   instrument profile that writes personas (name, backend, `base_url`, model, temperature, `max_tokens`
-  and, for the `chaos` backend, the chaos settings in effect); a mismatch regenerates it. Concurrent
+  and, for the `chaos` backend, the chaos settings in effect); a mismatch regenerates it. Upgrading
+  from a version whose key held only the profile name and model: every existing cache stops matching
+  and is regenerated once on its next run, so with a paid model the persona calls are paid again
+  once (`--dry-run` shows how many). Concurrent
   cold starts on one cache file (for example, one process per `--condition`) take a lock on
   `<cache>.lock`, so the population is generated once and shared. A cache that already matches is
   read without the lock, so it also loads from a read-only directory.
@@ -492,6 +501,8 @@ models:
 ```
 
 `rate` is the share of calls that misbehave (default 0.3), `modes` weights the chaos modes (default:
-all equally) and `permanent_error_share` the share of injected provider errors that are not retried
-(default 0). The run must still complete, or end with `run_end.reason` = `error` only when permanent
-errors were injected; `llm_calls.jsonl` records the mode of each call as `model` = `chaos:<mode>`.
+every mode except `provider_error`, equally; name `provider_error` in `modes` to inject provider
+errors) and `permanent_error_share` the share of injected provider errors that are not retried
+(default 0). The run must still complete, or end with `run_end.reason` = `error` only because of an
+injected provider error: a permanent one, or a transient one that outlasted the retries (5 attempts,
+as for a real provider). `llm_calls.jsonl` records the mode of each call as `model` = `chaos:<mode>`.
