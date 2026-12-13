@@ -249,6 +249,29 @@ def test_partition_balances_by_recorded_seconds(monkeypatch):
                                        ["tests/test_b.py", "tests/test_c.py"]]  # fmt: skip
 
 
+def test_partition_weighs_the_whole_browser_file_with_browser_full(monkeypatch):
+    """--browser-full runs the whole browser file: the partition weighs it with
+    BROWSER_FULL_SECONDS (measured on the whole file), not the smoke subset's FILE_SECONDS."""
+    browser = ci.VIZ_BROWSER_FILE
+    assert ci.BROWSER_FULL_SECONDS > ci.FILE_SECONDS[browser]
+    files = [browser, "tests/test_a.py", "tests/test_b.py"]
+    monkeypatch.setattr(ci, "FILE_SECONDS", {browser: 7.0, "tests/test_a.py": 10.0, "tests/test_b.py": 6.0})
+    monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 20.0)
+    # smoke: 10 | 7 + 6; whole file: 20 | 10 + 6
+    assert ci._partition(files, 2) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
+    assert ci._partition(files, 2, full=True) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
+
+
+@pytest.mark.parametrize(("flag", "full"), [("--browser", False), ("--browser-full", True)])
+def test_fast_partitions_with_the_whole_file_weight_only_for_browser_full(monkeypatch, capsys, two_cores, flag, full):
+    seen = []
+    real = ci._partition
+    monkeypatch.setattr(ci, "_partition", lambda files, jobs, full=False: seen.append(full) or real(files, jobs, full=full))
+    monkeypatch.setattr(ci, "run_processes", _fake_run([DURATIONS, DURATIONS], [0, 0]))
+    assert ci.main(["fast", flag]) == 0
+    assert seen == [full]
+
+
 def test_deep_runs_at_least_two_workers_and_passes_the_scenario_timeout(monkeypatch, tmp_path, capsys):
     seen = []
     monkeypatch.setattr(ci, "_cpus", lambda: 1)
