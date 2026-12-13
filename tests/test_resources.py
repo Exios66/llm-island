@@ -198,7 +198,8 @@ def test_resource_config_rejects_bad_numbers(smoke_dict, field, value):
     from llm_island.config import ConfigError, ExperimentConfig
 
     smoke_dict["resources"][0][field] = value
-    with pytest.raises(ConfigError, match=rf"resources\.0\.{field}"):
+    # NaN and inf are caught by the config-wide finite check (resources[0]), the rest by the field
+    with pytest.raises(ConfigError, match=rf"resources(\.0|\[0\])\.{field}"):
         ExperimentConfig.model_validate(smoke_dict)
 
 

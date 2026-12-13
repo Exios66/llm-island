@@ -438,7 +438,8 @@ class ExperimentConfig(_Strict):
 
 def _non_finite(value: Any, path: str) -> tuple[str, float] | None:
     """The first NaN or infinite float in `value` (mappings and lists searched in order), with
-    its path in the schema errors' style, like `shocks.0.params.reason`; None if there is none."""
+    its path in the style of the other hand-written config errors, like
+    `shocks[0].params.reason`; None if there is none."""
     if isinstance(value, float):
         return None if math.isfinite(value) else (path, value)
     if isinstance(value, dict):
@@ -448,7 +449,7 @@ def _non_finite(value: Any, path: str) -> tuple[str, float] | None:
                 return found
     elif isinstance(value, (list, tuple)):
         for i, v in enumerate(value):
-            found = _non_finite(v, f"{path}.{i}" if path else str(i))
+            found = _non_finite(v, f"{path}[{i}]")
             if found is not None:
                 return found
     return None
