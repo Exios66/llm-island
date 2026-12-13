@@ -298,7 +298,8 @@ def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10
     }
     out = run_dir / "audit"
     out.mkdir(exist_ok=True)
-    (out / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
+    # Scores are range-checked (`_check`), so a non-finite number here is a bug: fail, not write it.
+    (out / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2, allow_nan=False) + "\n")
     (out / "report.md").write_text(_markdown(report, rubric, excerpts))
     return report
 

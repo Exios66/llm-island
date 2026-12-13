@@ -21,7 +21,7 @@ from llm_island.chaos.runner import (
     run_batch,
     write_failure,
 )
-from llm_island.chaos.scenario import Scenario, ScenarioVersionError, generate
+from llm_island.chaos.scenario import Scenario, ScenarioVersionError, describe, generate
 from llm_island.chaos.shrink import shrink
 from llm_island.cli import main
 from llm_island.config import ConfigError, ExperimentConfig
@@ -89,6 +89,11 @@ def test_shrink_reduces():
     assert small.config["measurement"]["individual"] == {} and small.config["measurement"]["group"] == {}
     assert small.seed == big.seed and small.tier == big.tier and small.expect == big.expect
     assert big.id in small.note  # names the scenario it was shrunk from
+    # and describes the shrunk scenario, not the original one
+    assert small.note == f"{describe(small.config)}; shrunk from {big.id}"
+    c = small.config
+    assert small.note.startswith(f"agents={c['population']['size']}; days={c['days']}; ")
+    assert "shocks=rumour;" in small.note and "hostile_personas" not in small.note
 
 
 def test_shrink_disables_modes_and_lowers_the_rate():
@@ -444,7 +449,8 @@ def test_config_error_failure_keeps_its_mutation(tmp_path, monkeypatch, no_stats
 def _two_job_losses() -> Scenario:
     """Fast seed 0 over 3 days with two job losses: an employed agent on day 2, then everyone on
     day 3. Valid; but squeezed into fewer days the second one fires first, and the first then
-    names an unemployed agent, which hits the known `_job_loss` KeyError (Task 8)."""
+    names an unemployed agent, which the test plants as a second bug (a KeyError, as `_job_loss`
+    raised before Task 8)."""
     sc = generate(BUG_SEED, "fast")
     cfg = copy.deepcopy(sc.config)
     exp = ExperimentConfig.model_validate(cfg)
@@ -460,11 +466,18 @@ def _two_job_losses() -> Scenario:
 
 
 def test_shrink_does_not_hop_to_another_bug(tmp_path, monkeypatch, no_stats):
-    """A planted gate bug (two job losses rejected) must not shrink into the `_job_loss`
-    KeyError: that file would still fail after the planted bug is fixed."""
+    """A planted gate bug (two job losses rejected) must not shrink into a second planted bug
+    (the pre-Task-8 `_job_loss` KeyError): that file would still fail after the first is fixed."""
     from llm_island.chaos import execute
 
     real_gate = execute.validate_run_config
+    real_job_loss = shocks.SHOCKS["job_loss"]
+
+    def planted_job_loss(world, shock, tick, rng):
+        targets, details, pool = real_job_loss(world, shock, tick, rng)
+        if details.get("not_employed"):
+            raise KeyError(details["not_employed"][0])
+        return targets, details, pool
 
     def planted_gate(cfg):
         real_gate(cfg)
@@ -474,6 +487,7 @@ def test_shrink_does_not_hop_to_another_bug(tmp_path, monkeypatch, no_stats):
     big = _two_job_losses()
     monkeypatch.setattr(chaos_runner, "generate", lambda seed, tier: big)
     monkeypatch.setattr(execute, "validate_run_config", planted_gate)
+    monkeypatch.setitem(shocks.SHOCKS, "job_loss", planted_job_loss)
     report = run_batch("fast", n=1, budget_minutes=None, seed=0, workers=1, out=tmp_path / "out")
     [path] = report.failures
     data = json.loads(path.read_text(encoding="utf-8"))

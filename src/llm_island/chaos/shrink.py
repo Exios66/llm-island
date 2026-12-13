@@ -20,7 +20,8 @@ Each step repeats until none of its candidates still fails; then the next step r
 whole order is run again while a pass changed something. Shrinking stops early after
 `max_attempts` calls of `still_fails` or `max_seconds`, returning the smallest failing
 scenario found so far. A candidate whose check raises counts as not failing. The scenario's
-`seed`, `tier`, `expect` and re-run flags are kept; its `note` gains "shrunk from <id>".
+`seed`, `tier`, `expect` and re-run flags are kept; its `note` is rewritten to describe the
+shrunk config (`scenario.describe`) followed by "shrunk from <id>" of the original.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import dataclasses
 import time
 from collections.abc import Callable, Iterator
 
-from llm_island.chaos.scenario import Scenario
+from llm_island.chaos.scenario import Scenario, describe
 
 Candidates = Callable[[dict], Iterator[dict]]
 MIN_HALVED_RATE = 0.01  # below this a rate is only tried at 0
@@ -183,7 +184,7 @@ def shrink(sc: Scenario, still_fails: Callable[[Scenario], bool], max_attempts: 
     """The smallest variant of `sc` found for which `still_fails` holds (`sc` itself if none)."""
     deadline = time.monotonic() + max_seconds
     attempts = 0
-    note = f"{sc.note}; shrunk from {sc.id}"
+    origin = f"shrunk from {sc.id}"
     best = sc
 
     def budget_left() -> bool:
@@ -207,7 +208,7 @@ def shrink(sc: Scenario, still_fails: Callable[[Scenario], bool], max_attempts: 
                 for cfg in step(best.config):
                     if not budget_left():
                         break
-                    candidate = dataclasses.replace(best, config=cfg, note=note)
+                    candidate = dataclasses.replace(best, config=cfg, note=f"{describe(cfg)}; {origin}")
                     if fails(candidate):
                         best, progress, changed = candidate, True, True
                         break

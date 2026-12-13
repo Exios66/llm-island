@@ -155,7 +155,8 @@ structure:
     - {name: "Garden Club", kind: club, size: 8, venue: park, meeting_days: [2, 5], meeting_tick: 3,
        members: [a00, a01, a02], leader: a01, norms: "..."}   # `members` overrides `size`/`fraction`
   # A configured `leader` who was not drawn as a member is added to the members; unknown ids in
-  # `members` or `leader` are a ConfigError.
+  # `members` or `leader` are a ConfigError. A workplace's configured leader is never drawn into
+  # another workplace; naming one agent as the leader of two workplaces is a ConfigError.
   # Omit workplaces/groups to get the built-in defaults. venue: town_square, community_centre,
   # clinic, place_of_worship, park, cafe, market. meeting_days: 0 = Monday (day 1 is a Monday).
 
@@ -222,14 +223,17 @@ optional selector: `fraction` (random share, using the run seed), `scope: {kind,
 workplace or group), `agents: [ids]`, `exclude: [ids]` (unknown ids are an error). Each shock has
 `day`, optional `tick` (default 0). For analysis the *shocked cohort* is the agent the shock is about
 where there is one (the excluded agent, the new leader, the betrayer, the rumour's subject), else the
-targets; see `shock_cohort` in `analysis/load.py`. The shock event's `controls` are the agents who were
+targets; a betrayal whose take failed (`details.ok` false) has none. See `shock_cohort` in
+`analysis/load.py`. The shock event's `controls` are the agents who were
 eligible for the shock but neither targeted nor its subject: for `job_loss` the employed, for
 `resource_scarcity` and `betrayal` the resource's members, for `exclusion` and `leader_change` the
 scope's members, otherwise everyone. A shock that tells every eligible agent has no controls.
+Text params must be text (`reason`, `item`, `place`, `claim`, rumour `id`, `text` and resource names);
+anything else is a ConfigError. So is a NaN or infinite number anywhere in a config, named by its path.
 
 | Type | `params` | Who observes | What it manipulates |
 |---|---|---|---|
-| `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice ("you no longer work there"); removed from their workplace; `employed=false`; anyone at the workplace goes home at that tick (paper manipulation) |
+| `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice ("you no longer work there"); removed from their workplace; `employed=false`; anyone at the workplace goes home at that tick (paper manipulation). An agent named in `targets.agents` who has no job at that tick is skipped and listed in `details.not_employed` (whether they still have one can depend on the run seed) |
 | `mugging` | `item` (default `phone`), `place` | Targeted agents | Item removed from their possessions; acute personal event (paper manipulation) |
 | `resource_scarcity` | `resource` (required), `quantity`, `regen_per_day` | Targets among the resource's eligible members | Stock and/or regrowth cut; scarcity becomes public knowledge |
 | `rumour` | `claim` (required), `about` (agent id), `id` | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
@@ -283,7 +287,7 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 | `tone.jsonl` | Per-utterance tone label, valence and flags (blame, gossip, exclusion, support offer, rumour ids) |
 | `resources.jsonl` | Ledger of takes/contributions and daily resource state |
 | `graph/day_XX.json` | Daily snapshot of the relationship graph |
-| `llm_calls.jsonl` | Every simulation call: prompt, response, model, tokens, latency; a call that failed has `error` instead of a response (after the retries for a transient error; at once for a permanent provider failure or any other non-retryable one), and an answered call whose client absorbed transient errors by retrying lists them in `retried_errors` (only the `chaos` backend reports them). Line order may vary with `runtime.concurrency` > 1 |
+| `llm_calls.jsonl` | Every simulation call: prompt, response, model, tokens, latency (a token count that is not a whole number, or a non-finite latency, is `null`); a call that failed has `error` instead of a response (after the retries for a transient error; at once for a permanent provider failure or any other non-retryable one), and an answered call whose client absorbed transient errors by retrying lists them in `retried_errors` (only the `chaos` backend reports them). Line order may vary with `runtime.concurrency` > 1 |
 | `llm_calls_personas.jsonl` | Persona-generation calls (logged apart, not counted in the budget) |
 | `metrics/*.csv`, `metrics/summary.json` | After `analyze`: `network`, `blame`, `ostracism`, `contagion`, `conflict_support`, `rumour_reach`, `belief_convergence`, `resource_behaviour`, `trajectories`, and the headline summary |
 | `audit/report.md`, `audit/report.json`, `audit/llm_calls.jsonl` | After `audit` |

@@ -95,12 +95,15 @@ _FOCAL_AGENT = ("exclusion", "leader_change", "betrayal")
 def shock_cohort(event: dict) -> list[str]:
     """The agents a shock event is about: the "shocked" cohort compared with controls.
 
-    exclusion: the excluded agent; leader_change: the new leader; betrayal: the betrayer;
+    exclusion: the excluded agent; leader_change: the new leader; betrayal: the betrayer
+    (nobody if the take failed, `details.ok` false: nothing happened and nobody was told);
     rumour: its subject (`details.about`; nobody if it has none); job_loss, mugging,
     resource_scarcity and custom: the targeted agents.
     """
     kind = event.get("shock_type")
     details = event.get("details") or {}
+    if kind == "betrayal" and details.get("ok") is False:
+        return []
     if kind in _FOCAL_AGENT:
         return [details["agent"]] if details.get("agent") else []
     if kind == "rumour":

@@ -1085,3 +1085,59 @@ def test_leader_moved_from_a_workplace_it_led_is_logged_and_schema_valid(smoke_d
     ev = next(e for e in events_of(run_dir, "shock") if e["shock_type"] == "leader_change")
     assert ev["details"]["left"] == [{"id": "w01", "leader": "a08"}]
     assert check_log_schema(RunContext(scenario=None, run_dir=run_dir)) == []
+
+
+@pytest.mark.parametrize("named", ["a05", "a01"])  # w00 = a04 a05 a07; a01 never has a job
+def test_job_loss_naming_an_agent_without_a_job_skips_them(smoke_dict, tmp_path, named):
+    # A job loss lays off only the employed. Whether a named agent still has a job can depend on
+    # the run seed (an earlier random job_loss), so a named agent without one is skipped and
+    # listed in details.not_employed: validation and every seed's run complete.
+    from llm_island.sim.runner import validate_run_config
+
+    cfg = _job_loss_then_workplace_leader(smoke_dict, "a09", {"fraction": 0.5})
+    cfg.shocks[1] = cfg.shocks[1].model_copy(
+        update={"type": "job_loss", "params": {}, "targets": {"agents": [named]}})
+    cfg = cfg.model_copy(update={"seeds": [1, 2, 3, 4]})
+    validate_run_config(cfg)
+    runs = run_experiment(cfg, tmp_path)
+    assert not runs.failed and len(runs) == 4
+    skipped = []
+    for run_dir in runs:
+        first, second = [e for e in events_of(run_dir, "shock") if e["shock_type"] == "job_loss"]
+        laid_off = named in first["targets"] or named == "a01"
+        assert second["targets"] == ([] if laid_off else [named])
+        assert second["details"].get("not_employed", []) == ([named] if laid_off else [])
+        skipped.append(laid_off)
+    assert any(skipped)
+
+
+def test_two_huge_contributions_cannot_make_a_stock_infinite(smoke_dict, tmp_path):
+    # Chaos `wrong_types` replies can carry 1e308 as an amount. The second such gift to an
+    # uncapped stock is a failed action (invalid_amount), and every log stays strict JSON.
+    smoke_dict["resources"] = [{"name": "food", "scope": "town", "quantity": 100}]
+    smoke_dict["shocks"] = []
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    for aid in ("a00", "a01"):
+        gm.world.agents[aid].logic = ScriptedLogic(Intent(kind="contribute", resource="food", amount=1e308))
+    gm.step(0)
+    logger.close()
+    actions = [e for e in events_of(tmp_path / "run", "action") if e["agent_id"] in ("a00", "a01")]
+    assert sorted((a["ok"], a["reason"]) for a in actions) == [(False, "invalid_amount"), (True, "ok")]
+    assert gm.world.resources.state("food")["quantity"] == 1e308
+    for name in ("events.jsonl", "resources.jsonl"):
+        for line in (tmp_path / "run" / name).read_text().splitlines():
+            json.loads(line, parse_constant=lambda c: pytest.fail(f"{name}: {c}"))
+
+
+def test_run_logs_refuse_non_finite_numbers(tmp_path):
+    # Every value reaching the run logs is sanitised (configs, model replies, stocks), so they are
+    # written as strict JSON: a NaN that slipped through fails the write instead of the file.
+    from llm_island.sim.logging import RunLogger, dumps
+
+    with pytest.raises(ValueError, match="JSON compliant"):
+        dumps({"x": float("nan")})
+    logger = RunLogger(tmp_path / "run")
+    with pytest.raises(ValueError, match="JSON compliant"):
+        logger.event({"type": "x", "v": float("inf")})
+    logger.close()

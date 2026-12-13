@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import random
 import shutil
 
 import pytest
@@ -1000,3 +1001,98 @@ def test_record_invariants_unexercised_without_records(tmp_path):
     """Seed 4 ends during persona generation: no resource or measure record to check."""
     result = run_scenario(generate(CLEAN_SEEDS[1], "fast"), tmp_path, only={"resources", "measures"})
     assert result.violations == [] and result.invariants_run == []
+
+
+def _huge_flow_run(tmp_path, day2_quantity):
+    """Uncapped stock 2 on day 1; on day 2 a gift of 1e308 and a take of 1e308. In floats
+    2 + 1e308 == 1e308, so the product ends the day at 0 where exact arithmetic gives 2."""
+    run_dir = tmp_path / "huge"
+    run_dir.mkdir(parents=True)
+    state = {"type": "state", "resource": "food", "scope": "town", "scope_id": None,
+             "regen_per_day": 0.0, "capacity": None, "cap": None}  # fmt: skip
+    ledger = {"type": "ledger", "day": 2, "resource": "food", "agent_id": "a00", "secret": False,
+              "forced": False}  # fmt: skip
+    _write(run_dir / "resources.jsonl", [
+        {**state, "tick": 1, "day": 1, "quantity": 2.0},
+        {**ledger, "tick": 2, "op": "contribute", "amount": 1e308},
+        {**ledger, "tick": 3, "op": "take", "amount": 1e308},
+        {**state, "tick": 4, "day": 2, "quantity": day2_quantity},
+    ])  # fmt: skip
+    _write(run_dir / "events.jsonl", [])
+    return RunContext(scenario=generate(BASE_SEED, "fast"), run_dir=run_dir)
+
+
+@pytest.mark.parametrize("quantity, ok", [(0.0, True), (2.0, True), (1e300, False), (float("inf"), False)])
+def test_resources_conservation_allows_float_rounding_of_huge_flows(tmp_path, quantity, ok):
+    # Conservation holds up to the rounding of the day's float arithmetic (relative to the
+    # magnitudes involved), not to a fixed 1e-6: deep run seed 2820 lost 2 units this way.
+    found = inv.check_resources(_huge_flow_run(tmp_path, quantity))
+    assert (found == []) == ok, found
+
+
+def test_rounding_slack_that_overflows_is_unbounded_not_zero():
+    # A bound that is not finite cannot bound anything: it must not fall back to a stricter 0.
+    import math
+
+    from llm_island.chaos.invariants.resources import _rounding
+
+    assert _rounding([1.7e308, 1.7e308], 10**300) == math.inf
+
+
+def test_resources_conservation_slack_overflow_is_not_a_violation(tmp_path, monkeypatch):
+    from llm_island.chaos.invariants import resources
+
+    monkeypatch.setattr(resources, "_EPS", 1.0)  # makes the 2 huge flows overflow the slack
+    assert inv.check_resources(_huge_flow_run(tmp_path / "a", 1e300)) == []
+    assert inv.check_resources(_huge_flow_run(tmp_path / "b", float("nan"))) != []  # NaN still flagged
+
+
+def _regrowth_run(tmp_path, capacity, day2_quantity):
+    """A stock of 1.5e308 regrowing 1e308 a day: past the float limit by day 2, no ledger."""
+    run_dir = tmp_path / "regrowth"
+    run_dir.mkdir(parents=True)
+    state = {"type": "state", "resource": "food", "scope": "town", "scope_id": None,
+             "regen_per_day": 1e308, "capacity": capacity, "cap": None}  # fmt: skip
+    _write(run_dir / "resources.jsonl", [
+        {**state, "tick": 1, "day": 1, "quantity": 1.5e308},
+        {**state, "tick": 2, "day": 2, "quantity": day2_quantity},
+    ])  # fmt: skip
+    _write(run_dir / "events.jsonl", [])
+    return RunContext(scenario=generate(BASE_SEED, "fast"), run_dir=run_dir)
+
+
+@pytest.mark.parametrize("capacity, quantity, ok", [
+    (None, 1.5e308, True),  # an uncapped stock skips regrowth that would overflow
+    (None, 1e308, False),
+    (1.7e308, 1.7e308, True),  # a capped one is clamped to its capacity
+    (1.7e308, 1.5e308, False),
+])  # fmt: skip
+def test_resources_conservation_follows_regrowth_past_the_float_limit(
+        tmp_path, capacity, quantity, ok):
+    found = inv.check_resources(_regrowth_run(tmp_path, capacity, quantity))
+    assert (found == []) == ok, found
+
+
+def test_resources_conservation_slack_covers_many_huge_gifts_in_a_day(tmp_path):
+    # 31 gifts of about 1e300 in one day: the partial sums grow to about the sum of all the
+    # operands, so a slack scaled to the largest single operand flagged this (error/slack 1.75).
+    rng = random.Random(127695)
+    start = rng.uniform(1, 9) * 1e300
+    gifts = [rng.uniform(1, 9) * 1e300 for _ in range(31)]
+    quantity = start
+    for g in gifts:  # as ResourceSystem.contribute adds them, one at a time
+        quantity += g
+    run_dir = tmp_path / "gifts"
+    run_dir.mkdir(parents=True)
+    state = {"type": "state", "resource": "food", "scope": "town", "scope_id": None,
+             "regen_per_day": 0.0, "capacity": None, "cap": None}  # fmt: skip
+    ledger = {"type": "ledger", "day": 2, "resource": "food", "agent_id": "a00", "secret": False,
+              "forced": False, "op": "contribute"}  # fmt: skip
+    _write(run_dir / "resources.jsonl", [
+        {**state, "tick": 1, "day": 1, "quantity": start},
+        *({**ledger, "tick": 2, "amount": g} for g in gifts),
+        {**state, "tick": 3, "day": 2, "quantity": quantity},
+    ])  # fmt: skip
+    _write(run_dir / "events.jsonl", [])
+    found = inv.check_resources(RunContext(scenario=generate(BASE_SEED, "fast"), run_dir=run_dir))
+    assert found == [], found

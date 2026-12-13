@@ -18,6 +18,7 @@ import numpy as np
 
 from llm_island.chaos import HARNESS_VERSION, MODES
 from llm_island.config import KNOWN_SHOCKS
+from llm_island.measures.instruments import GROUP_INSTRUMENTS, INDIVIDUAL_INSTRUMENTS
 
 # --- generation ranges --------------------------------------------------------------------
 
@@ -30,8 +31,6 @@ RATES = (0.0, 0.1, 0.3, 0.6)
 STORM_RATES = (0.6, 0.9, 1.0)
 QUANTITIES = (0, 1, 1_000_000)
 VENUES = ("park", "community_centre", "town_square", "cafe", "market")
-INDIVIDUAL_INSTRUMENTS = ("swls", "ghq12", "esm_affect", "bfi2s", "mems")
-GROUP_INSTRUMENTS = ("cohesion", "belonging", "intragroup_trust", "perceived_support", "sociometric")
 SCHEDULE_NAMES = ("daily", "twice_daily", "pre_post")
 
 MUTATION_KINDS = (
@@ -236,10 +235,8 @@ def _resources(rng: np.random.Generator, n_groups: int) -> list[dict]:
     return out
 
 
-def _targets(rng: np.random.Generator, n: int, n_groups: int, *, allow_agents: bool = True) -> dict:
+def _targets(rng: np.random.Generator, n: int, n_groups: int) -> dict:
     kind = _pick(rng, ("all", "fraction", "agents", "scope", "exclude"))
-    if kind == "agents" and not allow_agents:
-        kind = "all"
     if kind == "fraction":
         return {"fraction": float(_pick(rng, (0.0, 0.3, 0.5, 1.0)))}
     if kind == "agents":
@@ -294,10 +291,7 @@ def _shock(rng: np.random.Generator, kind: str, n: int, n_groups: int, resources
         if _chance(rng, 0.4):
             effects.append({"op": "set_leader", "scope": group_scope, "agent": agent})
         params = {"text": _pick(rng, HOSTILE_TEXT), "effects": effects}
-    # Known product bug (reported, not fixed here): `job_loss` with `targets.agents` naming an agent
-    # who is not employed crashes with KeyError, because select_targets ignores the employed pool
-    # for explicit agent lists. Until it is fixed, generated job_loss shocks avoid `agents` targets.
-    targets = _targets(rng, n, n_groups, allow_agents=kind != "job_loss")
+    targets = _targets(rng, n, n_groups)
     return {"type": kind, "day": day, "tick": tick, "targets": targets, "params": params}
 
 
@@ -313,8 +307,7 @@ def _shocks(rng: np.random.Generator, n: int, days: int, tpd: int, n_groups: int
         elif when == "same_tick" and out:
             day, tick = out[-1]["day"], out[-1]["tick"]
         out.append(_shock(rng, kind, n, n_groups, resources, day, tick))
-    if (len(out) >= 2 and _chance(rng, 0.3)  # shocks that share a target
-            and (out[1]["type"] != "job_loss" or "agents" not in out[0]["targets"])):
+    if len(out) >= 2 and _chance(rng, 0.3):  # shocks that share a target
         out[1]["targets"] = copy.deepcopy(out[0]["targets"])
     return out
 
@@ -433,6 +426,27 @@ def _mutate(cfg: dict, rng: np.random.Generator) -> str:
 # --- the generator ------------------------------------------------------------------------
 
 
+def describe(cfg: dict) -> str:
+    """A one-line summary of a scenario config, for its `note`: sizes, shock types, a call
+    budget and planted personas. Tolerates any mapping (a mutated config is still described)."""
+
+    def get(d, key, default=None):
+        value = d.get(key, default) if isinstance(d, dict) else default
+        return value if default is None or isinstance(value, type(default)) else default
+
+    shocks = get(cfg, "shocks") or []
+    kinds = ",".join(str(get(s, "type")) for s in shocks) if isinstance(shocks, list) else "?"
+    notes = [f"agents={get(get(cfg, 'population'), 'size')}", f"days={get(cfg, 'days')}",
+             f"ticks={get(cfg, 'ticks_per_day')}", f"profiles={len(get(cfg, 'models', {}))}",
+             f"shocks={kinds or 'none'}"]  # fmt: skip
+    budget = get(get(cfg, "budget"), "max_llm_calls")
+    if budget is not None:
+        notes.append(f"budget={budget}")
+    if get(get(cfg, "population"), "personas"):
+        notes.append("hostile_personas")
+    return "; ".join(notes)
+
+
 def generate(seed: int, tier: str) -> Scenario:
     """One random scenario; identical for the same `(seed, tier)`."""
     if tier not in ("fast", "deep"):
@@ -472,12 +486,7 @@ def generate(seed: int, tier: str) -> Scenario:
         "runtime": {"concurrency": 1},
     }
     _valid_exclusions(cfg)
-    notes = [f"agents={n}", f"days={days}", f"ticks={tpd}", f"profiles={len(models)}",
-             f"shocks={','.join(s['type'] for s in shocks) or 'none'}"]  # fmt: skip
-    if budget:
-        notes.append(f"budget={cfg['budget']['max_llm_calls']}")
-    if hostile:
-        notes.append("hostile_personas")
+    notes = [describe(cfg)]
 
     expect = "runs"
     mutate = _chance(rng, 0.25)

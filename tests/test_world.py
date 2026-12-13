@@ -135,6 +135,24 @@ def test_unknown_explicit_member_or_leader_is_config_error():
         build(StructureConfig(groups=[{"name": "G", "members": ["a0", "zz"]}]))
     with pytest.raises(ConfigError, match=r"structure\.groups\[0\]\.leader"):
         build(StructureConfig(groups=[{"name": "G", "members": ["a0"], "leader": "zz"}]))
-    with pytest.raises(ConfigError, match=r"structure\.workplaces\[1\]\.leader"):
-        build(StructureConfig(workplaces=[{"name": "A", "size": 12}, {"name": "B", "size": 0,
-                                                                         "leader": "a3"}]))
+    with pytest.raises(ConfigError, match=r"structure\.workplaces\[1\]\.leader: 'a3' already"):
+        build(StructureConfig(workplaces=[{"name": "A", "size": 2, "leader": "a3"},
+                                          {"name": "B", "size": 0, "leader": "a3"}]))
+
+
+def test_configured_workplace_leaders_are_reserved_before_the_draws():
+    # A later workplace's configured leader is never drawn into an earlier workplace, so the
+    # config is valid for every persona seed (it failed validation for some before Task 8).
+    cfg = StructureConfig(workplaces=[{"name": "A", "size": 12}, {"name": "B", "size": 1, "leader": "a3"},
+                                      {"name": "C", "size": 3, "leader": "a7"}])
+    for seed in range(20):
+        s, _ = build(cfg, seed=seed)
+        a, b, c = s.workplaces
+        assert sorted(a.member_ids) == sorted(set(AGENTS) - {"a3", "a7"})
+        assert b.member_ids == ["a3"] and b.leader_id == "a3"
+        assert c.member_ids == ["a7"] and c.leader_id == "a7"
+    for seed in range(20):
+        s, _ = build(StructureConfig(workplaces=[{"name": "A", "size": 5}, {"name": "B", "size": 3, "leader": "a3"}]),
+                     seed=seed)
+        a, b = s.workplaces
+        assert "a3" not in a.member_ids and b.leader_id == "a3" and len(b.member_ids) in (3, 4)

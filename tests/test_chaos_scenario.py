@@ -1,9 +1,10 @@
 import json
+from pathlib import Path
 
 import pytest
 
 from llm_island.chaos import HARNESS_VERSION, MODES
-from llm_island.chaos.scenario import MUTATION_KINDS, Scenario, ScenarioVersionError, generate
+from llm_island.chaos.scenario import MUTATION_KINDS, Scenario, ScenarioVersionError, describe, generate
 from llm_island.config import KNOWN_SHOCKS, ConfigError, ExperimentConfig
 from llm_island.sim.runner import validate_run_config
 
@@ -159,3 +160,42 @@ def test_from_json_rejects_wrong_field_types(field, value):
 def test_from_json_rejects_a_non_object():
     with pytest.raises(TypeError, match="JSON object"):
         Scenario.from_json("[1, 2]")
+
+
+def test_job_loss_with_named_agents_is_generated():
+    # Task 8 fixed the `_job_loss` KeyError for named agents without a job, so the generator no
+    # longer avoids `targets.agents` on job losses, alone or shared from the shock before.
+    named = shared = 0
+    for tier in TIERS:
+        for s in range(200):
+            shocks = generate(s, tier).config["shocks"]
+            named += sum(x["type"] == "job_loss" and "agents" in x["targets"] for x in shocks)
+            shared += (len(shocks) >= 2 and shocks[1]["type"] == "job_loss"
+                       and "agents" in shocks[1]["targets"] and shocks[1]["targets"] == shocks[0]["targets"])
+    assert named >= 5 and shared >= 1
+
+
+def test_instrument_lists_come_from_the_instruments_module():
+    # The generator draws the product's instruments, by measurement section, so they cannot drift.
+    from llm_island.chaos import scenario
+    from llm_island.measures import instruments
+
+    assert scenario.INDIVIDUAL_INSTRUMENTS is instruments.INDIVIDUAL_INSTRUMENTS
+    assert scenario.GROUP_INSTRUMENTS is instruments.GROUP_INSTRUMENTS
+    # Every instrument the product ships (a data file each) is drawn by the generator, once.
+    shipped = sorted(p.stem for p in Path(instruments.__file__).parent.joinpath("data").glob("*.yaml"))
+    drawn = scenario.INDIVIDUAL_INSTRUMENTS + scenario.GROUP_INSTRUMENTS
+    assert sorted(drawn) == shipped and len(set(drawn)) == len(drawn)
+    assert {instruments.Instrument.load(n).level for n in scenario.INDIVIDUAL_INSTRUMENTS} == {"individual"}
+
+
+def test_generated_note_describes_the_config():
+    # The shrinker rewrites a note from the shrunk config with `describe`; the generator uses it
+    # too, so the two cannot disagree.
+    for tier in TIERS:
+        for s in range(50):
+            sc = generate(s, tier)
+            if sc.expect == "runs":
+                assert sc.note == describe(sc.config)
+            else:
+                describe(sc.config)  # a mutated (invalid) config is still described, not an error

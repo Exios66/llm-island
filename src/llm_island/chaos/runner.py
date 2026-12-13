@@ -15,8 +15,8 @@ Shrinking must keep the regression's meaning: it fails before the fix and passes
 - A shrink candidate counts as still failing only when it shows the *same failure*: a
   violation with the same `failure_signature` (invariant id plus the detail with quoted
   text and numbers masked). Otherwise a shrink could hop to a different bug under the same
-  invariant id, e.g. a gate that wrongly rejects a valid config shrinking into the
-  `_job_loss` KeyError, and the saved file would fail even after the first bug is fixed.
+  invariant id, e.g. a gate that wrongly rejects a valid config shrinking into a crash in
+  a shock handler, and the saved file would fail even after the first bug is fixed.
 - Scenarios with `expect == "config_error"` are never shrunk. Their defect is a single
   planted mutation (`scenario._mutate`) that the shrinker cannot tell apart from the rest of
   the config; dropping it (a shock, an instrument) leaves a valid config that "fails"
@@ -148,6 +148,10 @@ def write_failure(directory: Path, sc: Scenario, violation: Violation) -> Path:
     data = {"harness_version": HARNESS_VERSION, "scenario": dataclasses.asdict(sc),
             "violation": {"invariant": violation.invariant, "detail": violation.detail}}  # fmt: skip
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")  # workers may write the same name
+    # Deliberately lenient (allow_nan left on), unlike the run logs: a failure file records a
+    # scenario exactly as it was run, and a hand-written one may hold NaN or Infinity (the
+    # config gate rejects them) precisely because that is the failure it reproduces. Scenario
+    # loading reads them back with json.loads, which accepts them.
     tmp.write_text(json.dumps(data, sort_keys=True, indent=1, ensure_ascii=True) + "\n", encoding="ascii")
     os.replace(tmp, path)
     return path

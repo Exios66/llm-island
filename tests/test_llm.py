@@ -344,3 +344,29 @@ def test_mock_same_answers_across_threads():
     with ThreadPoolExecutor(8) as pool:
         par = list(pool.map(lambda p: m.complete(p, purpose="questionnaire").text, prompts))
     assert par == seq
+
+
+@pytest.mark.parametrize("tokens_in, tokens_out, latency", [
+    (float("nan"), "12", float("inf")),
+    (3.0, True, float("nan")),
+])
+def test_call_log_records_odd_usage_numbers_as_null(tmp_path, tokens_in, tokens_out, latency):
+    # A provider's usage figures are not checked by its SDK for every server; llm_calls.jsonl is
+    # written as strict JSON, so a token count that is not an int, or a non-finite latency, is null.
+    class Odd:
+        name = "odd"
+
+        def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+            return LLMResponse("{}", "odd", tokens_in, tokens_out, latency)
+
+    path = tmp_path / "llm_calls.jsonl"
+    CallLog(path, None).wrap(Odd()).complete("p", purpose="intent")
+    rec = json.loads(path.read_text(), parse_constant=lambda c: pytest.fail(c))
+    assert rec["tokens"] == {"input": None, "output": None} and rec["latency"] is None
+
+
+def test_call_log_keeps_int_tokens_and_finite_latency(tmp_path):
+    path = tmp_path / "llm_calls.jsonl"
+    CallLog(path, None).wrap(MockLLM("m", 1)).complete("p", purpose="intent")
+    rec = json.loads(path.read_text())
+    assert isinstance(rec["tokens"]["input"], int) and rec["latency"] == 0.0
