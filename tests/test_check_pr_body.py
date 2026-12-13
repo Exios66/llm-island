@@ -271,10 +271,19 @@ def test_template_checklist_matches_required_items():
 
 
 HOST_NEEDLES = ("claude." + "ai/code/" + "session", "claude." + "ai/", "//claude." + "ai")  # built from parts
-# Every tracked text format: data files (.json, .jsonl, .csv) can carry a URL as well as code and
-# docs can. Nothing is excluded: the vendored three.js (.js) holds no such URL.
-TEXT_SUFFIXES = {".md", ".py", ".yml", ".yaml", ".txt", ".toml", ".cfg", ".ini", ".js", ".mjs", ".html", ".css",
-                 ".json", ".jsonl", ".csv", ".sh"}  # fmt: skip
+# Every tracked file that decodes as UTF-8 text is scanned, whatever its name (no suffix list:
+# .gitignore, LICENSE files, .svg, .ts ...); binaries (a NUL byte, or not UTF-8) are skipped.
+# Nothing is excluded: the vendored three.js and three.LICENSE hold no such URL.
+
+
+def _text_of(path: Path) -> str | None:
+    data = path.read_bytes()
+    if b"\0" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def _ignored(rel: str, patterns: list[str]) -> bool:
@@ -315,10 +324,9 @@ def files_with_host_url(root: Path, git: str | None) -> list[str]:
     found = []
     for path in repo_files(root, git):
         rel = path.relative_to(root).as_posix()
-        if path.is_file() and (path.suffix in TEXT_SUFFIXES or rel == "scripts/ci"):
-            text = path.read_text(errors="ignore").lower()
-            if any(n in text for n in HOST_NEEDLES):
-                found.append(rel)
+        text = _text_of(path) if path.is_file() else None
+        if text is not None and any(n in text.lower() for n in HOST_NEEDLES):
+            found.append(rel)
     return found
 
 
@@ -340,7 +348,11 @@ def test_host_url_scan_covers_tracked_files_only(tmp_path):
     (tmp_path / "src" / "bad.js").write_text(url)
     for suffix in (".json", ".jsonl", ".cfg"):  # data and config files are text too
         (tmp_path / "src" / f"data{suffix}").write_text(url)
-    assert sorted(files_with_host_url(tmp_path, None)) == ["src/bad.js", "src/data.cfg", "src/data.json", "src/data.jsonl"]
+    (tmp_path / "src" / "NOTICE").write_text(url)  # no suffix
+    (tmp_path / "src" / "pic.svg").write_text(url)  # a suffix nobody listed
+    (tmp_path / "src" / "blob.bin").write_bytes(b"\x00\xff" + url.encode())  # binary: sniffed and skipped
+    assert sorted(files_with_host_url(tmp_path, None)) == [
+        "src/NOTICE", "src/bad.js", "src/data.cfg", "src/data.json", "src/data.jsonl", "src/pic.svg"]
     git = shutil.which("git")
     if git is None:
         return
