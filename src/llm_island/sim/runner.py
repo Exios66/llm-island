@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -398,19 +399,44 @@ def _persona_calls(cfg: ExperimentConfig) -> int:
     return calls
 
 
+def _persona_cache_file(cfg: ExperimentConfig) -> str:
+    """Which persona cache file a run of `cfg` uses (as run_single resolves it).
+
+    An explicit `population.persona_cache`, normalised; else the default `personas.json` of the
+    experiment directory, which is named after `cfg.name` under the output directory.
+    """
+    if cfg.population.persona_cache:
+        return "file:" + os.path.normpath(cfg.population.persona_cache)
+    return "default:" + cfg.name
+
+
+def _persona_key(cfg: ExperimentConfig) -> str:
+    return json.dumps(cache_key(cfg.population, persona_generator(cfg)), sort_keys=True)
+
+
 def estimate_calls(cfg: ExperimentConfig) -> dict[str, int]:
     """Rough upper bound of LLM calls for the whole experiment, by category.
 
     Counts first attempts only (parse-failure retries can add up to two calls each).
-    Personas are counted once per distinct population (persona cache key): they are cached
-    and shared by the runs of that population.
+    Personas are cached in a file and shared by the runs that use that file for the same
+    population (persona cache key), so they are counted once per (cache file, population). A file
+    used by more than one population is overwritten as they take turns, so any run may regenerate:
+    those conditions count persona calls for every run.
     """
     conditions = expand_conditions(cfg)
-    populations = {}
+    keys_by_file: dict[str, set[str]] = {}
     for c in conditions:
-        key = cache_key(c.config.population, persona_generator(c.config))
-        populations[json.dumps(key, sort_keys=True)] = c.config
-    totals: dict[str, int] = {"personas": sum(_persona_calls(c) for c in populations.values())}
+        keys_by_file.setdefault(_persona_cache_file(c.config), set()).add(_persona_key(c.config))
+    counted: set[tuple[str, str]] = set()
+    personas = 0
+    for c in conditions:
+        file, key = _persona_cache_file(c.config), _persona_key(c.config)
+        if len(keys_by_file[file]) > 1:
+            personas += _persona_calls(c.config) * len(c.config.seeds)
+        elif (file, key) not in counted:
+            counted.add((file, key))
+            personas += _persona_calls(c.config)
+    totals: dict[str, int] = {"personas": personas}
     runs = 0
     for c in conditions:
         per_run = _estimate_run(c.config)

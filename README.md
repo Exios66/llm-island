@@ -364,7 +364,8 @@ run. At one to a few seconds per call that is many hours per run when calls go o
 start with `--seed 1 --condition ...`, fewer agents or days, sparser schedules, a cheaper agent model,
 or set `budget.max_llm_calls`, and use `runtime.concurrency` to run the independent calls of each step
 in parallel (bounded by your provider's rate limits; conversations stay sequential; a run with a budget
-is sequential). Persona calls are counted once per distinct population. Nothing has been
+is sequential). Persona calls are counted once per population and cache file, and for every run
+when populations share a cache file (each overwrites the other's). Nothing has been
 tuned for, or tested at, a particular town size beyond the mock tests.
 
 Provider calls are retried on transient errors only (rate limits, timeouts, connection errors, 5xx):

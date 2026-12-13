@@ -908,6 +908,33 @@ def test_estimate_counts_personas_per_distinct_population(smoke_dict):
     assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * 6
 
 
+def test_estimate_counts_personas_once_per_cache_file_and_population(smoke_dict):
+    smoke_dict["seeds"] = [1, 2, 3]
+    smoke_dict["factors"] = {"logic": ["minimal", "esa"]}  # one population, one file, 6 runs
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * 6
+    smoke_dict["factors"] = {"population.persona_cache": ["p.json", "./p.json"]}  # the same file
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * 6
+
+
+def test_estimate_counts_personas_per_cache_file(smoke_dict, tmp_path):
+    # Same population, different cache files: each file is filled by its own generation.
+    smoke_dict["seeds"] = [1, 2, 3]
+    smoke_dict["factors"] = {"population.persona_cache": [str(tmp_path / "a.json"),
+                                                          str(tmp_path / "b.json")]}
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * (2 * 6)
+
+
+@pytest.mark.parametrize("cache", [None, "shared.json"])
+def test_estimate_counts_personas_per_run_when_populations_share_a_cache_file(smoke_dict, cache):
+    # Two populations take turns overwriting one file (the default exp_dir/personas.json, or an
+    # explicit one), so any run can regenerate: the upper bound counts every run.
+    smoke_dict["seeds"] = [1, 2, 3]
+    if cache:
+        smoke_dict["population"]["persona_cache"] = cache
+    smoke_dict["factors"] = {"population.size": [4, 8]}
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 3 * 2 * (4 + 8)
+
+
 def test_estimate_skips_persona_calls_planted_personas_do_not_need(smoke_dict):
     smoke_dict["population"]["personas"] = [
         {"worldview": "w", "formative_memories": ["m"]},  # no calls
