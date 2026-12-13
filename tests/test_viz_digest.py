@@ -387,11 +387,12 @@ def test_blank_persona_name_falls_back_to_id(viz_town_run, tmp_path):
     assert a["name"] == a["id"]
 
 
-def test_nonfinite_valence_is_none(viz_town_run, tmp_path):
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_nonfinite_valence_is_none(viz_town_run, tmp_path, bad):
     run_dir = copy_run(viz_town_run, tmp_path)
     lines = (run_dir / "tone.jsonl").read_text().splitlines()
     row = json.loads(lines[0])
-    row["valence"] = float("nan")
+    row["valence"] = float(bad)
     lines[0] = json.dumps(row)  # writes NaN, which json.loads accepts
     (run_dir / "tone.jsonl").write_text("\n".join(lines) + "\n")
     d = build_digest(load_run(run_dir))
@@ -411,3 +412,69 @@ def test_utterance_text_clipped_per_detail(viz_town_run, tmp_path, detail, limit
     text = d["conversations"][0]["u"][0]["text"]
     assert text == ("U" * limit + "…" if limit else "")
     assert len(d["conversations"][0]["u"]) == len(conv["utterances"])
+
+
+def test_unhashable_ids_and_turns_tolerated(tmp_path):
+    run_dir = write_events(
+        tmp_path / "r",
+        [
+            {"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {"a00": "cafe"}},
+            {
+                "type": "conversation",
+                "id": ["c1"],
+                "tick": 0,
+                "participant_ids": ["a00", ["a00"]],
+                "utterances": [{"speaker_id": "a00", "text": "hi", "turn": [1]}],
+            },
+            {"type": "conversation", "id": "c2", "tick": 0, "utterances": 5},
+        ],
+    )
+    (run_dir / "tone.jsonl").write_text(
+        json.dumps({"conversation_id": ["c1"], "turn": [1], "label": "warm", "valence": 1}) + "\n"
+    )
+    d = build_digest(load_run(run_dir))
+    assert d["conversations"][0]["u"] == [{"s": 0, "text": "hi", "tone": None, "val": None}]
+    assert d["conversations"][0]["p"] == [0] and d["conversations"][1]["u"] == []
+
+
+@pytest.mark.parametrize("key", ["households", "workplaces", "groups"])
+def test_scalar_structure_sections_tolerated(tmp_path, key):
+    run_dir = write_events(
+        tmp_path / "r",
+        [{"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {"a00": "cafe"}}],
+    )
+    (run_dir / "structure.json").write_text(json.dumps({"households": [], "workplaces": [], "groups": [], key: 5}))
+    d = build_digest(load_run(run_dir))
+    a = d["agents"][0]
+    assert a["household"] == -1 and a["workplace"] is None and a["groups"] == [] and d["households"] == []
+
+
+def test_missing_and_clipped_group_and_workplace_names(tmp_path):
+    run_dir = write_events(
+        tmp_path / "r",
+        [{"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {"a00": "cafe", "a01": "cafe"}}],
+    )
+    (run_dir / "structure.json").write_text(
+        json.dumps(
+            {
+                "workplaces": [{"member_ids": ["a00"]}],
+                "groups": [{"member_ids": ["a00"]}, {"name": "G" * 200, "member_ids": ["a00", "a01"]}],
+            }
+        )
+    )
+    a0, a1 = build_digest(load_run(run_dir))["agents"]
+    assert a0["workplace"] is None  # missing name stays None, not ""
+    assert a0["groups"] == a1["groups"] == ["G" * 80 + "…"]
+
+
+def test_deeply_nested_json_tolerated(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    deep = "[" * 100000 + "]" * 100000
+    (run_dir / "structure.json").write_text(deep)
+    (run_dir / "config.resolved.yaml").write_text(deep)
+    with (run_dir / "tone.jsonl").open("a") as f:
+        f.write(deep + "\n")
+    run = load_run(run_dir)
+    assert {"structure.json", "config.resolved.yaml"} <= set(run.missing)
+    assert run.skipped_lines >= 1
+    build_digest(run)

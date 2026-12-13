@@ -63,7 +63,7 @@ def read_jsonl_tolerant(path: Path) -> tuple[list[dict], int]:
                 continue
             try:
                 value = json.loads(raw.decode("utf-8"))
-            except ValueError:  # JSONDecodeError and UnicodeDecodeError
+            except (ValueError, RecursionError):  # bad JSON, bad UTF-8, absurd nesting
                 skipped += 1
                 continue
             if isinstance(value, dict):
@@ -76,7 +76,7 @@ def read_jsonl_tolerant(path: Path) -> tuple[list[dict], int]:
 def _read_json(path: Path) -> object | None:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -119,7 +119,7 @@ def load_run(run_dir: Path) -> RunFiles:
         missing.append("assignment.json")
     try:
         config = yaml.safe_load((run_dir / "config.resolved.yaml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, yaml.YAMLError):
+    except (OSError, ValueError, RecursionError, yaml.YAMLError):
         config = None
     if isinstance(config, dict):
         run.config = config
@@ -162,6 +162,25 @@ def clip_details(shock_type: str, details: object, detail: str) -> object:
     return walk(details, False)
 
 
+def _as_list(x: object) -> list:
+    """`x` if it is a list, else `[]`: log data of the wrong shape counts as absent."""
+    return x if isinstance(x, list) else []
+
+
+def _key(*parts: object) -> tuple | None:
+    """A dict key from log values, or `None` when one of them is unhashable."""
+    try:
+        hash(parts)
+    except TypeError:
+        return None
+    return parts
+
+
+def _name(x: object) -> str | None:
+    """A clipped name; a missing name stays `None`."""
+    return None if x is None else clip(x, NAME_MAX)
+
+
 def _locations(tick_event: dict) -> dict:
     locs = tick_event.get("locations")
     return locs if isinstance(locs, dict) else {}
@@ -197,7 +216,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         return [index[x] for x in items if isinstance(x, str) and x in index]
 
     structure = run.structure or {}
-    households = [h for h in structure.get("households") or [] if isinstance(h, dict)]
+    households = [h for h in _as_list(structure.get("households")) if isinstance(h, dict)]
     def members(entry: dict) -> list[str]:
         raw = entry.get("member_ids")
         return [m for m in raw if isinstance(m, str)] if isinstance(raw, list) else []
@@ -207,15 +226,15 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         for m in members(h):
             household_of.setdefault(m, hi)
     workplace_of: dict[str, str] = {}
-    for w in structure.get("workplaces") or []:
+    for w in _as_list(structure.get("workplaces")):
         if isinstance(w, dict):
             for m in members(w):
-                workplace_of.setdefault(m, clip(w.get("name"), NAME_MAX))
+                workplace_of.setdefault(m, _name(w.get("name")))
     groups_of: dict[str, list[str]] = {}
-    for g in structure.get("groups") or []:
-        if isinstance(g, dict):
+    for g in _as_list(structure.get("groups")):
+        if isinstance(g, dict) and g.get("name") is not None:  # an unnamed group has nothing to show
             for m in members(g):
-                groups_of.setdefault(m, []).append(clip(g.get("name"), NAME_MAX))
+                groups_of.setdefault(m, []).append(_name(g.get("name")))
 
     agents = []
     for aid in agent_ids:
@@ -250,24 +269,25 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
             }
         )
 
-    tone = {
-        (r.get("conversation_id"), r.get("turn")): r
-        for r in run.tone
-        if r.get("label") in LABELS
-    }
+    tone = {}
+    for r in run.tone:
+        k = _key(r.get("conversation_id"), r.get("turn"))
+        if k is not None and r.get("label") in LABELS:
+            tone[k] = r
     conversations = []
     for e in events:
         if e.get("type") != "conversation":
             continue
         utterances = []
-        for u in e.get("utterances") or []:
+        for u in _as_list(e.get("utterances")):
             if not isinstance(u, dict):
                 continue
             sid = u.get("speaker_id")
             speaker = index.get(sid) if isinstance(sid, str) else None
             if speaker is None:
                 continue
-            row = tone.get((e.get("id"), u.get("turn")))
+            k = _key(e.get("id"), u.get("turn"))
+            row = tone.get(k) if k is not None else None
             utterances.append(
                 {
                     "s": speaker,
