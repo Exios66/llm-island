@@ -619,4 +619,4 @@ def test_summary_json_refuses_non_finite_numbers(tmp_path, monkeypatch):
     monkeypatch.setattr(summary_mod, "_clean", lambda v: {**v, "planted": float("inf")})
     with pytest.raises(ValueError, match="JSON compliant"):
         summary_mod.summarize_run(tmp_path)
-    assert not (tmp_path / "summary.json").exists()
+    assert not (tmp_path / "metrics" / "summary.json").exists()  # where summarize_run writes it
