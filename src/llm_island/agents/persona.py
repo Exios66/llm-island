@@ -6,6 +6,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import tempfile
 import threading
@@ -72,11 +73,14 @@ class Persona:
 
     @classmethod
     def from_dict(cls, d: dict) -> Persona:
+        traits = {k: float(v) for k, v in d["traits"].items()}
+        if not all(math.isfinite(v) for v in traits.values()):
+            raise ValueError(f"non-finite trait in persona {d['id']!r}")
         return cls(
             id=d["id"],
             name=d["name"],
             age=int(d["age"]),
-            traits={k: float(v) for k, v in d["traits"].items()},
+            traits=traits,
             worldview=d.get("worldview", ""),
             reaction_style=d.get("reaction_style", ""),
             formative_memories=list(d.get("formative_memories", [])),
@@ -313,7 +317,7 @@ def _read_cache(cache_path: Path, key: dict) -> list[Persona] | None:
         blob = json.loads(cache_path.read_text(encoding="utf-8"))
         if all(blob.get(k) == v for k, v in key.items()):
             return [Persona.from_dict(d) for d in blob["personas"]]
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         pass  # unreadable cache: regenerate
     return None
 

@@ -449,6 +449,26 @@ def test_warm_cache_loads_without_taking_the_lock(tmp_path, monkeypatch):
     assert not list(d.glob("*.lock"))
 
 
+@pytest.mark.parametrize(
+    "field, raw",
+    [("trait", "1" + "0" * 400), ("age", "1e400"), ("trait", "Infinity"), ("trait", "NaN")],
+    ids=["trait_too_large_for_float", "age_overflows_to_inf", "trait_infinity", "trait_nan"],
+)
+def test_cache_with_out_of_range_number_is_regenerated(tmp_path, field, raw):
+    _, path, first = _warm_cache(tmp_path)
+    blob = json.loads(path.read_text())
+    if field == "age":
+        blob["personas"][0]["age"] = "__RAW__"
+    else:
+        blob["personas"][0]["traits"][TRAIT_AXES[0]] = "__RAW__"
+    path.write_text(json.dumps(blob).replace('"__RAW__"', raw))  # the key still matches
+    client = CountingClient(MockLLM("m", 1))
+    again = load_or_generate_personas(pop(2), client, np.random.default_rng(0), path)
+    assert client.calls > 0  # an unreadable cache regenerates instead of aborting the run
+    assert again == first
+    assert load_or_generate_personas(pop(2), NoCalls(), np.random.default_rng(0), path) == first
+
+
 def test_warm_cache_loads_from_a_read_only_directory(tmp_path):
     import os
     import stat
