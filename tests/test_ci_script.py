@@ -450,7 +450,7 @@ def test_should_deep_counts_src_chaos_tests_and_the_runner_itself(repo, rel):
 
 
 @pytest.mark.parametrize("rel", ["tests/test_viz_browser.py", "tests/viz_drive.js", "tests/viz_support.py",
-                                 "tests/conftest.py", "tests/fixtures/viz_town.yaml"])
+                                 "tests/viz_constants.py", "tests/conftest.py", "tests/fixtures/viz_town.yaml"])
 def test_should_deep_counts_the_viz_test_paths(repo, rel):
     """Most browser tests run only in deep, so a change to them (or to their driver, support,
     conftest or fixtures) alone must make a scheduled deep run happen."""
@@ -561,7 +561,7 @@ def test_include_browser(monkeypatch):
     changed(["src/llm_island/cli.py"])
     assert ci.include_browser("HEAD", force=True) is True
     for files in (["src/llm_island/viz/x.js"], ["tests/test_viz_build.py"], ["tests/viz_support.py"],
-                  ["tests/conftest.py"], ["tests/fixtures/viz_town.yaml"], ["tests/fixtures/viz_hostile.yaml"],
+                  ["tests/viz_constants.py"], ["tests/conftest.py"], ["tests/fixtures/viz_town.yaml"], ["tests/fixtures/viz_hostile.yaml"],
                   ["README.md", "src/llm_island/viz/app/scene.js"]):  # fmt: skip
         changed(files)
         assert ci.include_browser("HEAD", force=False) is True, files

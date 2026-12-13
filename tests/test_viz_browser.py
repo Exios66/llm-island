@@ -337,9 +337,10 @@ def test_quality_hash_and_sprites_not_tone_mapped(viz_town_run, tmp_path):
     html = write_html(viz_town_run, tmp_path / "town.html")
     digest = _digest(html)
     # a tick that shows every kind checked: a rule sign, a vote glyph and a conversation's arcs
-    i = next(i for i, row in enumerate(digest["ticks"])
-             if _signs(digest, i) and any(v["t"] == row["t"] for v in digest["votes"])
-             and any(c["t"] == row["t"] for c in digest["conversations"]))  # fmt: skip
+    i = next((i for i, row in enumerate(digest["ticks"])
+              if _signs(digest, i) and any(v["t"] == row["t"] for v in digest["votes"])
+              and any(c["t"] == row["t"] for c in digest["conversations"])), None)  # fmt: skip
+    assert i is not None, "the town run has no tick with a rule sign, a vote and a conversation"
     check = TONE_CHECK.replace("__TICK__", str(i))
     out, r = _run_steps(html, [("ready", {"do": "wait_ready"}), ("tone", _eval(check))], quality="high")
     assert_clean(out)
