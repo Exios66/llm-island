@@ -504,10 +504,12 @@ def test_include_browser(monkeypatch):
     changed(["src/llm_island/cli.py"])
     assert ci.include_browser("HEAD", force=True) is True
     for files in (["src/llm_island/viz/x.js"], ["tests/test_viz_build.py"], ["tests/viz_support.py"],
+                  ["tests/conftest.py"], ["tests/fixtures/viz_town.yaml"], ["tests/fixtures/viz_hostile.yaml"],
                   ["README.md", "src/llm_island/viz/app/scene.js"]):  # fmt: skip
         changed(files)
         assert ci.include_browser("HEAD", force=False) is True, files
-    for files in (["src/llm_island/cli.py"], ["README.md"], [], ["src/llm_island/vizier.py"]):
+    for files in (["src/llm_island/cli.py"], ["README.md"], [], ["src/llm_island/vizier.py"],
+                  ["tests/fixtures/smoke.yaml"], ["tests/chaos/conftest.py"]):
         changed(files)
         assert ci.include_browser("HEAD", force=False) is False, files
     changed(None)  # git failed: when in doubt, run

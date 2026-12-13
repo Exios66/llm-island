@@ -199,6 +199,82 @@
 
   // --- ground ------------------------------------------------------------------------------
 
+  const GRASS_SHADES = [0x6fb04f, 0x67a649, 0x77b957];
+  const SAND_SHADES = [0xe6d49c, 0xdcc88d];
+  const SHADE_TILE = 64; // cells per repeat of the shade texture
+
+  // Largest |x| with x*x + z*z <= r*r (integers), or -1 when row z is outside the disk.
+  function halfWidth(r, z) {
+    const v = r * r - z * z;
+    return r < 0 || v < 0 ? -1 : Math.floor(Math.sqrt(v) + 1e-9);
+  }
+
+  // A texture with one texel per cell, each one of `shades` (by cellHash), repeating.
+  function shadeTexture(shades) {
+    const n = SHADE_TILE;
+    const data = new Uint8Array(n * n * 4);
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const c = shades[Math.min(Math.floor(cellHash(i, j) * shades.length), shades.length - 1)];
+        data.set([(c >> 16) & 255, (c >> 8) & 255, c & 255, 255], (j * n + i) * 4);
+      }
+    }
+    const tex = new THREE.DataTexture(data, n, n, THREE.RGBAFormat);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.magFilter = tex.minFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  // One mesh of boxes ("slabs") [x0, x1, z]: cells x0..x1 of row z, from `bottom` to `top`.
+  // The top and the four sides are drawn (the bottom is under water); texture coordinates are
+  // world units / SHADE_TILE, so one texel covers one cell.
+  function slabMesh(slabs, top, bottom, shades) {
+    const pos = [];
+    const nor = [];
+    const uv = [];
+    const idx = [];
+    const t = SHADE_TILE;
+    function quad(corners, normal, uvs) {
+      const base = pos.length / 3;
+      const [a, b, c] = corners;
+      const cross = [
+        (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]),
+        (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]),
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
+      ];
+      const front = cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] > 0;
+      corners.forEach((p, k) => {
+        pos.push(p[0], p[1], p[2]);
+        nor.push(normal[0], normal[1], normal[2]);
+        uv.push(uvs[k][0] / t, uvs[k][1] / t);
+      });
+      if (front) idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      else idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
+    }
+    for (const [x0, x1, z] of slabs) {
+      const xa = x0 - 0.5;
+      const xb = x1 + 0.5;
+      const za = z - 0.5;
+      const zb = z + 0.5;
+      const T = top;
+      const B = bottom;
+      quad([[xa, T, za], [xa, T, zb], [xb, T, zb], [xb, T, za]], [0, 1, 0], [[xa + 0.5, za + 0.5], [xa + 0.5, zb + 0.5], [xb + 0.5, zb + 0.5], [xb + 0.5, za + 0.5]]);
+      quad([[xb, B, za], [xb, T, za], [xb, T, zb], [xb, B, zb]], [1, 0, 0], [[za, B], [za, T], [zb, T], [zb, B]]);
+      quad([[xa, B, za], [xa, T, za], [xa, T, zb], [xa, B, zb]], [-1, 0, 0], [[za, B], [za, T], [zb, T], [zb, B]]);
+      quad([[xa, B, zb], [xb, B, zb], [xb, T, zb], [xa, T, zb]], [0, 0, 1], [[xa, B], [xb, B], [xb, T], [xa, T]]);
+      quad([[xa, B, za], [xb, B, za], [xb, T, za], [xa, T, za]], [0, 0, -1], [[xa, B], [xb, B], [xb, T], [xa, T]]);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    geometry.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+    geometry.setIndex(idx);
+    return new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ map: shadeTexture(shades) }));
+  }
+
   function pathCells(layout) {
     const cells = new Map();
     for (const line of Array.isArray(layout.paths) ? layout.paths : []) {
@@ -227,20 +303,26 @@
     const onSquare = (x, z) => square !== null && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= half;
     const lambert = new THREE.MeshLambertMaterial({ color: 0xffffff });
 
-    // Terrain: one voxel column per cell of the disk; a sandy, lower rim near the water.
-    const land = [];
-    const r = Math.ceil(radius);
-    for (let x = -r; x <= r; x++) {
-      for (let z = -r; z <= r; z++) {
-        const dist = Math.hypot(x, z);
-        if (dist > radius) continue;
-        const v = cellHash(x, z);
-        const beach = dist > radius - 3;
-        const colour = beach ? (v < 0.5 ? 0xe6d49c : 0xdcc88d) : v < 0.33 ? 0x6fb04f : v < 0.66 ? 0x67a649 : 0x77b957;
-        land.push({ x, z, top: beach ? -0.35 : 0, colour });
+    // Terrain: the cells of the disk, grass inside and a lower sandy rim (the last 3 units).
+    // Each row of cells is one slab, so the cost is linear in the radius (at most 3 slabs per
+    // row), not quadratic; a repeating texture gives each cell its own shade.
+    const grass = [];
+    const sand = [];
+    const r = Math.floor(radius);
+    for (let z = -r; z <= r; z++) {
+      const land = halfWidth(radius, z);
+      const inner = halfWidth(radius - 3, z);
+      if (land < 0) continue;
+      if (inner < 0) {
+        sand.push([-land, land, z]);
+        continue;
       }
+      grass.push([-inner, inner, z]);
+      if (land > inner) sand.push([-land, -inner - 1, z], [inner + 1, land, z]);
     }
-    named("terrain", instanced(cube, lambert, land, (c, m) => m.makeScale(1, 2, 1).setPosition(c.x, c.top - 1, c.z)));
+    const terrain = new THREE.Group();
+    terrain.add(slabMesh(grass, 0, -2, GRASS_SHADES), slabMesh(sand, -0.35, -2.35, SAND_SHADES));
+    named("terrain", terrain);
 
     // The square: stone tiles; then the paths: dirt tiles (not over the square).
     if (square) {
@@ -363,6 +445,24 @@
         camera.lookAt(orbit.target);
       },
     };
+    // Pan: move the target over the ground by a screen offset in pixels (along the screen's right
+    // and forward directions), within 1.2 x the island radius.
+    orbit.pan = (dx, dy) => {
+      const k = orbit.distance * 0.0018;
+      const sin = Math.sin(orbit.azimuth);
+      const cos = Math.cos(orbit.azimuth);
+      const lim = radius * 1.2;
+      orbit.target.x = Math.min(Math.max(orbit.target.x + (-sin * dx - cos * dy) * k, -lim), lim);
+      orbit.target.z = Math.min(Math.max(orbit.target.z + (cos * dx - sin * dy) * k, -lim), lim);
+    };
+    orbit.rotate = (dAzimuth, dPolar) => {
+      orbit.azimuth += dAzimuth;
+      orbit.polar = Math.min(Math.max(orbit.polar + dPolar, 0.12), 1.45);
+    };
+    orbit.zoom = (factor) => {
+      orbit.distance = Math.min(Math.max(orbit.distance * factor, ZOOM_MIN), ZOOM_MAX);
+    };
+
     let drag = null; // {mode: "rotate"|"pan", x, y}
     element.addEventListener("contextmenu", (e) => e.preventDefault());
     element.addEventListener("pointerdown", (e) => {
@@ -379,20 +479,8 @@
       const dy = e.clientY - drag.y;
       drag.x = e.clientX;
       drag.y = e.clientY;
-      if (drag.mode === "rotate") {
-        orbit.azimuth += dx * 0.008;
-        orbit.polar -= dy * 0.006;
-      } else {
-        // Move the target over the ground, along the screen's right and forward directions.
-        const k = orbit.distance * 0.0018;
-        const sin = Math.sin(orbit.azimuth);
-        const cos = Math.cos(orbit.azimuth);
-        orbit.target.x += (-sin * dx - cos * dy) * k;
-        orbit.target.z += (cos * dx - sin * dy) * k;
-        const lim = radius * 1.2;
-        orbit.target.x = Math.min(Math.max(orbit.target.x, -lim), lim);
-        orbit.target.z = Math.min(Math.max(orbit.target.z, -lim), lim);
-      }
+      if (drag.mode === "rotate") orbit.rotate(dx * 0.008, -dy * 0.006);
+      else orbit.pan(dx, dy);
     });
     const end = () => {
       drag = null;
@@ -403,10 +491,28 @@
       "wheel",
       (e) => {
         e.preventDefault();
-        orbit.distance *= Math.exp(Math.max(Math.min(e.deltaY, 200), -200) * 0.0015);
+        orbit.zoom(Math.exp(Math.max(Math.min(e.deltaY, 200), -200) * 0.0015));
       },
       { passive: false }
     );
+    // Keyboard, only while the canvas has focus: arrows rotate, Shift+arrows pan, + / = / - zoom.
+    // Other keys, and chords with Ctrl, Meta or Alt (browser zoom), keep their default.
+    const KEYS = {
+      ArrowLeft: [() => orbit.rotate(-0.1, 0), () => orbit.pan(40, 0)],
+      ArrowRight: [() => orbit.rotate(0.1, 0), () => orbit.pan(-40, 0)],
+      ArrowUp: [() => orbit.rotate(0, -0.08), () => orbit.pan(0, 40)],
+      ArrowDown: [() => orbit.rotate(0, 0.08), () => orbit.pan(0, -40)],
+      "+": [() => orbit.zoom(1 / 1.15)],
+      "=": [() => orbit.zoom(1 / 1.15)],
+      "-": [() => orbit.zoom(1.15)],
+      _: [() => orbit.zoom(1.15)],
+    };
+    element.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || !Object.hasOwn(KEYS, e.key)) return;
+      const actions = KEYS[e.key];
+      (e.shiftKey && actions[1] ? actions[1] : actions[0])();
+      e.preventDefault();
+    });
     orbit.update();
     return orbit;
   }
@@ -510,6 +616,31 @@
     drawn.phase = state.phase;
   }
 
+  function plural(n, word) {
+    return n + " " + word + (n === 1 ? "" : "s");
+  }
+
+  // A text alternative to the canvas, from digest data only: locations by kind, agents, ticks
+  // and the tick shown.
+  function describe(digest, row) {
+    const layout = isObject(digest.layout) ? digest.layout : {};
+    const locations = isObject(layout.locations) ? Object.values(layout.locations) : [];
+    const kinds = new Map();
+    for (const loc of locations) {
+      const kind = isObject(loc) && typeof loc.kind === "string" ? loc.kind : "unknown kind";
+      kinds.set(kind, (kinds.get(kind) || 0) + 1);
+    }
+    const byKind = [...kinds.keys()].sort().map((k) => kinds.get(k) + " " + k);
+    const agents = Array.isArray(digest.agents) ? digest.agents.length : 0;
+    const ticks = Array.isArray(digest.ticks) ? digest.ticks.length : 0;
+    let now = "No tick logged.";
+    if (row) now = "Shown: tick " + row.t + (typeof row.time === "string" ? ", " + row.time : "") + ".";
+    return (
+      "Island with " + plural(locations.length, "location") + (byKind.length ? " (" + byKind.join(", ") + ")" : "") + ". " +
+      plural(agents, "agent") + ", " + plural(ticks, "tick") + ". " + now
+    );
+  }
+
   VIZ.modules.push(function initScene(three, digest) {
     const test = window.vizTest;
     test.revision = three.REVISION;
@@ -524,10 +655,28 @@
 
     const stage = document.getElementById("stage");
     const { renderer } = VIZ.buildScene(three, digest.layout);
-    stage.appendChild(renderer.domElement);
+    const canvas = renderer.domElement;
+    canvas.setAttribute("tabindex", "0");
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", "3D voxel replay of the run's island");
+    const summary = VIZ.el("p", { cls: "sr-only", attrs: { id: "scene-summary" } });
+    canvas.setAttribute("aria-describedby", "scene-summary");
+    stage.appendChild(canvas);
+    stage.appendChild(summary);
     fitToStage(stage);
-    VIZ.frameHooks.push(() => {
+
+    // When the shown tick changes: the sky takes that tick's logged hour (noon when it has none,
+    // as before any tick), and the text summary names the tick.
+    const ticks = Array.isArray(digest.ticks) ? digest.ticks : [];
+    let shown = null;
+    VIZ.frameHooks.push((t) => {
       fitToStage(stage);
+      if (t !== shown) {
+        shown = t;
+        const row = ticks[t];
+        VIZ.setSky(row && finite(row.hour) ? row.hour : 12);
+        summary.textContent = describe(digest, row);
+      }
       VIZ.orbit.update();
     });
     VIZ.render = render;

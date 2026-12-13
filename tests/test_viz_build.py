@@ -350,6 +350,14 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.noSquare = [Boolean(noSquare.root.getObjectByName("square")), noSquare.root.getObjectByName("paths").count];
   out.badRadius = [null, -1, "40", Infinity, undefined].map((r) => run(() => VIZ.buildIsland(THREE, { radius: r }).radius));
   out.noLayout = run(() => VIZ.buildIsland(THREE, null));
+  // A very large island stays cheap: the terrain is not one object or instance per cell.
+  const t0 = Date.now();
+  const big = VIZ.buildIsland(THREE, { radius: 2000 });
+  out.big = { ms: Date.now() - t0, vertices: 0, instances: 0 };
+  big.root.traverse((o) => {
+    if (o.isMesh) out.big.vertices += o.geometry.attributes.position.count;
+    if (o.isInstancedMesh) out.big.instances += o.count;
+  });
   // WebGL: a null context, then a context the renderer constructor throws on.
   for (const [key, ctx] of [["nullContext", null], ["rendererThrows", {}]]) {
     context = ctx;
@@ -384,6 +392,8 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     assert out["noSquare"] == [False, 0]
     island_error = "The island cannot be drawn: the run's layout has no valid radius."
     assert out["badRadius"] == [{"error": island_error}] * 5 and out["noLayout"] == {"error": island_error}
+    # radius 2000 has about 12.6 million cells; the terrain is built per row (linear in radius)
+    assert out["big"]["instances"] < 1000 and out["big"]["vertices"] < 300_000, out["big"]
     webgl = "WebGL is not available in this browser; the replay needs WebGL."
     for key in ("nullContext", "rendererThrows"):
         assert out[key] == [{"error": webgl}, False, webgl], key

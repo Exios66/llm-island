@@ -484,8 +484,9 @@ e.g. through `NODE_PATH`). Without Node or Playwright these tests skip with a re
 - **Deep** always runs them, after the chaos run and whatever its result, with
   `VIZ_REQUIRE_BROWSER=1`: a missing Node, Playwright or Chromium fails the deep tier.
 - **Fast** runs them only when a changed path starts with `src/llm_island/viz/`,
-  `tests/test_viz_` or `tests/viz_` (compared with `--base REF`; without it, with `HEAD`, i.e.
-  uncommitted changes), when the changed files cannot be listed, or with `--browser`. It prints
+  `tests/test_viz_`, `tests/viz_` or `tests/fixtures/viz_`, or is `tests/conftest.py` (it defines
+  their fixtures); when the changed files cannot be listed; or with `--browser`. Changes are
+  compared with `--base REF`, or without it with `HEAD` (uncommitted changes). It prints
   `browser tests: included (<why>)` or `browser tests: skipped (...)`. All other tests always run.
 - The optional GitHub adapter's fast job does not install Playwright, so there the selected browser
   tests skip; a local `scripts/ci fast` (with Node and Playwright) and the deep tier (whose job

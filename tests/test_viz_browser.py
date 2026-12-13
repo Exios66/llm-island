@@ -55,6 +55,73 @@ ORBIT_CHECK = """
 })()
 """
 
+# Wait for two animation frames, so the frame hooks have run after a change.
+_FRAMES = "await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));"
+_SCRUB = "const scrub = async (t) => { const s = document.getElementById('scrub'); s.value = String(t);" \
+         " s.dispatchEvent(new Event('input')); " + _FRAMES + " };"
+
+# The sky follows the shown tick's logged hour: a 21:00 tick is darker than a 13:00 one; a tick
+# whose hour is null leaves the sky at noon. Night and noon ticks are found in the digest.
+SKY_CHECK = """
+(async () => {
+  __SCRUB__
+  const ticks = VIZ.digest.ticks, out = {};
+  VIZ.setSky(12); out.noonRef = vizTest.skyLuminance();
+  const night = ticks.findIndex((r) => r.hour >= 21 || r.hour <= 5);
+  const noon = ticks.findIndex((r) => r.hour >= 12 && r.hour <= 14);
+  await scrub(night); out.night = [ticks[night].hour, vizTest.skyLuminance()];
+  await scrub(noon); out.noon = [ticks[noon].hour, vizTest.skyLuminance()];
+  await scrub(night);
+  const blank = ticks.findIndex((r, i) => i !== night && i !== noon);
+  ticks[blank].hour = null;
+  await scrub(blank); out.nullHour = vizTest.skyLuminance();
+  return JSON.stringify(out);
+})()
+""".replace("__SCRUB__", _SCRUB)
+
+# Keyboard: only while the canvas has focus. Arrows rotate, Shift+arrows pan (clamped), + / = / -
+# zoom (clamped); other keys and Ctrl/Meta/Alt chords are left to the browser.
+KEY_CHECK = """
+(() => {
+  const o = VIZ.orbit, c = document.querySelector("#stage canvas"), out = {};
+  const key = (k, opts) => { const e = new KeyboardEvent("keydown", Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {}));
+    (document.activeElement || document.body).dispatchEvent(e); o.update(); return e.defaultPrevented; };
+  out.tabindex = c.getAttribute("tabindex");
+  c.blur(); const d0 = o.distance; key("+"); out.unfocused = o.distance === d0;
+  c.focus(); out.focused = document.activeElement === c;
+  o.distance = 60; o.update();
+  out.plus = key("+"); out.zoomIn = o.distance < 60; key("="); for (let i = 0; i < 60; i++) key("+"); out.zoomMin = o.distance;
+  out.minus = key("-"); for (let i = 0; i < 60; i++) key("-"); out.zoomMax = o.distance;
+  out.ctrlPlus = key("+", { ctrlKey: true }); out.ctrlPlusKept = o.distance === 200;
+  const az = o.azimuth, pol = o.polar;
+  out.left = key("ArrowLeft"); out.up = key("ArrowUp"); out.rotated = [o.azimuth !== az, o.polar !== pol];
+  const tx = o.target.x, tz = o.target.z, az2 = o.azimuth;
+  out.shift = key("ArrowRight", { shiftKey: true }); out.panned = Math.hypot(o.target.x - tx, o.target.z - tz) > 0;
+  out.panKeepsAzimuth = o.azimuth === az2;
+  for (let i = 0; i < 2000; i++) key("ArrowUp", { shiftKey: true });
+  out.panFar = Math.max(Math.abs(o.target.x), Math.abs(o.target.z)); out.clamp = 1.2 * VIZ.digest.layout.radius;
+  out.other = [key("a"), key("Tab"), key(" ")];
+  c.blur();
+  return JSON.stringify(out);
+})()
+"""
+
+# The canvas's accessible name, and its text summary (digest data only) that follows the tick.
+A11Y_CHECK = """
+(async () => {
+  __SCRUB__
+  const c = document.querySelector("#stage canvas"), out = {};
+  out.role = c.getAttribute("role"); out.label = c.getAttribute("aria-label");
+  const summary = document.getElementById(c.getAttribute("aria-describedby"));
+  out.cls = summary && summary.className;
+  const cs = summary && getComputedStyle(summary);
+  out.hidden = cs ? [cs.position, cs.width, cs.height, cs.overflow] : null;
+  await scrub(0); out.at0 = summary.textContent;
+  await scrub(9); out.at9 = summary.textContent;
+  return JSON.stringify(out);
+})()
+""".replace("__SCRUB__", _SCRUB)
+
 
 def _layout(html: Path) -> dict:
     text = html.read_text(encoding="utf-8")
@@ -82,7 +149,10 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": "document.getElementById('fatal').hidden"},
                        {"do": "eval", "js": "document.querySelectorAll('#stage canvas').length"},
                        {"do": "eval", "js": "document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]').content"},
-                       {"do": "eval", "js": ORBIT_CHECK}])  # fmt: skip
+                       {"do": "eval", "js": ORBIT_CHECK},
+                       {"do": "eval", "js": SKY_CHECK},
+                       {"do": "eval", "js": KEY_CHECK},
+                       {"do": "eval", "js": A11Y_CHECK}])  # fmt: skip
     assert_clean(out)
     r = out["results"]
     assert r[0] is True
@@ -96,6 +166,29 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert orbit["rotated"] == pytest.approx([50 * 0.008, -30 * 0.006])
     assert orbit["panned"] > 0
     assert max(abs(v) for v in orbit["panFar"]) == pytest.approx(orbit["clamp"])
+    sky = json.loads(r[11])
+    assert sky["night"][0] >= 21 or sky["night"][0] <= 5
+    assert sky["night"][1] < sky["noon"][1]  # scrubbing to a night tick darkens the sky
+    assert sky["noon"][1] == pytest.approx(sky["noonRef"])
+    assert sky["nullHour"] == pytest.approx(sky["noonRef"])  # no logged hour: noon, nothing invented
+    keys = json.loads(r[12])
+    assert keys["tabindex"] == "0" and keys["focused"] is True and keys["unfocused"] is True
+    assert keys["plus"] is True and keys["zoomIn"] is True and keys["zoomMin"] == 15
+    assert keys["minus"] is True and keys["zoomMax"] == 200
+    assert keys["ctrlPlus"] is False and keys["ctrlPlusKept"] is True  # browser zoom is not taken
+    assert keys["left"] is True and keys["up"] is True and keys["rotated"] == [True, True]
+    assert keys["shift"] is True and keys["panned"] is True and keys["panKeepsAzimuth"] is True
+    assert keys["panFar"] == pytest.approx(keys["clamp"])
+    assert keys["other"] == [False, False, False]  # Tab, space and letters keep their default
+    a11y = json.loads(r[13])
+    assert a11y["role"] == "img" and "island" in a11y["label"]
+    assert a11y["cls"] == "sr-only" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden"]
+    layout = _layout(html)
+    for kind in {loc["kind"] for loc in layout["locations"].values()}:
+        n = sum(1 for loc in layout["locations"].values() if loc["kind"] == kind)
+        assert f"{n} {kind}" in a11y["at0"]
+    assert "12 agents" in a11y["at0"] and "32 ticks" in a11y["at0"]
+    assert "Day 1, 07:00" in a11y["at0"] and "Day 2, 09:00" in a11y["at9"] and "Day 1, 07:00" not in a11y["at9"]
 
 
 @needs_browser
