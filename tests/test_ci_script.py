@@ -1,0 +1,392 @@
+"""scripts/ci: the fast tier's budget and split, and the changed / should-deep triggers."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "ci"
+
+
+def _load_ci():
+    loader = importlib.machinery.SourceFileLoader("scripts_ci", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("scripts_ci", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+ci = _load_ci()
+
+DURATIONS = """\
+============================= slowest 15 durations =============================
+4.05s call     tests/test_a.py::test_slow[x]
+0.20s setup    tests/test_a.py::test_mid
+1 passed in 4.3s
+"""
+
+
+def test_slowest_merges_the_processes_reports():
+    other = "2.50s call     tests/test_b.py::test_other\n0.01s teardown tests/test_b.py::test_quick\n"
+    assert ci._slowest([DURATIONS, other], k=3) == [
+        "4.05s call     tests/test_a.py::test_slow[x]",
+        "2.50s call     tests/test_b.py::test_other",
+        "0.20s setup    tests/test_a.py::test_mid",
+    ]
+
+
+# --- fast: the budget, enforced while the processes run ------------------------------------
+
+# A pytest stand-in that runs until stopped; on SIGINT it prints a durations line and exits 2.
+_HANGS = """
+import sys, time
+print("collected", flush=True)
+try:
+    time.sleep(60)
+except KeyboardInterrupt:
+    print("4.05s call     tests/test_a.py::test_hangs", flush=True)
+    sys.exit(2)
+"""
+# One that ignores SIGINT, so only the kill after the grace period stops it.
+_IGNORES_SIGINT = """
+import signal, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+print("collected", flush=True)
+time.sleep(60)
+"""
+_QUICK = 'print("0.20s setup    tests/test_b.py::test_quick")'
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGINT and process groups are POSIX")
+def test_processes_past_the_budget_are_stopped_with_their_output_kept(capsys):
+    t0 = time.monotonic()
+    res = ci.run_processes([[sys.executable, "-c", code] for code in (_HANGS, _IGNORES_SIGINT, _QUICK)],
+                           budget_s=1.0, grace_s=0.5)  # fmt: skip
+    assert time.monotonic() - t0 < 10
+    assert res["stopped"] == [1, 2]
+    assert res["codes"][0] == 2 and res["codes"][1] < 0 and res["codes"][2] == 0
+    assert "tests/test_a.py::test_hangs" in res["outputs"][0]
+    assert res["outputs"][1] == "collected\n"
+    assert ci._slowest(res["outputs"])[0] == "4.05s call     tests/test_a.py::test_hangs"
+    streamed = capsys.readouterr().out
+    assert "[1] collected" in streamed and "[3] 0.20s setup" in streamed
+
+
+# A pytest stand-in with a worker: it starts a `sleep 60` grandchild (which shares its output
+# pipe), prints the grandchild's pid, and exits 2 at once on SIGINT, leaving the grandchild.
+_LEAVES_A_GRANDCHILD = """
+import subprocess, sys, time
+worker = subprocess.Popen(["sleep", "60"])
+print("worker", worker.pid, flush=True)
+try:
+    time.sleep(60)
+except KeyboardInterrupt:
+    sys.exit(2)
+"""
+
+
+def _alive(pid: int) -> bool:
+    """Whether `pid` is a live (not zombie) process."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return False
+    return state != "Z"
+
+
+def _worker_pid(output: str) -> int:
+    return int(next(line.split()[1] for line in output.splitlines() if line.startswith("worker")))
+
+
+def _gone(pid: int) -> bool:
+    deadline = time.monotonic() + 3
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return not _alive(pid)
+
+
+_needs_proc = pytest.mark.skipif(not Path("/proc/self/stat").exists() or shutil.which("sleep") is None,
+                                 reason="reads /proc and runs sleep")  # fmt: skip
+
+
+@_needs_proc
+def test_stopping_a_process_also_stops_its_children():
+    t0 = time.monotonic()
+    res = ci.run_processes([[sys.executable, "-c", _LEAVES_A_GRANDCHILD]], budget_s=0.5, grace_s=2.0)
+    assert res["stopped"] == [1] and res["codes"] == [2]
+    assert time.monotonic() - t0 < 2.0  # the reader did not wait on the grandchild's pipe
+    assert _gone(_worker_pid(res["outputs"][0]))
+
+
+@_needs_proc
+def test_without_waitid_the_stop_path_still_reaps_the_group(monkeypatch):
+    """macOS has no os.waitid: exits are seen with poll(), and the group is still killed."""
+    monkeypatch.delattr(ci.os, "waitid", raising=False)
+    t0 = time.monotonic()
+    res = ci.run_processes([[sys.executable, "-c", code] for code in (_LEAVES_A_GRANDCHILD, _QUICK)],
+                           budget_s=0.5, grace_s=2.0)  # fmt: skip
+    assert res["stopped"] == [1] and res["codes"] == [2, 0]
+    assert time.monotonic() - t0 < 2.0
+    monkeypatch.undo()
+    assert _gone(_worker_pid(res["outputs"][0]))
+
+
+@_needs_proc
+def test_an_interrupted_run_leaves_no_process_behind(monkeypatch):
+    printed = []
+    real_print, real_sleep = print, time.sleep
+
+    def interrupt_once_a_worker_started(seconds):
+        if printed:
+            raise KeyboardInterrupt
+        real_sleep(seconds)
+
+    def keep(*args, **kwargs):
+        printed.append(" ".join(map(str, args)))
+        real_print(*args, **kwargs)
+
+    monkeypatch.setattr(ci, "print", keep, raising=False)
+    monkeypatch.setattr(ci.time, "sleep", interrupt_once_a_worker_started)
+    with pytest.raises(KeyboardInterrupt):
+        ci.run_processes([[sys.executable, "-c", _LEAVES_A_GRANDCHILD]], budget_s=30, grace_s=1)
+    monkeypatch.undo()
+    assert _gone(_worker_pid("\n".join(p.removeprefix("[1] ") for p in printed)))
+
+
+def test_processes_within_the_budget_finish_normally():
+    res = ci.run_processes([[sys.executable, "-c", _QUICK], [sys.executable, "-c", "raise SystemExit(3)"]],
+                           budget_s=30, grace_s=1)  # fmt: skip
+    assert res["stopped"] == [] and res["codes"] == [0, 3] and res["wall"] < 30
+
+
+def _fake_run(outputs, codes, stopped=(), wall=40.0):
+    def run_processes(cmds, budget_s, grace_s):
+        assert len(cmds) == len(outputs)
+        return {"outputs": list(outputs), "codes": list(codes), "seconds": [wall] * len(cmds),
+                "wall": wall, "stopped": list(stopped)}  # fmt: skip
+
+    return run_processes
+
+
+@pytest.fixture
+def two_cores(monkeypatch):
+    monkeypatch.setattr(ci, "_cpus", lambda: 2)
+
+
+def test_fast_reports_the_slowest_tests_when_stopped_at_the_budget(monkeypatch, capsys, two_cores):
+    monkeypatch.setattr(ci, "run_processes", _fake_run([DURATIONS, "..."], [2, 0], stopped=[1], wall=70.0))
+    assert ci.main(["fast"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL: over the budget of 60 s; stopped process(es) 1. Slowest tests known:" in out
+    assert "  4.05s call     tests/test_a.py::test_slow[x]" in out
+    assert "pytest failed" not in out  # the stopped process's exit code is not a test failure
+
+
+def test_fast_reports_both_an_overrun_and_a_failing_process(monkeypatch, capsys, two_cores):
+    monkeypatch.setattr(ci, "run_processes", _fake_run([DURATIONS, "1 failed"], [0, 1], wall=61.0))
+    assert ci.main(["fast"]) == 1
+    out = capsys.readouterr().out
+    assert "took 61.0 s, over its budget of 60 s. Slowest:" in out
+    assert "FAIL: pytest failed in process(es) 2" in out
+
+
+def test_fast_fails_when_one_process_fails(monkeypatch, capsys, two_cores):
+    monkeypatch.setattr(ci, "run_processes", _fake_run([DURATIONS, "1 failed"], [0, 1]))
+    assert ci.main(["fast"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL: pytest failed in process(es) 2" in out and "budget of 60 s." not in out
+    assert not out.rstrip().endswith("OK")
+
+
+def test_fast_passes_within_budget(monkeypatch, capsys, two_cores):
+    monkeypatch.setattr(ci, "run_processes", _fake_run([DURATIONS, DURATIONS], [0, 0]))
+    assert ci.main(["fast"]) == 0
+    assert capsys.readouterr().out.rstrip().endswith("OK")
+
+
+# --- fast: splitting the suite over processes ----------------------------------------------
+
+
+def test_test_files_are_every_test_module():
+    files = ci._test_files()
+    assert files == sorted(p.relative_to(SCRIPT.parents[1]).as_posix()
+                           for p in (SCRIPT.parents[1] / "tests").rglob("test_*.py"))  # fmt: skip
+    assert "tests/test_chaos.py" in files and "tests/conftest.py" not in files
+
+
+@pytest.mark.parametrize("jobs", [1, 2, 3])
+def test_partition_runs_every_file_exactly_once(jobs):
+    files = ci._test_files()
+    parts = ci._partition(files, jobs)
+    assert len(parts) == jobs
+    assert sorted(f for part in parts for f in part) == files
+
+
+def test_file_seconds_names_only_existing_files():
+    assert set(ci.FILE_SECONDS) <= set(ci._test_files())
+
+
+def test_partition_balances_by_recorded_seconds(monkeypatch):
+    files = ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py", "tests/test_d.py"]
+    monkeypatch.setattr(ci, "FILE_SECONDS", {"tests/test_a.py": 10.0, "tests/test_b.py": 6.0, "tests/test_c.py": 5.0})
+    assert ci._partition(files, 2) == [["tests/test_a.py", "tests/test_d.py"],
+                                       ["tests/test_b.py", "tests/test_c.py"]]  # fmt: skip
+
+
+# --- changed / should-deep on a scratch repository ----------------------------------------
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A git repository holding a copy of scripts/ci, whose files were all committed 30 days ago."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    root = tmp_path / "repo"
+    for rel in ("scripts/ci", "src/pkg.py", "tests/chaos/regressions/.gitkeep", "tests/test_x.py",
+                "docs/notes.md", "README.md"):  # fmt: skip
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(SCRIPT.read_text() if rel == "scripts/ci" else "v1\n")
+    _git(root, "init", "-q")
+    _commit(root, "old", days_ago=30)
+    return root
+
+
+def _git(root: Path, *args: str, days_ago: int = 0) -> None:
+    date = f"{int(time.time()) - days_ago * 86400} +0000"
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
+               GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date,
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")  # fmt: skip
+    subprocess.run(["git", *args], cwd=root, env=env, check=True, capture_output=True)
+
+
+def _commit(root: Path, message: str, days_ago: int = 0) -> None:
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", message, days_ago=days_ago)
+
+
+def _run(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(root / "scripts" / "ci"), *args], cwd=root,
+                          capture_output=True, text=True)  # fmt: skip
+
+
+def test_should_deep_is_no_on_an_idle_repo(repo):
+    r = _run(repo, "should-deep", "--since", "7d")
+    assert r.returncode == 1 and r.stdout.startswith("no:"), r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("rel", ["src/pkg.py", "tests/chaos/regressions/a.json", "scripts/ci"])
+def test_should_deep_counts_src_chaos_tests_and_the_runner_itself(repo, rel):
+    path = repo / rel
+    path.write_text(path.read_text() + "\n# changed\n" if path.exists() else "{}\n")
+    _commit(repo, f"change {rel}")
+    r = _run(repo, "should-deep", "--since", "7d")
+    assert r.returncode == 0 and r.stdout.startswith("yes:"), r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("rel", ["docs/notes.md", "README.md", "tests/test_x.py"])
+def test_should_deep_ignores_other_paths(repo, rel):
+    (repo / rel).write_text("v2\n")
+    _commit(repo, f"change {rel}")
+    r = _run(repo, "should-deep", "--since", "7d")
+    assert r.returncode == 1, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize(("rel", "expected"), [("src/pkg.py", 0), ("docs/notes.md", 1)])
+def test_should_deep_counts_an_old_branch_merged_inside_the_window(repo, rel, expected):
+    """A --no-ff merge today of a branch whose commits are 10 days old is a change today."""
+    _git(repo, "checkout", "-q", "-b", "feat")
+    (repo / rel).write_text("v2\n")
+    _commit(repo, f"change {rel}", days_ago=10)
+    _git(repo, "checkout", "-q", "-")
+    (repo / "README.md").write_text("v2\n")  # the default branch moved on meanwhile
+    _commit(repo, "readme", days_ago=9)
+    _git(repo, "merge", "--no-ff", "-q", "-m", "merge feat", "feat")
+    r = _run(repo, "should-deep", "--since", "7d")
+    assert r.returncode == expected, r.stdout + r.stderr
+
+
+def test_should_deep_rejects_a_bad_window(repo):
+    r = _run(repo, "should-deep", "--since", "seven days")
+    assert r.returncode == 2 and "expected a number" in r.stderr
+
+
+def test_changed_says_no_for_docs_and_yes_for_code(repo):
+    assert _run(repo, "changed", "--base", "HEAD").stdout == "no\n"
+    (repo / "docs" / "notes.md").write_text("v2\n")
+    _commit(repo, "docs")
+    r = _run(repo, "changed", "--base", "HEAD~1")
+    assert (r.returncode, r.stdout) == (0, "no\n")
+    (repo / "tests" / "test_x.py").write_text("v2\n")  # uncommitted counts too
+    r = _run(repo, "changed", "--base", "HEAD~1")
+    assert (r.returncode, r.stdout) == (0, "yes\n")
+
+
+def test_changed_counts_an_untracked_code_file(repo):
+    (repo / "src" / "new_module.py").write_text("x = 1\n")  # never added to git
+    r = _run(repo, "changed", "--base", "HEAD")
+    assert (r.returncode, r.stdout) == (0, "yes\n")
+
+
+def test_changed_ignores_an_untracked_docs_file(repo):
+    (repo / "docs" / "new.md").write_text("x\n")
+    r = _run(repo, "changed", "--base", "HEAD")
+    assert (r.returncode, r.stdout) == (0, "no\n")
+
+
+def test_changed_assumes_yes_for_an_unknown_ref(repo):
+    r = _run(repo, "changed", "--base", "no-such-ref")
+    assert (r.returncode, r.stdout) == (0, "yes\n") and "assuming a change" in r.stderr
+
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+
+
+def _should_step_script() -> str:
+    lines = WORKFLOW.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if "id: should" in line)
+    run = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |")
+    body = []
+    for line in lines[run + 1 :]:
+        if line.strip() and not line.startswith(" " * 10):
+            break
+        body.append(line[10:])
+    return "\n".join(body) + "\n"
+
+
+@pytest.mark.parametrize(
+    "code, event, expected_output, expected_rc",
+    [
+        (0, "schedule", "run=yes", 0),
+        (1, "schedule", "run=no", 0),
+        (1, "workflow_dispatch", "run=yes", 0),
+        (2, "schedule", "", 1),
+        (2, "workflow_dispatch", "run=yes", 0),
+        (3, "schedule", "", 1),
+    ],
+)
+def test_deep_gate_treats_a_should_deep_error_as_a_failure(
+    tmp_path, code, event, expected_output, expected_rc
+):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "ci").write_text(f"import sys\nsys.exit({code})\n")
+    out = tmp_path / "out"
+    out.write_text("")
+    env = {**os.environ, "EVENT": event, "GITHUB_OUTPUT": str(out)}
+    result = subprocess.run(
+        ["bash", "-e", "-c", _should_step_script()],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == expected_rc, result.stderr
+    assert out.read_text().strip() == expected_output
+    if expected_rc:
+        assert f"exit code {code}" in result.stderr

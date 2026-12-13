@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""The only CI entry point: run it the same way on a laptop, a git hook or any CI service.
+
+    scripts/ci fast                     unit tests + chaos fast tier; fails past FAST_BUDGET_S
+    scripts/ci deep [--budget-minutes 30] [--workers auto] [--out chaos-out] [--seed N]
+                                        chaos deep tier from a random (printed) seed until
+                                        the budget is spent
+    scripts/ci changed --base REF       prints yes/no: did code paths change since REF (exit 0)
+    scripts/ci should-deep --since 7d   exit 0 only if src/, tests/chaos/ or scripts/ci changed
+                                        in the window (so a scheduled deep run on an idle repo
+                                        does nothing)
+
+Standard library only; the repository is the parent of this script's directory.
+
+Fast tier budget (spec §7 and §10.7)
+- FAST_BUDGET_S = 60 s of wall-clock for all of `scripts/ci fast`, on a 2-core machine, with at
+  least 25% headroom: the target is under 45 s.
+- The suite runs as n pytest processes (n = one per core, at most FAST_MAX_JOBS = 2), each
+  running `python -m pytest -q --durations=15` on whole test files, balanced by the measured
+  FILE_SECONDS (so module fixtures are built once). In one process the suite does not fit.
+- The budget is enforced while the processes run: at FAST_BUDGET_S they get SIGINT (pytest
+  still prints its durations), FAST_GRACE_S later SIGKILL; the slowest tests known are listed
+  and the run fails. Output is streamed live, each line prefixed with its process number.
+  However the run ends, each pytest process's whole process group (its workers included) is
+  killed, so nothing it started outlives `scripts/ci fast`.
+- On Windows there are no process groups or SIGINT: at the deadline each pytest process gets
+  terminate() and later kill(), workers it started are not killed with it, and the durations
+  may not be printed (the run still fails, with whatever output it had).
+
+should-deep is a cost saver, not a guarantee. It reads `git log --first-parent --since`, so it
+sees commits and merge commits made on the current branch inside the window. A fast-forward
+that brings in commits dated before the window is invisible to it: history holds no record of
+when the branch moved, and CI clones have no reflog. A manual deep run (`scripts/ci deep`, or
+the workflow's manual dispatch, which skips should-deep) always runs.
+- tests/test_chaos.py::test_fast_sample runs FAST_N = 43 scenarios, fast seeds 0..42
+  (FAST_SEED = 0), with 2 worker processes, then the fast statistical checks. Every chaos mode
+  is hit by seed 7, every invariant by seed 3; FAST_N = 43 is the smallest count that also
+  reaches the resources cap check twice (seeds 37 and 42), at about 0.1 s wall per scenario.
+
+Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinned with
+`taskset -c 0,1`:
+- One fast scenario costs 0.19 s CPU on average (median 0.18 s, max 1.16 s on seed 13) over
+  fast seeds 0..299; seeds 0..42 cost 8.8 s CPU in all. Corpus replay: 0 s (empty corpus).
+- test_fast_sample alone: 5.3 s wall on 2 cores (the 43 scenarios on 2 workers, about 1 s of
+  fast stat checks, the worker start-up); 8.8 s while the other pytest process runs.
+- The suite in one pytest process: before this tier 51-54 s on 2 cores (900 passed,
+  1 skipped); with it 60.8 s measured on 4 cores (915 passed, 1 skipped), over the hard
+  limit, hence the 2 processes.
+- `scripts/ci fast` (2 processes, files balanced by FILE_SECONDS): 2 cores 36.8 s, 34.0 s and
+  35.1 s wall (the processes within 2 s of each other), so 39-43% headroom under 60 s;
+  4 cores 38.1 s (a noisy run). The earlier test-by-test split gave 40-42 s on 2 cores.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FAST_BUDGET_S = 60
+FAST_MAX_JOBS = 2
+FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its durations
+# Seconds per test file in one process on 2 cores (2026-12-13), to balance the processes. A stale
+# or missing entry only unbalances them; every file still runs.
+FILE_SECONDS = {
+    "tests/test_chaos_invariants.py": 12.0, "tests/test_check_pr_body.py": 10.5,
+    "tests/test_cli.py": 9.5, "tests/test_chaos.py": 9.0,  # its 2 workers compete with the other process
+    "tests/test_chaos_runner.py": 8.5, "tests/test_runner.py": 4.0, "tests/test_chaos_stats.py": 4.0,
+    "tests/test_chaos_scenario.py": 2.0, "tests/test_ci_script.py": 2.0, "tests/test_analysis.py": 1.0,
+}  # fmt: skip
+DEFAULT_FILE_SECONDS = 0.3
+_POLL_S = 0.05
+SLOWEST_SHOWN = 15
+CHANGED_PATHS = ("src/", "tests/", "configs/", "scripts/", "pyproject.toml")
+DEEP_PATHS = ("src/", "tests/chaos/", "scripts/ci")
+DEEP_SEED_RANGE = 100_000_000  # a deep run starts at a fresh random seed, printed with the command
+_DURATION_RE = re.compile(r"^(\d+\.\d+)s (call|setup|teardown)\s+(\S.*)$")
+_SINCE_RE = re.compile(r"(\d+)([hdw])")
+_SINCE_UNITS = {"h": "hours", "d": "days", "w": "weeks"}
+
+
+def _cpus() -> int:
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # not on Linux
+        return os.cpu_count() or 1
+
+
+def _git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+
+
+# --- fast ---------------------------------------------------------------------------------
+
+
+def _test_files() -> list[str]:
+    """The test modules pytest collects under tests/ (its default file patterns), sorted."""
+    tests = ROOT / "tests"
+    found = {p for pattern in ("test_*.py", "*_test.py") for p in tests.rglob(pattern)}
+    return sorted(p.relative_to(ROOT).as_posix() for p in found)
+
+
+def _partition(files: list[str], jobs: int) -> list[list[str]]:
+    """Whole files over `jobs` processes, balanced by FILE_SECONDS (longest first, each to the
+    least loaded process; ties by name). A file stays in one process, so its module and session
+    fixtures are built once. Every file lands in exactly one part; each part is sorted."""
+    parts: list[list[str]] = [[] for _ in range(jobs)]
+    load = [0.0] * jobs
+    for f in sorted(files, key=lambda f: (-FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS), f)):
+        k = min(range(jobs), key=lambda j: (load[j], j))
+        parts[k].append(f)
+        load[k] += FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS)
+    return [sorted(p) for p in parts if p]
+
+
+def _slowest(outputs: list[str], k: int = SLOWEST_SHOWN) -> list[str]:
+    """The k slowest test phases across the processes' --durations reports, slowest first."""
+    rows = [(float(m[1]), line) for out in outputs for line in out.splitlines()
+            if (m := _DURATION_RE.match(line.strip()))]  # fmt: skip
+    return [line.strip() for _, line in sorted(rows, key=lambda r: -r[0])[:k]]
+
+
+def _interrupt(proc: subprocess.Popen) -> None:
+    """Ask a pytest process to stop: on SIGINT it still prints its summary and durations."""
+    if _exited(proc):
+        return
+    if os.name == "posix":
+        proc.send_signal(signal.SIGINT)
+    else:
+        proc.terminate()
+
+
+def _exited(proc: subprocess.Popen) -> bool:
+    """Whether the process has exited. Where `os.waitid` exists (Linux, most POSIX systems) it
+    is not reaped (WNOWAIT): its pid stays a zombie, so the process group id it leads cannot be
+    reused before `_kill_group` runs. Elsewhere (macOS, Windows) `poll()` reaps it."""
+    if proc.returncode is not None:
+        return True
+    if os.name != "posix" or not hasattr(os, "waitid"):
+        # Reaped here, so on macOS the group id could in principle be recycled before the final
+        # killpg: only once the group is empty (a live group keeps its id) and a new process
+        # becomes a group leader under that very pid. Accepted; killpg's errors are ignored.
+        return proc.poll() is not None
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:  # already reaped
+        return True
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the process and everything in its process group (e.g. a test's worker pool, even
+    after the process itself exited); a no-op when the group is already gone. Without process
+    groups (Windows) only the process itself is killed."""
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        elif proc.poll() is None:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_processes(cmds: list[list[str]], budget_s: float, grace_s: float) -> dict:
+    """Run the commands at once, streaming their output prefixed "[i] ", within `budget_s`.
+
+    At the deadline every process still running gets SIGINT, then `grace_s` seconds to finish
+    printing. Then, however the run ends (normally, at the deadline or by an exception such as
+    Ctrl-C), each process's whole group is killed, so no worker it started survives or keeps
+    the output pipe open (before the process is reaped, where `os.waitid` exists; see `_exited`). Returns each process's output, exit code
+    and seconds, the wall-clock, and the 1-based numbers of the processes stopped at the deadline.
+    """
+    t0 = time.monotonic()
+    env = dict(os.environ, PYTHONUNBUFFERED="1")  # stream, so a hang shows where it stopped
+    procs: list[subprocess.Popen] = []
+    lines: list[list[str]] = [[] for _ in cmds]
+    readers: list[threading.Thread] = []
+    lock = threading.Lock()
+    seconds = [0.0] * len(cmds)
+    stopped: list[int] = []
+
+    def pump(i: int) -> None:  # read concurrently, so no process blocks on a full pipe
+        for line in procs[i].stdout:
+            lines[i].append(line)
+            with lock:
+                print(f"[{i + 1}] {line}", end="", flush=True)
+
+    def wait_all(until: float) -> None:
+        while True:
+            now = time.monotonic()
+            for i, proc in enumerate(procs):
+                if not seconds[i] and _exited(proc):
+                    seconds[i] = now - t0
+            if all(seconds) or now >= until:
+                return
+            time.sleep(_POLL_S)
+
+    try:
+        for i, cmd in enumerate(cmds):
+            procs.append(subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                          start_new_session=os.name == "posix"))  # fmt: skip
+            readers.append(threading.Thread(target=pump, args=(i,), daemon=True))
+            readers[-1].start()
+        wait_all(t0 + budget_s)
+        stopped = [i for i in range(len(procs)) if not seconds[i]]
+        for i in stopped:
+            _interrupt(procs[i])
+        wait_all(time.monotonic() + grace_s)
+    finally:
+        for proc in procs:
+            _kill_group(proc)
+        for proc in procs:
+            proc.wait()  # reaps it, after its group is gone
+    end = time.monotonic() - t0
+    seconds = [x or end for x in seconds]
+    for r in readers:
+        r.join(timeout=grace_s + 1)
+    return {"outputs": ["".join(x) for x in lines], "codes": [p.returncode for p in procs],
+            "seconds": seconds, "wall": time.monotonic() - t0, "stopped": [i + 1 for i in stopped]}  # fmt: skip
+
+
+def cmd_fast(args: argparse.Namespace) -> int:
+    jobs = max(1, min(FAST_MAX_JOBS, _cpus()))
+    base = [sys.executable, "-m", "pytest", "-q", f"--durations={SLOWEST_SHOWN}", "-p", "no:cacheprovider"]
+    parts = _partition(_test_files(), jobs) if jobs > 1 else [[]]  # [] = pytest's own testpaths
+    for i, part in enumerate(parts):
+        print(f"[{i + 1}] {len(part) or 'all'} test file(s): {' '.join(part) or 'testpaths'}")
+    res = run_processes([base + part for part in parts], FAST_BUDGET_S, FAST_GRACE_S)
+    n = len(parts)
+    for i in range(n):
+        tail = next((ln for ln in reversed(res["outputs"][i].splitlines()) if ln.strip()), "(no output)")
+        print(f"===== pytest process {i + 1} of {n}: exit {res['codes'][i]}, {res['seconds'][i]:.1f} s: {tail}")
+    wall = res["wall"]
+    print(f"===== fast tier: {wall:.1f} s wall-clock with {n} process(es); budget {FAST_BUDGET_S} s =====")
+    ok = True
+    if res["stopped"] or wall > FAST_BUDGET_S:
+        ok = False
+        if res["stopped"]:
+            print(f"FAIL: over the budget of {FAST_BUDGET_S} s; stopped process(es) "
+                  f"{', '.join(map(str, res['stopped']))}. Slowest tests known:")  # fmt: skip
+        else:
+            print(f"FAIL: the fast tier took {wall:.1f} s, over its budget of {FAST_BUDGET_S} s. Slowest:")
+        slowest = _slowest(res["outputs"])
+        print("\n".join(f"  {line}" for line in slowest) if slowest else "  (no durations were reported)")
+    failed = [i + 1 for i in range(n) if res["codes"][i] != 0 and i + 1 not in res["stopped"]]
+    if failed:
+        ok = False
+        print(f"FAIL: pytest failed in process(es) {', '.join(map(str, failed))}")
+    if ok:
+        print("OK")
+    return 0 if ok else 1
+
+
+# --- deep ---------------------------------------------------------------------------------
+
+
+def cmd_deep(args: argparse.Namespace) -> int:
+    workers = _cpus() if args.workers == "auto" else int(args.workers)
+    seed = args.seed if args.seed is not None else secrets.randbelow(DEEP_SEED_RANGE)
+    shown = Path(args.out) / "failures"  # as given, relative to the caller's directory
+    cmd = [sys.executable, "-m", "llm_island.cli", "chaos", "run", "--tier", "deep",
+           "--budget-minutes", f"{args.budget_minutes:g}", "--workers", str(workers),
+           "--seed", str(seed), "--out", str(Path(args.out).resolve())]  # fmt: skip
+    print(f"$ llm-island chaos run --tier deep --budget-minutes {args.budget_minutes:g} "
+          f"--workers {workers} --seed {seed} --out {args.out}", flush=True)  # fmt: skip
+    code = subprocess.run(cmd, cwd=ROOT).returncode
+    failures = sorted(Path(args.out).resolve().joinpath("failures").glob("*.json"))
+    if failures:
+        print(f"{len(failures)} failure file(s) in {shown}. Fix the bugs, then run:")
+        print(f"  llm-island chaos promote {shown}")
+        print("and commit the new files in tests/chaos/regressions/.")
+    return code if code else (1 if failures else 0)
+
+
+# --- changed / should-deep ----------------------------------------------------------------
+
+
+def cmd_changed(args: argparse.Namespace) -> int:
+    """`yes` when any code path differs between REF and the working tree (untracked files included); always exit 0.
+
+    An unknown REF answers `yes` (with a warning): when in doubt, run the tests."""
+    r = _git("diff", "--name-only", args.base, "--", *CHANGED_PATHS)
+    if r.returncode != 0:
+        print(f"warning: git diff against {args.base!r} failed, assuming a change: {r.stderr.strip()}",
+              file=sys.stderr)  # fmt: skip
+        print("yes")
+        return 0
+    # git diff leaves out untracked files, so a brand-new source or test file would read as "no".
+    u = _git("ls-files", "--others", "--exclude-standard", "--", *CHANGED_PATHS)
+    if u.returncode != 0:
+        print(f"warning: git ls-files failed, assuming a change: {u.stderr.strip()}", file=sys.stderr)
+        print("yes")
+    else:
+        print("yes" if (r.stdout.strip() or u.stdout.strip()) else "no")
+    return 0
+
+
+def cmd_should_deep(args: argparse.Namespace) -> int:
+    m = _SINCE_RE.fullmatch(args.since)
+    if m is None:
+        print(f"error: --since {args.since!r}: expected a number and h, d or w, e.g. 7d", file=sys.stderr)
+        return 2
+    since = f"{m[1]} {_SINCE_UNITS[m[2]]} ago"
+    # --first-parent: what landed on this branch in the window, merges included. Without it a
+    # --no-ff merge made today of commits dated earlier is hidden (the merge is TREESAME to the
+    # branch it brings in, and the branch's commits fall outside the window).
+    r = _git("log", "--first-parent", f"--since={since}", "--format=%h %cs %s", "--", *DEEP_PATHS)
+    if r.returncode != 0:
+        print(f"error: git log failed: {r.stderr.strip()}", file=sys.stderr)
+        return 2
+    commits = r.stdout.splitlines()
+    if commits:
+        print(f"yes: {len(commits)} commit(s) since {since} touch {', '.join(DEEP_PATHS)}, latest: {commits[0]}")
+        return 0
+    print(f"no: nothing under {', '.join(DEEP_PATHS)} changed since {since}; skip the deep tier")
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="scripts/ci", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("fast", help=f"unit tests and the chaos fast tier, within {FAST_BUDGET_S} s")
+    d = sub.add_parser("deep", help="the chaos deep tier until the time budget is spent")
+    d.add_argument("--budget-minutes", type=float, default=30.0)
+    d.add_argument("--workers", default="auto", help="worker processes, or auto (one per core)")
+    d.add_argument("--out", default="chaos-out")
+    d.add_argument("--seed", type=int, default=None,
+                   help="first scenario seed (default: a random one, printed; give it to repeat a run)")
+    c = sub.add_parser("changed", help="print yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change")
+    c.add_argument("--base", required=True, help="git ref to compare the working tree with")
+    s = sub.add_parser("should-deep", help="exit 0 only if src/, tests/chaos/ or scripts/ci changed recently")
+    s.add_argument("--since", default="7d", help="window, e.g. 7d, 36h, 2w")
+    args = p.parse_args(argv)
+    if args.command == "deep":
+        if args.budget_minutes <= 0:
+            p.error("--budget-minutes must be positive")
+        if args.seed is not None and args.seed < 0:
+            p.error("--seed must be >= 0")
+        if args.workers != "auto" and not (args.workers.isdigit() and int(args.workers) >= 1):
+            p.error("--workers must be auto or a positive integer")
+    handler = {"fast": cmd_fast, "deep": cmd_deep, "changed": cmd_changed, "should-deep": cmd_should_deep}
+    return handler[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
