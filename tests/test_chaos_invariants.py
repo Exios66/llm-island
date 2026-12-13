@@ -1030,6 +1030,23 @@ def test_resources_conservation_allows_float_rounding_of_huge_flows(tmp_path, qu
     assert (found == []) == ok, found
 
 
+def test_rounding_slack_that_overflows_is_unbounded_not_zero():
+    # A bound that is not finite cannot bound anything: it must not fall back to a stricter 0.
+    import math
+
+    from llm_island.chaos.invariants.resources import _rounding
+
+    assert _rounding([1.7e308, 1.7e308], 10**300) == math.inf
+
+
+def test_resources_conservation_slack_overflow_is_not_a_violation(tmp_path, monkeypatch):
+    from llm_island.chaos.invariants import resources
+
+    monkeypatch.setattr(resources, "_EPS", 1.0)  # makes the 2 huge flows overflow the slack
+    assert inv.check_resources(_huge_flow_run(tmp_path / "a", 1e300)) == []
+    assert inv.check_resources(_huge_flow_run(tmp_path / "b", float("nan"))) != []  # NaN still flagged
+
+
 def _regrowth_run(tmp_path, capacity, day2_quantity):
     """A stock of 1.5e308 regrowing 1e308 a day: past the float limit by day 2, no ledger."""
     run_dir = tmp_path / "regrowth"

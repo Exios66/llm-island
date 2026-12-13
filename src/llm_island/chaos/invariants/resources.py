@@ -31,7 +31,7 @@ def _rounding(sizes: list[float], operations: int) -> float:
     larger than any one operand), and each addition rounds by at most half an ulp of its result.
     Each size is scaled by epsilon before summing, so two sizes of 1e308 do not overflow."""
     bound = operations * sum(_EPS * size for size in sizes)
-    return bound if math.isfinite(bound) else 0.0
+    return bound if math.isfinite(bound) else math.inf  # unbounded, never stricter
 
 
 def _stock_set(shock: dict) -> set:
