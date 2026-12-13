@@ -520,6 +520,9 @@ import(pathToFileURL(three).href).then((THREE) => {
   start({ agents: small, ticks: [{ t: 0, loc: ["p", "q", null, "nowhere", "p"] }], layout });
   out.small = VIZ.describeAgents(0);
   out.smallTexture = window.vizTest.labelTextureSize();
+  const longId = "nowhere_" + "x".repeat(60);
+  start({ agents: agentsOf(3), ticks: [{ t: 0, loc: ["q", "q", longId] }], layout });
+  out.clipped = VIZ.describeAgents(0);
   out.scales = [VIZ.labelScale(100), VIZ.labelScale(101)];
 
   // The slot cache stays bounded over a scrub across many ticks, and gives the same positions.
@@ -564,7 +567,11 @@ def test_agents_summary_names_textures_and_slot_cache(tmp_path):
     assert small.startswith("3 agents at 2 locations, most at Plaza (2).")
     assert "At Plaza: Agent 0, Agent 4." in small
     assert "At Quay of the very long h…: Agent 1." in small  # the place clipped as a name is
-    assert "At a location the layout does not have: Agent 3." in small
+    assert "At a location the layout does not have: Agent 3 (nowhere)." in small  # with its logged id
+    clipped = out["clipped"]  # the busiest place and a long logged id are clipped as names are
+    assert clipped.startswith("2 agents at 1 location, most at Quay of the very long h… (2).")
+    assert "At a location the layout does not have: Agent 2 (nowhere_" + "x" * 15 + "…)." in clipped
+    assert "x" * 30 not in clipped
     assert "No logged location: Agent 2." in small and "more" not in small
     big = out["big"]
     named = [f"Agent {a}" for a in range(500) if f"Agent {a}," in big or f"Agent {a}." in big]
