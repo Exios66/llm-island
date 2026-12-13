@@ -106,6 +106,22 @@ def test_remove_member_and_set_leader():
     assert s.groups[0].leader_id is None
 
 
+def test_set_leader_transfers_an_agent_between_workplaces():
+    s, _ = build(StructureConfig(workplaces=[{"name": "A", "size": 3}, {"name": "B", "size": 3}]))
+    a, b = s.workplaces
+    mover = b.leader_id  # leads B, so B's leadership falls back as in remove_member
+    assert s.set_leader("workplace", "w00", mover) == ["w01"]
+    assert [w.id for w in s.workplaces if mover in w.member_ids] == ["w00"]
+    assert a.leader_id == mover and b.leader_id == b.member_ids[0] and mover not in b.member_ids
+    assert s.set_leader("workplace", "w00", mover) == []  # already there: nothing to leave
+    free = min(set(AGENTS) - set(a.member_ids) - set(b.member_ids))
+    assert s.set_leader("workplace", "w01", free) == []  # works nowhere: joins and leads
+    assert b.leader_id == free and free in b.member_ids
+    g = s.groups[0]
+    s.set_leader("group", g.id, mover)  # groups overlap: no transfer
+    assert mover in a.member_ids and g.leader_id == mover
+
+
 def test_configured_leader_added_to_members_when_not_drawn():
     for seed in range(5):
         s, _ = build(StructureConfig(groups=[{"name": "G", "size": 2, "leader": "a11"}]), seed=seed)

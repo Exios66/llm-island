@@ -184,7 +184,7 @@ class ESALogic(DecisionLogic):
         if appraisal is not None:
             try:
                 valence, arousal = float(appraisal["valence"]), float(appraisal["arousal"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):  # OverflowError: a huge JSON integer
                 valence = arousal = math.nan
             if math.isfinite(valence) and math.isfinite(arousal):
                 agent.affect = {

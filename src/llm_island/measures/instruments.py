@@ -62,6 +62,8 @@ class Instrument:
     anchors: dict[str, str]  # {"lo": ..., "hi": ...}
     level: str  # "individual" | "group" | "dyadic"
     items: tuple[Item, ...]
+    # False for instruments whose subscales are distinct constructs (no meaningful overall mean)
+    has_total: bool = True
 
     @classmethod
     def from_dict(cls, d: dict) -> Instrument:
@@ -92,15 +94,19 @@ class Instrument:
                 raise ValueError(f"{iid}: item id {it.id!r} may not contain '@' or ']'")
             if placeholder and placeholder not in it.text:
                 raise ValueError(f"{iid}: {level} item {it.id!r} must mention {placeholder}")
+        has_total = d.get("total", True)
+        if not isinstance(has_total, bool):
+            raise TypeError(f"{iid}: total must be true or false, got {has_total!r}")
         return cls(str(d["id"]), str(d["name"]), str(d["construct"]), str(d["source"]),
-                   (lo, hi), anchors, level, items)  # fmt: skip
+                   (lo, hi), anchors, level, items, has_total)  # fmt: skip
 
     @classmethod
     def load(cls, name: str) -> Instrument:
         return _load(name)
 
     def score(self, answers: dict[str, int | None]) -> dict[str, float | None]:
-        """Mean of reverse-keyed (lo + hi - x for '-') answers: total and per subscale."""
+        """Mean of reverse-keyed (lo + hi - x for '-') answers: total (unless the instrument
+        has none) and per subscale."""
         lo, hi = self.scale
         total: list[int] = []
         subs: dict[str, list[int]] = {}
@@ -114,7 +120,7 @@ class Instrument:
             total.append(v)
             if it.subscale is not None:
                 subs[it.subscale].append(v)
-        out: dict[str, float | None] = {"total": _mean(total)}
+        out: dict[str, float | None] = {"total": _mean(total)} if self.has_total else {}
         out.update({name: _mean(vals) for name, vals in subs.items()})
         return out
 

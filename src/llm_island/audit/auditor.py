@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import html
 import json
-import math
 import re
 from importlib import resources
 from pathlib import Path
@@ -106,8 +106,28 @@ def _lines(run: RunData) -> list[tuple[set[str] | None, int | None, str]]:
     return out
 
 
+def _spaced_order(lines: list[int]) -> list[int]:
+    """`lines` reordered so that every prefix is spread evenly (midpoints of ever finer halves)."""
+    out: list[int] = []
+    seen: set[int] = set()
+    n = len(lines)
+    m = 1
+    while len(out) < n:
+        for j in range(m):
+            k = int((j + 0.5) * n / m)
+            if k not in seen:
+                seen.add(k)
+                out.append(lines[k])
+        m *= 2
+    return out
+
+
 def _downsample(idx: list[int], days: list[int | None], cost: list[int], budget: int) -> list[int]:
-    """Evenly spaced lines of each day, the budget shared equally between days."""
+    """Evenly spaced lines of each day, the budget shared equally between days.
+
+    When no evenly spaced pick fits a day's share (one line costs more than the rest), the
+    day's lines are tried in spaced order and each one that still fits is kept.
+    """
     by_day: dict[int | None, list[int]] = {}
     for i in idx:
         by_day.setdefault(days[i], []).append(i)
@@ -130,6 +150,13 @@ def _downsample(idx: list[int], days: list[int | None], cost: list[int], budget:
                     break
                 m -= 1
                 pick = []
+            if not pick:  # no even spacing fits: keep, in spaced order, each line that still fits
+                spent = 0
+                for i in _spaced_order(lines):
+                    if spent + cost[i] <= share:
+                        pick.append(i)
+                        spent += cost[i]
+                pick.sort()
         chosen += pick
         left -= sum(cost[i] for i in pick)
     return chosen
@@ -210,8 +237,8 @@ def _check(entry: object, valid_refs: set[str]) -> dict:
     if not isinstance(entry, dict):
         return {"status": "INCOMPLETE", "reason": "missing_or_malformed_entry"}
     score = entry.get("score")
-    if (isinstance(score, bool) or not isinstance(score, (int, float))
-            or not math.isfinite(score) or not 0 <= score <= 100):
+    # The range test also rejects NaN and inf, and never converts a huge int to float.
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 100:
         return {"status": "INCOMPLETE", "reason": "invalid_score"}
     cites = entry.get("citations")
     if not isinstance(cites, list) or not cites:
@@ -223,14 +250,15 @@ def _check(entry: object, valid_refs: set[str]) -> dict:
             "citations": list(dict.fromkeys(norm))}
 
 
-def _score_set(client: LLMClient, dims: list[dict], excerpt: str) -> dict[str, dict]:
+def _score_set(client: LLMClient, dims: list[dict], excerpt: str,
+               max_tokens: int = AUDIT_MAX_TOKENS) -> dict[str, dict]:  # fmt: skip
     dim_text = "\n".join(
         f"- {d['id']}: {d['name']}. {d['description']} "
         f"Anchors: 0 = {d['anchors'][0]} 50 = {d['anchors'][50]} 100 = {d['anchors'][100]}"
         for d in dims)
     prompt = render("audit", excerpt=excerpt, dimensions=dim_text)
     resp = complete_json(client, prompt, purpose="audit", required=("scores",),
-                         max_tokens=AUDIT_MAX_TOKENS)  # fmt: skip
+                         max_tokens=max_tokens)  # fmt: skip
     if resp is None:
         return {d["id"]: {"status": "INCOMPLETE", "reason": "parse_failure"} for d in dims}
     scores = resp["scores"] if isinstance(resp["scores"], dict) else {}
@@ -239,7 +267,8 @@ def _score_set(client: LLMClient, dims: list[dict], excerpt: str) -> dict[str, d
 
 
 def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10,
-              seed: int = 0) -> dict:
+              seed: int = 0, max_tokens: int = AUDIT_MAX_TOKENS) -> dict:
+    """Score the run's logs; `max_tokens` is the output limit of each scoring call."""
     run_dir = Path(run_dir)
     if sample_agents < 1:
         raise ValueError("sample_agents must be >= 1")
@@ -249,12 +278,13 @@ def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10
         rng = np.random.default_rng(seed)
         idx = sorted(rng.choice(len(agents), size=sample_agents, replace=False))
         agents = [agents[i] for i in idx]
-    excerpt = build_excerpt(run, agents)
+    # Paper dimensions are about the sampled agents; group dimensions about the whole town.
+    excerpts = {"paper": build_excerpt(run, agents), "group": build_excerpt(run, None)}
     rubric = load_rubric()
     results: dict[str, dict] = {}
     for dset in ("paper", "group"):
         results.update(_score_set(client, [d for d in rubric["dimensions"] if d["set"] == dset],
-                                  excerpt))
+                                  excerpts[dset], max_tokens))
     paper_ids = [d["id"] for d in rubric["dimensions"] if d["set"] == "paper"]
     ok = [results[i]["score"] for i in paper_ids if results[i]["status"] == "OK"]
     composite = float(np.mean(ok)) if len(ok) >= MIN_PAPER_FOR_COMPOSITE else None
@@ -269,13 +299,32 @@ def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10
     out = run_dir / "audit"
     out.mkdir(exist_ok=True)
     (out / "report.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
-    (out / "report.md").write_text(_markdown(report, rubric, excerpt))
+    (out / "report.md").write_text(_markdown(report, rubric, excerpts))
     return report
 
 
-def _markdown(report: dict, rubric: dict, excerpt: str) -> str:
-    by_ref = {m.group(1): m.group(0) for m in
-              re.finditer(r"^\[(E\d+)\] .*$", excerpt, flags=re.MULTILINE)}
+_MD_LINK_CHARS = re.compile(r"([\\\[\]()!])")
+
+
+def _md(text: object) -> str:
+    """Log text and model output as inert Markdown text, shown and not rendered.
+
+    HTML is escaped, and so are the characters of Markdown links and images (`[`, `]`, `(`,
+    `)`, `!`, and the backslash itself, so text cannot undo an escape), so a quoted
+    `![x](https://...)` neither fetches an image nor becomes a link.
+    """
+    return _MD_LINK_CHARS.sub(r"\\\1", html.escape(str(text), quote=False))
+
+
+def _markdown(report: dict, rubric: dict, excerpts: dict[str, str]) -> str:
+    """`excerpts` maps a dimension set to the excerpt its citations refer to.
+
+    Excerpt lines, rationales and reasons are untrusted (agent and model text), so they are
+    HTML-escaped: a Markdown viewer must not render a tag an agent or the auditor wrote.
+    """
+    by_ref = {dset: {m.group(1): m.group(0) for m in
+                     re.finditer(r"^\[(E\d+)\] .*$", ex, flags=re.MULTILINE)}
+              for dset, ex in excerpts.items()}
     comp = report["paper_composite"]
     lines = ["# Audit report", "", f"Run: `{report['run_dir']}`",
              f"Sampled agents: {', '.join(report['sampled_agents'])}",
@@ -286,16 +335,16 @@ def _markdown(report: dict, rubric: dict, excerpt: str) -> str:
     for d in rubric["dimensions"]:
         r = report["dimensions"][d["id"]]
         score = f"{r['score']:.0f}" if r["status"] == "OK" else "-"
-        status = "OK" if r["status"] == "OK" else f"INCOMPLETE ({r['reason']})"
+        status = "OK" if r["status"] == "OK" else f"INCOMPLETE ({_md(r['reason'])})"
         lines.append(f"| {d['name']} | {d['set']} | {score} | {status} |")
     lines += ["", "## Evidence", ""]
     for d in rubric["dimensions"]:
         r = report["dimensions"][d["id"]]
         lines.append(f"### {d['name']}")
         if r["status"] != "OK":
-            lines += [f"INCOMPLETE: {r['reason']}", ""]
+            lines += [f"INCOMPLETE: {_md(r['reason'])}", ""]
             continue
-        lines.append(_flat(r["rationale"]))
-        lines += [f"> {by_ref.get(c, c)}" for c in r["citations"]]
+        lines.append(_md(_flat(r["rationale"])))
+        lines += [f"> {_md(by_ref[d['set']].get(c, c))}" for c in r["citations"]]
         lines.append("")
     return "\n".join(lines)

@@ -123,3 +123,39 @@ def test_future_version_rejected():
     with pytest.raises(ScenarioVersionError) as e:
         Scenario.from_json(json.dumps(data))
     assert str(HARNESS_VERSION + 1) in str(e.value) and str(HARNESS_VERSION) in str(e.value)
+
+
+def test_generated_stock_changes_stay_within_capacity():
+    checked = 0
+    for tier in TIERS:
+        for seed in range(400):
+            sc = generate(seed, tier)
+            if sc.expect != "runs":
+                continue
+            caps = {r["name"]: r.get("capacity") for r in sc.config.get("resources", [])}
+            for shock in sc.config.get("shocks", []):
+                p = shock.get("params", {})
+                asks = [(p.get("resource"), p.get("quantity"))] if shock["type"] == "resource_scarcity" else []
+                asks += [(e["resource"], e["quantity"]) for e in p.get("effects", [])
+                         if shock["type"] == "custom" and e.get("op") == "set_param" and "quantity" in e]
+                for name, qty in asks:
+                    if caps.get(name) is not None:
+                        checked += 1
+                        assert qty <= caps[name], (tier, seed, shock)
+    assert checked > 20
+
+
+@pytest.mark.parametrize("field, value", [
+    ("check_determinism", "false"), ("check_concurrency", 1), ("seed", "3"), ("seed", True),
+    ("harness_version", True), ("note", 5), ("config", []),
+])
+def test_from_json_rejects_wrong_field_types(field, value):
+    data = json.loads(generate(1, "fast").to_json())
+    data[field] = value
+    with pytest.raises(TypeError, match=field):
+        Scenario.from_json(json.dumps(data))
+
+
+def test_from_json_rejects_a_non_object():
+    with pytest.raises(TypeError, match="JSON object"):
+        Scenario.from_json("[1, 2]")

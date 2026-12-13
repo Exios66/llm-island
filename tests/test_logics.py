@@ -190,3 +190,14 @@ def test_observe_and_drain_and_describe():
 def test_make_logic_unknown():
     with pytest.raises(ValueError):
         make_logic("nope")
+
+
+def test_huge_integer_valence_keeps_previous_affect():
+    a = make_agent("esa", Recorder(reply=json.dumps(
+        {"text": "t", "emotion": "calm", "valence": 0.4, "arousal": 0.2, "kind": "rest"})))
+    a.decide(ctx())
+    huge = '{"text": "t", "emotion": "rage", "valence": 1' + "0" * 400 + ', "arousal": 0.5, "kind": "rest"}'
+    a.client.reply = huge
+    intent = a.decide(ctx())
+    assert intent.kind == "rest"
+    assert a.affect == {"emotion": "calm", "valence": 0.4, "arousal": 0.2}

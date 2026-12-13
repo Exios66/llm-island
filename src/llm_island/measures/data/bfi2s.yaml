@@ -5,10 +5,12 @@ source: >-
   Paraphrased from Soto & John (2017), Short and extra-short forms of the Big Five
   Inventory-2: The BFI-2-S and BFI-2-XS, Journal of Research in Personality 68, 69-81.
   Items are paraphrases, not the original wording; three "+" and three "-" items per
-  domain, following the BFI-2-S's balanced keying.
+  domain, following the BFI-2-S's balanced keying. The five domains are distinct constructs,
+  so there is no total.
 scale: [1, 5]
 anchors: {lo: disagree strongly, hi: agree strongly}
 level: individual
+total: false
 items:
   - {id: bfi_e1, subscale: extraversion, keyed: "+", text: "I am someone who is outgoing and enjoys being around people."}
   - {id: bfi_e2, subscale: extraversion, keyed: "-", text: "I am someone who usually stays quiet in a group."}

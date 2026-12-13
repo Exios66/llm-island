@@ -31,14 +31,28 @@ CALL_LOGS = ("llm_calls.jsonl", "llm_calls_personas.jsonl")
 COMPARED_STREAMS = ("events.jsonl", "measures.jsonl")
 MAX_PARSE_RETRIES = 2  # `complete_json`'s default; every simulation call uses it
 ESTIMATE_FACTOR = 3  # successful calls may not exceed this multiple of `estimate_calls`
+# Required keys of every record type the product writes (sim/runner.py, sim/game_master.py,
+# sim/shocks.py); a type not listed is a log_schema violation.
+_RULE_KEYS = ("rule_id", "resource", "max_take_per_agent_per_day", "proposer_id", "votes", "status")
 EVENT_KEYS: dict[str, tuple[str, ...]] = {
-    "tick": ("day", "tick", "locations"),
-    "decision": ("agent_id", "day", "tick", "intent"),
-    "narration": ("day", "tick", "location_id", "present", "text"),
-    "conversation": ("day", "tick", "location_id", "participant_ids", "utterances"),
-    "shock": ("day", "tick", "shock_type", "targets", "details"),
-    "run_end": ("reason",),
+    "run_start": ("experiment", "condition", "seed", "factor_values"),
+    "tick": ("day", "tick", "time", "locations"),
+    "decision": ("agent_id", "day", "tick", "intent", "trace"),
+    "action": ("agent_id", "day", "tick", "location_id", "kind", "intent", "ok", "reason"),
+    "narration": ("day", "tick", "location_id", "present", "text", "fallback"),
+    "conversation": ("day", "tick", "id", "location_id", "participant_ids", "utterances", "ended_by"),
+    "rule": ("event", "day", "tick", "location_id", *_RULE_KEYS),
+    "shock": ("day", "tick", "shock_type", "targets", "controls", "details"),
+    "reflection": ("agent_id", "day", "tick", "text"),
+    "parse_failure": ("purpose", "day", "tick"),
+    "run_end": ("reason", "ticks_completed"),
 }
+RESOURCE_KEYS: dict[str, tuple[str, ...]] = {
+    "ledger": ("tick", "op", "agent_id", "resource", "amount", "day", "secret", "forced"),
+    "state": ("tick", "day", "resource", "scope", "scope_id", "quantity", "regen_per_day",
+              "capacity", "cap"),
+}
+_TYPED_STREAMS = {"events.jsonl": ("event", EVENT_KEYS), "resources.jsonl": ("resource record", RESOURCE_KEYS)}
 # Call purposes whose failed parse (complete_json giving up) must be logged as a parse_failure
 # event of the same purpose, with the keys complete_json requires for each.
 PARSE_CHECKED: dict[str, tuple[str, ...]] = {
@@ -350,7 +364,8 @@ def _finite_float(text: str) -> float:
 
 @invariant("log_schema")
 def check_log_schema(ctx: RunContext) -> list[Violation]:
-    """Every JSONL line is a JSON object without NaN/Infinity; events carry their required keys."""
+    """Every JSONL line is a JSON object without NaN/Infinity; event and resource records have a
+    known type and carry its required keys."""
     if ctx.run_dir is None:
         return []
     v = []
@@ -377,14 +392,18 @@ def check_log_schema(ctx: RunContext) -> list[Violation]:
             if not isinstance(rec, dict):
                 found.append(f"{rel} line {no}: not a JSON object: {snippet(line)!r}")
                 continue
-            if rel == "events.jsonl":
+            if rel in _TYPED_STREAMS:
+                label, required = _TYPED_STREAMS[rel]
                 kind = rec.get("type")
                 if not isinstance(kind, str):
-                    found.append(f"{rel} line {no}: event without a type: {snippet(line)!r}")
+                    found.append(f"{rel} line {no}: {label} without a type: {snippet(line)!r}")
                     continue
-                missing = [k for k in EVENT_KEYS.get(kind, ()) if k not in rec]
+                if kind not in required:
+                    found.append(f"{rel} line {no}: unknown {label} type {snippet(kind)!r}")
+                    continue
+                missing = [k for k in required[kind] if k not in rec]
                 if missing:
-                    found.append(f"{rel} line {no}: {kind} event lacks {missing}")
+                    found.append(f"{rel} line {no}: {kind} {label} lacks {missing}")
         v += [Violation("log_schema", d) for d in found[:MAX_DETAILS]]
         if len(found) > MAX_DETAILS:
             v.append(Violation("log_schema", f"{rel}: {len(found) - MAX_DETAILS} more problem line(s)"))
