@@ -25,8 +25,13 @@ def check_measures(ctx: RunContext) -> list[Violation]:
       within the configured probe's scale.
     - A record with a null answer lists it in `missing_items`, and a questionnaire
       `parse_failure` event exists for the same agent, day, tick and instrument (or probe).
+
+    A run without any measure or attitude record has nothing to check and is unexercised.
     """
     if ctx.run_dir is None:
+        return not_exercised(ctx, "measures")
+    records = read_records(ctx.run_dir / "measures.jsonl")
+    if not records:
         return not_exercised(ctx, "measures")
     events = read_records(ctx.run_dir / "events.jsonl")
     failures = set()
@@ -38,7 +43,7 @@ def check_measures(ctx: RunContext) -> list[Violation]:
     probes = ({p.id: (int(p.scale[0]), int(p.scale[1])) for p in ctx.cfg.measurement.attitude_probes}
               if ctx.cfg is not None else {})  # fmt: skip
     found = []
-    for no, rec in enumerate(read_records(ctx.run_dir / "measures.jsonl"), 1):
+    for no, rec in enumerate(records, 1):
         where = f"measures.jsonl record {no}"
         if rec.get("type") == "measure":
             name = rec.get("instrument")

@@ -1,4 +1,4 @@
-"""Command-line interface: ``llm-island run | personas | analyze | audit | validate``."""
+"""Command-line interface: ``llm-island run | personas | analyze | audit | validate | chaos``."""
 
 from __future__ import annotations
 
@@ -175,6 +175,94 @@ def validate(config: str) -> None:
     except ConfigError as e:
         _fail(str(e))
     click.echo(f"{config}: OK, {len(conds)} condition(s): {', '.join(c.name for c in conds)}")
+
+
+@main.group()
+def chaos() -> None:
+    """Chaos test harness: run scenario batches, replay failure files, promote fixed ones."""
+
+
+@chaos.command("run")
+@click.option("--tier", type=click.Choice(["fast", "deep"]), required=True, help="Scenario tier.")
+@click.option("--n", "n", type=click.IntRange(min=1), default=None, help="Number of scenarios.")
+@click.option("--budget-minutes", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Start no scenario after this many minutes (a running one finishes).")
+@click.option("--seed", type=click.IntRange(min=0), default=0, show_default=True,
+              help="First scenario seed; scenario i uses seed + i.")
+@click.option("--workers", type=click.IntRange(min=1), default=1, show_default=True,
+              help="Worker processes.")
+@click.option("--out", default="chaos-out", show_default=True,
+              help="Output directory; failures go to OUT/failures.")
+def chaos_run(tier: str, n: int | None, budget_minutes: float | None, seed: int, workers: int,
+              out: str) -> None:
+    """Run a batch of generated scenarios and check every invariant; exit 1 if not ok."""
+    from llm_island.chaos.runner import format_report, run_batch
+
+    if n is None and budget_minutes is None:
+        _fail("give --n or --budget-minutes (or both)")
+    report = run_batch(tier, n=n, budget_minutes=budget_minutes, seed=seed, workers=workers, out=Path(out))
+    click.echo(format_report(report))
+    if not report.ok:
+        sys.exit(EXIT_RUN_FAILED)
+
+
+@chaos.command("replay")
+@click.argument("paths", nargs=-1, required=True, type=click.Path(exists=True))
+def chaos_replay(paths: tuple[str, ...]) -> None:
+    """Replay failure or regression files; exit 1 on a violation.
+
+    A directory means its *.json files; an empty one (the corpus starts with only .gitkeep)
+    replays nothing and passes."""
+    import tempfile
+
+    from llm_island.chaos.runner import RegressionFileError, escape, replay, shown_path
+    from llm_island.chaos.scenario import ScenarioVersionError
+
+    files = [f for p in map(Path, paths) for f in (sorted(p.glob("*.json")) if p.is_dir() else [p])]
+    try:
+        with tempfile.TemporaryDirectory(prefix="chaos-replay-") as tmp:
+            results = replay(files, Path(tmp))
+    except (ScenarioVersionError, RegressionFileError) as e:
+        _fail(escape(str(e), limit=1000))
+    failed = 0
+    for path, violations in results:
+        click.echo(f"{'FAIL' if violations else 'PASS'} {shown_path(path)}")
+        for v in violations:
+            click.echo(f"  {v.invariant}: {escape(v.detail)}")
+        failed += bool(violations)
+    click.echo(f"{len(results)} file(s) replayed, {failed} failed")
+    if failed:
+        click.echo(f"error: {failed} of {len(results)} file(s) failed", err=True)
+        sys.exit(EXIT_RUN_FAILED)
+
+
+@chaos.command("promote")
+@click.argument("failures_dir", type=click.Path(exists=True, file_okay=False))
+@click.option("--corpus", default=None,
+              help="Regression corpus directory [default: tests/chaos/regressions of this checkout].")
+def chaos_promote(failures_dir: str, corpus: str | None) -> None:
+    """Copy fixed failures from FAILURES_DIR into the regression corpus; exit 1 if refused."""
+    from llm_island.chaos.runner import (
+        CORPUS_DIR,
+        PromoteError,
+        RegressionFileError,
+        escape,
+        promote,
+        shown_path,
+    )
+    from llm_island.chaos.scenario import ScenarioVersionError
+
+    corpus_dir = CORPUS_DIR if corpus is None else Path(corpus)
+    try:
+        added = promote(Path(failures_dir), corpus_dir)
+    except PromoteError as e:
+        click.echo(f"error: {e}", err=True)
+        sys.exit(EXIT_RUN_FAILED)
+    except (ScenarioVersionError, RegressionFileError) as e:
+        _fail(escape(str(e), limit=1000))
+    for p in added:
+        click.echo(shown_path(p))
+    click.echo(f"{len(added)} file(s) promoted to {shown_path(corpus_dir)}")
 
 
 if __name__ == "__main__":
