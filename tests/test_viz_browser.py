@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 import yaml
-from viz_support import assert_clean, browser_available, drive, evidence_dir, needs_browser
+from viz_support import (
+    assert_clean,
+    browser_available,
+    drive,
+    evidence_dir,
+    needs_browser,
+)
 
 from llm_island.viz.build import write_html
 
@@ -22,6 +28,31 @@ NO_WEBGL = """
     return real.call(this, type, ...rest);
   };
 })();
+"""
+
+
+# The orbit controls through VIZ.orbit and synthetic canvas events: zoom clamp, wheel, rotate,
+# pan and the pan clamp (1.2 x the island radius).
+ORBIT_CHECK = """
+(() => {
+  const o = VIZ.orbit, c = document.querySelector("#stage canvas"), out = {};
+  const ptr = (type, x, y, button) =>
+    c.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, button, pointerId: 7, bubbles: true }));
+  const drag = (x0, y0, x1, y1, button) => { ptr("pointerdown", x0, y0, button); ptr("pointermove", x1, y1, button); ptr("pointerup", x1, y1, button); o.update(); };
+  const wheel = (dy, n) => { for (let i = 0; i < n; i++) c.dispatchEvent(new WheelEvent("wheel", { deltaY: dy, cancelable: true, bubbles: true })); o.update(); return o.distance; };
+  o.distance = 1e6; o.update(); const far = o.distance;
+  o.distance = 1; o.update(); out.zoom = [far, o.distance];
+  out.wheel = [wheel(200, 30), wheel(-200, 60)];
+  o.distance = 60; o.update();
+  out.distance = o.distance; out.camera = VIZ.world.camera.position.distanceTo(o.target);
+  const az = o.azimuth, pol = o.polar;
+  drag(100, 100, 150, 130, 0); out.rotated = [o.azimuth - az, o.polar - pol];
+  const tx = o.target.x, tz = o.target.z;
+  drag(100, 100, 160, 100, 2); out.panned = Math.hypot(o.target.x - tx, o.target.z - tz);
+  drag(0, 0, 100000, 100000, 2); out.panFar = [o.target.x, o.target.z];
+  out.clamp = 1.2 * VIZ.digest.layout.radius;
+  return JSON.stringify(out);
+})()
 """
 
 
@@ -50,7 +81,8 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "screenshot", "path": str(evidence_dir(tmp_path) / "viz-overview.png")},
                        {"do": "eval", "js": "document.getElementById('fatal').hidden"},
                        {"do": "eval", "js": "document.querySelectorAll('#stage canvas').length"},
-                       {"do": "eval", "js": "document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]').content"}])  # fmt: skip
+                       {"do": "eval", "js": "document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]').content"},
+                       {"do": "eval", "js": ORBIT_CHECK}])  # fmt: skip
     assert_clean(out)
     r = out["results"]
     assert r[0] is True
@@ -58,6 +90,12 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert r[4] < r[5]  # night is darker than noon (the sky follows setSky)
     assert r[7] is True and r[8] == 1
     assert "script-src 'sha256-" in r[9] and "unsafe-inline" not in r[9].split("script-src", 1)[1].split(";")[0]
+    orbit = json.loads(r[10])
+    assert orbit["zoom"] == [200, 15] and orbit["wheel"] == [200, 15]  # the zoom is clamped to 15..200
+    assert orbit["camera"] == pytest.approx(orbit["distance"])  # update() places the camera
+    assert orbit["rotated"] == pytest.approx([50 * 0.008, -30 * 0.006])
+    assert orbit["panned"] > 0
+    assert max(abs(v) for v in orbit["panFar"]) == pytest.approx(orbit["clamp"])
 
 
 @needs_browser

@@ -487,6 +487,9 @@ e.g. through `NODE_PATH`). Without Node or Playwright these tests skip with a re
   `tests/test_viz_` or `tests/viz_` (compared with `--base REF`; without it, with `HEAD`, i.e.
   uncommitted changes), when the changed files cannot be listed, or with `--browser`. It prints
   `browser tests: included (<why>)` or `browser tests: skipped (...)`. All other tests always run.
+- The optional GitHub adapter's fast job does not install Playwright, so there the selected browser
+  tests skip; a local `scripts/ci fast` (with Node and Playwright) and the deep tier (whose job
+  installs them) run them.
 
 **When to run them** (guidance for any CI service; `.github/workflows/ci.yml` is one optional
 adapter that follows it and only calls `scripts/ci`):

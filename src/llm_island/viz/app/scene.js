@@ -4,6 +4,7 @@
 // digest.layout; nothing here reads the clock or Math.random, so a frame is reproducible.
 (function () {
   const WEBGL_MESSAGE = "WebGL is not available in this browser; the replay needs WebGL.";
+  const ISLAND_MESSAGE = "The island cannot be drawn: the run's layout has no valid radius.";
   const ZOOM_MIN = 15;
   const ZOOM_MAX = 200;
   const SKY_NIGHT = 0x0b1230;
@@ -25,6 +26,19 @@
 
   function finite(v) {
     return typeof v === "number" && Number.isFinite(v);
+  }
+
+  function positive(v) {
+    return finite(v) && v > 0;
+  }
+
+  // A layout point [x, z] with finite coordinates.
+  function point(p) {
+    return Array.isArray(p) && finite(p[0]) && finite(p[1]);
+  }
+
+  function isObject(v) {
+    return v !== null && typeof v === "object" && !Array.isArray(v);
   }
 
   // Boxes are drawn as instances of one unit cube, one InstancedMesh per material.
@@ -55,7 +69,6 @@
     civic: { main: 0xe9e6dc, roof: 0x4b6a8f, trim: 0xc9c2ad, door: 0x3a3f4a },
     commercial: { main: 0xe8c14a, roof: 0x9a3b2f, trim: 0xd8453c, door: 0x47332a },
     group_venue: { main: 0x2f9e8f, roof: 0x1f6f66, trim: 0xa8743f, door: 0x6b4a2b },
-    other: { main: 0x9a9a9a, roof: 0x6a6a6a, trim: 0x808080, door: 0x404040 },
   };
 
   const BUILDERS = {
@@ -139,10 +152,6 @@
       parts.push([p.door, 1.2, 0.5, 2.0, 0, 0.55, 0]);
       return parts;
     },
-    // A kind this viewer does not know: a plain grey block.
-    other(w, d, p) {
-      return [[p.main, d - 0.6, 2.5, w - 0.6, 0, 1.25, 0]];
-    },
   };
 
   function triangleCount(object) {
@@ -155,17 +164,22 @@
     return n;
   }
 
+  // One building per location. A location of a kind this viewer does not know, or without a
+  // finite position, angle and positive width and depth, is skipped: nothing is drawn at a
+  // made-up size or place.
   function buildBuildings(root, layout, cube, material) {
     const built = {}; // kind -> {group, colour}
-    const locations = layout.locations || {};
+    const locations = isObject(layout.locations) ? layout.locations : {};
     for (const id of Object.keys(locations).sort()) {
       const loc = locations[id];
-      if (!loc || !finite(loc.x) || !finite(loc.z)) continue;
-      const kind = typeof loc.kind === "string" ? loc.kind : "other";
-      const builder = BUILDERS[kind] || BUILDERS.other;
-      const palette = PALETTES[kind] || PALETTES.other;
-      const w = finite(loc.w) ? loc.w : 4;
-      const d = finite(loc.d) ? loc.d : 4;
+      if (!isObject(loc) || !finite(loc.x) || !finite(loc.z) || !finite(loc.angle)) continue;
+      if (!positive(loc.w) || !positive(loc.d)) continue;
+      const kind = loc.kind;
+      if (typeof kind !== "string" || !Object.hasOwn(BUILDERS, kind) || !Object.hasOwn(PALETTES, kind)) continue;
+      const builder = BUILDERS[kind];
+      const palette = PALETTES[kind];
+      const w = loc.w;
+      const d = loc.d;
       const group = new THREE.Group();
       group.name = "building:" + id;
       group.userData = { locationId: id, kind };
@@ -176,7 +190,7 @@
         group.add(mesh);
       }
       group.position.set(loc.x, 0, loc.z);
-      group.rotation.y = -THREE.MathUtils.degToRad(finite(loc.angle) ? loc.angle : 0);
+      group.rotation.y = -THREE.MathUtils.degToRad(loc.angle);
       root.add(group);
       if (!built[kind]) built[kind] = { group, colour: palette.main };
     }
@@ -187,12 +201,12 @@
 
   function pathCells(layout) {
     const cells = new Map();
-    for (const line of layout.paths || []) {
+    for (const line of Array.isArray(layout.paths) ? layout.paths : []) {
       if (!Array.isArray(line)) continue;
       for (let i = 0; i + 1 < line.length; i++) {
+        if (!point(line[i]) || !point(line[i + 1])) continue; // a malformed point drops its segments
         const [ax, az] = line[i];
         const [bx, bz] = line[i + 1];
-        if (![ax, az, bx, bz].every(finite)) continue;
         const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, bz - az) / 0.4));
         for (let s = 0; s <= steps; s++) {
           const x = Math.round(ax + ((bx - ax) * s) / steps);
@@ -204,9 +218,13 @@
     return [...cells.values()];
   }
 
-  function buildGround(root, layout, cube) {
-    const radius = finite(layout.radius) ? layout.radius : 40;
-    const half = layout.square && finite(layout.square.size) ? layout.square.size / 2 : 4;
+  // Terrain, square, paths, trees and water. `radius` was checked by buildIsland; a square
+  // without a finite position and a positive size is not drawn.
+  function buildGround(root, layout, cube, radius) {
+    const sq = layout.square;
+    const square = isObject(sq) && finite(sq.x) && finite(sq.z) && positive(sq.size) ? sq : null;
+    const half = square ? square.size / 2 : 0;
+    const onSquare = (x, z) => square !== null && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= half;
     const lambert = new THREE.MeshLambertMaterial({ color: 0xffffff });
 
     // Terrain: one voxel column per cell of the disk; a sandy, lower rim near the water.
@@ -222,32 +240,34 @@
         land.push({ x, z, top: beach ? -0.35 : 0, colour });
       }
     }
-    root.add(instanced(cube, lambert, land, (c, m) => m.makeScale(1, 2, 1).setPosition(c.x, c.top - 1, c.z)));
+    named("terrain", instanced(cube, lambert, land, (c, m) => m.makeScale(1, 2, 1).setPosition(c.x, c.top - 1, c.z)));
 
     // The square: stone tiles; then the paths: dirt tiles (not over the square).
-    const tiles = [];
-    for (let x = -half + 0.5; x < half; x++) {
-      for (let z = -half + 0.5; z < half; z++) {
-        tiles.push({ x, z, colour: cellHash(x * 2, z * 2) < 0.5 ? 0xb9b4a8 : 0xa9a397 });
+    if (square) {
+      const tiles = [];
+      for (let x = -half + 0.5; x < half; x++) {
+        for (let z = -half + 0.5; z < half; z++) {
+          tiles.push({ x: square.x + x, z: square.z + z, colour: cellHash(x * 2, z * 2) < 0.5 ? 0xb9b4a8 : 0xa9a397 });
+        }
       }
+      named("square", instanced(cube, lambert, tiles, (c, m) => m.makeScale(1, 0.12, 1).setPosition(c.x, 0.06, c.z)));
     }
-    root.add(instanced(cube, lambert, tiles, (c, m) => m.makeScale(1, 0.12, 1).setPosition(c.x, 0.06, c.z)));
     const dirt = pathCells(layout)
-      .filter(([x, z]) => Math.max(Math.abs(x), Math.abs(z)) > half && Math.hypot(x, z) <= radius - 1)
+      .filter(([x, z]) => !onSquare(x, z) && Math.hypot(x, z) <= radius - 1)
       .map(([x, z]) => ({ x, z, colour: cellHash(x, z) < 0.5 ? 0xc9a46b : 0xbf9a62 }));
-    root.add(instanced(cube, lambert, dirt, (c, m) => m.makeScale(1, 0.08, 1).setPosition(c.x, 0.04, c.z)));
+    named("paths", instanced(cube, lambert, dirt, (c, m) => m.makeScale(1, 0.08, 1).setPosition(c.x, 0.04, c.z)));
 
     // Trees: a trunk and two stacked leaf blocks each.
-    const trees = (layout.trees || []).filter((t) => Array.isArray(t) && finite(t[0]) && finite(t[1]));
+    const trees = (Array.isArray(layout.trees) ? layout.trees : []).filter(point);
     const trunk = new THREE.MeshLambertMaterial({ color: 0x7a5232 });
-    root.add(instanced(cube, trunk, trees, ([x, z], m) => m.makeScale(0.5, 1.6, 0.5).setPosition(x, 0.8, z)));
+    named("trunks", instanced(cube, trunk, trees, ([x, z], m) => m.makeScale(0.5, 1.6, 0.5).setPosition(x, 0.8, z)));
     const leaves = [];
     for (const [x, z] of trees) {
       const v = cellHash(x + 101, z - 57);
       const colour = v < 0.5 ? 0x2f7d3a : 0x3b8f45;
       leaves.push({ x, z, y: 2.1, s: 1.9, colour }, { x, z, y: 3.2, s: 1.1, colour });
     }
-    root.add(instanced(cube, lambert, leaves, (c, m) => m.makeScale(c.s, c.s * 0.6 + 0.4, c.s).setPosition(c.x, c.y, c.z)));
+    named("leaves", instanced(cube, lambert, leaves, (c, m) => m.makeScale(c.s, c.s * 0.6 + 0.4, c.s).setPosition(c.x, c.y, c.z)));
 
     // Water: a wide flat sheet below the beach.
     const water = new THREE.Mesh(
@@ -256,9 +276,32 @@
     );
     water.rotation.x = -Math.PI / 2;
     water.position.y = -0.6;
-    root.add(water);
-    return radius;
+    named("water", water);
+
+    function named(name, object) {
+      object.name = name;
+      root.add(object);
+    }
   }
+
+  // The island's geometry (no renderer): terrain, square, paths, trees, water and buildings.
+  // Throws when the layout has no positive finite radius: then there is no island to draw.
+  VIZ.buildIsland = function (three, layout) {
+    THREE = three;
+    const lay = isObject(layout) ? layout : {};
+    if (!positive(lay.radius)) throw new Error(ISLAND_MESSAGE);
+    const root = new THREE.Group();
+    root.name = "island";
+    const cube = new THREE.BoxGeometry(1, 1, 1);
+    const materials = new Map();
+    const material = (colour) => {
+      if (!materials.has(colour)) materials.set(colour, new THREE.MeshLambertMaterial({ color: colour }));
+      return materials.get(colour);
+    };
+    buildGround(root, lay, cube, lay.radius);
+    const built = buildBuildings(root, lay, cube, material);
+    return { root, built, radius: lay.radius, layout: lay };
+  };
 
   // --- sky ---------------------------------------------------------------------------------
 
@@ -324,7 +367,11 @@
     element.addEventListener("contextmenu", (e) => e.preventDefault());
     element.addEventListener("pointerdown", (e) => {
       drag = { mode: e.button === 2 || e.shiftKey ? "pan" : "rotate", x: e.clientX, y: e.clientY };
-      if (element.setPointerCapture) element.setPointerCapture(e.pointerId);
+      try {
+        element.setPointerCapture(e.pointerId);
+      } catch (err) {
+        // not an active pointer (e.g. a synthetic event): dragging still works without capture
+      }
     });
     element.addEventListener("pointermove", (e) => {
       if (!drag) return;
@@ -374,7 +421,8 @@
     }
   }
 
-  // Build the whole island into a new renderer; on no WebGL, show the fatal message and throw.
+  // Build the whole island into a new renderer. Without WebGL it shows the fatal message and
+  // throws; with a layout that has no island (see buildIsland) it throws, and boot reports it.
   VIZ.buildScene = function (three, layout) {
     THREE = three;
     const canvas = document.createElement("canvas");
@@ -395,23 +443,12 @@
     const scene = new THREE.Scene();
     scene.fog = new THREE.Fog(SKY_DAY, 160, 420);
     const camera = new THREE.PerspectiveCamera(45, 1, 0.5, 1200);
-    const root = new THREE.Group();
-    root.name = "island";
+    const { root, built, radius, layout: lay } = VIZ.buildIsland(THREE, layout);
     scene.add(root);
 
     const hemi = new THREE.HemisphereLight(0xdff1ff, 0x5a6b3a, 1);
     const sun = new THREE.DirectionalLight(0xffffff, 1);
     scene.add(hemi, sun);
-
-    const cube = new THREE.BoxGeometry(1, 1, 1);
-    const materials = new Map();
-    const material = (colour) => {
-      if (!materials.has(colour)) materials.set(colour, new THREE.MeshLambertMaterial({ color: colour }));
-      return materials.get(colour);
-    };
-    const lay = layout || {};
-    const radius = buildGround(root, lay, cube);
-    const built = buildBuildings(root, lay, cube, material);
 
     world = {
       scene,

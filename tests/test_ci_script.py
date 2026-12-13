@@ -620,7 +620,7 @@ def test_deep_requires_browser(monkeypatch, tmp_path, caller):
 
     monkeypatch.setattr(ci.subprocess, "run", run)
     code = ci.main(["deep", "--seed", "5", "--out", str(tmp_path / "out")])
-    ((cmd, kw),) = [c for c in calls if ci.VIZ_BROWSER_FILE in c[0]]
+    ((_cmd, kw),) = [c for c in calls if ci.VIZ_BROWSER_FILE in c[0]]
     assert kw["env"]["VIZ_REQUIRE_BROWSER"] == "1"
     if caller is None:
         return
