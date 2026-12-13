@@ -985,19 +985,44 @@ def test_wrong_typed_ticks_skip_records(tmp_path):
     lines = [{"type": "state", "tick": b, "resource": "food", "quantity": 1} for b in BAD_TICKS]
     lines += [{"type": "ledger", "tick": b, "resource": "food", "agent_id": "a00", "op": "take", "amount": 1}
               for b in BAD_TICKS]
-    (run_dir / "resources.jsonl").write_text("".join(json.dumps(x) + "\\n" for x in lines))
-    (run_dir / "measures.jsonl").write_text("".join(json.dumps(
-        {"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": b,
-         "scores": {"happiness": 5, "anger": 1}}) + "\\n" for b in BAD_TICKS))
-    d = build_digest(load_run(run_dir))
+    lines += [{"type": "state", "tick": 4, "resource": "food", "quantity": 7, "capacity": None, "cap": None},
+              {"type": "ledger", "tick": 4, "resource": "food", "agent_id": "a00", "op": "take", "amount": 2,
+               "secret": False}]
+    (run_dir / "resources.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    scores = {"happiness": 5, "anger": 1}
+    measures = [{"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": b, "scores": scores}
+                for b in [*BAD_TICKS, 4]]
+    (run_dir / "measures.jsonl").write_text("".join(json.dumps(x) + "\n" for x in measures))
+    run = load_run(run_dir)
+    assert len(run.resources) == len(lines) and len(run.measures) == len(measures)   # real lines, not skipped
+    d = build_digest(run)
     assert [r["t"] for r in d["decisions"]] == [4]
     assert [r["t"] for r in d["reflections"]] == [4]
-    assert d["rules"] == [] and d["votes"] == [] and d["mood"] == []
-    assert d["resources"] == [] or all(r["states"] == [] and r["ledger"] == [] for r in d["resources"])
+    assert d["rules"] == [] and d["votes"] == []
+    assert d["mood"] == [[4, 0, round(4 / 6, 3)]]
+    assert [(r["name"], r["states"], r["ledger"]) for r in d["resources"]] == [
+        ("food", [[4, 7.0, None, None]], [[4, 0, "take", 2.0, False]])]
     json.dumps(d, allow_nan=False)
 
 
-def test_deep_details_cut_at_the_marked_depth():
+def test_action_join_uses_validated_tick(tmp_path):
+    def act(tick, ok):
+        return {"type": "action", "agent_id": "a00", "tick": tick, "kind": "rest", "ok": ok, "reason": "ok"}
+
+    events = [
+        {"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}},
+        decision("a00", 1), act(True, True),      # True == 1
+        decision("a00", 2), act(2.0, True),       # 2.0 == 2
+        decision("a00", 3), act(3, True),
+        {"type": "parse_failure", "purpose": "intent", "agent_id": "a00", "tick": 4.0},
+        decision("a00", 4),
+    ]
+    d = build_digest(load_run(write_events(tmp_path / "r", events)))
+    assert [(r["t"], r["ok"], r["pf"]) for r in d["decisions"]] == [
+        (1, None, False), (2, None, False), (3, True, False), (4, None, False)]
+
+
+def test_deep_details_cut_at_the_marked_depth(tmp_path):
     def nest(n):
         node: object = "leaf"
         for _ in range(n):
@@ -1014,17 +1039,11 @@ def test_deep_details_cut_at_the_marked_depth():
         ev = [{"type": "shock", "shock_type": "custom", "tick": 0, "day": 1, "targets": [], "details": nest(n)}]
         return build_digest(load_run(write_events(tmp, ev)))["shocks"][0]["details"]
 
-    ok = digest_for(31, tmp_path_factory_dir("a"))
+    ok = digest_for(31, tmp_path / "a")
     assert depth_to_leaf(ok) == ("leaf", 31)
-    cut = digest_for(33, tmp_path_factory_dir("b"))
+    cut = digest_for(33, tmp_path / "b")
     leaf, n = depth_to_leaf(cut)
     assert leaf == DEEP_MARKER and n == 32
-
-
-def tmp_path_factory_dir(name):
-    import tempfile
-    from pathlib import Path
-    return Path(tempfile.mkdtemp()) / name
 
 
 @pytest.mark.parametrize(("aff", "trust"), [(1e300, 0.5), (-1.5, 0.5), (0.5, 1.01), (0.5, -0.1), (1.0001, 1.0)])

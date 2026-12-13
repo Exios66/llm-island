@@ -312,11 +312,11 @@ def _decisions(events: list[dict], index: dict[str, int], limit: int, keep_thoug
     parse_failed: set = set()
     for e in events:
         if e.get("type") == "action":
-            k = _key(e.get("agent_id"), e.get("tick"))
+            k = _key(e.get("agent_id"), _tick(e.get("tick")))
             if k is not None:
                 actions.setdefault(k, e)
         elif e.get("type") == "parse_failure" and e.get("purpose") == "intent":
-            k = _key(e.get("agent_id"), e.get("tick"))
+            k = _key(e.get("agent_id"), _tick(e.get("tick")))
             if k is not None:
                 parse_failed.add(k)
 
