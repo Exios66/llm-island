@@ -1,0 +1,442 @@
+"use strict";
+// Agents: one billboard sprite per agent, standing at a slot in front of the door of its logged
+// location, walking between locations via the square, tinted by its latest logged mood.
+// Ticks here are indices into digest.ticks (as VIZ.state.tick is); a tick's logged value is
+// ticks[i].t. Nothing is placed where the log does not put it: an agent without a logged location
+// at a tick, or at a location the layout does not have, is hidden.
+(function () {
+  const SPRITE_W = 0.9; // world units: less than the 1.1 between slots, so sprites never overlap
+  const SPRITE_H = 1.8;
+  const TEX_W = 128; // texture drawing units (CSS px of the 2D context); the same 1:2 aspect as the sprite
+  const TEX_H = 256;
+  // Each agent's texture (figure and name plate) is a canvas of its own, kept for the GPU upload:
+  // at full resolution 128 x 256 x 4 = 128 KiB of canvas plus about 171 KiB on the GPU (with
+  // mipmaps). Beyond FULL_RES_AGENTS agents it is drawn at half resolution (64 x 128: 32 KiB
+  // plus about 43 KiB), so a large population costs a quarter of the memory.
+  const FULL_RES_AGENTS = 100;
+  const FIGURE_MID = 0.55; // height of the figure's middle above the feet (world units)
+  const FEET_Y = 0.05; // just above the ground, the square and the paths
+  const WALK_END = 0.4; // the walk takes the first 40% of a tick
+  const NAME_MAX = 24; // code points, the clip included
+  const SUMMARY_NAMES = 40; // agents named in the scene's text alternative; the rest are counted
+  const SLOT_CACHE_TICKS = 8; // ticks whose slots are kept (the shown one, the one before, a scrub's neighbours)
+  const SLOT_SPACING = 1.1; // distance between ring radii, and the chord between slots of a ring
+  const SLOT_RADIUS0 = 1.2;
+  const SLOT_FRONT = 0.6; // the nearest slot is this far in front of the facade
+  const HOUSEHOLD_COLOURS = [
+    0xd9483b, 0x2f7fd6, 0x3aa55d, 0xe39b2d, 0x8e5bd1, 0x1fb3b3,
+    0xd6589f, 0x7a8f2a, 0xa4642f, 0x4a5bd6, 0xc9b324, 0x2e8f77,
+  ];
+  const NO_HOUSEHOLD = 0x9a9a9a;
+  const MOOD_WARM = 0xffd23f; // positive mood
+  const MOOD_COOL = 0x4f86ff; // negative mood
+
+  let THREE = null;
+
+  function finite(v) {
+    return typeof v === "number" && Number.isFinite(v);
+  }
+
+  // --- slots -------------------------------------------------------------------------------
+
+  // Ring i has radius 1.2 + 1.1 i and holds floor(pi / asin(0.55 / r)) slots (6, 13, 19, 25, ...):
+  // neighbours on a ring are then at least 1.1 apart, and so are neighbouring rings.
+  function ringOf(k) {
+    let start = 0;
+    for (let i = 0; ; i++) {
+      const r = SLOT_RADIUS0 + SLOT_SPACING * i;
+      const m = Math.floor(Math.PI / Math.asin(SLOT_SPACING / 2 / r));
+      if (k < start + m) return { i, j: k - start, r, m };
+      start += m;
+    }
+  }
+
+  // Slot k of n agents at one place, as [dx, dz] from the door in the door's frame: dz along the
+  // outward normal (away from the building, toward the square), dx along the facade. The rings
+  // are centred r_outer(n) + 0.6 in front of the door, so every slot has dz >= 0.6.
+  VIZ.slotOffset = function (k, n) {
+    if (!Number.isInteger(k) || !Number.isInteger(n) || k < 0 || k >= n) {
+      throw new RangeError("VIZ.slotOffset: need integers 0 <= k < n, got " + k + ", " + n);
+    }
+    const { i, j, r, m } = ringOf(k);
+    const centre = ringOf(n - 1).r + SLOT_FRONT;
+    const a = (2 * Math.PI * j) / m + (Math.PI / m) * (i % 2);
+    return [r * Math.cos(a), centre + r * Math.sin(a)];
+  };
+
+  // The texture resolution for a population of n agents, as a scale of TEX_W x TEX_H: 1, or 0.5
+  // beyond FULL_RES_AGENTS agents.
+  VIZ.labelScale = function (n) {
+    return n > FULL_RES_AGENTS ? 0.5 : 1;
+  };
+
+  VIZ.modules.push(function initAgents(three, digest) {
+    THREE = three;
+    const world = VIZ.world;
+    const test = window.vizTest;
+    const ticks = Array.isArray(digest.ticks) ? digest.ticks : [];
+    const agents = Array.isArray(digest.agents) ? digest.agents : [];
+    const layout = digest.layout && typeof digest.layout === "object" ? digest.layout : {};
+    const n = agents.length;
+
+    // Door frames by location id: the door, the outward normal N (polar angle + 180 degrees)
+    // and the facade direction T (N turned 90 degrees).
+    const frames = new Map();
+    const locations = layout.locations && typeof layout.locations === "object" ? layout.locations : {};
+    for (const id of Object.keys(locations)) {
+      const loc = locations[id];
+      if (!loc || !Array.isArray(loc.door) || !finite(loc.door[0]) || !finite(loc.door[1]) || !finite(loc.angle)) continue;
+      const phi = ((loc.angle + 180) * Math.PI) / 180;
+      const nx = Math.cos(phi);
+      const nz = Math.sin(phi);
+      frames.set(id, { door: [loc.door[0], loc.door[1]], nx, nz, tx: -nz, tz: nx, name: typeof loc.name === "string" ? loc.name : id });
+    }
+
+    function slotIn(frame, k, count) {
+      const [dx, dz] = VIZ.slotOffset(k, count);
+      return [frame.door[0] + dx * frame.tx + dz * frame.nx, frame.door[1] + dx * frame.tz + dz * frame.nz];
+    }
+
+    VIZ.slotWorld = function (locationId, k, count) {
+      const frame = frames.get(locationId);
+      if (!frame) return null;
+      const [x, z] = slotIn(frame, k, count);
+      return [x, FEET_Y, z];
+    };
+
+    // The way from the square to each door: its layout path (square edge ... door), or straight
+    // from the square's centre when the layout has no path to that door.
+    const square = layout.square && finite(layout.square.x) && finite(layout.square.z) ? [layout.square.x, layout.square.z] : [0, 0];
+    const paths = Array.isArray(layout.paths) ? layout.paths : [];
+    const approach = new Map();
+    for (const [id, frame] of frames) {
+      const [dx, dz] = frame.door;
+      const path = paths.find(
+        (p) => Array.isArray(p) && p.length >= 2 && p.every((q) => Array.isArray(q) && finite(q[0]) && finite(q[1])) &&
+          Math.hypot(p[p.length - 1][0] - dx, p[p.length - 1][1] - dz) < 1e-6
+      );
+      approach.set(id, path ? path.map((q) => [q[0], q[1]]) : [square, [dx, dz]]);
+    }
+
+    // Each agent's slot at tick i ([x, z] or null). Agents at one place take the slots in order
+    // of their agent index. Kept for the last SLOT_CACHE_TICKS ticks asked for (the oldest goes
+    // first), so a long scrub does not keep population x ticks of slots.
+    const slotCache = new Map();
+    function slotsAt(i) {
+      const hit = slotCache.get(i);
+      if (hit) return hit;
+      const locs = ticks[i] && Array.isArray(ticks[i].loc) ? ticks[i].loc : [];
+      const present = new Map();
+      for (let a = 0; a < n; a++) {
+        const id = locs[a];
+        if (typeof id !== "string" || !frames.has(id)) continue;
+        if (!present.has(id)) present.set(id, []);
+        present.get(id).push(a);
+      }
+      const out = new Array(n).fill(null);
+      for (const [id, list] of present) {
+        list.forEach((a, k) => {
+          out[a] = slotIn(frames.get(id), k, list.length);
+        });
+      }
+      slotCache.set(i, out);
+      if (slotCache.size > SLOT_CACHE_TICKS) slotCache.delete(slotCache.keys().next().value);
+      return out;
+    }
+
+    function locAt(i, a) {
+      const row = ticks[i];
+      const id = row && Array.isArray(row.loc) ? row.loc[a] : null;
+      return typeof id === "string" && frames.has(id) ? id : null;
+    }
+
+    function along(route, s) {
+      const lengths = [];
+      let total = 0;
+      for (let k = 0; k + 1 < route.length; k++) {
+        const d = Math.hypot(route[k + 1][0] - route[k][0], route[k + 1][1] - route[k][1]);
+        lengths.push(d);
+        total += d;
+      }
+      let left = s * total;
+      for (let k = 0; k < lengths.length; k++) {
+        if (left <= lengths[k] || k === lengths.length - 1) {
+          const f = lengths[k] > 0 ? Math.min(left / lengths[k], 1) : 1;
+          return [route[k][0] + (route[k + 1][0] - route[k][0]) * f, route[k][1] + (route[k + 1][1] - route[k][1]) * f];
+        }
+        left -= lengths[k];
+      }
+      return route[route.length - 1];
+    }
+
+    // Agent a at tick i and phase p in [0, 1]: [x, y, z], or null while hidden. During p < 0.4
+    // an agent whose location changed walks, eased, from its tick i-1 slot out along its old
+    // path, across the square and in along its new path; otherwise it stands at its tick i slot.
+    VIZ.agentPositionAt = function (a, i, phase) {
+      if (!Number.isInteger(a) || a < 0 || a >= n || !Number.isInteger(i) || i < 0 || i >= ticks.length) return null;
+      const here = slotsAt(i)[a];
+      if (!here) return null;
+      const p = finite(phase) ? Math.min(Math.max(phase, 0), 1) : 1;
+      const from = i > 0 ? locAt(i - 1, a) : null;
+      const to = locAt(i, a);
+      if (p >= WALK_END || from === null || from === to) return [here[0], FEET_Y, here[1]];
+      const there = slotsAt(i - 1)[a];
+      const route = [there, ...approach.get(from).slice().reverse(), ...approach.get(to), here];
+      const u = p / WALK_END;
+      const [x, z] = along(route, u * u * (3 - 2 * u));
+      return [x, FEET_Y, z];
+    };
+
+    // --- mood --------------------------------------------------------------------------------
+    // Per agent: [tick value, mood] in file order, sorted by tick (stable: a later record of the
+    // same tick wins).
+    const moods = Array.from({ length: n }, () => []);
+    for (const rec of Array.isArray(digest.mood) ? digest.mood : []) {
+      if (!Array.isArray(rec)) continue;
+      const [t, a, m] = rec;
+      if (finite(t) && Number.isInteger(a) && a >= 0 && a < n && finite(m)) moods[a].push([t, m]);
+    }
+    for (const list of moods) list.sort((x, y) => x[0] - y[0]);
+
+    const WHITE = new THREE.Color(0xffffff);
+    const WARM = new THREE.Color(MOOD_WARM);
+    const COOL = new THREE.Color(MOOD_COOL);
+    // The tint for agent a at tick index i: null without an esm_affect record at a tick <= the
+    // tick's logged value; else white moved toward warm (m > 0) or cool (m < 0) by |m|.
+    function tintAt(a, i) {
+      const row = ticks[i];
+      if (!row || !finite(row.t) || a < 0 || a >= n) return null;
+      const rec = VIZ.latestAt(moods[a], row.t, (r) => r[0]);
+      if (!rec) return null;
+      const m = Math.max(-1, Math.min(1, rec[1]));
+      return WHITE.clone().lerp(m >= 0 ? WARM : COOL, Math.abs(m));
+    }
+
+    // --- sprites -----------------------------------------------------------------------------
+
+    // The label of agent a: its name, else its id, else "agent <index>" (never "undefined").
+    function label(agent, a) {
+      if (typeof agent.name === "string" && agent.name !== "") return agent.name;
+      if (typeof agent.id === "string" && agent.id !== "") return agent.id;
+      return "agent " + a;
+    }
+
+    function clipName(name) {
+      const cps = [...name];
+      return cps.length > NAME_MAX ? cps.slice(0, NAME_MAX - 1).join("") + "…" : cps.join("");
+    }
+
+    // The name in one or two lines (split at the space nearest the middle, else at the middle),
+    // in the largest font from 30 px down to 14 px that fits the texture's width.
+    function nameLines(ctx, name) {
+      const cps = [...name];
+      const fits = (lines, px) => {
+        ctx.font = "bold " + px + "px system-ui, sans-serif";
+        return lines.every((l) => ctx.measureText(l).width <= TEX_W - 8);
+      };
+      let lines = [name];
+      if (cps.length > 8) {
+        const mid = Math.floor(cps.length / 2);
+        let cut = mid;
+        for (let d = 0; d <= mid; d++) {
+          if (cps[mid - d] === " ") { cut = mid - d; break; }
+          if (cps[mid + d] === " ") { cut = mid + d; break; }
+        }
+        const two = [cps.slice(0, cut).join("").trim(), cps.slice(cut).join("").trim()].filter((l) => l);
+        if (!fits(lines, 22)) lines = two;
+      }
+      let px = 30;
+      while (px > 14 && !fits(lines, px)) px -= 2;
+      fits(lines, px);
+      return { lines, px };
+    }
+
+    const texScale = VIZ.labelScale(n);
+    function agentTexture(agent, a) {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(TEX_W * texScale);
+      canvas.height = Math.round(TEX_H * texScale);
+      const ctx = canvas.getContext("2d");
+      ctx.scale(texScale, texScale); // drawn in TEX_W x TEX_H units at any resolution
+      const hh = Number.isInteger(agent.household) && agent.household >= 0 ? HOUSEHOLD_COLOURS[agent.household % HOUSEHOLD_COLOURS.length] : NO_HOUSEHOLD;
+      const body = "#" + hh.toString(16).padStart(6, "0");
+      const box = (colour, x, y, w, h) => {
+        ctx.fillStyle = "#1b1f24";
+        ctx.fillRect(x - 3, y - 3, w + 6, h + 6);
+        ctx.fillStyle = colour;
+        ctx.fillRect(x, y, w, h);
+      };
+      // The figure fills the lower 60% (feet at the bottom edge): legs, body and arms, head.
+      box("#3b3f4a", 42, 200, 18, 56);
+      box("#3b3f4a", 68, 200, 18, 56);
+      box(body, 34, 128, 60, 76);
+      box(body, 14, 132, 16, 58);
+      box(body, 98, 132, 16, 58);
+      box("#f0c79a", 42, 82, 44, 42);
+      ctx.fillStyle = "#1b1f24";
+      ctx.fillRect(52, 98, 6, 6);
+      ctx.fillRect(70, 98, 6, 6);
+      // The name above it, on a dark plate.
+      const { lines, px } = nameLines(ctx, clipName(label(agent, a)));
+      const lineH = px + 4;
+      const plateH = lines.length * lineH + 6;
+      ctx.fillStyle = "rgba(16, 22, 28, 0.9)";
+      ctx.fillRect(0, 2, TEX_W, plateH);
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.direction = "ltr";
+      lines.forEach((line, k) => ctx.fillText(line, TEX_W / 2, 6 + k * lineH, TEX_W - 6));
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.anisotropy = 4;
+      return texture;
+    }
+
+    const group = new THREE.Group();
+    group.name = "agents";
+    const sprites = agents.map((raw, a) => {
+      const agent = raw && typeof raw === "object" ? raw : {};
+      const material = new THREE.SpriteMaterial({ map: agentTexture(agent, a), alphaTest: 0.5 });
+      const sprite = new THREE.Sprite(material);
+      sprite.name = "agent:" + (typeof agent.id === "string" ? agent.id : a);
+      sprite.userData = { agent: a };
+      sprite.center.set(0.5, 0);
+      sprite.scale.set(SPRITE_W, SPRITE_H, 1);
+      sprite.visible = false;
+      group.add(sprite);
+      return sprite;
+    });
+    world.scene.add(group);
+
+    // --- production accessors ----------------------------------------------------------------
+
+    VIZ.agentWorld = function (a) {
+      const state = VIZ.state;
+      return VIZ.agentPositionAt(a, state.tick, state.phase);
+    };
+
+    // The middle of agent a's figure on screen, in CSS px relative to the viewport; null while
+    // hidden, and null when that point is behind the camera or outside the near..far range
+    // (projected depth outside [-1, 1]), where the projection would give a meaningless point.
+    // A point beside the view (x or y off screen) gives coordinates outside the canvas rect.
+    const projected = new THREE.Vector3();
+    VIZ.agentScreen = function (a) {
+      const p = VIZ.agentWorld(a);
+      if (!p) return null;
+      const { camera, renderer } = world;
+      camera.updateMatrixWorld();
+      projected.set(p[0], p[1] + FIGURE_MID, p[2]).project(camera);
+      if (!(projected.z >= -1 && projected.z <= 1)) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      return [rect.left + ((projected.x + 1) / 2) * rect.width, rect.top + ((1 - projected.y) / 2) * rect.height];
+    };
+
+    // The mood tint shown for agent a at the shown tick, "#rrggbb", or null when it has none.
+    VIZ.agentTint = function (a) {
+      const c = tintAt(a, VIZ.state.tick);
+      return c ? "#" + c.getHexString() : null;
+    };
+
+    // A sentence for the scene's text alternative: where the agents are at tick index i, then,
+    // place by place, who is there (display names and location names clipped as on screen), at
+    // most SUMMARY_NAMES names in all, the rest counted ("and k more"). Plain text: the caller
+    // sets it as textContent.
+    VIZ.describeAgents = function (i) {
+      if (!ticks[i]) return "";
+      const counts = new Map();
+      let missing = 0; // no logged location
+      let unplaced = 0; // a logged location the layout does not have
+      for (let a = 0; a < n; a++) {
+        const logged = Array.isArray(ticks[i].loc) ? ticks[i].loc[a] : null;
+        const id = locAt(i, a);
+        if (id !== null) counts.set(id, (counts.get(id) || 0) + 1);
+        else if (typeof logged === "string") unplaced++;
+        else missing++;
+      }
+      const plural = (k, word) => k + " " + word + (k === 1 ? "" : "s");
+      const parts = [];
+      if (counts.size) {
+        let busiest = null;
+        for (const id of [...counts.keys()].sort()) if (busiest === null || counts.get(id) > counts.get(busiest)) busiest = id;
+        const placed = n - missing - unplaced;
+        parts.push(plural(placed, "agent") + " at " + plural(counts.size, "location") + ", most at " + frames.get(busiest).name + " (" + counts.get(busiest) + ").");
+      }
+      if (missing) parts.push(plural(missing, "agent") + " without a logged location.");
+      if (unplaced) parts.push(plural(unplaced, "agent") + " at a logged location the layout does not have (not shown).");
+      parts.push(...whoIsWhere(i));
+      return parts.join(" ");
+    };
+
+    // "At <place>: <name>, <name>." per location (by name, agents in index order), then the
+    // agents at a location the layout lacks and those without one; SUMMARY_NAMES names at most.
+    function whoIsWhere(i) {
+      const byPlace = new Map(); // location id -> agent indices (two places may share a name)
+      const unplaced = [];
+      const missing = [];
+      for (let a = 0; a < n; a++) {
+        const logged = Array.isArray(ticks[i].loc) ? ticks[i].loc[a] : null;
+        const id = locAt(i, a);
+        if (id !== null) {
+          if (!byPlace.has(id)) byPlace.set(id, []);
+          byPlace.get(id).push(a);
+        } else if (typeof logged === "string") unplaced.push(a);
+        else missing.push(a);
+      }
+      const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+      const places = [...byPlace.keys()].sort((x, y) => cmp(frames.get(x).name, frames.get(y).name) || cmp(x, y));
+      const groups = places.map((id) => ["At " + clipName(frames.get(id).name), byPlace.get(id)]);
+      if (unplaced.length) groups.push(["At a location the layout does not have", unplaced]);
+      if (missing.length) groups.push(["No logged location", missing]);
+      const out = [];
+      let named = 0;
+      for (const [heading, list] of groups) {
+        if (named >= SUMMARY_NAMES) break;
+        const shown = list.slice(0, SUMMARY_NAMES - named);
+        named += shown.length;
+        out.push(heading + ": " + shown.map((a) => displayName(a)).join(", ") + ".");
+      }
+      if (named < n) out.push("And " + (n - named) + " more.");
+      return out;
+    }
+
+    function displayName(a) {
+      const raw = agents[a];
+      return clipName(label(raw && typeof raw === "object" ? raw : {}, a));
+    }
+
+    test.agentCount = () => sprites.length;
+    test.spriteWidth = () => sprites.reduce((w, s) => Math.max(w, s.scale.x), 0);
+    test.agentWorld = (a) => VIZ.agentWorld(a);
+    test.agentScreen = (a) => VIZ.agentScreen(a);
+    test.labelTextureSize = () => (sprites.length ? [sprites[0].material.map.image.width, sprites[0].material.map.image.height] : null);
+    test.slotCacheSize = () => slotCache.size;
+
+    // Each frame: place every sprite; on a tick change, re-tint. Ask for a render when anything moved.
+    let tinted = null;
+    VIZ.frameHooks.push((i, phase) => {
+      let changed = false;
+      sprites.forEach((sprite, a) => {
+        const p = VIZ.agentPositionAt(a, i, phase);
+        const visible = p !== null;
+        if (sprite.visible !== visible) {
+          sprite.visible = visible;
+          changed = true;
+        }
+        if (visible && (sprite.position.x !== p[0] || sprite.position.y !== p[1] || sprite.position.z !== p[2])) {
+          sprite.position.set(p[0], p[1], p[2]);
+          changed = true;
+        }
+      });
+      if (tinted !== i) {
+        tinted = i;
+        sprites.forEach((sprite, a) => {
+          const c = tintAt(a, i);
+          sprite.material.color.copy(c || WHITE);
+        });
+        changed = true;
+      }
+      if (changed) VIZ.requestRender();
+    });
+  });
+})();

@@ -98,7 +98,7 @@ FILE_SECONDS = {
     "tests/test_ci_script.py": 6.0, "tests/test_chaos_scenario.py": 4.5, "tests/test_runner.py": 3.0,
     "tests/test_analysis.py": 0.8, "tests/test_audit.py": 0.4, "tests/test_chaos_model.py": 0.5,
     "tests/test_persona_memory.py": 0.3, "tests/test_viz_digest.py": 3.5, "tests/test_viz_vendor.py": 0.1,
-    "tests/test_viz_layout.py": 0.5, "tests/test_viz_build.py": 1.5, "tests/test_viz_browser.py": 7.0,
+    "tests/test_viz_layout.py": 0.5, "tests/test_viz_build.py": 1.5, "tests/test_viz_browser.py": 13.5,
 }  # fmt: skip
 DEFAULT_FILE_SECONDS = 0.3
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks

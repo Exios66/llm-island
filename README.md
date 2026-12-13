@@ -311,6 +311,8 @@ Rerunning into the same run directory overwrites the logs and deletes the old `m
 
 `llm-island viz RUN_DIR` reads the run's files (only `events.jsonl` is required; a truncated last line or a run that ended in an error still builds) and writes `viz.html`: the run digest, the vendored three.js r170 and the viewer's own JS/CSS in one file, with no network access at view time. The page shows only what the run logged: missing data stays visibly missing, and text is only ever clipped (ending in `…`). The same run directory always gives byte-identical HTML. A very large run is shown with less free text (a notice on the page says which level), never with fewer agents or ticks.
 
+Each agent is a blocky figure in its household's colour (grey without one) with its name above it. At each logged tick it stands in front of the door of its logged location; between ticks it walks there via the square. An agent without a logged location at a tick is hidden. Its latest `esm_affect` mood tints it warm (positive) or blue (negative); before its first record it has no tint. Play/Pause, a speed of 0.5x to 8x (1x = 3 s per tick) and the tick scrubber control playback, and the sky follows each tick's logged hour.
+
 ## Metrics reference
 
 `metrics/summary.json` holds `headline` (below) plus `analyzer_version`, `n_agents`, `shocks` (per
