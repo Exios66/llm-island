@@ -249,6 +249,36 @@ def test_partition_balances_by_recorded_seconds(monkeypatch):
                                        ["tests/test_b.py", "tests/test_c.py"]]  # fmt: skip
 
 
+def test_partition_spreads_files_that_run_their_own_worker_processes(monkeypatch):
+    """Balancing by seconds alone put both multi-process chaos files in one process (Task 9:
+    fast --browser 60.8-65.2 s); such files go first, each to the process with the fewest of
+    them, and only then is the rest balanced."""
+    seconds = {"tests/test_runner_pool.py": 13.5, "tests/test_cli.py": 10.5, "tests/test_viz.py": 9.5,
+               "tests/test_pool.py": 8.0, "tests/test_small.py": 1.0}  # fmt: skip
+    monkeypatch.setattr(ci, "FILE_SECONDS", seconds)
+    monkeypatch.setattr(ci, "PARALLEL_FILES", frozenset({"tests/test_runner_pool.py", "tests/test_pool.py"}))
+    parts = ci._partition(sorted(seconds), 2)
+    # By seconds alone: 13.5 | 10.5, then 9.5 to the second and 8.0 back to the first, beside
+    # the other pool file. Now: 13.5 | 8.0 first, then 10.5, 9.5 and 1.0 balanced around them.
+    assert parts == [["tests/test_runner_pool.py", "tests/test_viz.py"],
+                     ["tests/test_cli.py", "tests/test_pool.py", "tests/test_small.py"]]  # fmt: skip
+    # More of them than processes: none gets two before each has one.
+    three = frozenset({"tests/test_runner_pool.py", "tests/test_pool.py", "tests/test_viz.py"})
+    monkeypatch.setattr(ci, "PARALLEL_FILES", three)
+    parts = ci._partition(sorted(seconds), 2)
+    assert sorted(len(three & set(p)) for p in parts) == [1, 2]
+    assert sorted(len(three & set(p)) for p in ci._partition(sorted(seconds), 3)) == [1, 1, 1]
+
+
+@pytest.mark.parametrize("include", [False, True])
+def test_the_chaos_files_never_share_a_process(include):
+    """With the recorded table, the two files that start worker pools land apart, with or
+    without the browser file, and every PARALLEL_FILES entry is a test file."""
+    assert {"tests/test_chaos.py", "tests/test_chaos_runner.py"} <= ci.PARALLEL_FILES <= set(ci._test_files())
+    parts = ci._partition(ci.fast_files(ci._test_files(), include), 2)
+    assert [p for p in parts if "tests/test_chaos.py" in p and "tests/test_chaos_runner.py" in p] == []
+
+
 def test_deep_runs_at_least_two_workers_and_passes_the_scenario_timeout(monkeypatch, tmp_path, capsys):
     seen = []
     monkeypatch.setattr(ci, "_cpus", lambda: 1)
@@ -519,6 +549,35 @@ def test_fast_runs_browser_tests_when_viz_changed(monkeypatch, capsys, two_cores
     assert ci.main(["fast", "--browser"]) == 0
     assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1
     assert "browser tests: included, smoke subset (--browser)" in capsys.readouterr().out
+
+
+def _basetemps(cmd):
+    """The `--basetemp` directories a pytest command names."""
+    return [Path(arg.removeprefix("--basetemp=")) for arg in cmd if arg.startswith("--basetemp=")]
+
+
+@pytest.mark.parametrize("cores", [1, 2])
+def test_fast_gives_each_process_its_own_basetemp(monkeypatch, cores):
+    """Pytest processes sharing the default tmp root race in its cleanup (a PytestWarning from
+    rm_rf in the fast --browser log): each process gets a --basetemp of its own, apart from the
+    others', in a directory that exists while they run and is removed afterwards."""
+    seen, roots_during = [], []
+
+    def run_processes(cmds, budget_s, grace_s):
+        roots_during.extend(t.parent.is_dir() for cmd in cmds for t in _basetemps(cmd))
+        return _capture_run(seen)(cmds, budget_s, grace_s)
+
+    monkeypatch.setattr(ci, "_cpus", lambda: cores)
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
+    monkeypatch.setattr(ci, "run_processes", run_processes)
+    assert ci.main(["fast", "--browser"]) == 0
+    temps = [_basetemps(cmd) for cmd in seen]
+    assert len(seen) == cores and all(len(t) == 1 for t in temps), seen
+    temps = [t for [t] in temps]
+    assert len(set(temps)) == cores
+    assert not any(a != b and (a.is_relative_to(b) or b.is_relative_to(a)) for a in temps for b in temps)
+    assert roots_during == [True] * cores
+    assert not any(t.parent.exists() for t in temps)  # removed after the run
 
 
 def _marker_args(cmd):

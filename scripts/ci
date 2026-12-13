@@ -41,7 +41,10 @@ Fast tier budget (spec §7 and §10.7)
   least 25% headroom: the target is under 45 s.
 - The suite runs as n pytest processes (n = one per core, at most FAST_MAX_JOBS = 2), each
   running `python -m pytest -q --durations=15` on whole test files, balanced by the measured
-  FILE_SECONDS (so module fixtures are built once). In one process the suite does not fit.
+  FILE_SECONDS (so module fixtures are built once), with the PARALLEL_FILES (the files that start
+  worker processes of their own) spread over the processes first. In one process the suite does
+  not fit. Each process gets a `--basetemp` of its own, in a directory removed after the run
+  (in pytest's shared default root the two processes' exit-time cleanups raced).
 - The budget is enforced while the processes run: at FAST_BUDGET_S they get SIGINT (pytest
   still prints its durations), FAST_GRACE_S later SIGKILL; the slowest tests known are listed
   and the run fails. Output is streamed live, each line prefixed with its process number.
@@ -101,9 +104,11 @@ import argparse
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -112,30 +117,36 @@ ROOT = Path(__file__).resolve().parent.parent
 FAST_BUDGET_S = 60
 FAST_MAX_JOBS = 2
 FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its durations
-# Seconds per test file in one process on 2 cores (2026-12-13: the summed setup, call and teardown
-# durations of its tests, mean of two runs of the whole suite), to balance the processes. A stale or
-# missing entry only unbalances them; every file still runs.
+# Seconds per test file inside the fast tier, to balance the processes: re-measured as a whole on
+# 2026-12-13 (Task H3) for every test file, each in a fresh pytest process with the fast tier's
+# options (`-m "browser_smoke or not viz_browser"`: the browser file is its smoke subset only),
+# pinned with `taskset -c 0,1`, no other pytest running; the value is the median of 3 runs of the
+# summed setup, call and teardown durations of its tests (`--durations=0 -vv`), so collection
+# and interpreter start-up, paid once per process, are left out; 0.1 is the floor. A file's
+# session fixtures (the town run of the viz files) count in each file that builds them, as a
+# fresh process builds them. A stale or missing entry only unbalances the processes; every file
+# still runs. Re-measure the whole table together, never one entry: the table holds relative
+# weights, and raising only some entries to a slower box's figures reshuffles the split (Task 9:
+# fast --browser 60.8-65.2 s, with both multi-process chaos files in one process).
 FILE_SECONDS = {
-    "tests/test_chaos.py": 8.0, "tests/test_chaos_runner.py": 13.5, "tests/test_cli.py": 10.5,
-    "tests/test_chaos_stats.py": 4.0, "tests/test_chaos_invariants.py": 3.5, "tests/test_check_pr_body.py": 6.0,
-    "tests/test_ci_script.py": 6.0, "tests/test_chaos_scenario.py": 4.5, "tests/test_runner.py": 3.0,
-    "tests/test_analysis.py": 0.8, "tests/test_audit.py": 0.4, "tests/test_chaos_model.py": 0.5,
-    "tests/test_persona_memory.py": 0.3, "tests/test_viz_digest.py": 3.5, "tests/test_viz_vendor.py": 0.1,
-    "tests/test_viz_layout.py": 0.8, "tests/test_viz_build.py": 1.6, "tests/test_viz_browser.py": 8.0,
+    "tests/test_chaos_runner.py": 16.0, "tests/test_cli.py": 10.9, "tests/test_chaos.py": 8.6,
+    "tests/test_viz_browser.py": 8.6, "tests/test_ci_script.py": 7.8, "tests/test_check_pr_body.py": 6.8,
+    "tests/test_chaos_stats.py": 4.8, "tests/test_chaos_invariants.py": 4.3, "tests/test_viz_digest.py": 3.5,
+    "tests/test_runner.py": 3.1, "tests/test_viz_build.py": 2.4, "tests/test_chaos_scenario.py": 1.7,
+    "tests/test_chaos_model.py": 1.6, "tests/test_viz_layout.py": 1.1, "tests/test_analysis.py": 0.7,
+    "tests/test_audit.py": 0.6, "tests/test_persona_memory.py": 0.4, "tests/test_config.py": 0.1,
+    "tests/test_conversation.py": 0.1, "tests/test_instruments.py": 0.1, "tests/test_llm.py": 0.1,
+    "tests/test_logics.py": 0.1, "tests/test_relationships.py": 0.1, "tests/test_render_log.py": 0.1,
+    "tests/test_resources.py": 0.1, "tests/test_shocks.py": 0.1, "tests/test_viz_vendor.py": 0.1,
+    "tests/test_world.py": 0.1,
 }  # fmt: skip
-# test_viz_browser.py: 8.0 is the smoke subset alone (its 4 tests, the town run built, 2 Chromium
-# launches; 8.0-8.7 s with the social layer, 7.1-7.6 s without it, pinned to 2 cores); the whole
-# file is 53 s (38 tests, 15 launches), the cost of --browser-full and deep.
-# Task 9 (the panel; its own browser tests are deep-only) re-measured the subset on a slower box,
-# against the tree before it in the same hour: 8.9-12.6 s with the panel, 9.5-10.4 s without. It
-# costs the same, so the entry stays 8.0: the table holds relative weights, and raising only some
-# entries to a slower box's figures reshuffles the split (it put test_chaos.py and
-# test_chaos_runner.py, both multi-process, in one process: fast --browser 60.8-65.2 s against
-# 59.3 s for the tree before, the same hour). Re-measure the whole table together, not one entry.
-# test_viz_build.py and test_viz_layout.py were measured alone, not with the other viz files: in a
-# shared run they look cheaper (1.3 s and 0.5 s) because the session fixtures are built once.
-# (test_viz_build.py measured 3.6-4.5 s alone in that same Task 9 hour, 3.4-4.0 s before it.)
 DEFAULT_FILE_SECONDS = 0.3
+# Test files that start worker processes of their own, so that while they run the other fast-tier
+# process gets less than its core. Measured (Task H3) as the CPU time busy on the two pinned cores
+# over the wall-clock, the file alone: test_chaos.py 1.5-1.6 (its 2-worker fast sample),
+# test_viz_browser.py 1.2 (Chromium's processes); test_chaos_runner.py 1.0 over the file, but it
+# starts a spawned 2-worker pool in many of its tests. `_partition` spreads them over the processes.
+PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py", "tests/test_viz_browser.py"})
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
 # that they agree), with why each cap exists.
 MAX_SCENARIO_TIMEOUT_S = 86400.0  # one day
@@ -185,13 +196,19 @@ def _test_files() -> list[str]:
 def _partition(files: list[str], jobs: int) -> list[list[str]]:
     """Whole files over `jobs` processes, balanced by FILE_SECONDS (longest first, each to the
     least loaded process; ties by name). A file stays in one process, so its module and session
-    fixtures are built once. Every file lands in exactly one part; each part is sorted."""
+    fixtures are built once. Every file lands in exactly one part; each part is sorted.
+
+    The PARALLEL_FILES among them go first, each to the process holding the fewest of them
+    (then the least loaded): two in one process would load the other process's cores twice as
+    long, and a split by seconds alone can pair them."""
     parts: list[list[str]] = [[] for _ in range(jobs)]
     load = [0.0] * jobs
-    for f in sorted(files, key=lambda f: (-FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS), f)):
-        k = min(range(jobs), key=lambda j: (load[j], j))
+    heavy = [0] * jobs
+    for f in sorted(files, key=lambda f: (f not in PARALLEL_FILES, -FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS), f)):
+        k = min(range(jobs), key=lambda j: (heavy[j], load[j], j) if f in PARALLEL_FILES else (load[j], j))
         parts[k].append(f)
         load[k] += FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS)
+        heavy[k] += f in PARALLEL_FILES
     return [sorted(p) for p in parts if p]
 
 
@@ -344,7 +361,14 @@ def cmd_fast(args: argparse.Namespace) -> int:
         parts = [[]] if include else [[f"--ignore={VIZ_BROWSER_FILE}"]]
     for i, part in enumerate(parts):
         print(f"[{i + 1}] {len(part) or 'all'} test file(s): {' '.join(part) or 'testpaths'}")
-    res = run_processes([base + part for part in parts], FAST_BUDGET_S, FAST_GRACE_S)
+    # A tmp root per process: in pytest's shared default root both processes clean up the same
+    # old directories at exit and race (a PytestWarning from rm_rf). Removed after the run.
+    tmp = Path(tempfile.mkdtemp(prefix="llm-island-fast-"))
+    try:
+        cmds = [[*base, f"--basetemp={tmp / str(i + 1)}", *part] for i, part in enumerate(parts)]
+        res = run_processes(cmds, FAST_BUDGET_S, FAST_GRACE_S)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     n = len(parts)
     for i in range(n):
         tail = next((ln for ln in reversed(res["outputs"][i].splitlines()) if ln.strip()), "(no output)")
