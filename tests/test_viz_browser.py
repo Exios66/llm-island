@@ -596,6 +596,42 @@ WATER_CHECK = """
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
 
+# Windows, lamps and smoke: the glow follows the daylight (0 at noon, 0.9 at night), the smoke shows
+# at night and from medium up, and catches up after being hidden; the yard props keep off the
+# agents' slots and cannot be picked.
+BUILDINGS_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const out = {};
+  const M = VIZ.world.drawn.matrix.constructor;
+  VIZ.setQuality("medium");
+  vizTest.setTick(__NOON__); await frames();
+  out.noon = vizTest.nightLights();
+  vizTest.setTick(__NIGHT__); await frames();
+  out.night = vizTest.nightLights();
+  const smoke = VIZ.world.smoke, m = new M();
+  const y0 = () => { smoke.mesh.getMatrixAt(0, m); return m.elements[13]; };
+  out.shown = [smoke.group.visible, smoke.mesh.visible, VIZ.world.optional.get("smoke").minLevel];
+  // hidden by hand while the time moves, then shown: only render()'s sync() can bring it to the new time
+  smoke.group.visible = false; vizTest.setTick(__NIGHT2__); await frames();
+  const stale = y0();
+  smoke.group.visible = true; VIZ.requestRender(); await new Promise((r) => requestAnimationFrame(r));
+  out.smokeSync = [stale, y0(), smoke.positions(VIZ.playbackTime())[0][1]];
+  VIZ.setQuality("low"); await frames();
+  out.low = vizTest.nightLights();
+  vizTest.setTick(__NOON__); await frames();
+  const props = VIZ.world.props, clear = VIZ.agentClearPoints();
+  const points = props.children.flatMap((c) => Array.from({ length: c.count }, (_, i) => (c.getMatrixAt(i, m), [m.elements[12], m.elements[14]])));
+  out.props = {
+    names: props.children.map((c) => c.name), counts: props.children.map((c) => c.count), inScene: props.parent === VIZ.world.root,
+    visibleAtLow: props.visible && props.children.every((c) => c.visible),
+    clear: clear.length, near: points.filter((p) => clear.some((c) => Math.hypot(c[0] - p[0], c[1] - p[1]) < 1.0)).length,
+    raycast: props.children.concat([smoke.mesh]).every((c) => c.raycast.length === 0 && c.raycast() === undefined),
+  };
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
 # Pause mid-walk at tick T (phase 0.2): the paused view is phase 1 (positions and, after a frame,
 # sprites at the tick's slots); the next play resumes at 0.2.
 PAUSE_MID_CHECK = """
@@ -701,6 +737,7 @@ def agents_page(viz_town_run, tmp_path_factory):
     t_move = next(t for t in range(1, len(ticks)) if ticks[t]["loc"] != ticks[t - 1]["loc"])
     busy = max(range(len(ticks)), key=lambda t: (max(Counter(ticks[t]["loc"]).values()), -t))
     night = next(i for i, r in enumerate(ticks) if r["hour"] is not None and (r["hour"] >= 21 or r["hour"] < 5))
+    night2 = next(i for i, r in enumerate(ticks) if i > night and r["hour"] is not None and (r["hour"] >= 21 or r["hour"] < 5))
     noon = next(i for i, r in enumerate(ticks) if r["hour"] == 13)
     first_mood = min(m[0] for m in digest["mood"])
     first = next(i for i, r in enumerate(ticks) if r["t"] >= first_mood)
@@ -735,6 +772,7 @@ def agents_page(viz_town_run, tmp_path_factory):
         ("toward", _eval(TOWARD_CHECK)),
         ("sky", _eval(ANIMATED_SKY_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
         ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
+        ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "t_move": t_move, "first": first, "mixed": mixed, "night": night,
@@ -2397,6 +2435,23 @@ def test_overlay_colour_and_opacity(viz_town_run, tmp_path):
         else:
             assert by_pair[key] == pytest.approx(expected[name], abs=1e-6), name
     assert r["meshes"] == [[True, 10, False, True], [True, 11, False, True]]  # under-stroke, then colour, over the scenery
+
+
+@needs_browser
+def test_windows_lamps_and_smoke_follow_the_hour(agents_page):
+    assert_clean(agents_page["out"])
+    b = json.loads(agents_page["r"]["buildings"])
+    assert b["noon"] == {"daylight": 1, "glows": [0, 0], "smoke": False}, b["noon"]  # windows and lamp heads dark by day
+    assert b["night"]["daylight"] == 0 and all(g > 0.6 for g in b["night"]["glows"]) and len(b["night"]["glows"]) == 2, b["night"]
+    assert b["night"]["smoke"] is True and b["shown"] == [True, True, "medium"], b
+    stale, caught_up, wanted = b["smokeSync"]
+    assert caught_up == pytest.approx(wanted, abs=1e-4) and stale != pytest.approx(wanted, abs=1e-4), b["smokeSync"]
+    assert b["low"]["smoke"] is False and all(g > 0.6 for g in b["low"]["glows"])  # no smoke at low, the lights still glow
+    p = b["props"]
+    assert p["inScene"] and p["visibleAtLow"], p  # props are shown at every level
+    assert len(p["names"]) <= 8 and sum(p["counts"]) > 100, p  # a few instanced meshes
+    assert p["clear"] > 0 and p["near"] == 0, p  # nothing within 1.0 of an agent's slot
+    assert p["raycast"] is True, p  # props and smoke cannot be picked
 
 
 @needs_browser

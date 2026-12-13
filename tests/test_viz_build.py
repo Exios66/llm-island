@@ -489,7 +489,7 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     parts = out["partTextures"]
     assert {"roof", "plank", "door"} <= set(parts["home"]) and {"roof", "plank", "door"} <= set(parts["commercial"])
     assert "plaster" in parts["commercial"]  # the awning (not the main part) takes the plaster texture
-    assert not any("window" in names for names in parts.values())  # no building part uses the window texture yet
+    assert all("window" in names for names in parts.values())  # every kind has windows, drawn with the window texture
     assert out["ground"] == {"square": "stone", "paths": "path", "trunks": "bark", "leaves": "leaves", "water": None}
     assert 2 <= out["homeMainMaterials"] <= 5, out["homeMainMaterials"]  # 41 homes share at most 5 jitter steps
     assert all(w <= 1024 and h <= 1024 for w, h in out["bigMap"]), out["bigMap"]  # fixed size, whatever the radius
@@ -568,6 +568,176 @@ def test_terrain_builds_only_the_visible_walls(tmp_path):
     big = [m for m in meshes if m["radius"] == 31]
     # the z walls of both meshes come to about two shore lengths (354 measured), not one wall per row and side
     assert sum(m["zWalls"] for m in big) < 4 * math.pi * 31 + 10, big
+
+
+_PROPS_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three, layoutPath] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const layout = JSON.parse(fs.readFileSync(layoutPath, "utf8"));
+  const overlap = (a, b) => [0, 1, 2].every((i) => a[i] < b[i + 3] && b[i] < a[i + 3]);
+  // --- the five kinds: windows, doors, distinct silhouettes
+  const every = { radius: 40, square: { x: 0, z: 0, size: 4 }, paths: [], trees: [], locations: {} };
+  const kinds = ["home", "workplace", "civic", "commercial", "group_venue"];
+  kinds.forEach((kind, i) => { every.locations[kind] = { kind, x: 10 + i * 8, z: -14, angle: 0, w: 5, d: 5 }; });
+  const island = VIZ.buildIsland(THREE, every);
+  out.kinds = {};
+  const windowMaterials = new Set();
+  for (const kind of kinds) {
+    const g = island.root.getObjectByName("building:" + kind);
+    const { windows, door } = g.userData;
+    const wm = g.children.find((c) => c.name === "windows");
+    windowMaterials.add(wm.material);
+    let tri = 0;
+    g.traverse((o) => { if (o.isMesh) tri += o.geometry.index.count / 3; });
+    out.kinds[kind] = {
+      windows: windows.length, doorBox: Boolean(door), clear: windows.every((w) => !overlap(w, door)),
+      windowTriangles: wm.geometry.index.count / 3, triangles: tri, castShadow: wm.castShadow,
+      doorParts: g.children.filter((c) => c.name !== "windows").length,
+    };
+  }
+  out.sharedWindowMaterial = windowMaterials.size;
+  const wmat = [...windowMaterials][0];
+  out.windowMaterial = { lambert: wmat.isMeshLambertMaterial, emissive: wmat.emissive.getHex(), map: Boolean(wmat.map), same: island.windowMaterial === wmat };
+  out.triDistinct = new Set(Object.values(out.kinds).map((k) => k.triangles)).size;
+  // --- props on the reference layout
+  const big = VIZ.buildIsland(THREE, layout);
+  const props = VIZ.placeProps(layout, []);
+  const at = (mesh) => { const m = new THREE.Matrix4(), v = new THREE.Vector3(); return Array.from({ length: mesh.count }, (_, i) => (mesh.getMatrixAt(i, m), v.setFromMatrixPosition(m).toArray())); };
+  const parts = Object.fromEntries(props.children.map((c) => [c.name, at(c)]));
+  out.partCounts = Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, v.length]));
+  out.children = props.children.length;
+  const pathCells = new Set(at(big.root.getObjectByName("paths")).map(([x, , z]) => Math.round(x) + "," + Math.round(z)));
+  const sq = layout.square, half = sq.size / 2;
+  const locs = Object.values(layout.locations).filter((l) => l.door);
+  const frame = (l) => { const a = (l.angle * Math.PI) / 180; return { nx: -Math.cos(a), nz: -Math.sin(a), door: l.door }; };
+  const bad = { path: 0, square: 0, strip: 0 };
+  const every_prop = Object.entries(parts).flatMap(([name, list]) => list.map((p) => [name, p]));
+  for (const [, [x, , z]] of every_prop) {
+    if (pathCells.has(Math.round(x) + "," + Math.round(z))) bad.path += 1;
+    if (Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) <= half) bad.square += 1;
+    for (const l of locs) {
+      const f = frame(l);
+      const u = (x - f.door[0]) * f.nx + (z - f.door[1]) * f.nz, v = -(x - f.door[0]) * f.nz + (z - f.door[1]) * f.nx;
+      if (u >= 0 && u <= 2 && Math.abs(v) <= 0.5) bad.strip += 1;
+    }
+  }
+  out.bad = bad;
+  out.total = every_prop.length;
+  // every home has fence instances (boards or posts in its yard)
+  const toLocal = (l, x, z) => { const a = (l.angle * Math.PI) / 180; return [(x - l.x) * Math.cos(a) + (z - l.z) * Math.sin(a), -(x - l.x) * Math.sin(a) + (z - l.z) * Math.cos(a)]; };
+  out.homes = Object.values(layout.locations).filter((l) => l.kind === "home").map((l) =>
+    ["fence", "fence-posts"].reduce((n, name) => n + parts[name].filter(([x, , z]) => { const [lx, lz] = toLocal(l, x, z); return lx > -l.d / 2 && lx < l.d / 2 + 1.5 && Math.abs(lz) < l.w / 2 + 1.5; }).length, 0));
+  // lamp posts at all four corners of the square, and along the paths
+  const lamps = parts["lamp-posts"];
+  out.corners = [-1, 1].flatMap((sx) => [-1, 1].map((sz) => lamps.some(([x, , z]) => Math.sign(x - sq.x) === sx && Math.sign(z - sq.z) === sz && Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 3 && Math.min(Math.abs(x - sq.x), Math.abs(z - sq.z)) > half)));
+  out.lamps = lamps.length;
+  out.heads = parts["lamp-heads"].length;
+  // beds beside doors (homes and shops), flowers seeded
+  out.beds = parts.soil.length;
+  out.flowers = parts.flowers.length;
+  const again = VIZ.placeProps(layout, []);
+  out.deterministic = JSON.stringify(props.children.map((c) => Array.from(c.instanceMatrix.array))) === JSON.stringify(again.children.map((c) => Array.from(c.instanceMatrix.array)));
+  // clear points: take some of the props' own places and place again
+  const taken = every_prop.filter((_, i) => i % 9 === 0).map(([, [x, , z]]) => [x, z]);
+  const cleared = VIZ.placeProps(layout, taken);
+  const parts2 = cleared.children.flatMap((c) => at(c));
+  out.nearClear = parts2.filter(([x, , z]) => taken.some(([cx, cz]) => Math.hypot(cx - x, cz - z) < 1.0)).length;
+  out.dropped = every_prop.length - parts2.length;
+  // raycast: nothing is hit, whatever the ray passes through
+  const ray = new THREE.Raycaster();
+  out.noRaycast = props.children.every((c) => c.raycast.length === 0 && c.raycast() === undefined);
+  const hits = [];
+  for (const [, [x, y, z]] of every_prop.slice(0, 60)) { ray.set(new THREE.Vector3(x, y + 5, z), new THREE.Vector3(0, -1, 0)); hits.push(ray.intersectObject(props, true).length); }
+  out.hits = hits.reduce((a, b) => a + b, 0);
+  // hostile layouts place nothing and do not throw
+  out.hostile = [null, {}, { radius: 9, locations: { a: null, b: { kind: "home" } }, paths: [1, [[0, 0]]], square: "x", trees: [[NaN, 1]] }].map((l) => { try { return VIZ.placeProps(l, [[1, 1], null, "x"]).children.map((c) => c.count).reduce((a, b) => a + b, 0); } catch (e) { return "error " + e.message; } });
+  // --- night lights and smoke, on the reference island
+  const chimneys = Object.values(layout.locations).filter((l) => l.kind === "home" || l.kind === "workplace").length;
+  const smoke = big.smoke;
+  out.smoke = { chimneys, puffs: smoke.count, name: smoke.group.name, raycast: smoke.mesh.raycast.length === 0 };
+  const lampMat = props.userData.lampMaterial;
+  const glow = (hour) => { VIZ.setNightLights(hour); return [big.windowMaterial.emissiveIntensity, lampMat.emissiveIntensity, smoke.mesh.visible]; };
+  out.glow = { noon: glow(12), midnight: glow(0), dusk: glow(20.8), halfLight: glow(20.5), nine: glow(21), dawn: glow(5.2), nullHour: glow(null) };
+  const lampColour = lampMat.emissive.getHex();
+  out.lampEmissive = lampColour;
+  VIZ.setNightLights(0);
+  const p1 = JSON.stringify(smoke.positions(1)), p15 = JSON.stringify(smoke.positions(1.5));
+  out.smokeMoves = [p1 !== p15, p1 === JSON.stringify(smoke.positions(1))];
+  const first = smoke.positions(3);
+  const tops = smoke.positions(0).map((p) => p[1]);
+  const ys = Array.from({ length: 80 }, (_, k) => smoke.positions(k * 0.1)[0][1]);
+  out.puffs = { sizeMin: Math.min(...first.map((p) => p[3])), sizeMax: Math.max(...first.map((p) => p[3])), rise: Math.max(...ys) - Math.min(...ys) };
+  // hidden smoke skips the work, then sync() catches up with the latest time asked for
+  const m = new THREE.Matrix4(), v = new THREE.Vector3();
+  smoke.mesh.visible = false;
+  smoke.update(5);
+  smoke.mesh.getMatrixAt(0, m);
+  const stale = v.setFromMatrixPosition(m).toArray();
+  smoke.mesh.visible = true;
+  smoke.sync();
+  smoke.mesh.getMatrixAt(0, m);
+  const want = smoke.positions(5)[0];
+  out.sync = [JSON.stringify(stale) !== JSON.stringify(v.setFromMatrixPosition(m).toArray()), Math.abs(v.y - want[1]) < 1e-5];
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_buildings_and_props(viz_town_run, tmp_path):
+    """scene.js in node with the real three.js: every kind of building has 2+ windows clear of its
+    door (one shared glowing material, one merged mesh per building) and distinct triangle counts;
+    on the reference layout the yard props (fences, flower beds, lamp posts) keep off paths, the
+    square, agent slots and the strip in front of every door, are seeded, and cannot be picked;
+    windows and lamps glow with 0.9 x (1 - daylight); the chimneys' smoke shows only at night and
+    moves with the time alone."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    digest = json.loads(build_html(viz_town_run).split('id="viz-digest">', 1)[1].split("</script>", 1)[0])
+    layout = tmp_path / "layout.json"
+    layout.write_text(json.dumps(digest["layout"]), encoding="utf-8")
+    script = tmp_path / "props_check.js"
+    script.write_text(_PROPS_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three), str(layout)], capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    for kind, k in out["kinds"].items():
+        assert k["windows"] >= 2 and k["doorBox"] and k["clear"], (kind, k)  # windows never overlap the door
+        assert k["windowTriangles"] == 12 * k["windows"] and k["castShadow"] is False, (kind, k)
+    assert out["triDistinct"] == 5, out["kinds"]  # five silhouettes
+    assert out["sharedWindowMaterial"] == 1  # every window of every building shares one material
+    assert out["windowMaterial"] == {"lambert": True, "emissive": 0xFFC870, "map": True, "same": True}
+    assert out["children"] <= 8 and out["total"] > 100, out  # a handful of instanced meshes, not one mesh per prop
+    assert out["bad"] == {"path": 0, "square": 0, "strip": 0}, out["bad"]
+    assert out["homes"] and all(n >= 6 for n in out["homes"]), out["homes"]  # every home has a fence
+    assert out["corners"] == [True] * 4, out["corners"]  # a lamp post at each corner of the square
+    assert out["lamps"] > 4 and out["heads"] == out["lamps"], out  # and some along the paths
+    assert out["beds"] >= 1 and out["flowers"] >= out["beds"], out
+    assert out["deterministic"] is True
+    assert out["nearClear"] == 0 and out["dropped"] > 0, out  # the clear points are kept off, and props moved for them
+    assert out["noRaycast"] is True and out["hits"] == 0, out
+    assert out["hostile"] == [0, 0, 0], out["hostile"]
+    sm = out["smoke"]
+    assert sm["name"] == "smoke" and sm["puffs"] == 4 * sm["chimneys"] > 0 and sm["raycast"] is True, sm
+    g = out["glow"]
+    assert g["noon"] == [0, 0, False] and g["midnight"][0] == pytest.approx(0.9) and g["midnight"][1] == pytest.approx(0.9), g
+    assert g["midnight"][2] is True and g["nine"] == [pytest.approx(0.9), pytest.approx(0.9), True] and g["nullHour"] == g["noon"], g
+    assert g["dusk"] == [pytest.approx(0.72), pytest.approx(0.72), True] and g["dawn"] == [pytest.approx(0.72), pytest.approx(0.72), True], g  # daylight 0.2: lit, smoking
+    assert g["halfLight"] == [pytest.approx(0.45), pytest.approx(0.45), False], g  # daylight 0.5: dimmer, no smoke yet
+    assert out["lampEmissive"] == 0xFFD27A
+    assert out["smokeMoves"] == [True, True]
+    assert out["puffs"]["sizeMin"] >= 0.3 - 1e-9 and out["puffs"]["sizeMax"] <= 0.6 + 1e-9, out["puffs"]
+    assert 2.5 < out["puffs"]["rise"] <= 3.0 + 1e-9, out["puffs"]  # a puff rises up to 3 units
+    assert out["sync"] == [True, True]  # shown again after being hidden, the puffs catch up before a frame
 
 
 _SKY_CHECK = r"""

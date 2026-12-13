@@ -111,6 +111,18 @@
       return [x, FEET_Y, z];
     };
 
+    // Where agents can stand: every slot of every place, as [x, z] (the places the run uses, with
+    // the rings laid out for them). Props and scatter keep clear of these.
+    VIZ.agentClearPoints = function () {
+      const points = [];
+      for (const [id, count] of slotCount) {
+        const frame = frames.get(id);
+        if (!frame) continue;
+        for (let k = 0; k < count; k++) points.push(slotIn(frame, k, count));
+      }
+      return points;
+    };
+
     // The way from the square to each door: its layout path (square edge ... door), or straight
     // from the square's centre when the layout has no path to that door.
     const square = layout.square && finite(layout.square.x) && finite(layout.square.z) ? [layout.square.x, layout.square.z] : [0, 0];
@@ -166,6 +178,13 @@
         before = index;
         beforeLoc = locs;
       }
+    }
+
+    // Yard props (fences, flower beds, lamp posts), placed once the slots are known so none stands
+    // where an agent can.
+    if (world && world.root && typeof VIZ.placeProps === "function") {
+      world.props = VIZ.placeProps(layout, VIZ.agentClearPoints());
+      world.root.add(world.props);
     }
 
     // Each agent's slot at tick i ([x, z] or null). Kept for the last SLOT_CACHE_TICKS ticks
