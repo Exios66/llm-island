@@ -2,7 +2,12 @@ import re
 
 import pytest
 
-from llm_island.config import ConfigError, ExperimentConfig, expand_conditions, load_config
+from llm_island.config import (
+    ConfigError,
+    ExperimentConfig,
+    expand_conditions,
+    load_config,
+)
 
 
 def build(d):

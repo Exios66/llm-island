@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache
 from importlib import resources
 from string import Template
 
@@ -127,7 +127,7 @@ class Instrument:
         return out
 
 
-@lru_cache(maxsize=None)
+@cache
 def _load(name: str) -> Instrument:
     path = resources.files(__package__).joinpath("data", f"{name}.yaml")
     if not path.is_file():

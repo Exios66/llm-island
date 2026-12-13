@@ -39,7 +39,7 @@ def _valence(v) -> int:
         return 0
     if not math.isfinite(f):
         return 0
-    return max(-2, min(2, int(round(f))))
+    return max(-2, min(2, round(f)))
 
 
 def _flag(v) -> bool:

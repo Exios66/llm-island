@@ -40,8 +40,8 @@ def _check_schedule(value: Any, where: str) -> None:
     elif isinstance(value, list):
         if not all(isinstance(d, int) and d >= 1 for d in value):
             raise ValueError(f"{where}: explicit schedule must be a list of day numbers >= 1")
-    else:
-        raise ValueError(f"{where}: invalid schedule {value!r}")
+    else:  # ValueError, not TypeError: pydantic turns only the former into a validation error
+        raise ValueError(f"{where}: invalid schedule {value!r}")  # noqa: TRY004
 
 
 def _has_number(annotation: Any) -> bool:

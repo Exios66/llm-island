@@ -296,7 +296,7 @@ def rumour_reach(tone_df: pd.DataFrame, events_df: pd.DataFrame) -> pd.DataFrame
             s.add(r["speaker_id"])
             s.update(_listeners(r["listeners"]))
     all_days = sorted(set(_event_days(events_df))
-                      | (set(int(d) for d in tone_df["day"].dropna()) if not tone_df.empty else set()))
+                      | ({int(d) for d in tone_df["day"].dropna()} if not tone_df.empty else set()))
     rows = []
     for rid in sorted(set(seeds) | set(touched)):
         start = min(list(touched.get(rid, {})) + [day for day, _ in seeds.get(rid, [])])

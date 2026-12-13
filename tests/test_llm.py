@@ -189,7 +189,7 @@ def test_build_clients_wraps_and_seeds(smoke_dict, tmp_path):
     log = CallLog(tmp_path / "c.jsonl", None)
     clients = build_clients(cfg, 7, log)
     assert set(clients) == set(cfg.models)
-    name = sorted(clients)[0]
+    name = min(clients)
     assert clients[name].name == name
     clients[name].complete("hi", purpose="narration")
     assert log.count == 1

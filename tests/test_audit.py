@@ -3,16 +3,20 @@ import math
 import os
 
 import pytest
+from conftest import FIXTURES
 
 from llm_island.analysis.load import load_run
 from llm_island.audit.auditor import (
-    audit_run, band_for, build_excerpt, excerpt_refs, load_rubric)
+    audit_run,
+    band_for,
+    build_excerpt,
+    excerpt_refs,
+    load_rubric,
+)
 from llm_island.config import load_config
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMResponse
 from llm_island.llm.mock import MockLLM
 from llm_island.sim.runner import run_single
-
-from conftest import FIXTURES
 
 
 @pytest.fixture(scope="module")

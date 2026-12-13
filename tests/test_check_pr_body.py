@@ -97,7 +97,7 @@ FIXES = [
     ("6 end of line", body(Summary=SESSION), SRC, "link to an AI assistant"),
     ("6 percent encoded", body(Summary=SESSION.replace("s", "%73")), SRC, "link to an AI assistant"),
     ("6 numeric entity in word", body(Summary=SESSION.replace("session", "sess&#105;on")), SRC, "link to an AI assistant"),
-    ("6 zero width", body(Summary=SESSION.replace("session", "ses​sion")), SRC, "link to an AI assistant"),
+    ("6 zero width", body(Summary=SESSION.replace("session", "ses\u200bsion")), SRC, "link to an AI assistant"),
     ("6 word joiner and bom", body(Summary=SESSION.replace("code", "co⁠de﻿")), SRC, "link to an AI assistant"),
     ("6 uppercase", body(Summary=SESSION.upper()), SRC, "link to an AI assistant"),
     ("6 claude.com host", body(Summary=SESSION.replace(".ai", ".com")), SRC, "link to an AI assistant"),
@@ -222,7 +222,7 @@ def test_render_log_smoke(tmp_path):
     log.write_text("\x1b[1m\x1b[32m337 passed\x1b[0m in 1.2s <ok>\n\x1b[31mred\x1b[0m\n")
     out = tmp_path / "out.png"
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "render_log.py"), str(log), str(out), "--title", "$ pytest -q"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
     produced = [p for p in (out, out.with_suffix(".html")) if p.exists()]
     assert produced and produced[0].stat().st_size > 0
@@ -235,7 +235,7 @@ def run_cli(args=(), env_extra=None, stdin_text=""):
     env = {k: v for k, v in __import__("os").environ.items() if k not in ("PR_BODY", "CHANGED_FILES")}
     env.update(env_extra or {})
     return subprocess.run([sys.executable, str(ROOT / "scripts" / "check_pr_body.py"), *args],
-                          input=stdin_text, capture_output=True, text=True, env=env)
+                          input=stdin_text, capture_output=True, text=True, env=env, check=False)
 
 
 def test_template_fails_only_as_unfilled():

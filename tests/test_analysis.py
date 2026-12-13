@@ -6,17 +6,28 @@ import numpy as np
 import pandas as pd
 import pytest
 import yaml
+from conftest import FIXTURES
 
 from llm_island.analysis.dynamics import (
-    belief_convergence, blame_concentration, conflict_support_rates, emotional_contagion, gini,
-    ostracism_index, psychometric_trajectories, resource_behaviour, rumour_reach)
+    belief_convergence,
+    blame_concentration,
+    conflict_support_rates,
+    emotional_contagion,
+    gini,
+    ostracism_index,
+    psychometric_trajectories,
+    resource_behaviour,
+    rumour_reach,
+)
 from llm_island.analysis.load import RunData, load_run, measures_to_long, shock_cohort
 from llm_island.analysis.network import network_metrics, within_between_affinity_ratio
-from llm_island.analysis.summary import ANALYZER_VERSION, summarize_experiment, summarize_run
+from llm_island.analysis.summary import (
+    ANALYZER_VERSION,
+    summarize_experiment,
+    summarize_run,
+)
 from llm_island.config import ExperimentConfig, load_config
 from llm_island.sim.runner import run_single
-
-from conftest import FIXTURES
 
 
 def _graph(edges, nodes=()):
@@ -497,7 +508,7 @@ def test_cached_summary_with_non_finite_number_is_recomputed(tmp_path, raw):
     (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
     (run / "metrics").mkdir()
     sj = run / "metrics" / "summary.json"
-    sj.write_text('{"analyzer_version": %d, "headline": {"blame_gini": %s}}' % (ANALYZER_VERSION, raw))
+    sj.write_text(f'{{"analyzer_version": {ANALYZER_VERSION}, "headline": {{"blame_gini": {raw}}}}}')
     later = (run / "events.jsonl").stat().st_mtime + 100
     os.utime(sj, (later, later))  # newer than the run's events, so it would be reused
     df = summarize_experiment(tmp_path / "exp")

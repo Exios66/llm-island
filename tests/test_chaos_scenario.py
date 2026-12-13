@@ -6,7 +6,13 @@ from pathlib import Path
 import pytest
 
 from llm_island.chaos import HARNESS_VERSION, MODES
-from llm_island.chaos.scenario import MUTATION_KINDS, Scenario, ScenarioVersionError, describe, generate
+from llm_island.chaos.scenario import (
+    MUTATION_KINDS,
+    Scenario,
+    ScenarioVersionError,
+    describe,
+    generate,
+)
 from llm_island.config import KNOWN_SHOCKS, ConfigError, ExperimentConfig, _non_finite
 from llm_island.sim.runner import validate_run_config
 from llm_island.sim.shocks import TEXT_PARAMS

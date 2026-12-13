@@ -9,9 +9,9 @@ import yaml
 from click.testing import CliRunner
 
 from llm_island.agents.intent import Intent
+from llm_island.agents.logics import DecisionLogic
 from llm_island.analysis.summary import summarize_experiment, summarize_run
 from llm_island.cli import main
-from llm_island.agents.logics import DecisionLogic
 from llm_island.config import ConfigError, ExperimentConfig
 from llm_island.llm.base import CallLog, LLMResponse
 from llm_island.llm.registry import build_clients

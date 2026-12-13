@@ -4,7 +4,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from llm_island.config import ConfigError, ExperimentConfig, ResourceConfig, ShockConfig, StructureConfig
+from llm_island.config import (
+    ConfigError,
+    ExperimentConfig,
+    ResourceConfig,
+    ShockConfig,
+    StructureConfig,
+)
 from llm_island.sim.shocks import apply_shock, select_targets
 from llm_island.sim.world_state import World
 from llm_island.world.clock import Clock
