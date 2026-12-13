@@ -481,3 +481,18 @@ def test_fresh_summary_of_this_analyzer_is_reused(tmp_path):
     later = (run / "events.jsonl").stat().st_mtime + 100
     os.utime(sj, (later, later))
     assert summarize_experiment(tmp_path / "exp")["blame_gini"].tolist() == [0.5]
+
+
+def test_summary_lists_each_shock_and_counts_failed_ones(tmp_path):
+    rows = [{"type": "run_start", "condition": "c", "seed": 1},
+            {"type": "shock", "shock_type": "betrayal", "day": 5, "tick": 32, "targets": [],
+             "controls": [], "details": {"agent": "a0", "resource": "fund", "requested": 40,
+                                         "taken": 0.0, "ok": False, "reason": "empty"}},
+            {"type": "shock", "shock_type": "mugging", "day": 6, "tick": 40, "targets": ["a1"],
+             "controls": ["a2"], "details": {"items": {"a1": "phone"}}}]
+    (tmp_path / "events.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    s = summarize_run(tmp_path)
+    assert s["shocks"] == [
+        {"shock_type": "betrayal", "day": 5, "tick": 32, "n_targets": 0, "ok": False, "taken": 0.0},
+        {"shock_type": "mugging", "day": 6, "tick": 40, "n_targets": 1, "ok": True}]
+    assert s["headline"]["shocks_failed"] == 1

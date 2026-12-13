@@ -92,7 +92,7 @@ An invalid config prints `error: <message naming the field>` on stderr and exits
 | `rumour.yaml` | Day 4: a false claim about planted agent `a00` seeded into three agents. |
 | `exclusion.yaml` | Day 5: the Garden Club excludes planted member `a00`. |
 | `leader_change.yaml` | Day 5: a planted low-agreeableness persona becomes the Garden Club's leader. |
-| `betrayal.yaml` | Day 5: trusted planted member `a00` secretly takes from the club fund; two members find out. |
+| `betrayal.yaml` | Day 5: trusted planted member `a00` secretly takes up to 40 from the club fund (members may have spent it; `details.taken` and `ok` record what happened); two members find out. |
 | `mixed_models.yaml` | Half hosted model, half local model, scarcity shock, logic crossed. |
 
 Real-model configs use 20 agents, 10 or 12 days, agents on `claude-sonnet-5-5`, instruments on
@@ -119,7 +119,7 @@ seeds: [1, 2, 3]                 # one run per seed per condition
 days: 10
 ticks_per_day: 8                 # default 8
 start_hour: 7                    # default 7
-tick_minutes: 120                # default 120 (07:00 .. 23:00)
+tick_minutes: 120                # default 120 (ticks start 07:00 .. 21:00; the day ends 23:00)
 
 models:                          # named profiles
   agents:      {backend: anthropic, model: claude-sonnet-5-5, temperature: 0.8, max_tokens: 600}
@@ -283,15 +283,16 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 | `llm_calls_personas.jsonl` | Persona-generation calls (logged apart, not counted in the budget) |
 | `metrics/*.csv`, `metrics/summary.json` | After `analyze`: `network`, `blame`, `ostracism`, `contagion`, `conflict_support`, `rumour_reach`, `belief_convergence`, `resource_behaviour`, `trajectories`, and the headline summary |
 | `audit/report.md`, `audit/report.json`, `audit/llm_calls.jsonl` | After `audit` |
-
-Rerunning into the same run directory overwrites the logs and deletes the old `metrics/` and `audit/`.
 | `runs/<name>/summary.csv` | After `analyze` on the experiment directory: one row per run, headline keys as columns |
 | `runs/<name>/personas.json` | Shared persona cache (unless `persona_cache` is set) |
 
+Rerunning into the same run directory overwrites the logs and deletes the old `metrics/` and `audit/`.
+
 ## Metrics reference
 
-`metrics/summary.json` holds `headline` (below) plus `n_agents`, `shock_targets` (everyone any shock
-targeted), `shocked_cohort` (see the shock reference), `control_cohort` and `excluded_agents`. The
+`metrics/summary.json` holds `headline` (below) plus `analyzer_version`, `n_agents`, `shocks` (per
+shock: `shock_type`, `day`, `tick`, `n_targets`, `ok`, and for a betrayal the amount `taken`),
+`shock_targets` (everyone any shock targeted), `shocked_cohort` (see the shock reference), `control_cohort` and `excluded_agents`. The
 headline keys are the columns of `summary.csv`. Cohort comparisons (`swls_*`, `trajectories.csv`)
 compare the shocked cohort with the control cohort: every agent a shock logged as a control (eligible
 but not targeted), minus the shocked cohort; everyone when the run had no shock. Agents in neither
@@ -309,6 +310,7 @@ cohort (for a job loss, those who never had a job) are left out.
 | `free_rider_index_mean` | Cooperation: how much agents take relative to what they contribute to shared resources. Taking has no private payoff in the simulation (nothing is eaten or spent), so this measures symbolic choices, not material self-interest; secret takes are counted apart |
 | `first_shock_day` | Day of the first shock (null if none) |
 | `parse_failures` | Number of unparseable LLM replies that fell back to defaults |
+| `shocks_failed` | Shocks that did not take effect (`details.ok` false: a betrayal of an empty resource). Check it before reading a manipulation's effects |
 
 Also written but not in the headline: per-agent blame counts, per-agent ostracism ratios,
 within- and between-group belief variance on attitude probes (polarization or convergence; per group

@@ -145,3 +145,55 @@ def test_audit_rejects_zero_sample_agents_before_touching_old_logs(tmp_path):
     assert r.exit_code == 2
     assert "--sample-agents" in r.output
     assert old.read_text() == '{"old": true}\n'
+
+
+_UNUSED_LOCAL_PROFILE = """
+name: t
+seeds: [1]
+days: 1
+models:
+  agents: {backend: mock}
+  local: {backend: openai_compatible, base_url: "http://localhost:1/v1", model: x}
+  instruments: {backend: mock}
+instrument_model: instruments
+population:
+  size: 3
+  mix: [{fraction: 1.0, model: agents, logic: minimal}]
+"""
+
+
+@pytest.fixture
+def no_openai(monkeypatch):
+    import builtins
+
+    real = builtins.__import__
+
+    def fake(name, *args, **kwargs):
+        if name == "openai" or name.startswith("openai."):
+            raise ImportError("no openai")
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake)
+
+
+def test_personas_builds_only_the_instrument_profile(tmp_path, no_openai):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(_UNUSED_LOCAL_PROFILE)
+    r = CliRunner().invoke(main, ["personas", str(cfg), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 0, r.output
+    assert "3 personas cached" in r.output
+
+
+def test_audit_builds_only_the_audit_profile(tmp_path, no_openai):
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    resolved["models"]["local"] = {"backend": "openai_compatible",
+                                   "base_url": "http://localhost:1/v1", "model": "x"}
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert "composite:" in r.output

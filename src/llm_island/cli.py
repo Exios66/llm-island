@@ -85,7 +85,7 @@ def personas(config: str, out: str) -> None:
     """Generate (and cache) the personas of CONFIG without running a simulation."""
     from llm_island.agents.persona import load_or_generate_personas
     from llm_island.llm.base import CallLog
-    from llm_island.llm.registry import build_clients
+    from llm_island.llm.registry import build_client
     from llm_island.sim.runner import _PERSONA_STREAM, _stream, persona_generator
 
     cfg = _load(config)
@@ -93,7 +93,7 @@ def personas(config: str, out: str) -> None:
     exp_dir.mkdir(parents=True, exist_ok=True)
     cache = Path(cfg.population.persona_cache) if cfg.population.persona_cache else exp_dir / "personas.json"
     try:
-        client = build_clients(cfg, cfg.population.persona_seed, CallLog(None, None))[cfg.instrument_model]
+        client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed, CallLog(None, None))
         ps = load_or_generate_personas(
             cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache,
             generator_model=persona_generator(cfg))
@@ -128,7 +128,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
     """Score a finished run with the LLM auditor."""
     from llm_island.audit.auditor import audit_run
     from llm_island.llm.base import CallLog
-    from llm_island.llm.registry import build_clients
+    from llm_island.llm.registry import build_client
 
     rd = Path(run_dir)
     resolved = rd / "config.resolved.yaml"
@@ -142,7 +142,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
         (rd / "audit").mkdir(exist_ok=True)
         calls = rd / "audit" / "llm_calls.jsonl"
         calls.unlink(missing_ok=True)
-        client = build_clients(cfg, 0, CallLog(calls, None))[profile]
+        client = build_client(cfg, profile, 0, CallLog(calls, None))
         tokens = cfg.models[profile].structured_max_tokens
         report = audit_run(rd, client, sample_agents=sample_agents,
                            **({} if tokens is None else {"max_tokens": tokens}))

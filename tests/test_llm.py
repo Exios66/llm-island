@@ -6,7 +6,7 @@ import pytest
 from llm_island.config import ExperimentConfig
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMResponse, complete_json
 from llm_island.llm.mock import MockLLM
-from llm_island.llm.registry import build_clients
+from llm_island.llm.registry import build_client, build_clients
 from llm_island.prompts import render
 
 
@@ -196,6 +196,25 @@ def test_build_clients_wraps_and_seeds(smoke_dict, tmp_path):
     again = build_clients(cfg, 7, CallLog(None, None))
     assert (again[name].complete("hi", purpose="narration").text
             == clients[name].complete("hi", purpose="narration").text)
+
+
+def test_build_client_builds_one_profile_like_build_clients(smoke_dict, monkeypatch):
+    from llm_island.llm import registry
+
+    smoke_dict["models"]["remote"] = {"backend": "anthropic", "model": "m"}
+    cfg = ExperimentConfig.model_validate(smoke_dict)
+
+    def refuse(*a, **k):
+        raise AssertionError("an unrequested profile was built")
+
+    monkeypatch.setattr(registry, "AnthropicClient", refuse)
+    name = next(n for n, p in cfg.models.items() if p.backend == "mock")
+    one = build_client(cfg, name, 7, CallLog(None, None))
+    assert one.name == name
+    del smoke_dict["models"]["remote"]
+    every = build_clients(ExperimentConfig.model_validate(smoke_dict), 7, CallLog(None, None))
+    assert (one.complete("hi", purpose="narration").text
+            == every[name].complete("hi", purpose="narration").text)
 
 
 def test_render_template():

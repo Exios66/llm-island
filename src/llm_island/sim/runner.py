@@ -28,7 +28,7 @@ from llm_island.config import (
     expand_conditions,
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
-from llm_island.llm.registry import build_clients
+from llm_island.llm.registry import build_client, build_clients
 from llm_island.measures.instruments import due_instruments
 from llm_island.sim.game_master import GameMaster, load_instruments
 from llm_island.sim.logging import RunLogger, dumps
@@ -285,8 +285,8 @@ def run_single_checked(
         # Personas come from the instrument model seeded by persona_seed, so the same
         # population is generated whichever run happens to fill the cache. Their calls are
         # logged apart and not budgeted, so a cold or warm cache leaves the simulation unchanged.
-        persona_client = build_clients(cfg, cfg.population.persona_seed,
-                                       persona_log)[cfg.instrument_model]  # fmt: skip
+        persona_client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed,
+                                      persona_log)  # fmt: skip
         cache = (Path(cfg.population.persona_cache) if cfg.population.persona_cache
                  else exp_dir / "personas.json")  # fmt: skip
         world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,

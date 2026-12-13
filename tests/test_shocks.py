@@ -128,6 +128,23 @@ def test_betrayal():
     assert w.agents["a1"].obs[0][2] == 0.85
 
 
+def test_betrayal_takes_at_most_the_stock():
+    w = make_world()  # the well holds 10
+    ev = apply_shock(w, shock("betrayal", {"agent": "a0", "resource": "well", "amount": 40}),
+                     3, rng())
+    assert ev["details"]["ok"] is True and ev["details"]["taken"] == 10
+    assert ev["details"]["requested"] == 40 and ev["targets"]
+
+
+def test_betrayal_on_an_empty_fund_fails_visibly():
+    w = make_world()
+    w.resources.take("a1", "well", 10, 1)
+    ev = apply_shock(w, shock("betrayal", {"agent": "a0", "resource": "well", "amount": 40}),
+                     3, rng())
+    assert ev["details"]["ok"] is False and ev["details"]["taken"] == 0
+    assert ev["targets"] == [] and not observed(w)
+
+
 def test_custom_with_effects():
     w = make_world()
     ev = apply_shock(w, shock("custom", {"text": "A storm hits.", "effects": [

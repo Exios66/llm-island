@@ -15,7 +15,7 @@ from .load import RunData, load_run, read_jsonl
 from .network import network_metrics
 
 # Bump when summary.json's content changes, so cached summaries are recomputed.
-ANALYZER_VERSION = 2
+ANALYZER_VERSION = 3
 
 
 def _clean(v):
@@ -53,6 +53,20 @@ def _swls_means(run: RunData, first_shock_day: int | None) -> dict:
         post = sel[sel["day"] >= first_shock_day] if first_shock_day is not None and not sel.empty else sel.iloc[0:0]
         out[f"swls_{cohort}_pre"] = _mean_or_none(pre["value"]) if not pre.empty else None
         out[f"swls_{cohort}_post"] = _mean_or_none(post["value"]) if not post.empty else None
+    return out
+
+
+def _shock_outcomes(run: RunData) -> list[dict]:
+    """Each shock's type, time, target count and whether it took effect (`details.ok`, else
+    true); a betrayal adds what it actually `taken`, which a spent resource can cap or zero."""
+    out = []
+    for e in run.shock_events:
+        details = e.get("details") or {}
+        row = {"shock_type": e.get("shock_type"), "day": e.get("day"), "tick": e.get("tick"),
+               "n_targets": len(e.get("targets") or []), "ok": bool(details.get("ok", True))}
+        if "taken" in details:
+            row["taken"] = details["taken"]
+        out.append(row)
     return out
 
 
@@ -105,8 +119,11 @@ def summarize_run(run_dir: str | Path) -> dict:
     headline["first_shock_day"] = first_shock
     headline["parse_failures"] = (int((run.events["type"] == "parse_failure").sum())
                                   if not run.events.empty else 0)
+    shocks = _shock_outcomes(run)
+    headline["shocks_failed"] = sum(not x["ok"] for x in shocks)
 
-    summary = {"analyzer_version": ANALYZER_VERSION, "n_agents": len(run.agents), "shock_targets": sorted(run.shock_targets),
+    summary = {"analyzer_version": ANALYZER_VERSION, "n_agents": len(run.agents),
+               "shocks": shocks, "shock_targets": sorted(run.shock_targets),
                "shocked_cohort": sorted(run.shocked_cohort),
                "control_cohort": sorted(run.control_cohort),
                "excluded_agents": sorted(run.excluded_agents), "contagion": cont,

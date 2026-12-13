@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -801,11 +802,14 @@ class FailsAt:
     def __init__(self, inner, n):
         self.inner, self.n, self.name = inner, n, inner.name
         self.seen = 0
+        self._lock = threading.Lock()  # runs with concurrency > 1 call from several threads
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         if purpose == "narration":
-            self.seen += 1
-            if self.seen >= self.n:
+            with self._lock:
+                self.seen += 1
+                explode = self.seen >= self.n
+            if explode:
                 raise RuntimeError("provider exploded")
         return self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id,
                                    max_tokens=max_tokens)  # fmt: skip
