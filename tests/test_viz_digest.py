@@ -309,3 +309,105 @@ def test_digest_is_json_strict_and_deterministic(viz_town_run):
     run = load_run(viz_town_run)
     a = json.dumps(build_digest(run), sort_keys=True, allow_nan=False)
     assert a == json.dumps(build_digest(load_run(viz_town_run)), sort_keys=True, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    "name", ["structure.json", "personas.json", "assignment.json"]
+)
+def test_corrupt_optional_json_counts_as_missing(viz_town_run, tmp_path, name):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    (run_dir / name).write_bytes(b'{"broken": ')
+    assert name in load_run(run_dir).missing
+    (run_dir / name).write_bytes(b"\xff\xfe\x00bad")
+    run = load_run(run_dir)
+    assert name in run.missing
+    build_digest(run)
+
+
+@pytest.mark.parametrize("content", [b"\xff\xfe: bad", b"d: 2020-13-45\n", b"a: [unclosed", b"- just\n- a list\n"])
+def test_corrupt_config_counts_as_missing(viz_town_run, tmp_path, content):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    (run_dir / "config.resolved.yaml").write_bytes(content)
+    run = load_run(run_dir)
+    assert run.config is None and "config.resolved.yaml" in run.missing
+
+
+def test_corrupt_graph_and_jsonl_tolerated(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    (run_dir / "graph" / "day_01.json").write_bytes(b"\xff")
+    (run_dir / "tone.jsonl").write_bytes(b"\xff\xfe\n{}\n")
+    run = load_run(run_dir)
+    assert 1 not in run.graphs and run.skipped_lines >= 1
+    build_digest(run)
+
+
+def test_wrong_shaped_entries_skipped(tmp_path):
+    run_dir = write_events(
+        tmp_path / "r",
+        [
+            {"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {"a00": "cafe"}},
+            {"type": "tick", "tick": 1, "day": 1, "time": "Day 1, 08:00", "locations": ["a00"]},
+            {
+                "type": "conversation",
+                "id": "c1",
+                "tick": 0,
+                "location_id": "cafe",
+                "participant_ids": ["a00"],
+                "ended_by": "a00",
+                "utterances": [
+                    "junk",
+                    {"speaker_id": ["a00"], "text": "x", "turn": 0},
+                    {"speaker_id": "a00", "text": "ok", "turn": 1},
+                ],
+            },
+        ],
+    )
+    (run_dir / "structure.json").write_text(
+        json.dumps(
+            {
+                "households": [{"id": "h0", "member_ids": ["a00", ["x"]], "home_id": "home"}],
+                "workplaces": ["junk", {"name": "W" * 200, "member_ids": ["a00"]}],
+                "groups": [7, {"name": "G" * 200, "member_ids": "a00"}],
+            }
+        )
+    )
+    d = build_digest(load_run(run_dir))
+    assert d["ticks"][1]["loc"] == [None]
+    assert [u["text"] for u in d["conversations"][0]["u"]] == ["ok"]
+    a = d["agents"][0]
+    assert a["household"] == 0 and a["workplace"] == "W" * 80 + "…" and a["groups"] == []
+
+
+def test_blank_persona_name_falls_back_to_id(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    personas = json.loads((run_dir / "personas.json").read_text())
+    personas[0]["name"] = ""
+    (run_dir / "personas.json").write_text(json.dumps(personas))
+    a = build_digest(load_run(run_dir))["agents"][0]
+    assert a["name"] == a["id"]
+
+
+def test_nonfinite_valence_is_none(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    lines = (run_dir / "tone.jsonl").read_text().splitlines()
+    row = json.loads(lines[0])
+    row["valence"] = float("nan")
+    lines[0] = json.dumps(row)  # writes NaN, which json.loads accepts
+    (run_dir / "tone.jsonl").write_text("\n".join(lines) + "\n")
+    d = build_digest(load_run(run_dir))
+    json.dumps(d, allow_nan=False)
+    conv = next(c for c in d["conversations"] if c["id"] == row["conversation_id"])
+    assert any(u["tone"] == row["label"] and u["val"] is None for u in conv["u"])
+
+
+@pytest.mark.parametrize(("detail", "limit"), [("full", 400), ("short_text", 120), ("no_thoughts", 120), ("no_text", 0)])
+def test_utterance_text_clipped_per_detail(viz_town_run, tmp_path, detail, limit):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
+    conv = next(e for e in events if e["type"] == "conversation")
+    conv["utterances"][0]["text"] = "U" * 1000
+    (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    d = build_digest(load_run(run_dir), detail)
+    text = d["conversations"][0]["u"][0]["text"]
+    assert text == ("U" * limit + "…" if limit else "")
+    assert len(d["conversations"][0]["u"]) == len(conv["utterances"])

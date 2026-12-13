@@ -8,6 +8,7 @@ level, omitted as `""`.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,15 +26,6 @@ ERROR_MAX = 400
 DETAILS_MIN = 120
 
 _FREE_TEXT_KEYS = ("text", "claim", "item", "place")
-_OPTIONAL_FILES = (
-    "assignment.json",
-    "config.resolved.yaml",
-    "measures.jsonl",
-    "personas.json",
-    "resources.jsonl",
-    "structure.json",
-    "tone.jsonl",
-)
 _TIME_RE = re.compile(r"(\d{1,2}):(\d{2})")
 _DAY_FILE_RE = re.compile(r"^day_(\d+)\.json$")
 
@@ -127,7 +119,7 @@ def load_run(run_dir: Path) -> RunFiles:
         missing.append("assignment.json")
     try:
         config = yaml.safe_load((run_dir / "config.resolved.yaml").read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, ValueError, yaml.YAMLError):
         config = None
     if isinstance(config, dict):
         run.config = config
@@ -170,13 +162,19 @@ def clip_details(shock_type: str, details: object, detail: str) -> object:
     return walk(details, False)
 
 
+def _locations(tick_event: dict) -> dict:
+    locs = tick_event.get("locations")
+    return locs if isinstance(locs, dict) else {}
+
+
 def _hour(time: object) -> float | None:
     m = _TIME_RE.search(time) if isinstance(time, str) else None
     return int(m.group(1)) + int(m.group(2)) / 60 if m else None
 
 
 def _finite(x: object) -> object:
-    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+    ok = isinstance(x, (int, float)) and not isinstance(x, bool)
+    return x if ok and math.isfinite(x) else None
 
 
 def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = None) -> dict:
@@ -188,7 +186,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
 
     ids = {str(p["id"]) for p in run.personas}
     for e in tick_events:
-        ids.update(str(k) for k in (e.get("locations") or {}))
+        ids.update(str(k) for k in _locations(e))
     agent_ids = sorted(ids)
     index = {a: i for i, a in enumerate(agent_ids)}
     personas = {str(p["id"]): p for p in run.personas}
@@ -200,18 +198,24 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
 
     structure = run.structure or {}
     households = [h for h in structure.get("households") or [] if isinstance(h, dict)]
+    def members(entry: dict) -> list[str]:
+        raw = entry.get("member_ids")
+        return [m for m in raw if isinstance(m, str)] if isinstance(raw, list) else []
+
     household_of: dict[str, int] = {}
     for hi, h in enumerate(households):
-        for m in h.get("member_ids") or []:
+        for m in members(h):
             household_of.setdefault(m, hi)
     workplace_of: dict[str, str] = {}
     for w in structure.get("workplaces") or []:
-        for m in w.get("member_ids") or []:
-            workplace_of.setdefault(m, w.get("name"))
+        if isinstance(w, dict):
+            for m in members(w):
+                workplace_of.setdefault(m, clip(w.get("name"), NAME_MAX))
     groups_of: dict[str, list[str]] = {}
     for g in structure.get("groups") or []:
-        for m in g.get("member_ids") or []:
-            groups_of.setdefault(m, []).append(g.get("name"))
+        if isinstance(g, dict):
+            for m in members(g):
+                groups_of.setdefault(m, []).append(clip(g.get("name"), NAME_MAX))
 
     agents = []
     for aid in agent_ids:
@@ -220,7 +224,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         agents.append(
             {
                 "id": aid,
-                "name": clip(p["name"], NAME_MAX) if p.get("name") is not None else aid,
+                "name": clip(p["name"], NAME_MAX) if p.get("name") not in (None, "") else aid,
                 "age": p.get("age"),
                 "occupation": clip(p.get("occupation"), limit),
                 "worldview": clip(p.get("worldview"), limit),
@@ -235,7 +239,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
 
     ticks = []
     for e in tick_events:
-        locs = e.get("locations") or {}
+        locs = _locations(e)
         ticks.append(
             {
                 "t": e.get("tick"),
@@ -257,7 +261,10 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
             continue
         utterances = []
         for u in e.get("utterances") or []:
-            speaker = index.get(u.get("speaker_id"))
+            if not isinstance(u, dict):
+                continue
+            sid = u.get("speaker_id")
+            speaker = index.get(sid) if isinstance(sid, str) else None
             if speaker is None:
                 continue
             row = tone.get((e.get("id"), u.get("turn")))
