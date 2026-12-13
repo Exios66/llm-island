@@ -107,8 +107,10 @@ def build_context(sc: Scenario, workdir: Path, only: set[str] | None = None) -> 
 def modes_seen(run_dir: Path | None) -> dict[str, int]:
     """Chaos modes used by the run's simulation calls, from `llm_calls.jsonl`.
 
-    Answered calls report "chaos:<mode>" as their model; an injected provider error that
-    reached the log (permanent, or transient after retries) counts as `provider_error`.
+    Answered calls report "chaos:<mode>" as their model. Every injected provider error counts
+    as `provider_error`: one a retry absorbed (listed in the answered call's `retried_errors`)
+    and one that reached the log as the call's `error` (permanent, or transient after retries).
+    Persona-generation calls (`llm_calls_personas.jsonl`) are not counted.
     """
     return _modes_and_problems(run_dir)[0]
 
@@ -132,7 +134,7 @@ def _modes_and_problems(run_dir: Path | None) -> tuple[dict[str, int], list[str]
         if not isinstance(rec, dict):
             problems.append(f"llm_calls.jsonl line {no}: not a JSON object: {snippet(line)!r}")
             continue
-        model, error = rec.get("model"), rec.get("error")
+        model, error, retried = rec.get("model"), rec.get("error"), rec.get("retried_errors")
         mode = None
         if isinstance(model, str) and model.startswith("chaos:"):
             mode = model.removeprefix("chaos:")
@@ -140,6 +142,10 @@ def _modes_and_problems(run_dir: Path | None) -> tuple[dict[str, int], list[str]
             mode = "provider_error"
         if mode is not None:
             counts[mode] = counts.get(mode, 0) + 1
+        absorbed = sum(1 for e in (retried if isinstance(retried, list) else [])
+                       if isinstance(e, str) and e.split(":", 1)[0] in CHAOS_ERROR_TYPES)  # fmt: skip
+        if absorbed:
+            counts["provider_error"] = counts.get("provider_error", 0) + absorbed
     rank = {m: i for i, m in enumerate(MODES)}
     return dict(sorted(counts.items(), key=lambda kv: (rank.get(kv[0], len(MODES)), kv[0]))), problems
 

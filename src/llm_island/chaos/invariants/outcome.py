@@ -11,6 +11,7 @@ from llm_island.chaos.invariants.core import (
     Violation,
     call_records,
     invariant,
+    not_exercised,
     read_events,
     snippet,
 )
@@ -108,7 +109,8 @@ def check_robustness(ctx: RunContext) -> list[Violation]:
     if ctx.run_dir is None:
         if ctx.cfg is not None and ctx.config_error is None:
             bad(f"run_single_checked raised instead of recording the failure: {snippet(ctx.error or '?')}")
-        return v
+            return v
+        return not_exercised(ctx, "robustness")  # rejected by the config gate: nothing ran
     path = ctx.run_dir / "events.jsonl"
     if not path.exists():
         bad("events.jsonl is missing")
@@ -200,9 +202,10 @@ def compare_streams(invariant_id: str, run_dir: Path, other_dir: Path, label: st
 
 @invariant("determinism")
 def check_determinism(ctx: RunContext) -> list[Violation]:
-    """A re-run with the same seed gives byte-identical events and measures."""
+    """A re-run with the same seed gives byte-identical events and measures (unexercised
+    without a re-run)."""
     if ctx.run_dir is None or ctx.rerun_dir is None:
-        return []
+        return not_exercised(ctx, "determinism")
     found = compare_streams("determinism", ctx.run_dir, ctx.rerun_dir, "re-run")
     if ctx.rerun_error:
         found.append(Violation("determinism", f"the re-run raised {snippet(ctx.rerun_error)}"))
@@ -211,9 +214,10 @@ def check_determinism(ctx: RunContext) -> list[Violation]:
 
 @invariant("concurrency")
 def check_concurrency(ctx: RunContext) -> list[Violation]:
-    """A run with runtime.concurrency=4 gives byte-identical events and measures."""
+    """A run with runtime.concurrency=4 gives byte-identical events and measures (unexercised
+    without that run)."""
     if ctx.run_dir is None or ctx.concurrent_dir is None:
-        return []
+        return not_exercised(ctx, "concurrency")
     found = compare_streams("concurrency", ctx.run_dir, ctx.concurrent_dir, "concurrent run")
     if ctx.concurrent_error:
         found.append(Violation("concurrency", f"the concurrent run raised {snippet(ctx.concurrent_error)}"))
@@ -227,7 +231,7 @@ def check_concurrency(ctx: RunContext) -> list[Violation]:
 def check_budget(ctx: RunContext) -> list[Violation]:
     """Successful simulation calls stay within `max_llm_calls` and 3x the cost estimate."""
     if ctx.run_dir is None or ctx.cfg is None:
-        return []
+        return not_exercised(ctx, "budget")
     n = sum(1 for r in call_records(ctx.run_dir) if "error" not in r)
     v = []
     cap = ctx.cfg.budget.max_llm_calls

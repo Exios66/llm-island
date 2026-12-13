@@ -4,8 +4,9 @@ Each checker takes a `RunContext` and returns a list of `Violation`s (empty when
 holds). `INVARIANTS` maps invariant ids to checkers, kept in the order of `INVARIANT_IDS`.
 Checkers must never report a violation on a correct run: where an invariant cannot be checked
 exactly from the logs, the checker implements a weaker sound version and says so. A checker
-with nothing to check in a run (no run directory, no canary to follow, an audit outside the
-sample) records itself in `RunContext.unexercised` and is not counted as run.
+with nothing to check in a run (no run directory, no re-run to compare, no resource or measure
+record, no canary to follow, an audit outside the sample) records itself in
+`RunContext.unexercised` and is not counted as run.
 
 `audit` and `analysis` run product code that writes `audit/` and `metrics/` into the run
 directory. Neither writes a `.jsonl` file or touches the streams `determinism` and

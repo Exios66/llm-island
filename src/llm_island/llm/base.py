@@ -18,6 +18,9 @@ class LLMResponse:
     input_tokens: int
     output_tokens: int
     latency_s: float
+    # Transient errors the client's own retries absorbed before this answer ("Type: message"),
+    # logged on the call's record so they are not invisible. Empty for most clients.
+    retried_errors: tuple[str, ...] = ()
 
 
 class LLMClient(Protocol):
@@ -59,15 +62,16 @@ class _LoggedClient:
             log.write({**base, "error": f"{type(exc).__name__}: {exc}",
                        "latency": time.perf_counter() - t0})  # fmt: skip
             raise
-        log.write(
-            {
-                **base,
-                "latency": resp.latency_s,
-                "model": resp.model,
-                "response": resp.text,
-                "tokens": {"input": resp.input_tokens, "output": resp.output_tokens},
-            }
-        )
+        record = {
+            **base,
+            "latency": resp.latency_s,
+            "model": resp.model,
+            "response": resp.text,
+            "tokens": {"input": resp.input_tokens, "output": resp.output_tokens},
+        }
+        if resp.retried_errors:
+            record["retried_errors"] = list(resp.retried_errors)
+        log.write(record)
         return resp
 
 
