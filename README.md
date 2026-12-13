@@ -283,7 +283,7 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 | `tone.jsonl` | Per-utterance tone label, valence and flags (blame, gossip, exclusion, support offer, rumour ids) |
 | `resources.jsonl` | Ledger of takes/contributions and daily resource state |
 | `graph/day_XX.json` | Daily snapshot of the relationship graph |
-| `llm_calls.jsonl` | Every simulation call: prompt, response, model, tokens, latency; a call that failed after the retries has `error` instead of a response. Line order may vary with `runtime.concurrency` > 1 |
+| `llm_calls.jsonl` | Every simulation call: prompt, response, model, tokens, latency; a call that failed has `error` instead of a response (after the retries for a transient error; at once for a permanent provider failure or any other non-retryable one), and an answered call whose client absorbed transient errors by retrying lists them in `retried_errors` (only the `chaos` backend reports them). Line order may vary with `runtime.concurrency` > 1 |
 | `llm_calls_personas.jsonl` | Persona-generation calls (logged apart, not counted in the budget) |
 | `metrics/*.csv`, `metrics/summary.json` | After `analyze`: `network`, `blame`, `ostracism`, `contagion`, `conflict_support`, `rumour_reach`, `belief_convergence`, `resource_behaviour`, `trajectories`, and the headline summary |
 | `audit/report.md`, `audit/report.json`, `audit/llm_calls.jsonl` | After `audit` |

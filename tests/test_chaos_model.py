@@ -320,3 +320,61 @@ def test_registry_builds_chaos(smoke_dict, tmp_path):
     clients["c"].complete("hi", purpose="narration")
     rec = json.loads(path.read_text().splitlines()[0])
     assert rec["model"].startswith("chaos:")
+
+
+def _absorbed_prompt(chaos, purpose="intent"):
+    """A prompt whose call draws provider_error at least once and then succeeds."""
+    for p in _prompts(200):
+        draws = [chaos.mode_for(purpose, p, a) for a in range(ATTEMPTS)]
+        k = next((a for a, m in enumerate(draws) if m != "provider_error"), None)
+        if k:  # 1..ATTEMPTS-1 failures, then an answer
+            return p, k
+    pytest.fail("no prompt with an absorbed transient error")
+
+
+def test_absorbed_transient_errors_are_reported():
+    chaos = ChaosLLM("m", 2, ChaosSettings(rate=0.6, modes={"provider_error": 1}))
+    prompt, k = _absorbed_prompt(chaos)
+    resp = chaos.complete(prompt, purpose="intent")
+    assert resp.retried_errors == ("ChaosTransientError: chaos: transient provider error",) * k
+    clean = next(p for p in _prompts(200) if chaos.mode_for("intent", p, 0) != "provider_error")
+    assert chaos.complete(clean, purpose="intent").retried_errors == ()
+
+
+def test_call_log_records_absorbed_errors(tmp_path):
+    chaos = ChaosLLM("m", 2, ChaosSettings(rate=0.6, modes={"provider_error": 1}))
+    prompt, k = _absorbed_prompt(chaos)
+    clean = next(p for p in _prompts(200) if chaos.mode_for("intent", p, 0) != "provider_error")
+    path = tmp_path / "calls.jsonl"
+    client = CallLog(path, None).wrap(chaos)
+    client.complete(prompt, purpose="intent")
+    client.complete(clean, purpose="intent")
+    retried, plain = [json.loads(line) for line in path.read_text().splitlines()]
+    assert retried["retried_errors"] == ["ChaosTransientError: chaos: transient provider error"] * k
+    assert "retried_errors" not in plain  # absent when nothing was retried: logs stay as before
+
+
+def test_failed_call_reports_the_errors_it_absorbed(tmp_path):
+    """Retries exhausted: the error record lists the transient errors before the final one."""
+    path = tmp_path / "calls.jsonl"
+    chaos = ChaosLLM("m", 2, ChaosSettings(rate=1.0, modes={"provider_error": 1}))
+    with pytest.raises(ChaosTransientError) as e:
+        CallLog(path, None).wrap(chaos).complete("p", purpose="intent")
+    transient = "ChaosTransientError: chaos: transient provider error"
+    assert e.value.retried_errors == (transient,) * (ATTEMPTS - 1)
+    [rec] = [json.loads(line) for line in path.read_text().splitlines()]
+    assert rec["error"] == transient and rec["retried_errors"] == [transient] * (ATTEMPTS - 1)
+
+
+def test_permanent_error_after_transient_ones_reports_them():
+    chaos = ChaosLLM("m", 2, ChaosSettings(rate=1.0, modes={"provider_error": 1}, permanent_error_share=0.5))
+    for p in _prompts(200):
+        try:
+            chaos.complete(p, purpose="intent")
+        except ChaosPermanentError as e:
+            if e.retried_errors:
+                assert set(e.retried_errors) == {"ChaosTransientError: chaos: transient provider error"}
+                return
+        except ChaosTransientError:
+            continue
+    pytest.fail("no permanent error after a transient one")

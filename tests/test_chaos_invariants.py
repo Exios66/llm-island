@@ -6,14 +6,13 @@ import pytest
 
 from llm_island.chaos import CANARY_RE
 from llm_island.chaos import invariants as inv
-from llm_island.chaos.execute import build_context, run_scenario
+from llm_island.chaos.execute import build_context, modes_seen, run_scenario
 from llm_island.chaos.invariants import INVARIANTS, RunContext, Violation
 from llm_island.chaos.scenario import generate
 from llm_island.config import ExperimentConfig
 
 ALL_IDS = ["robustness", "locality", "measurement_isolation", "resources", "config_gate",
            "determinism", "concurrency", "budget", "log_schema", "measures", "audit", "analysis"]  # fmt: skip
-TASK3_IDS = ["robustness", "config_gate", "determinism", "concurrency", "budget", "log_schema"]
 CANARY_FREE = ("locality", "measurement_isolation")  # nothing to follow without chaos canaries
 MOCK_SEED = 0  # fast, completed, mock profiles only: no canaries
 AUDIT_SEED = 3  # fast, hostile personas; its audit has both OK and INCOMPLETE dimensions
@@ -68,13 +67,20 @@ def _ids(violations):
 # --- the whole pipeline ------------------------------------------------------------------
 
 
+# Invariants each clean seed cannot exercise besides the canary ones: seeds 4 and 11 get no
+# concurrency re-run (permanent errors are possible), and seed 4 ends before any resource or
+# measure record is written.
+CLEAN_UNEXERCISED = {7: set(), 4: {"concurrency", "resources", "measures"}, 11: {"concurrency"}}
+
+
 @pytest.mark.parametrize("seed", CLEAN_SEEDS)
 def test_clean_scenario_has_no_violations(seed, tmp_path):
     sc = generate(seed, "fast")
     assert sc.expect == "runs"
     result = run_scenario(sc, tmp_path)
     assert result.violations == []
-    assert set(ALL_IDS) - set(CANARY_FREE) <= set(result.invariants_run)
+    assert set(ALL_IDS) - set(CANARY_FREE) - CLEAN_UNEXERCISED[seed] <= set(result.invariants_run)
+    assert not CLEAN_UNEXERCISED[seed] & set(result.invariants_run)
     assert result.scenario_id == sc.id
     assert result.seconds > 0
 
@@ -129,9 +135,10 @@ def test_unexercised_invariants_are_not_counted_as_run(tmp_path):
     assert result.invariants_run == [i for i in ALL_IDS if i not in CANARY_FREE]
 
 
-def test_content_invariants_unexercised_without_a_run(tmp_path):
+def test_only_the_config_gate_exercised_without_a_run(tmp_path):
     result = run_scenario(generate(CONFIG_ERROR_SEED, "fast"), tmp_path)
-    assert result.invariants_run == TASK3_IDS
+    assert result.violations == []
+    assert result.invariants_run == ["config_gate"]
 
 
 def test_modes_seen_counted_from_call_log(base):
@@ -970,3 +977,26 @@ def test_analysis_raising_is_a_violation(base, tmp_path, monkeypatch):
     monkeypatch.setattr(inv.analysis, "summarize_run", boom)
     found = inv.check_analysis(_copy(base, tmp_path))
     assert found == [Violation("analysis", "summarize_run raised ValueError: planted")]
+
+
+def test_absorbed_transient_errors_counted_as_provider_error(base):
+    """A transient error the retries absorbed is logged on the answered call and counted."""
+    calls = inv.call_records(base.run_dir)
+    absorbed = sum(len(r.get("retried_errors", [])) for r in calls)
+    failed = sum(1 for r in calls if "error" in r)
+    assert absorbed > 0
+    assert modes_seen(base.run_dir).get("provider_error") == absorbed + failed
+
+
+def test_comparison_invariants_unexercised_without_a_rerun(tmp_path):
+    sc = generate(CLEAN_SEEDS[2], "fast")
+    assert sc.check_determinism and not sc.check_concurrency
+    result = run_scenario(sc, tmp_path)
+    assert "determinism" in result.invariants_run
+    assert "concurrency" not in result.invariants_run
+
+
+def test_record_invariants_unexercised_without_records(tmp_path):
+    """Seed 4 ends during persona generation: no resource or measure record to check."""
+    result = run_scenario(generate(CLEAN_SEEDS[1], "fast"), tmp_path, only={"resources", "measures"})
+    assert result.violations == [] and result.invariants_run == []

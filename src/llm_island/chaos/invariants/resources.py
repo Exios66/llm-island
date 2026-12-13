@@ -50,10 +50,14 @@ def check_resources(ctx: RunContext) -> list[Violation]:
       `q_next == min(capacity, q_prev + regen) - takes + contributions`, within 1e-6. Days
       on which a shock set the resource's stock or parameters (resource_scarcity, custom
       set_param) are skipped.
+
+    A run without any resource record has nothing to check and is unexercised.
     """
     if ctx.run_dir is None:
         return not_exercised(ctx, "resources")
     records = read_records(ctx.run_dir / "resources.jsonl")
+    if not records:
+        return not_exercised(ctx, "resources")  # no resource, or the run ended before day 1 did
     events = read_records(ctx.run_dir / "events.jsonl")
     found = []
     states = [r for r in records if r.get("type") == "state"]

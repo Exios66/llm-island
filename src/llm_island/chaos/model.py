@@ -109,7 +109,15 @@ class ChaosLLM:
     # -- the call -------------------------------------------------------------
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        """One answer, retrying injected transient errors like a provider client does.
+
+        Transient errors that a retry absorbed are reported in the answer's `retried_errors`,
+        or, when the call fails in the end, in the raised error's `retried_errors` (the errors
+        before the one raised). The call log records them, so every provider_error draw leaves
+        a trace.
+        """
         attempts = itertools.count()  # this call's retry index, not shared with other calls
+        absorbed: list[str] = []  # this call's injected transient errors so far
 
         def once() -> LLMResponse:
             attempt = next(attempts)
@@ -117,16 +125,27 @@ class ChaosLLM:
             if mode == "provider_error":
                 if rng.random() < self.settings.permanent_error_share:
                     raise ChaosPermanentError("chaos: permanent provider error")
-                raise ChaosTransientError("chaos: transient provider error")
+                err = ChaosTransientError("chaos: transient provider error")
+                absorbed.append(f"{type(err).__name__}: {err}")
+                raise err
             base = self._mock.complete(
                 prompt, system=system, purpose=purpose, agent_id=agent_id, max_tokens=max_tokens
             )
+            retried = tuple(absorbed)
             if mode == "ok":
-                return LLMResponse(base.text, "chaos:ok", base.input_tokens, base.output_tokens, base.latency_s)
+                return LLMResponse(base.text, "chaos:ok", base.input_tokens, base.output_tokens,
+                                   base.latency_s, retried)  # fmt: skip
             text = getattr(self, f"_m_{mode}")(base.text, rng)
-            return LLMResponse(text, f"chaos:{mode}", base.input_tokens, len(text.split()), 0.0)
+            return LLMResponse(text, f"chaos:{mode}", base.input_tokens, len(text.split()), 0.0, retried)
 
-        return _with_backoff(once, prompt, sleep=lambda s: None)
+        try:
+            return _with_backoff(once, prompt, sleep=lambda s: None)
+        except ChaosTransientError as e:  # retries exhausted: the last error is this one
+            e.retried_errors = tuple(absorbed[:-1])
+            raise
+        except ChaosPermanentError as e:
+            e.retried_errors = tuple(absorbed)
+            raise
 
     # -- modes (each takes the mock's JSON text and an rng, returns the reply text) --
 

@@ -9,6 +9,7 @@ from llm_island.chaos.invariants.core import (
     RunContext,
     Violation,
     invariant,
+    not_exercised,
     snippet,
 )
 
@@ -56,7 +57,7 @@ def check_log_schema(ctx: RunContext) -> list[Violation]:
     """Every JSONL line is a JSON object without NaN/Infinity; event and resource records have a
     known type and carry its required keys."""
     if ctx.run_dir is None:
-        return []
+        return not_exercised(ctx, "log_schema")
     v = []
     for path in sorted(ctx.run_dir.rglob("*.jsonl")):
         rel = path.relative_to(ctx.run_dir).as_posix()
