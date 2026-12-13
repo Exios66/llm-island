@@ -404,6 +404,30 @@
       if (node.style.transform !== transform) node.style.transform = transform;
     }
 
+    // A bubble sits centred above its anchor (CSS translate -50% -100%). When the anchor is on
+    // screen the box is kept inside the layer, BUBBLE_MARGIN px from its edges, so a speaker near
+    // an edge does not get a clipped bubble: the anchor moves only as far as that needs (a box
+    // wider or taller than the layer is centred, or put at the top). An anchor off screen is left
+    // where it is (its bubble stays out of view, as its speaker is).
+    const BUBBLE_MARGIN = 4;
+    const bubbleAnchors = new WeakMap(); // node -> the anchor it was given, for the tests
+    function clampBubble(xy, w, h, W, H) {
+      const lo = (size, span) => Math.min(size + BUBBLE_MARGIN, span);
+      const x = w + 2 * BUBBLE_MARGIN > W ? W / 2 : Math.min(Math.max(xy[0], w / 2 + BUBBLE_MARGIN), W - w / 2 - BUBBLE_MARGIN);
+      const y = h + 2 * BUBBLE_MARGIN > H ? lo(h, H) : Math.min(Math.max(xy[1], h + BUBBLE_MARGIN), H - BUBBLE_MARGIN);
+      return [x, y];
+    }
+    function placeBubble(node, xy) {
+      bubbleAnchors.set(node, xy);
+      placeNode(node, xy);
+      if (!xy) return;
+      const W = layers.bubbles.clientWidth;
+      const H = layers.bubbles.clientHeight;
+      if (!(xy[0] >= 0 && xy[0] <= W && xy[1] >= 0 && xy[1] <= H)) return;
+      const clamped = clampBubble(xy, node.offsetWidth, node.offsetHeight, W, H);
+      if (clamped[0] !== xy[0] || clamped[1] !== xy[1]) placeNode(node, clamped);
+    }
+
     // Reconcile keyed DOM nodes in a layer: create, update text, remove stale.
     function reconcile(map, layer, items, make) {
       const keep = new Set();
@@ -644,7 +668,7 @@
       for (const item of items) {
         setText(item.node, item.text);
         const at = VIZ.agentPositionAt(item.a, t, p);
-        placeNode(item.node, at ? screen(at[0], at[1] + HEAD_Y, at[2]) : null);
+        placeBubble(item.node, at ? screen(at[0], at[1] + HEAD_Y, at[2]) : null);
       }
       const key = t + "|" + due.join(",");
       if (key !== arcKey) {
@@ -843,6 +867,15 @@
       return [...bubbleNodes.values()].filter((node) => !node.hidden).length;
     };
     test.bubbleTexts = () => sync().bubbles.map((node) => node.textContent);
+    // Per shown bubble: its anchor and its box, in px relative to the bubble layer, and the layer's size.
+    test.bubbleBoxes = () => {
+      const shown = sync().bubbles.filter((node) => !node.hidden);
+      const o = layers.bubbles.getBoundingClientRect();
+      return { size: [layers.bubbles.clientWidth, layers.bubbles.clientHeight], boxes: shown.map((node) => {
+        const r = node.getBoundingClientRect();
+        return { anchor: bubbleAnchors.get(node) || null, box: [r.left - o.left, r.top - o.top, r.right - o.left, r.bottom - o.top] };
+      }) };
+    };
     test.arcCount = () => sync().arcs;
     test.bannerText = () => {
       sync();

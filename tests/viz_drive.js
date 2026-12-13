@@ -9,7 +9,8 @@
 //
 // Steps: {do: "init_script", js} (before page load; only at the start), {do: "wait_ready"},
 // {do: "eval", js}, {do: "click", x, y}, {do: "drag", x, y, dx, dy}, {do: "key", key},
-// {do: "wait", ms}, {do: "screenshot", path}. A click or drag may give `js` instead of x and y:
+// {do: "wait", ms}, {do: "screenshot", path}, {do: "emulate", media} (page.emulateMedia, e.g.
+// {reducedMotion: "reduce"}; no relaunch). A click or drag may give `js` instead of x and y:
 // it is evaluated in the page for the [x, y] to use (in CSS px), which the step returns.
 // A drag presses the left button at (x, y), moves by (dx, dy) in 4 steps and releases it.
 // A failed step (or a page that never gets ready) exits 1 with the partial report on stderr.
@@ -90,6 +91,9 @@ async function run(htmlPath, steps, out) {
           break;
         case "wait":
           await page.waitForTimeout(step.ms);
+          break;
+        case "emulate":
+          await page.emulateMedia(step.media);
           break;
         case "screenshot":
           await page.screenshot({ path: step.path });
