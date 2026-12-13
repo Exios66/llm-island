@@ -35,7 +35,8 @@ def _scheduled_ticks(schedule, days: int, tpd: int, first_shock_day: int | None)
     elif schedule == "twice_daily":
         picks = {(d, t) for d in range(1, days + 1) for t in (tpd // 2 - 1, last)}
     elif schedule == "pre_post":
-        picks = {(days, last)} | ({(first_shock_day - 1, last)} if first_shock_day else set())
+        # the day before the first shock, if there is such a day: a shock on day 1 has none
+        picks = {(days, last)} | ({(first_shock_day - 1, last)} if first_shock_day and first_shock_day > 1 else set())
     else:
         picks = {(d, last) for d in schedule if d <= days}
     return {(d - 1) * tpd + t for d, t in picks}
@@ -44,9 +45,35 @@ def _scheduled_ticks(schedule, days: int, tpd: int, first_shock_day: int | None)
 def _first_scheduled_day(schedule, first_shock_day: int | None) -> int:
     if schedule in ("daily", "twice_daily"):
         return 1
-    if schedule == "pre_post":  # with no shock, only the run's last day, however long it is
-        return first_shock_day - 1 if first_shock_day else 1
-    return min(schedule)
+    if schedule == "pre_post":  # with no shock before day 2, only the run's last day, however long it is
+        return first_shock_day - 1 if first_shock_day and first_shock_day > 1 else 1
+    return min(schedule, default=1)  # an empty list of days is valid: never given
+
+
+SCHEDULES = ["daily", "twice_daily", "pre_post", [2], [1, 3], []]  # [] is valid: never given
+
+
+@pytest.mark.parametrize("schedule", SCHEDULES, ids=str)
+@pytest.mark.parametrize("first_shock_day", [None, 1, 2, 3])
+def test_the_schedule_helpers_agree_with_the_run(schedule, first_shock_day):
+    """The two helpers above follow the documented rules independently of the run's
+    `due_instruments`; here they must agree with it in every corner, a shock on day 1 (nothing
+    is due on day 0) and an empty list of days included (CodeAnt #29, 5 and 6)."""
+    from llm_island.measures.instruments import due_instruments
+
+    tpd = 4
+
+    def due(days):  # the ticks the run itself gives the schedule at, in a run of `days` days
+        return {(d - 1) * tpd + t for d in range(1, days + 1) for t in range(tpd)
+                if due_instruments({"x": schedule}, d, t, tpd, first_shock_day, days)}  # fmt: skip
+
+    lengths = range(first_shock_day or 1, 5)  # a run reaches its shocks
+    for days in lengths:
+        assert _scheduled_ticks(schedule, days, tpd, first_shock_day) == due(days)
+    # the example test runs max(shock days, first scheduled days) days: the shortest run that
+    # reaches the shocks and gives the schedule, if it is ever given
+    shortest = min((days for days in lengths if due(days)), default=lengths[0])
+    assert max(lengths[0], _first_scheduled_day(schedule, first_shock_day)) == shortest
 
 
 @pytest.mark.parametrize("path", [p for p in EXAMPLES if p.stem != "smoke_mock"], ids=lambda p: p.stem)
@@ -85,7 +112,8 @@ def test_example_configs_build_with_mock(path, tmp_path):
     expected = {name: _scheduled_ticks(s, cfg.days, tpd, first_shock)
                 for name, s in [*schedules.items(), *probes.items()]}  # fmt: skip
     assert given == expected
-    assert all(expected.values())  # every instrument and probe was given at least once
+    # every instrument and probe was given at least once, unless its schedule is an empty list
+    assert all(expected[name] for name, s in [*schedules.items(), *probes.items()] if s != [])
     shocks = [e for e in events if e["type"] == "shock"]
     assert len(shocks) == len(cfg.shocks)
     for shock in shocks:
