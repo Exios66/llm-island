@@ -136,16 +136,27 @@ def _scope(world: World, params: dict, shock: str) -> tuple[str, str]:
     return _scope_of(world, _req(params, "scope", shock), f"shock {shock!r}: params.scope")
 
 
-def _install_leader(world: World, kind: str, sid: str, who: str) -> list[str]:
-    """Make `who` the leader of the scope; returns the workplaces they left.
+def _install_leader(world: World, kind: str, sid: str, who: str, tick: int) -> list[dict]:
+    """Make `who` the leader of the scope; returns the workplaces they left, with their leaders.
 
     A workplace leader is transferred from any other workplace (membership is exclusive) and
     works at the new one, so someone laid off earlier is employed again. This never depends on
     who is employed where at that moment, which can differ by run seed (random `job_loss`).
+    Each workplace left is `{"id", "leader"}` with its leader afterwards (None if nobody is left);
+    when `who` led it, the member who takes over is told.
     """
-    left = world.structure.set_leader(kind, sid, who)
+    before = {w.id: w.leader_id for w in world.structure.workplaces}
+    left_ids = world.structure.set_leader(kind, sid, who)
     if kind == "workplace":
         world.agents[who].employed = True
+    left = []
+    for wid in left_ids:
+        leader = next(w.leader_id for w in world.structure.workplaces if w.id == wid)
+        left.append({"id": wid, "leader": leader})
+        if before[wid] == who and leader is not None:
+            world.agents[leader].observe(
+                tick, f"You are now the leader of {world.scope_name('workplace', wid)}.",
+                IMPORTANCE["leader_change"])
     return left
 
 
@@ -256,7 +267,7 @@ def _leader_change(world: World, shock: ShockConfig, tick: int, rng):
     kind, sid = _scope(world, p, "leader_change")
     if kind == "household":
         raise ConfigError("shock 'leader_change': params.scope: households have no leader")
-    left = _install_leader(world, kind, sid, who)
+    left = _install_leader(world, kind, sid, who, tick)
     members = world.structure.members(kind, sid)
     targets = select_targets(world, shock.targets, rng, members)
     sname = world.scope_name(kind, sid)
@@ -334,7 +345,7 @@ def _custom(world: World, shock: ShockConfig, tick: int, rng):
         elif op == "remove_member":
             world.structure.remove_member(*args)
         else:
-            _install_leader(world, *args)
+            _install_leader(world, *args, tick)
     targets = select_targets(world, shock.targets, rng)
     _tell(world, targets, tick, text, IMPORTANCE["custom"])
     return targets, {"text": text, "effects": list(effects)}, None

@@ -210,8 +210,33 @@ def test_leader_change_transfers_an_agent_from_another_workplace():
     assert _employers(w, "a0") == ["w00"]  # in exactly one workplace
     assert w.structure.workplaces[0].leader_id == "a0"
     assert w.structure.workplaces[1].leader_id == "a2"  # w01's leadership fell back
-    assert ev["details"]["left"] == ["w01"]
-    assert observed(w) == {"a0", "a4", "a5", "a7", "a9"}
+    assert ev["details"]["left"] == [{"id": "w01", "leader": "a2"}]
+    assert observed(w) == {"a0", "a2", "a4", "a5", "a7", "a9"}
+    w01 = w.structure.workplaces[1].name
+    assert w.agents["a2"].obs == [(3, f"You are now the leader of {w01}.", 0.8)]
+
+
+def test_moving_a_non_leader_or_the_last_member_records_the_old_workplace_leader():
+    w = make_world()  # w01 = a0 a2 a8 (leader a0)
+    ev = apply_shock(w, shock("leader_change", {"agent": "a8", "scope": {"kind": "workplace", "id": "w00"}}),
+                     3, rng())  # fmt: skip
+    assert ev["details"]["left"] == [{"id": "w01", "leader": "a0"}]  # unchanged: nobody is told
+    assert not w.agents["a0"].obs
+    for who in ("a0", "a2"):
+        w.structure.remove_member("workplace", "w01", who)
+    w.structure.add_member("workplace", "w01", "a1")  # w01 = a1 (leader None after removals)
+    w.structure.workplaces[1].leader_id = "a1"
+    ev = apply_shock(w, shock("leader_change", {"agent": "a1", "scope": {"kind": "workplace", "id": "w00"}}),
+                     4, rng())  # fmt: skip
+    assert ev["details"]["left"] == [{"id": "w01", "leader": None}]  # nobody left to lead it
+
+
+def test_custom_set_leader_tells_the_old_workplace_its_new_leader():
+    w = make_world()  # w01 = a0 a2 a8 (leader a0)
+    apply_shock(w, shock("custom", {"text": "t", "effects": [
+        {"op": "set_leader", "scope": {"kind": "workplace", "id": "w00"}, "agent": "a0"}]},
+        {"agents": ["a7"]}), 5, rng())
+    assert w.agents["a2"].obs == [(5, f"You are now the leader of {w.structure.workplaces[1].name}.", 0.8)]
 
 
 def test_leader_change_installs_a_colleague_or_an_unemployed_agent_at_a_workplace():

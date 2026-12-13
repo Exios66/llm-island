@@ -1075,3 +1075,13 @@ def test_laid_off_agent_made_workplace_leader_works_there_again(smoke_dict, tmp_
     assert gm.world.agents["a09"].employed
     assert gm._workplace("a09").id == "w00" and gm.world.structure.workplaces[0].leader_id == "a09"
     assert [w.id for w in gm.world.structure.workplaces if "a09" in w.member_ids] == ["w00"]
+
+
+def test_leader_moved_from_a_workplace_it_led_is_logged_and_schema_valid(smoke_dict, tmp_path):
+    from llm_island.chaos.invariants import RunContext, check_log_schema
+
+    cfg = _job_loss_then_workplace_leader(smoke_dict, "a00", {"agents": ["a05"]})  # a00 leads w01
+    run_dir = run_single(cfg, "default", 1, tmp_path)
+    ev = next(e for e in events_of(run_dir, "shock") if e["shock_type"] == "leader_change")
+    assert ev["details"]["left"] == [{"id": "w01", "leader": "a08"}]
+    assert check_log_schema(RunContext(scenario=None, run_dir=run_dir)) == []
