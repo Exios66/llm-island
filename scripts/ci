@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """The only CI entry point: run it the same way on a laptop, a git hook or any CI service.
 
-    scripts/ci fast [--base REF] [--browser]
+    scripts/ci fast [--base REF] [--browser | --browser-full]
                                         unit tests + chaos fast tier; fails past FAST_BUDGET_S;
-                                        the browser tests only when viz paths changed since REF
+                                        the browser SMOKE subset only when viz paths changed since
+                                        REF (or with --browser); --browser-full runs the whole file
     scripts/ci deep [--budget-minutes 30] [--workers auto] [--out chaos-out] [--seed N]
                     [--scenario-timeout S]
                                         chaos deep tier from a random (printed) seed until
-                                        the budget is spent, then the browser tests (required)
+                                        the budget is spent, then the whole browser file (required)
     scripts/ci changed --base REF       prints yes/no: did code paths change since REF (exit 0)
     scripts/ci should-deep --since 7d   exit 0 only if src/, tests/chaos/ or scripts/ci changed
                                         in the window (so a scheduled deep run on an idle repo
@@ -16,14 +17,22 @@
 Standard library only; the repository is the parent of this script's directory.
 
 Browser tests (tests/test_viz_browser.py: Node + Playwright + headless Chromium)
-- deep always runs them, after the chaos run (whatever its exit code), with VIZ_REQUIRE_BROWSER=1
-  in their environment: a missing Node, Playwright or Chromium fails the deep tier instead of
+- deep always runs the whole file, after the chaos run (whatever its exit code), with
+  VIZ_REQUIRE_BROWSER=1 in their environment: a missing Node, Playwright or Chromium fails the deep tier instead of
   skipping. deep exits non-zero if either step failed.
 - fast runs them only when a changed path (`git diff --name-only REF` over the code paths, plus
   untracked files; no --base means HEAD, i.e. uncommitted changes) starts with one of VIZ_PATHS,
-  when the changed files cannot be listed (when in doubt, run), or with --browser. It prints
-  "browser tests: included (<why>)" or "browser tests: skipped (...)". Every other test file
+  when the changed files cannot be listed (when in doubt, run), or with --browser or --browser-full. It prints
+  "browser tests: included, smoke subset (<why>)" or "... skipped (...)". Every other test file
   always runs. Without Node or Playwright the browser tests skip in fast.
+- fast runs only the SMOKE subset of the file: the tests marked browser_smoke (the availability
+  gate, the page load under the CSP with three.js and a rendered frame, and the agent count and
+  playback checks: 2 Chromium launches, about 7 s against 16 s for the file). Every browser test
+  carries the module-wide viz_browser marker, and fast passes `-m "browser_smoke or not
+  viz_browser"` to its pytest processes, which keeps every non-browser test and filters only the
+  browser file. `--browser-full` drops the filter (the whole file in fast, implying inclusion).
+  A new browser test is full-tier (deep and --browser-full) until marked browser_smoke on purpose;
+  tests/test_ci_script.py checks the subset keeps the availability and page-load tests.
 
 Fast tier budget (spec §7 and §10.7)
 - FAST_BUDGET_S = 60 s of wall-clock for all of `scripts/ci fast`, on a 2-core machine, with at
@@ -98,8 +107,12 @@ FILE_SECONDS = {
     "tests/test_ci_script.py": 6.0, "tests/test_chaos_scenario.py": 4.5, "tests/test_runner.py": 3.0,
     "tests/test_analysis.py": 0.8, "tests/test_audit.py": 0.4, "tests/test_chaos_model.py": 0.5,
     "tests/test_persona_memory.py": 0.3, "tests/test_viz_digest.py": 3.5, "tests/test_viz_vendor.py": 0.1,
-    "tests/test_viz_layout.py": 0.5, "tests/test_viz_build.py": 1.5, "tests/test_viz_browser.py": 13.5,
+    "tests/test_viz_layout.py": 0.8, "tests/test_viz_build.py": 1.6, "tests/test_viz_browser.py": 7.0,
 }  # fmt: skip
+# test_viz_browser.py: 7.0 is the smoke subset alone (its 4 tests, the town run built, 2 Chromium
+# launches); the whole file is 16 s (16 tests, 5 launches), the cost of --browser-full and deep.
+# test_viz_build.py and test_viz_layout.py were measured alone, not with the other viz files: in a
+# shared run they look cheaper (1.3 s and 0.5 s) because the session fixtures are built once.
 DEFAULT_FILE_SECONDS = 0.3
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
 # that they agree), with why each cap exists.
@@ -111,6 +124,13 @@ _POLL_S = 0.05
 SLOWEST_SHOWN = 15
 CHANGED_PATHS = ("src/", "tests/", "configs/", "scripts/", "pyproject.toml")
 VIZ_BROWSER_FILE = "tests/test_viz_browser.py"
+# Markers (registered in pyproject.toml). Every test in the browser file carries viz_browser (a
+# module-level pytestmark); the smoke subset also carries browser_smoke. The fast tier selects the
+# smoke subset with `-m`, which pytest applies to the whole process: the expression keeps every
+# test that is not a browser test, so only the browser file is filtered.
+BROWSER_MARK = "viz_browser"
+SMOKE_MARK = "browser_smoke"
+SMOKE_SELECT = f"{SMOKE_MARK} or not {BROWSER_MARK}"
 VIZ_PATHS = ("src/llm_island/viz/", "tests/test_viz_", "tests/viz_", "tests/conftest.py", "tests/fixtures/viz_")
 DEEP_PATHS = ("src/", "tests/chaos/", "scripts/ci")
 DEEP_SEED_RANGE = 100_000_000  # a deep run starts at a fresh random seed, printed with the command
@@ -264,10 +284,11 @@ def fast_files(files: list[str], include: bool) -> list[str]:
     return list(files) if include else [f for f in files if f != VIZ_BROWSER_FILE]
 
 
-def _browser_why(base: str | None, force: bool) -> str | None:
-    """Why the fast tier runs the browser tests, or None when it skips them."""
+def _browser_why(base: str | None, force: bool | str) -> str | None:
+    """Why the fast tier runs the browser tests, or None when it skips them. `force` is False,
+    True (--browser) or "full" (--browser-full)."""
     if force:
-        return "--browser"
+        return "--browser-full" if force == "full" else "--browser"
     files = _changed_files(base)
     if files is None:
         return "could not list the changed files"
@@ -278,7 +299,7 @@ def _browser_why(base: str | None, force: bool) -> str | None:
     return f"viz paths changed: {', '.join(viz[:3])}{more}"
 
 
-def include_browser(base: str | None, force: bool) -> bool:
+def include_browser(base: str | None, force: bool | str) -> bool:
     """Whether the fast tier runs tests/test_viz_browser.py: with `force`, when the changed files
     cannot be listed, or when a changed path starts with one of VIZ_PATHS."""
     return _browser_why(base, force) is not None
@@ -287,12 +308,14 @@ def include_browser(base: str | None, force: bool) -> bool:
 def cmd_fast(args: argparse.Namespace) -> int:
     jobs = max(1, min(FAST_MAX_JOBS, _cpus()))
     base = [sys.executable, "-m", "pytest", "-q", f"--durations={SLOWEST_SHOWN}", "-p", "no:cacheprovider"]
-    why = _browser_why(args.base, args.browser)
+    full = args.browser_full
+    why = _browser_why(args.base, "full" if full else args.browser)
     include = why is not None
     if include:
-        print(f"browser tests: included ({why})")
+        base += [] if full else ["-m", SMOKE_SELECT]  # the smoke subset, unless --browser-full
+        print(f"browser tests: included, {'full file' if full else 'smoke subset'} ({why})")
     else:
-        print("browser tests: skipped (no viz path changed; use --browser to force)")
+        print("browser tests: skipped (no viz path changed; use --browser or --browser-full to force)")
     if jobs > 1:
         parts = _partition(fast_files(_test_files(), include), jobs)
     else:  # [] = pytest's own testpaths
@@ -413,7 +436,10 @@ def main(argv: list[str] | None = None) -> int:
     f = sub.add_parser("fast", help=f"unit tests and the chaos fast tier, within {FAST_BUDGET_S} s")
     f.add_argument("--base", default=None,
                    help="git ref the browser-test rule compares with (default: HEAD, i.e. uncommitted changes)")
-    f.add_argument("--browser", action="store_true", help="run the browser tests whatever changed")
+    f.add_argument("--browser", action="store_true",
+                   help="run the browser smoke subset whatever changed")
+    f.add_argument("--browser-full", action="store_true",
+                   help="run the whole browser file (every browser test) in fast, whatever changed")
     d = sub.add_parser("deep", help="the chaos deep tier until the time budget is spent")
     d.add_argument("--budget-minutes", type=float, default=30.0,
                    help=f"start no scenario after this many minutes (at most {MAX_BUDGET_MINUTES:g})")

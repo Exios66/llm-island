@@ -22,6 +22,10 @@ from viz_support import (
 
 from llm_island.viz.build import embed_json, write_html
 
+# Every test here is a viz_browser test. The ones also marked browser_smoke are all the fast tier
+# runs (scripts/ci fast); deep, and fast --browser-full, run the whole file.
+pytestmark = pytest.mark.viz_browser
+
 KINDS = {"home", "workplace", "civic", "commercial", "group_venue"}
 WEBGL_MESSAGE = "WebGL is not available in this browser; the replay needs WebGL."
 NO_WEBGL = """
@@ -165,6 +169,7 @@ def _expected_slot(k: int, n: int) -> tuple[float, float]:
     return r * math.cos(a), c + r * math.sin(a)
 
 
+@pytest.mark.browser_smoke
 def test_browser_available_when_required():
     if os.environ.get("VIZ_REQUIRE_BROWSER") != "1":
         pytest.skip("VIZ_REQUIRE_BROWSER is not 1")
@@ -172,6 +177,7 @@ def test_browser_available_when_required():
 
 
 @needs_browser
+@pytest.mark.browser_smoke
 def test_page_loads_clean(viz_town_run, tmp_path):
     """Under the enforced CSP: the app script's hash is accepted (else vizTest never exists and
     wait_ready fails), three.js loads from its blob: URL (revision), and a frame is rendered."""
@@ -518,6 +524,7 @@ def agents_page(viz_town_run, tmp_path_factory):
 
 
 @needs_browser
+@pytest.mark.browser_smoke
 def test_agent_count(agents_page):
     assert_clean(agents_page["out"])
     r = agents_page["r"]
@@ -533,6 +540,7 @@ def test_sprite_width_fits_slot_spacing(agents_page):
 
 
 @needs_browser
+@pytest.mark.browser_smoke
 def test_play_pause_scrub(agents_page):
     assert_clean(agents_page["out"])
     r, digest, t_move = agents_page["r"], agents_page["digest"], agents_page["t_move"]

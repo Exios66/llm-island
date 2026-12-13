@@ -501,7 +501,7 @@ def test_fast_skips_browser_tests_for_unrelated_changes(monkeypatch, capsys, two
     assert ci.main(["fast", "--base", "origin/staging"]) == 0
     assert len(seen) == 2 and not any(ci.VIZ_BROWSER_FILE in cmd for cmd in seen)
     assert "tests/test_viz_build.py" in [arg for cmd in seen for arg in cmd]
-    assert "browser tests: skipped (no viz path changed; use --browser to force)" in capsys.readouterr().out
+    assert "browser tests: skipped (no viz path changed; use --browser or --browser-full to force)" in capsys.readouterr().out
 
 
 def test_fast_runs_browser_tests_when_viz_changed(monkeypatch, capsys, two_cores):
@@ -512,12 +512,83 @@ def test_fast_runs_browser_tests_when_viz_changed(monkeypatch, capsys, two_cores
     assert bases == ["abc123"]
     assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1
     out = capsys.readouterr().out
-    assert "browser tests: included (" in out and "src/llm_island/viz/app/scene.js" in out
+    assert "browser tests: included, smoke subset (" in out and "src/llm_island/viz/app/scene.js" in out
     monkeypatch.setattr(ci, "_changed_files", lambda base: ["README.md"])
     seen.clear()
     assert ci.main(["fast", "--browser"]) == 0
     assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1
-    assert "browser tests: included (--browser)" in capsys.readouterr().out
+    assert "browser tests: included, smoke subset (--browser)" in capsys.readouterr().out
+
+
+def _marker_args(cmd):
+    """The `-m` expression of a pytest command, or None."""
+    rest = cmd[3:]  # after `python -m pytest`
+    return rest[rest.index("-m") + 1] if "-m" in rest else None
+
+
+def test_fast_selects_the_smoke_subset_only_for_the_browser_part(monkeypatch, capsys, two_cores):
+    seen = []
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["README.md"])
+    monkeypatch.setattr(ci, "run_processes", _capture_run(seen))
+    assert ci.main(["fast"]) == 0  # no browser tests: no marker selection at all
+    assert all(_marker_args(cmd) is None for cmd in seen)
+    for argv in (["fast", "--browser"], ["fast", "--browser-full"]):
+        seen.clear()
+        assert ci.main(argv) == 0
+        assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1, argv  # --browser-full implies it
+    out = capsys.readouterr().out
+    assert "included, smoke subset (--browser)" in out and "included, full file (--browser-full)" in out
+    seen.clear()
+    assert ci.main(["fast", "--browser"]) == 0
+    expr = {_marker_args(cmd) for cmd in seen}
+    # every process gets the same expression, which keeps all tests that are not browser tests
+    assert expr == {ci.SMOKE_SELECT} == {f"{ci.SMOKE_MARK} or not {ci.BROWSER_MARK}"}
+    seen.clear()
+    assert ci.main(["fast", "--browser-full"]) == 0
+    assert {_marker_args(cmd) for cmd in seen} == {None}  # the whole file, unfiltered
+
+
+def test_fast_single_process_selects_smoke_subset(monkeypatch, one_core):
+    seen = []
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
+    monkeypatch.setattr(ci, "run_processes", _capture_run(seen))
+    assert ci.main(["fast", "--browser"]) == 0
+    assert _marker_args(seen[0]) == ci.SMOKE_SELECT
+    seen.clear()
+    assert ci.main(["fast", "--browser-full"]) == 0
+    assert _marker_args(seen[0]) is None
+
+
+def _collect(*args):
+    r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args],
+                       cwd=ci.ROOT, capture_output=True, text=True, check=False)  # fmt: skip
+    assert r.returncode == 0, r.stdout + r.stderr
+    return [line for line in r.stdout.splitlines() if "::" in line]
+
+
+def test_browser_smoke_subset_is_deliberate():
+    """New browser tests are full-tier unless someone marks them browser_smoke on purpose: the
+    smoke subset must keep the availability gate and the page-load test, and stay small."""
+    browser = ci.VIZ_BROWSER_FILE
+    every = _collect(browser)
+    smoke = _collect(browser, "-m", ci.SMOKE_SELECT)
+    names = {line.split("::")[1].split("[")[0] for line in smoke}
+    assert smoke, "the browser smoke subset is empty"
+    assert {"test_browser_available_when_required", "test_page_loads_clean"} <= names
+    assert len(smoke) <= len(every) // 2 + 1, "the smoke subset is meant to stay a small part of the file"
+    assert set(smoke) < set(every)  # and it is a proper subset: deep runs more
+    # the selection filters only the browser file: another file is collected whole
+    other = "tests/test_viz_vendor.py"
+    assert _collect(other, "-m", ci.SMOKE_SELECT) == _collect(other) != []
+
+
+def test_deep_does_not_filter_the_browser_tests(monkeypatch, tmp_path):
+    calls = []
+    _fake_deep(monkeypatch, 0, 0, calls)
+    assert ci.main(["deep", "--out", str(tmp_path / "o")]) == 0
+    browser_cmd = calls[1][0]
+    assert browser_cmd == [sys.executable, "-m", "pytest", "-q", ci.VIZ_BROWSER_FILE]
+    assert _marker_args(browser_cmd) is None and "--browser-full" not in browser_cmd
 
 
 @pytest.fixture
