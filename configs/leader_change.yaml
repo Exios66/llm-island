@@ -1,0 +1,57 @@
+# Leader change: on day 5 a00 (Victor Brandt; planted, low agreeableness, high extraversion) is installed
+# as leader of the Community Garden Club (g00), joining it if he was not a member (he starts outside it).
+# Members are told who the new leader is, nothing about how he will behave.
+# Look at: cohesion / belonging / intragroup_trust for g00 before vs after, hostile_rate vs supportive_rate,
+# blame_gini, net_*_modularity and n_communities (faction formation), a00's sociometric ratings.
+
+name: leader_change
+seeds: [1, 2, 3]
+days: 10
+models:
+  agents: {backend: anthropic, model: claude-sonnet-5-5}
+  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  # A local model behind an OpenAI-compatible server (vLLM, Ollama, ...) is declared the same way:
+  #   gemma: {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
+  # Point a population slice at it (see mixed_models.yaml).
+instrument_model: instruments
+population:
+  size: 20
+  persona_seed: 0
+  persona_cache: personas/leader_change.json
+  mix:
+    - {fraction: 1.0, model: agents, logic: esa}
+  personas:
+    - id: a00
+      name: Victor Brandt
+      age: 52
+      occupation: retired manager
+      traits: {agreeableness: -0.9, extraversion: 0.6, conscientiousness: 0.5, neuroticism: -0.2}
+      worldview: Believes groups need firm direction, has little patience for dissent, and says what he thinks.
+      reaction_style: Blunt and commanding; pushes back hard when challenged.
+      formative_memories:
+        - "Ran a department for twenty years and was proud that nothing slipped."
+        - "Was once overruled by a committee and never forgave it."
+
+structure:
+  households: {size_range: [1, 4]}
+  workplaces:
+    - {name: "Harbour Logistics", size: 6}
+    - {name: "Island Clinic", size: 5}
+    - {name: "Island Market Co-op", size: 5}
+  groups:
+    - {name: "Community Garden Club", kind: club, venue: park, meeting_days: [2, 5], meeting_tick: 3,
+       members: [a01, a02, a03, a04, a05, a06, a07, a08], leader: a01}
+    - {name: "Neighbourhood Association", kind: civic, size: 8, venue: community_centre, meeting_days: [3], meeting_tick: 6}
+resources:
+  - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
+shocks:
+  - type: leader_change
+    day: 5
+    tick: 0
+    targets: {scope: {kind: group, id: g00}}
+    params: {agent: a00, scope: {kind: group, id: g00}}
+measurement:
+  individual: {swls: daily, ghq12: daily, esm_affect: twice_daily, bfi2s: pre_post, mems: pre_post}
+  group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: pre_post, sociometric: pre_post}
+  attitude_probes:
+    - {id: leadership, question: "How much do you want the Garden Club to be run by a strong leader?", scale: [1, 7], schedule: daily}

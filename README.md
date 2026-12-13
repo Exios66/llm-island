@@ -1,1 +1,331 @@
-# llm-island
+# LLM Island
+
+A Python sandbox in which LLM agents live in a simulated island town, so researchers can study
+**group** psychological dynamics: the supportive side (cohesion, mutual support, recovery) and
+the breakdowns (conflict escalation, scapegoating, ostracism, polarization, negative contagion).
+
+It is modelled on *Concordia Island: A Sandbox World for Evaluating Psychology with Generative
+Agents* (Cross, Chan, Paglieri, Eoff, Somandepalli, Bales, Franklin, Cunningham, Vezhnevets, Leibo;
+Google DeepMind; [arXiv:2612.16981](https://arxiv.org/abs/2612.16981)), but is a standalone package, not a
+fork or a client of Concordia. It keeps the paper's core: a game master that owns world state,
+2-hour ticks, observations filtered by co-location, the persona pipeline (Sobol trait sampling,
+LLM worldview and formative memories), Minimal / Rational / ESA decision logics, and the SWLS,
+GHQ-12, ESM affect, BFI-2 and MEMS instruments.
+
+## Why group-level
+
+The paper evaluates individual agents. Many questions about generative agents are about what
+happens *between* them: does a shock to some members spread to the rest, who gets blamed when a
+shared resource runs short, does a rumour travel along friendships, what happens to someone a club
+decides to exclude. So here the group is the unit of analysis. On top of the paper's core the
+package adds:
+
+- households, workplaces and voluntary groups (with leaders, meeting schedules and norms);
+- a dynamic directed relationship graph (affinity, trust, familiarity) updated from LLM-rated
+  conversation tone, snapshotted daily;
+- shared resources with regrowth and member-voted per-person caps;
+- group shocks (scarcity, rumour, exclusion, leader change, betrayal) next to the paper's job loss
+  and mugging, with shocked vs control cohorts logged;
+- group questionnaires (cohesion, belonging, intragroup trust, perceived support, sociometric ratings);
+- network and dynamics metrics computed from the logs, and a rubric-based LLM auditor.
+
+## Install
+
+Python 3.11 or newer.
+
+```bash
+pip install -e '.[dev]'              # core + pytest; enough for the mock backend
+pip install -e '.[anthropic]'        # adds the Anthropic SDK
+pip install -e '.[openai]'           # adds the OpenAI SDK (any OpenAI-compatible server)
+```
+
+The provider SDKs are optional; the core never imports them. A config that uses a backend whose SDK
+is missing exits with code 2 and a message naming the extra to install.
+
+## Quickstart
+
+Offline, no keys, on the deterministic mock model (6 agents, 2 days):
+
+```bash
+llm-island validate configs/smoke_mock.yaml
+llm-island run     configs/smoke_mock.yaml --out runs     # prints the run directory
+llm-island analyze runs/smoke_mock/default/seed_1          # metrics/*.csv + headline numbers
+llm-island audit   runs/smoke_mock/default/seed_1          # audit/report.md
+llm-island analyze runs/smoke_mock                         # experiment level: summary.csv
+```
+
+With a real model (example: the job-loss manipulation, 20 agents, 12 days, three logics x three seeds):
+
+```bash
+pip install -e '.[anthropic]'
+export ANTHROPIC_API_KEY=...
+llm-island run configs/paper_job_loss.yaml --dry-run       # estimate LLM calls first
+llm-island run configs/paper_job_loss.yaml --seed 1 --condition logic=minimal   # one cheap run
+llm-island run configs/paper_job_loss.yaml                 # everything
+```
+
+Local models: declare a profile with `backend: openai_compatible` and a `base_url` (vLLM, Ollama,
+llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `api_key_env`
+(default `OPENAI_API_KEY`, or `EMPTY` for servers that ignore it).
+
+## CLI
+
+| Command | What it does |
+|---|---|
+| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition as JSON and writes nothing. Prints each run directory. |
+| `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
+| `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: summarises every run below it into `summary.csv` and prints its path and row count. |
+| `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |
+| `llm-island validate CONFIG` | Checks the config (schema, instruments, venues, factors) and prints the conditions. |
+
+An invalid config prints `error: <message naming the field>` on stderr and exits with code 2.
+
+## Example experiments (`configs/`)
+
+| File | Manipulation |
+|---|---|
+| `smoke_mock.yaml` | 6 agents, 2 days, mock model, one scarcity shock. Used by the tests. |
+| `baseline.yaml` | No shock; the reference for drift. |
+| `paper_job_loss.yaml` | Day 6: half the employed town laid off. Logic crossed [minimal, rational, esa]. |
+| `paper_mugging.yaml` | Day 6: half the town mugged. Logic crossed [minimal, rational, esa]. |
+| `scarcity.yaml` | Day 5: the town garden's stock and regrowth are cut. |
+| `rumour.yaml` | Day 4: a false claim about planted agent `a00` seeded into three agents. |
+| `exclusion.yaml` | Day 5: the Garden Club excludes planted member `a00`. |
+| `leader_change.yaml` | Day 5: a planted low-agreeableness persona becomes the Garden Club's leader. |
+| `betrayal.yaml` | Day 5: trusted planted member `a00` secretly takes from the club fund; two members find out. |
+| `mixed_models.yaml` | Half hosted model, half local model, scarcity shock, logic crossed. |
+
+Real-model configs use 20 agents, 10 or 12 days, agents on `claude-sonnet-5-5`, instruments on
+`claude-haiku-5-5`, seeds `[1, 2, 3]`. Each file starts with a comment on what is manipulated and which
+metrics to look at.
+
+## Experiment config reference
+
+All sections of the YAML file. Unknown model profiles, `mix` fractions not summing to 1 (+/-0.01), a
+shock day outside `1..days`, an unknown shock type or instrument, or an unknown factor path all raise
+a `ConfigError` naming the field.
+
+```yaml
+name: scarcity_demo              # output directory name
+seeds: [1, 2, 3]                 # one run per seed per condition
+days: 10
+ticks_per_day: 8                 # default 8
+start_hour: 7                    # default 7
+tick_minutes: 120                # default 120 (07:00 .. 23:00)
+
+models:                          # named profiles
+  agents:      {backend: anthropic, model: claude-sonnet-5-5, temperature: 0.8, max_tokens: 600}
+  local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
+  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  # backend: anthropic | openai_compatible | mock;  api_key_env optional
+instrument_model: instruments    # profile for personas, tone rating, narration, questionnaires
+
+population:
+  size: 20
+  persona_seed: 0                # drives personas, structure, initial graph, slice assignment
+  persona_cache: personas/demo.json   # optional; default <out>/<name>/personas.json
+  mix:                           # fractions must sum to 1
+    - {fraction: 0.5, model: agents, logic: esa}      # logic: minimal | rational | esa
+    - {fraction: 0.5, model: local,  logic: minimal}
+  personas:                      # optional planted personas, by order: first entry -> a00, then a01, ...
+    - id: a00                    # (an entry may also set `id`); all keys optional
+      name: Priya Nair
+      age: 34
+      occupation: nurse
+      traits: {agreeableness: 0.3, neuroticism: 0.5}   # override sampled axes, range -1..1
+      worldview: "..."
+      reaction_style: "..."
+      formative_memories: ["...", "..."]
+
+structure:
+  households: {size_range: [1, 4]}
+  workplaces:                    # exclusive membership; ids w00, w01, ...
+    - {name: "Harbour Logistics", size: 6}      # `size` or `fraction`; optional leader, workdays
+  groups:                        # voluntary, may overlap; ids g00, g01, ...
+    - {name: "Garden Club", kind: club, size: 8, venue: park, meeting_days: [2, 5], meeting_tick: 3,
+       members: [a00, a01, a02], leader: a01, norms: "..."}   # `members` overrides `size`/`fraction`
+  # Omit workplaces/groups to get the built-in defaults. venue: town_square, community_centre,
+  # clinic, place_of_worship, park, cafe, market. meeting_days: 0 = Monday (day 1 is a Monday).
+
+resources:
+  - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
+  - {name: club_fund, scope: group, scope_id: g00, quantity: 100}   # scope: household|workplace|group|town
+
+shocks:
+  - {type: resource_scarcity, day: 5, tick: 0, targets: {fraction: 0.5}, params: {resource: garden, quantity: 30}}
+
+measurement:
+  individual: {swls: daily, ghq12: daily, esm_affect: twice_daily, bfi2s: pre_post, mems: pre_post}
+  group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: pre_post, sociometric: pre_post}
+  attitude_probes:
+    - {id: fairness, question: "How fair is the current arrangement?", scale: [1, 7], schedule: daily}
+  sociometric_k: 5               # most familiar others rated, besides fellow group members
+  sociometric_max_targets: 10
+
+conversation: {max_conversations_per_location: 1, max_participants: 4, max_turns: 6}
+budget: {max_llm_calls: 20000}   # optional; the run stops cleanly with reason budget_exhausted
+rumours: []                      # optional initial rumours; the rumour shock registers its own
+
+factors:                         # full-factorial sweep: one condition per combination
+  logic: [minimal, rational, esa]          # shorthand for population.mix[*].logic
+  # model: [agents, local]                 # shorthand for population.mix[*].model
+  # any dotted path works, e.g. days: [8, 12]  or  conversation.max_turns: [4, 6]
+```
+
+Notes:
+
+- **Schedules** (instruments and probes): `daily` (last tick of each day), `twice_daily` (mid-day
+  tick and last tick), `pre_post` (last tick of the day before the first shock, if any, and of the
+  last day), or an explicit list of days (last tick of each listed day).
+- **Condition names** are `key=value` joined by commas (`logic=esa`); with no `factors` the single
+  condition is `default`.
+- **Planted agents**: personas are numbered by order, so `population.personas[0]` is `a00`. Reference
+  them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.
+  An explicit persona with `worldview` and `formative_memories` costs no persona LLM calls.
+- The persona cache is keyed only on `size` and `persona_seed`; delete the cache file after editing
+  planted personas.
+
+## Shock reference
+
+Shocks change the situation (observations, state); they never script behaviour. `targets` is an
+optional selector: `fraction` (random share, using the run seed), `scope: {kind, id}` (a household,
+workplace or group), `agents: [ids]`, `exclude: [ids]`. Everyone not targeted is logged as a control.
+Each shock has `day`, optional `tick` (default 0).
+
+| Type | `params` | Who observes | What it manipulates |
+|---|---|---|---|
+| `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice; removed from their workplace; `employed=false` (paper manipulation) |
+| `mugging` | `item` (default `phone`), `place` | Targeted agents | Item removed from their possessions; acute personal event (paper manipulation) |
+| `resource_scarcity` | `resource` (required), `quantity`, `regen_per_day` | Targets among the resource's eligible members | Stock and/or regrowth cut; scarcity becomes public knowledge |
+| `rumour` | `claim` (required), `about` (agent id), `id` | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
+| `exclusion` | `agent`, `scope: {kind, id}` (required), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | Agent removed from the group/workplace; the situation is announced, not the reaction |
+| `leader_change` | `agent`, `scope: {kind, id}` (required; not households) | Members of the scope (filtered by `targets`) | Agent added to the scope if absent, installed as leader; members are told |
+| `betrayal` | `agent`, `resource`, `amount` (required) | Targets among the resource's other members (use `targets.agents` for chosen observers) | The agent secretly takes from the resource (forced, secret); observers learn of it |
+| `custom` | `text` (required), `effects: [...]` | Targeted agents | Free-text event plus optional state effects: `{op: set_param, resource, quantity/regen_per_day/capacity}`, `{op: remove_member, scope, agent}`, `{op: set_leader, scope, agent}` |
+
+## Measures reference
+
+Instruments are administered out of world as one questionnaire call per respondent per due
+instrument; answers are logged to `measures.jsonl` and never written to agent memory. Items are
+stored as data in `src/llm_island/measures/data/*.yaml`, each with its source citation. Missing or
+out-of-range answers become `null`; an unparseable reply is also logged as a `parse_failure`.
+
+| Instrument (`measurement` key) | Construct | Level | Scale | Source |
+|---|---|---|---|---|
+| `swls` | Life satisfaction (5 items) | individual | 1-7 | Paraphrased from Diener et al. (1985) |
+| `ghq12` | Psychological distress, higher = more distress | individual | 0-3 | Paraphrased from Goldberg & Williams (1988) |
+| `esm_affect` | Momentary discrete emotions (anger, disgust, fear, anxiety, sadness, desire, relaxation, happiness, loneliness) | individual | 1-7 | Own wording, in the style of the Discrete Emotions Questionnaire (Harmon-Jones et al., 2016) |
+| `bfi2s` | Big Five domains, 30 items | individual | 1-5 | Paraphrased from the BFI-2-S (Soto & John, 2017) |
+| `mems` | Meaning in life: comprehension, purpose, mattering | individual | 1-7 | Paraphrased from George & Park (2017) |
+| `cohesion` | Perceived cohesion of each group the agent belongs to | group | 1-7 | Own wording, in the style of the Group Environment Questionnaire (Carron et al., 1985) |
+| `belonging` | Belonging, self-esteem, control, meaningful existence (need threat) per group | group | 1-7 | Own wording, after Williams' ostracism research |
+| `intragroup_trust` | Trust in fellow members per group | group | 1-7 | Own wording, in the style of Simons & Peterson (2000) |
+| `perceived_support` | Support from household, friends, community (asked once per agent) | individual | 1-7 | Paraphrased/adapted from the MSPSS (Zimet et al., 1988) |
+| `sociometric` | Like / trust / closeness toward a specific person | dyadic | 1-7 | Own wording, sociometry after Moreno (1934) |
+| attitude probe (`attitude_probes`) | A single configured question | individual | configurable | Yours |
+
+Group instruments are asked of each group the respondent belongs to (household, workplace, each
+voluntary group). Sociometric targets are fellow members plus the `sociometric_k` most familiar
+others, capped at `sociometric_max_targets`.
+
+## Outputs
+
+One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level files sit in `runs/<name>/`.
+
+| File | Contents |
+|---|---|
+| `config.resolved.yaml` | The condition's fully resolved config (used by `audit`) |
+| `personas.json`, `assignment.json`, `structure.json` | Personas; agent -> model/logic/slice; households, workplaces, groups |
+| `events.jsonl` | `run_start`, `tick`, `decision`, `action`, `narration`, `conversation`, `shock` (with `targets`/`controls`), `rule`, `parse_failure`, `run_end` (with `reason`: `completed`, `budget_exhausted` or `error`) |
+| `measures.jsonl` | Every questionnaire response with item answers and scores; attitude-probe records |
+| `tone.jsonl` | Per-utterance tone label, valence and flags (blame, gossip, exclusion, support offer, rumour ids) |
+| `resources.jsonl` | Ledger of takes/contributions and daily resource state |
+| `graph/day_XX.json` | Daily snapshot of the relationship graph |
+| `llm_calls.jsonl` | Every simulation call: prompt, response, model, tokens, latency |
+| `llm_calls_personas.jsonl` | Persona-generation calls (logged apart, not counted in the budget) |
+| `metrics/*.csv`, `metrics/summary.json` | After `analyze`: `network`, `blame`, `ostracism`, `contagion`, `conflict_support`, `rumour_reach`, `belief_convergence`, `resource_behaviour`, `trajectories`, and the headline summary |
+| `audit/report.md`, `audit/report.json`, `audit/llm_calls.jsonl` | After `audit` |
+| `runs/<name>/summary.csv` | After `analyze` on the experiment directory: one row per run, headline keys as columns |
+| `runs/<name>/personas.json` | Shared persona cache (unless `persona_cache` is set) |
+
+## Metrics reference
+
+`metrics/summary.json` holds `headline` (below) plus `n_agents`, `shock_targets`, `excluded_agents`.
+These are the columns of `summary.csv`.
+
+| Headline key | Group phenomenon it indexes |
+|---|---|
+| `net_first_*`, `net_last_*` | Network on the first and last day: `density`, `mean_weighted_degree`, `clustering` (cohesion); `modularity`, `n_communities` (polarization proxy); `within_between_affinity_ratio` (in-group favouritism); `isolates` (social isolation); `reciprocity` |
+| `blame_gini` | Scapegoating: concentration of blame across agents (0 = even, near 1 = one target) |
+| `ostracism_ratio_mean` | Ostracism: mean ratio of an agent's daily incoming conversations after vs before the first shock (below 1 = being left out) |
+| `contagion_r`, `contagion_p` | Negative emotional contagion: coupling of next-day negative affect with partners' affect, against a permutation baseline |
+| `hostile_rate`, `supportive_rate` | Conflict vs support: share of hostile and of warm/supportive utterances; per-day and per-location values (with an escalation measure) are in `conflict_support.csv` |
+| `swls_shocked_pre/post`, `swls_control_pre/post` | Wellbeing of shocked vs control cohorts before and from the first shock day (recovery vs lasting harm) |
+| `rumour_max_reach` | Rumour spread: most agents any rumour reached (per-day curve in `rumour_reach.csv`) |
+| `free_rider_index_mean` | Cooperation: how much agents take relative to what they contribute to shared resources |
+| `first_shock_day` | Day of the first shock (null if none) |
+| `parse_failures` | Number of unparseable LLM replies that fell back to defaults |
+
+Also written but not in the headline: per-agent blame counts, per-agent ostracism ratios,
+within- and between-group belief variance on attitude probes (polarization or convergence; per group
+kind), and per-day mean/sd/n of each psychometric score by shocked vs control cohort.
+
+## Auditor
+
+`llm-island audit` reads a finished run and has the model score 19 rubric dimensions from 0 to 100,
+each with verbatim citations from the log (a score without a valid citation is marked `INCOMPLETE`).
+The 12 paper dimensions (appropriateness, social emergence, thickness, ordinariness, deviance
+calibration, narrative and temporal coherence, agent distinctiveness, conversation quality, memory
+quality, LLM groundedness, game-master quality) give a composite and a band: Inhabited (75+),
+Legible (55+), Performed (35+), Degenerate. The 7 group dimensions (cohesion, mutual support,
+conflict escalation, scapegoating/ostracism, polarization, conformity/groupthink,
+recovery/resilience) measure how strongly a phenomenon is *present*, not its quality. The auditor
+sees a sample of agents (`--sample-agents`, default 10), so it is a screen and not a measurement.
+
+## Reproducibility
+
+- **Same config + same seed + mock model gives byte-identical `events.jsonl` and `measures.jsonl`.**
+  No wall-clock time is written to those files (latency goes only to `llm_calls.jsonl`).
+- `population.persona_seed` fixes the population: personas, households/workplaces/groups, initial
+  relationships and which agents get which model/logic. These are identical across conditions and
+  run seeds, so conditions compare like with like.
+- The run `seeds` drive the simulation: shock targeting, conversation randomness and the mock model.
+  Vary seeds for replicates of the same town.
+- Real models are not deterministic even at low temperature, and providers change models; treat
+  replicate seeds as independent draws, and record the model identifiers (they are in
+  `config.resolved.yaml` and `llm_calls.jsonl`).
+- The persona cache must be shared (or regenerated with the same seed and model) for populations to match
+  across machines.
+
+## Cost
+
+LLM calls scale roughly as **agents x ticks x calls per decision** (minimal 1, rational 3, esa 4), plus
+a daily reflection per ESA agent, one narration call per occupied location per tick, one call per
+conversation turn plus one tone call per conversation, and one questionnaire call per agent per due
+instrument. `llm-island run CONFIG --dry-run` prints an upper-bound estimate per condition
+(first attempts only; retries after parse failures add more). A 20-agent, 10-day, all-ESA town with
+the example measurement schedule is tens of thousands of calls per run, so start with `--seed 1
+--condition ...`, fewer agents or days, sparser schedules, a cheaper agent model, or set
+`budget.max_llm_calls`.
+
+## Caveats
+
+- **Synthetic psychology.** Agent self-reports are situated role-play by a language model given a
+  persona and a memory, not feelings, and not evidence about humans. Use the sandbox to compare
+  conditions, logics and models against each other, and to generate hypotheses.
+- **Paraphrased instruments.** Item texts are paraphrases or own wording in the style of the named
+  instruments; they are not the validated originals and carry no norms. Swap in licensed originals
+  by editing the YAML item files if you need them.
+- **The mock model is for testing only.** It exercises every code path deterministically; its
+  output carries no psychological meaning.
+- **Short horizons.** Runs span days; phenomena that unfold over weeks (entrenched factions, slow
+  recovery) are out of range. Town size is tuned for 20 to 50 agents in a single process.
+- Metrics such as the ostracism ratio, contagion and belief variance are descriptive and noisy at
+  this scale; use several seeds.
+
+## Development
+
+```bash
+pip install -e '.[dev]'
+pytest -q
+```
