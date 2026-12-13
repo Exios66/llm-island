@@ -1038,3 +1038,30 @@ def test_graph_out_of_range_edges_skipped(viz_town_run, tmp_path, aff, trust):
     path.write_text(json.dumps(snap))
     edges = build_digest(load_run(run_dir))["graph"][0]["edges"]
     assert len(edges) == n + 1 and edges[-1][2:4] == [-100, 100]
+
+
+def test_wrong_typed_ticks_skip_tick_conversation_shock_records(tmp_path):
+    events = [{"type": "run_start", "experiment": "e"}]
+    for bad in BAD_TICKS:
+        events += [
+            {"type": "tick", "tick": bad, "day": 1, "time": "Day 1, 07:00", "locations": {"zz": "x"}},
+            {"type": "conversation", "id": "c", "tick": bad, "participant_ids": ["a00"], "utterances": []},
+            {"type": "shock", "shock_type": "custom", "tick": bad, "day": 1, "targets": [], "details": {}},
+        ]
+    events += [
+        {"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {"a00": "x"}},
+        {"type": "tick", "tick": 1, "day": 1, "time": "Day 1, 08:00", "locations": {"a00": "y"}},
+        {"type": "conversation", "id": "ok", "tick": 1, "participant_ids": ["a00"], "utterances": []},
+        {"type": "shock", "shock_type": "custom", "tick": 1, "day": 1, "targets": [], "details": {}},
+        {"type": "run_end", "reason": "completed", "ticks_completed": "many"},
+    ]
+    d = build_digest(load_run(write_events(tmp_path / "r", events)))
+    assert [t["t"] for t in d["ticks"]] == [0, 1] and d["meta"]["n_ticks"] == 2
+    assert [a["id"] for a in d["agents"]] == ["a00"]   # a skipped tick record adds no agents
+    assert [c["id"] for c in d["conversations"]] == ["ok"] and [c["t"] for c in d["conversations"]] == [1]
+    assert [s["t"] for s in d["shocks"]] == [1]
+    assert d["meta"]["end"]["ticks_completed"] is None
+    json.dumps(d, allow_nan=False)
+    every_t = [x["t"] for k in ("ticks", "conversations", "shocks", "decisions", "reflections", "rules", "votes")
+               for x in d[k]]
+    assert all(isinstance(t, int) and t >= 0 for t in every_t)

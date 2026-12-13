@@ -441,7 +441,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         raise ValueError(f"unknown detail level {detail!r}")
     limit = MAX_TEXT[detail]
     events = run.events
-    tick_events = [e for e in events if e.get("type") == "tick"]
+    tick_events = [e for e in events if e.get("type") == "tick" and _tick(e.get("tick")) is not None]
 
     ids = {str(p["id"]) for p in run.personas}
     for e in tick_events:
@@ -501,7 +501,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         locs = _locations(e)
         ticks.append(
             {
-                "t": e.get("tick"),
+                "t": e["tick"],
                 "day": e.get("day"),
                 "time": e.get("time"),
                 "hour": _hour(e.get("time")),
@@ -534,7 +534,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
 
     conversations = []
     for e in events:
-        if e.get("type") != "conversation":
+        if e.get("type") != "conversation" or _tick(e.get("tick")) is None:
             continue
         utterances = []
         for u in _as_list(e.get("utterances")):
@@ -559,7 +559,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         conversations.append(
             {
                 "id": e.get("id"),
-                "t": e.get("tick"),
+                "t": e["tick"],
                 "loc": e.get("location_id"),
                 "p": idx(e.get("participant_ids")),
                 "ended_by": e.get("ended_by"),
@@ -569,7 +569,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
 
     shocks = []
     for e in events:
-        if e.get("type") != "shock":
+        if e.get("type") != "shock" or _tick(e.get("tick")) is None:
             continue
         try:
             about = idx(shock_cohort(e))
@@ -578,7 +578,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         shock_type = e.get("shock_type")
         shocks.append(
             {
-                "t": e.get("tick"),
+                "t": e["tick"],
                 "day": e.get("day"),
                 "type": shock_type,
                 "targets": idx(e.get("targets")),
@@ -593,7 +593,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
     end = (
         {
             "reason": end_event.get("reason"),
-            "ticks_completed": end_event.get("ticks_completed"),
+            "ticks_completed": _tick(end_event.get("ticks_completed")),
             "error": clip(end_event["error"], ERROR_MAX) if end_event.get("error") is not None else None,
         }
         if end_event
