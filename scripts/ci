@@ -33,7 +33,8 @@ that brings in commits dated before the window is invisible to it: history holds
 when the branch moved, and CI clones have no reflog. A manual deep run (`scripts/ci deep`, or
 the workflow's manual dispatch, which skips should-deep) always runs.
 - tests/test_chaos.py::test_fast_sample runs FAST_N = 43 scenarios, fast seeds 0..42
-  (FAST_SEED = 0), with 2 worker processes, then the fast statistical checks. Every chaos mode
+  (FAST_SEED = 0; both set in llm_island/chaos/__init__.py, and tests/test_ci_script.py checks
+  that this line agrees), with 2 worker processes, then the fast statistical checks. Every chaos mode
   and every invariant is hit by seed 7 (seed 3 misses only concurrency); FAST_N = 43 is the
   smallest count that also reaches the resources cap check twice (seeds 37 and 42), at about
   0.1 s wall per scenario.
@@ -44,12 +45,11 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
   fast seeds 0..299; seeds 0..42 cost 8.8 s CPU in all. Corpus replay: 0.13 s (2 files).
 - test_fast_sample alone: 5.3 s wall on 2 cores (the 43 scenarios on 2 workers, about 1 s of
   fast stat checks, the worker start-up); 8.8 s while the other pytest process runs.
-- The suite in one pytest process: before this tier 51-54 s on 2 cores (900 passed,
-  1 skipped); with it 60.8 s measured on 4 cores (915 passed, 1 skipped), over the hard
-  limit, hence the 2 processes.
+- The suite in one pytest process: before this tier 51-54 s on 2 cores; with it 60.8 s
+  measured on 4 cores, over the hard limit, hence the 2 processes.
 - `scripts/ci fast` (2 processes, files balanced by FILE_SECONDS), measured when FILE_SECONDS
-  was last refreshed, after the slowest unit tests were made cheaper (1045 passed, 1 skipped;
-  64.3 s in one process on 2 cores on that box): 2 cores 34.6-36.3 s wall (the processes within
+  was last refreshed, after the slowest unit tests were made cheaper (64.3 s in one process on
+  2 cores on that box): 2 cores 34.6-36.3 s wall (the processes within
   0.1 s of each other), against 48.7-49.6 s for the tree before, run alternately with it. A
   busier spell on the same box gave 43.5-47.5 s. Earlier figures: 42.8-43.3 s after the unit
   tests the harness covers were pruned, 50.1-50.9 s before that pruning; 34-37 s when the table

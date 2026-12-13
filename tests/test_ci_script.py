@@ -26,6 +26,13 @@ def _load_ci():
 
 ci = _load_ci()
 
+def test_header_states_the_fast_sample_size_and_seeds_that_test_chaos_runs():
+    from llm_island.chaos import FAST_N, FAST_SEED
+
+    assert (f"FAST_N = {FAST_N} scenarios, fast seeds {FAST_SEED}..{FAST_SEED + FAST_N - 1}\n"
+            f"  (FAST_SEED = {FAST_SEED};") in ci.__doc__  # fmt: skip
+
+
 DURATIONS = """\
 ============================= slowest 15 durations =============================
 4.05s call     tests/test_a.py::test_slow[x]
