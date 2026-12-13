@@ -244,7 +244,7 @@ def promote(failures_dir: Path, corpus_dir: Path = CORPUS_DIR) -> list[Path]:
             raise PromoteError(
                 f"the corpus replay would take {total:.1f} s ({corpus_seconds:.1f} s now, "
                 f"{len(new)} new file(s)), over its time budget of {CORPUS_BUDGET_SECONDS:g} s "
-                f"in the fast tier; merge or drop redundant cases in {corpus_dir} first")
+                f"in the fast tier; merge or drop redundant cases in {shown_path(corpus_dir)} first")
     corpus_dir.mkdir(parents=True, exist_ok=True)
     out = []
     for path, _ in new:

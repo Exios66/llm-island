@@ -379,6 +379,15 @@ def test_cli_replay_and_promote(planted, tmp_path, monkeypatch):
     assert result.exit_code == 0 and (corpus / path.name).exists()
 
 
+def test_cli_promote_budget_error_escapes_the_corpus_path(planted, tmp_path, monkeypatch):
+    failures = _failures(planted, tmp_path)
+    corpus = tmp_path / "corpus\x1b[31m"
+    monkeypatch.setattr(chaos_runner, "CORPUS_BUDGET_SECONDS", 0.0)
+    result = CliRunner().invoke(main, ["chaos", "promote", str(failures), "--corpus", str(corpus)])
+    assert result.exit_code == 1 and "time budget" in result.output
+    assert "\x1b" not in result.output and "\\x1b[31m" in result.output
+
+
 def test_cli_replay_stale_file_exits_nonzero(tmp_path):
     path = _failure_file(tmp_path, harness_version=HARNESS_VERSION - 1)
     result = CliRunner().invoke(main, ["chaos", "replay", str(path)])
