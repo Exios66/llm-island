@@ -358,7 +358,7 @@ def test_digest_has_layout(viz_town_run)                      # build_digest(...
   - `APP_FILES: tuple[str, ...] = ("util.js", "main.js")`. Later tasks insert `scene.js`, `agents.js`, `social.js` and `panel.js` before `main.js`. `main.js` is always last.
   - `DIGEST_BUDGET_BYTES = 2_500_000`, `HTML_BUDGET_BYTES = 3_500_000`, `REFERENCE_HTML_BYTES = 1_200_000`
   - `read_three() -> str`: raises `RuntimeError("vendored three.js sha256 mismatch …")`.
-  - `embed_json(obj) -> str`: `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)`, then `<`→`<`, `>`→`>`, `&`→`&`.
+  - `embed_json(obj) -> str`: `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)`, then replace `<` with `\u003c`, `>` with `\u003e` and `&` with `\u0026` (the literal six-character JSON escapes, so `</script>` can never appear in the digest).
   - `fit_digest(run: RunFiles) -> tuple[dict, str]`: the first level in `DETAIL_LEVELS` whose `embed_json` is ≤ `DIGEST_BUDGET_BYTES`, else `no_text`.
   - `build_html(run_dir: Path) -> str`
   - `write_html(run_dir: Path, out: Path | None = None) -> Path`: writes UTF-8 and returns the path. It emits `warning: viz.html is N bytes (budget HTML_BUDGET_BYTES)` on stderr via `click.echo(err=True)` when over budget.
