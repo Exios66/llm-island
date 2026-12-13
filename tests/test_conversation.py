@@ -142,8 +142,9 @@ def test_tone_one_call_per_conversation_and_parsed():
         {"turn": 5, "label": "warm", "valence": 2},
     ]}  # fmt: skip
     f = Fake(fn=lambda p: json.dumps(reply))
-    rs, ok = rate_conversation(f, _conv(), NAMES, [{"id": "r1", "claim": "Ben stole bread"}])
-    assert ok and len(f.calls) == 1 and f.calls[0][0] == "tone"
+    rs, ok, unrated = rate_conversation(f, _conv(), NAMES, [{"id": "r1", "claim": "Ben stole bread"}])
+    assert not ok and unrated == [2]  # turn 5 matches no utterance, so turn 2 is unrated
+    assert len(f.calls) == 1 and f.calls[0][0] == "tone"
     prompt = f.calls[0][2]
     assert prompt.index("- rumour r1: Ben stole bread") < prompt.index("## Transcript")
     assert "[1] Ben: I blame Ada" in prompt
@@ -157,9 +158,9 @@ def test_tone_one_call_per_conversation_and_parsed():
 
 def test_tone_nonfinite_valence_and_mock():
     f = Fake(fn=lambda p: '{"ratings": [{"turn": 0, "valence": NaN, "label": "hostile"}]}')
-    rs, ok = rate_conversation(f, _conv(), NAMES, [])
-    assert ok and rs[0].valence == 0 and rs[0].label == "hostile"
-    rs, ok = rate_conversation(MockLLM("m", 1), _conv(), NAMES, [])
+    rs, ok, _ = rate_conversation(f, _conv(), NAMES, [])
+    assert rs[0].valence == 0 and rs[0].label == "hostile"
+    rs, ok, _ = rate_conversation(MockLLM("m", 1), _conv(), NAMES, [])
     assert ok and rs[1].label == "hostile" and rs[1].valence == -2
 
 
@@ -170,45 +171,75 @@ def _ratings(*turns, label="hostile", valence=-2):
 
 
 def test_tone_one_based_turns_accepted():
-    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(1, 2, 3)), _conv(), NAMES, [])
+    rs, ok, _ = rate_conversation(Fake(fn=lambda p: _ratings(1, 2, 3)), _conv(), NAMES, [])
     assert ok and [r.label for r in rs] == ["hostile"] * 3
 
 
 def test_tone_positional_fallback_when_no_turn_matches():
-    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(None, None, None)), _conv(), NAMES, [])
+    rs, ok, _ = rate_conversation(Fake(fn=lambda p: _ratings(None, None, None)), _conv(), NAMES, [])
     assert ok and [r.valence for r in rs] == [-2, -2, -2]
-    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(7, 8, 9)), _conv(), NAMES, [])
+    rs, ok, _ = rate_conversation(Fake(fn=lambda p: _ratings(7, 8, 9)), _conv(), NAMES, [])
     assert ok and [r.valence for r in rs] == [-2, -2, -2]
 
 
 def test_tone_unmatchable_ratings_not_ok():
-    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(None, None)), _conv(), NAMES, [])
+    rs, ok, _ = rate_conversation(Fake(fn=lambda p: _ratings(None, None)), _conv(), NAMES, [])
     assert not ok and all(r.label == "neutral" and r.valence == 0 for r in rs)
-    rs, ok = rate_conversation(Fake(fn=lambda p: '{"ratings": []}'), _conv(), NAMES, [])
+    rs, ok, _ = rate_conversation(Fake(fn=lambda p: '{"ratings": []}'), _conv(), NAMES, [])
     assert not ok
 
 
 def test_tone_valence_rounded_not_truncated():
-    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(0, 1, 2, valence=-1.6)), _conv(),
+    rs, ok, _ = rate_conversation(Fake(fn=lambda p: _ratings(0, 1, 2, valence=-1.6)), _conv(),
                                NAMES, [])  # fmt: skip
     assert ok and [r.valence for r in rs] == [-2, -2, -2]
-    rs, _ = rate_conversation(Fake(fn=lambda p: _ratings(0, 1, 2, valence=0.7)), _conv(), NAMES, [])
+    rs, *_ = rate_conversation(Fake(fn=lambda p: _ratings(0, 1, 2, valence=0.7)), _conv(), NAMES, [])
     assert [r.valence for r in rs] == [1, 1, 1]
 
 
 def test_tone_parse_failure_neutral():
     f = Fake(fn=lambda p: "nope")
-    rs, ok = rate_conversation(f, _conv(), NAMES, [])
+    rs, ok, _ = rate_conversation(f, _conv(), NAMES, [])
     assert not ok and len(rs) == 3 and all(r.valence == 0 and r.label == "neutral" for r in rs)
 
 
 def test_tone_empty_conversation_no_call():
     f = Fake(fn=lambda p: "{}")
-    rs, ok = rate_conversation(f, Conversation("c", 1, "s", ["a00"]), NAMES, [])
-    assert (rs, ok) == ([], True) and f.calls == []
+    rs, ok, unrated = rate_conversation(f, Conversation("c", 1, "s", ["a00"]), NAMES, [])
+    assert (rs, ok, unrated) == ([], True, []) and f.calls == []
 
 
 def test_conversation_to_dict():
     d = _conv().to_dict()
     assert d["utterances"][0] == {"speaker_id": "a00", "text": "hello", "turn": 0}
     json.dumps(d)
+
+
+# --- review fixes ------------------------------------------------------------------------
+
+
+def test_tone_partial_ratings_not_ok():
+    rs, ok, unrated = rate_conversation(Fake(fn=lambda p: _ratings(0)), _conv(), NAMES, [])
+    assert not ok and unrated == [1, 2]
+    assert rs[0].label == "hostile" and [r.label for r in rs[1:]] == ["neutral", "neutral"]
+
+
+def test_tone_full_failure_lists_every_turn_unrated():
+    _, ok, unrated = rate_conversation(Fake(fn=lambda p: "nope"), _conv(), NAMES, [])
+    assert not ok and unrated == [0, 1, 2]
+
+
+@pytest.mark.parametrize("value, expected", [(True, 0), (False, 0), ("true", 0), (2, 2), (-1.6, -2)])
+def test_tone_bool_valence_rates_zero(value, expected):
+    reply = json.dumps({"ratings": [{"turn": t, "label": "warm", "valence": value} for t in range(3)]})
+    rs, ok, _ = rate_conversation(Fake(fn=lambda p: reply), _conv(), NAMES, [])
+    assert ok and [r.valence for r in rs] == [expected] * 3
+
+
+def test_tone_ambiguous_names_map_to_none():
+    names = {"a00": "Ann", "a01": "ann ", "a02": "Cy"}
+    reply = json.dumps({"ratings": [
+        {"turn": 0, "label": "hostile", "blame": "Ann", "gossip_about": "cy", "mentions": ["ANN", "Cy"]},
+        {"turn": 1, "label": "warm"}, {"turn": 2, "label": "warm"}]})  # fmt: skip
+    rs, ok, _ = rate_conversation(Fake(fn=lambda p: reply), _conv(), names, [])
+    assert ok and rs[0].blame is None and rs[0].gossip_about == "a02" and rs[0].mentions == ["a02"]

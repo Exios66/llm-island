@@ -184,9 +184,9 @@ structure:
 resources:
   - {name: garden_harvest, scope: town, quantity: 100, regen_per_day: 20}
 shocks:
-  - {type: resource_scarcity, day: 4, resource: garden_harvest, regen_per_day: 2}
+  - {type: resource_scarcity, day: 4, params: {resource: garden_harvest, regen_per_day: 2}}
 measurement:
-  individual: {swls: daily, ghq12: daily, esm_affect: twice_daily, bfi2: [1, last]}
+  individual: {swls: daily, ghq12: daily, esm_affect: twice_daily, bfi2s: pre_post}  # or a list of days, e.g. [1, 10]
   group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: daily}
 factors:                     # factorial sweep → one run per cell × seed
   logic: [minimal, rational, esa]

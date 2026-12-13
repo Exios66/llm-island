@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import copy
 import itertools
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from types import UnionType
+from typing import Any, Literal, Union, get_args, get_origin
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from llm_island.chaos import MODES
 
@@ -34,10 +43,48 @@ def _check_schedule(value: Any, where: str) -> None:
         raise ValueError(f"{where}: invalid schedule {value!r}")
 
 
+def _has_number(annotation: Any) -> bool:
+    """Whether a field annotation is, or contains, int or float (e.g. `int | None`, `list[int]`)."""
+    if annotation in (int, float):
+        return True
+    return any(_has_number(arg) for arg in get_args(annotation))
+
+
+def _takes_text(annotation: Any) -> bool:
+    """Whether `annotation` has a union that also takes text (a schedule: a name or days)."""
+    if get_origin(annotation) in (Union, UnionType) and str in get_args(annotation):
+        return True
+    return any(_takes_text(arg) for arg in get_args(annotation))
+
+
+def _has_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, dict):
+        value = list(value.values())
+    return isinstance(value, (list, tuple)) and any(_has_bool(v) for v in value)
+
+
 class _Strict(BaseModel):
-    """Base for every config model: unknown keys (typos) are errors, not silently ignored."""
+    """Base for every config model: unknown keys (typos) are errors, not silently ignored.
+
+    YAML `true`/`false` are not numbers either: pydantic would read them as 1/0, so a boolean
+    where a number (or a list or mapping of numbers) is expected is an error. Whole numbers
+    are still accepted for float fields (`temperature: 1`).
+    """
 
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _no_booleans_for_numbers(cls, value: Any, info: ValidationInfo) -> Any:
+        field = cls.model_fields.get(info.field_name or "")
+        if field is not None and _has_number(field.annotation) and _has_bool(value):
+            wanted = ("a list of days or a schedule name" if _takes_text(field.annotation)
+                      else "a number")
+            where = "" if isinstance(value, bool) else f" (in {value!r})"
+            raise ValueError(f"expected {wanted}, not true/false{where}")
+        return value
 
 
 class ChaosSettings(_Strict):
@@ -57,8 +104,8 @@ class ChaosSettings(_Strict):
         for name, weight in self.modes.items():
             if name not in allowed:
                 raise ValueError(f"chaos.modes: unknown mode {name!r}; expected one of {allowed}")
-            if not weight >= 0:
-                raise ValueError(f"chaos.modes[{name}]: weight must be >= 0")
+            if not (math.isfinite(weight) and weight >= 0):
+                raise ValueError(f"chaos.modes[{name}]: weight must be a finite number >= 0")
         if self.modes and sum(self.modes.values()) <= 0:
             raise ValueError("chaos.modes: at least one weight must be > 0")
         return self
@@ -71,13 +118,70 @@ class ModelProfile(_Strict):
     api_key_env: str | None = None
     temperature: float = 0.8
     max_tokens: int = 600
+    # Output limit for long structured replies (tone ratings, questionnaires, audit); when unset,
+    # max(max_tokens, 1500) for the simulation and 4096 for the audit.
+    structured_max_tokens: int | None = None
     chaos: ChaosSettings | None = None
+
+    @field_validator("max_tokens", "structured_max_tokens")
+    @classmethod
+    def _positive_tokens(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError(f"must be >= 1, got {value}")
+        return value
+
+
+def _check_fraction(value: float | None) -> float | None:
+    if value is not None and not (math.isfinite(value) and 0.0 <= value <= 1.0):
+        raise ValueError(f"must be a finite number in [0, 1], got {value!r}")
+    return value
+
+
+def _check_size(value: int | None) -> int | None:
+    if value is not None and value < 0:
+        raise ValueError(f"must be >= 0, got {value}")
+    return value
+
+
+def _check_days(schedule: Any, days: int, where: str) -> None:
+    """An explicit schedule (list of days) must not name a day after the run's last day."""
+    if isinstance(schedule, list):
+        late = [d for d in schedule if d > days]
+        if late:
+            raise ValueError(f"{where}: day(s) {late} are after the last day ({days})")
 
 
 class PopulationSlice(_Strict):
     fraction: float
     model: str
     logic: Literal["minimal", "rational", "esa"]
+
+    _fraction = field_validator("fraction")(_check_fraction)
+
+
+TRAIT_RANGE = (-1.0, 1.0)
+
+
+def check_planted_traits(personas: list[dict]) -> None:
+    """Planted trait overrides must be finite numbers on the trait scale (-1..1).
+
+    In-range values are used as given (not clamped or rounded). The range test compares
+    without converting to float, so a huge integer is an error and not an OverflowError.
+    """
+    lo, hi = TRAIT_RANGE
+    for i, spec in enumerate(personas):
+        traits = spec.get("traits") if isinstance(spec, dict) else None
+        if traits is None:
+            continue
+        if not isinstance(traits, dict):
+            raise ConfigError(f"population.personas[{i}].traits: expected a mapping of trait -> number")
+        for name, value in traits.items():
+            where = f"population.personas[{i}].traits.{name}"
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError(f"{where}: expected a number in {lo:g}..{hi:g}, got {value!r}")
+            if not lo <= value <= hi:  # also false for NaN and +-inf
+                shown = repr(value) if len(str(value)) <= 30 else f"{str(value)[:20]}... ({len(str(value))} digits)"
+                raise ConfigError(f"{where}: {shown} is outside the trait range {lo:g}..{hi:g}")
 
 
 class PopulationConfig(_Strict):
@@ -98,13 +202,51 @@ class PopulationConfig(_Strict):
             raise ValueError(f"population.mix fractions must sum to 1 (+/-{FRACTION_TOLERANCE}), got {total:g}")
         if len(self.personas) > self.size:
             raise ValueError("population.personas has more entries than population.size")
+        check_planted_traits(self.personas)
         return self
 
 
+class HouseholdsSpec(_Strict):
+    size_range: list[int] = [1, 4]
+
+    @model_validator(mode="after")
+    def _check(self) -> HouseholdsSpec:
+        if len(self.size_range) != 2 or not 1 <= self.size_range[0] <= self.size_range[1]:
+            raise ValueError(f"size_range must be [low, high] with 1 <= low <= high, got {self.size_range}")
+        return self
+
+
+class WorkplaceSpec(_Strict):
+    name: str
+    size: int | None = None
+    fraction: float | None = None
+    leader: str | None = None
+    workdays: list[int] | None = None
+
+    _size = field_validator("size")(_check_size)
+    _fraction = field_validator("fraction")(_check_fraction)
+
+
+class GroupSpec(_Strict):
+    name: str
+    kind: str = "club"
+    size: int | None = None
+    fraction: float | None = None
+    members: list[str] | None = None
+    leader: str | None = None
+    venue: str = "town_square"
+    meeting_days: list[int] = []
+    meeting_tick: int = 0
+    norms: str = ""
+
+    _size = field_validator("size")(_check_size)
+    _fraction = field_validator("fraction")(_check_fraction)
+
+
 class StructureConfig(_Strict):
-    households: dict = {}
-    workplaces: list[dict] = []
-    groups: list[dict] = []
+    households: HouseholdsSpec = HouseholdsSpec()
+    workplaces: list[WorkplaceSpec] = []
+    groups: list[GroupSpec] = []
 
 
 class ResourceConfig(_Strict):
@@ -114,6 +256,26 @@ class ResourceConfig(_Strict):
     quantity: float
     regen_per_day: float = 0.0
     capacity: float | None = None
+
+    @field_validator("quantity", "regen_per_day")
+    @classmethod
+    def _non_negative(cls, value: float) -> float:
+        if not (math.isfinite(value) and value >= 0):
+            raise ValueError(f"must be a finite number >= 0, got {value!r}")
+        return value
+
+    @field_validator("capacity")
+    @classmethod
+    def _positive(cls, value: float | None) -> float | None:
+        if value is not None and not (math.isfinite(value) and value > 0):
+            raise ValueError(f"must be a finite number > 0, got {value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _within_capacity(self) -> ResourceConfig:
+        if self.capacity is not None and self.quantity > self.capacity:
+            raise ValueError(f"quantity {self.quantity:g} exceeds capacity {self.capacity:g}")
+        return self
 
 
 KNOWN_SHOCKS = ("job_loss", "mugging", "resource_scarcity", "rumour", "exclusion",
@@ -161,6 +323,16 @@ class ConversationConfig(_Strict):
     max_conversations_per_location: int = 1
     max_participants: int = 4
     max_turns: int = 6
+
+    @model_validator(mode="after")
+    def _check(self) -> ConversationConfig:
+        if self.max_conversations_per_location < 0:
+            raise ValueError("max_conversations_per_location must be >= 0")
+        if self.max_participants < 2:
+            raise ValueError("max_participants must be >= 2 (a conversation needs two people)")
+        if self.max_turns < 1:
+            raise ValueError("max_turns must be >= 1")
+        return self
 
 
 class Budget(_Strict):
@@ -221,6 +393,17 @@ class ExperimentConfig(_Strict):
     def _check(self) -> ExperimentConfig:
         if self.days < 1:
             raise ValueError("days must be >= 1")
+        if self.ticks_per_day < 1:
+            raise ValueError("ticks_per_day must be >= 1")
+        if self.tick_minutes < 1:
+            raise ValueError("tick_minutes must be >= 1")
+        if not 0 <= self.start_hour <= 23:
+            raise ValueError("start_hour must be in 0..23")
+        for section in ("individual", "group"):
+            for name, sched in getattr(self.measurement, section).items():
+                _check_days(sched, self.days, f"measurement.{section}.{name}")
+        for probe in self.measurement.attitude_probes:
+            _check_days(probe.schedule, self.days, f"measurement.attitude_probes[{probe.id}].schedule")
         if not self.seeds:
             raise ValueError("seeds must not be empty")
         if self.instrument_model not in self.models:
@@ -289,6 +472,22 @@ def _parse_path(path: str) -> list[tuple[str, str | None]]:
     return segs
 
 
+def _overlap(a: list[tuple[str, str | None]], b: list[tuple[str, str | None]]) -> bool:
+    """Whether two factor paths can set the same field (one would overwrite the other).
+
+    They overlap when, over their common prefix, every key is the same and every pair of
+    indices may name the same element: equal, either one `*`, or either one absent (the whole
+    list). `mix[0].logic` and `mix[1].logic` do not overlap; `mix[*].logic` and `mix[0].logic`,
+    or `mix` and `mix[0].logic`, do.
+    """
+    for (key_a, idx_a), (key_b, idx_b) in zip(a, b):
+        if key_a != key_b:
+            return False
+        if None not in (idx_a, idx_b) and "*" not in (idx_a, idx_b) and int(idx_a) != int(idx_b):
+            return False
+    return True
+
+
 def _set_path(data: Any, segs: list[tuple[str, str | None]], value: Any, path: str) -> None:
     key, idx = segs[0]
     if not isinstance(data, dict) or key not in data:
@@ -304,6 +503,8 @@ def _set_path(data: Any, segs: list[tuple[str, str | None]], value: Any, path: s
     if not isinstance(seq, list):
         raise ConfigError(f"factors: path {path!r}: field {key!r} is not a list")
     if idx == "*":
+        if not seq:
+            raise ConfigError(f"factors: path {path!r}: {key!r} is empty, so [*] would change nothing")
         targets = range(len(seq))
     else:
         if int(idx) >= len(seq):
@@ -320,8 +521,18 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     """Full-factorial product of ``cfg.factors``; one default condition if none."""
     if not cfg.factors:
         return [Condition("default", cfg, {})]
-    paths = {FACTOR_SHORTHAND.get(k, k): vals for k, vals in cfg.factors.items()}
-    parsed = {p: _parse_path(p) for p in paths}
+    paths: dict[str, list] = {}
+    given: dict[str, str] = {}
+    parsed: dict[str, list[tuple[str, str | None]]] = {}
+    for key, vals in cfg.factors.items():
+        path = FACTOR_SHORTHAND.get(key, key)
+        segs = _parse_path(path)
+        for other, other_segs in parsed.items():
+            if _overlap(segs, other_segs):
+                what = (f"both set {path!r}" if other == path
+                        else f"{other!r} and {path!r} set some of the same fields")
+                raise ConfigError(f"factors: {given[other]!r} and {key!r} overlap ({what}); keep one")
+        paths[path], given[path], parsed[path] = vals, key, segs
     base = cfg.model_dump(mode="python")
     base["factors"] = {}
     conditions = []

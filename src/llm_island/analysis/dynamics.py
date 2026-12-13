@@ -89,7 +89,8 @@ def ostracism_index(events_df: pd.DataFrame, day_split: int) -> pd.DataFrame:
     """Conversations others started with an agent per chance to be approached, before vs after.
 
     For days before `day_split` and from it: incoming = conversations the agent took part in
-    but did not open (first speaker); opportunities = ticks at which the agent shared a
+    but did not open (first speaker; a conversation without utterances is not counted);
+    opportunities = ticks at which the agent shared a
     location with at least one other agent (from the per-tick `locations` events). `before`
     and `after` are incoming / opportunities (None without opportunities); `ratio` is
     after / before (None unless before > 0). Below 1 means being approached less often
@@ -117,7 +118,9 @@ def ostracism_index(events_df: pd.DataFrame, day_split: int) -> pd.DataFrame:
     for c in _conversations(events_df):
         agents.update(c["participant_ids"])
         utts = c.get("utterances") or []
-        first = utts[0]["speaker_id"] if utts else None
+        if not utts:  # nobody spoke, so nobody was approached
+            continue
+        first = utts[0]["speaker_id"]
         after = int(c["day"]) >= day_split
         for a in c["participant_ids"]:
             if a != first:
@@ -274,15 +277,18 @@ def conflict_support_rates(tone_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def rumour_reach(tone_df: pd.DataFrame, events_df: pd.DataFrame) -> pd.DataFrame:
-    """Cumulative distinct agents (speakers, listeners, seeded targets) per rumour per day."""
+    """Cumulative distinct agents (speakers, listeners, seeded targets) per rumour per day.
+
+    A rumour id seeded more than once counts each seeding's targets from that seeding's day.
+    """
     cols = ["rumour_id", "day", "reach"]
-    seeds: dict[str, tuple[int, set[str]]] = {}
+    seeds: dict[str, list[tuple[int, set[str]]]] = {}
     if not events_df.empty and "shock_type" in events_df:
         for e in events_df[events_df["type"] == "shock"].to_dict("records"):
             if e.get("shock_type") == "rumour":
                 rid = (e.get("details") or {}).get("id")
                 if rid:
-                    seeds[rid] = (int(e["day"]), set(e.get("targets") or []))
+                    seeds.setdefault(rid, []).append((int(e["day"]), set(e.get("targets") or [])))
     touched: dict[str, dict[int, set[str]]] = {}
     for _, r in tone_df.iterrows():
         for rid in (r["rumour_ids"] if isinstance(r["rumour_ids"], (list, tuple)) else []):
@@ -293,12 +299,12 @@ def rumour_reach(tone_df: pd.DataFrame, events_df: pd.DataFrame) -> pd.DataFrame
                       | (set(int(d) for d in tone_df["day"].dropna()) if not tone_df.empty else set()))
     rows = []
     for rid in sorted(set(seeds) | set(touched)):
-        start_candidates = list(touched.get(rid, {})) + ([seeds[rid][0]] if rid in seeds else [])
-        start = min(start_candidates)
+        start = min(list(touched.get(rid, {})) + [day for day, _ in seeds.get(rid, [])])
         seen: set[str] = set()
         for d in [x for x in all_days if x >= start]:
-            if rid in seeds and seeds[rid][0] <= d:
-                seen |= seeds[rid][1]
+            for day, targets in seeds.get(rid, []):  # a repeated id seeds again on its own day
+                if day <= d:
+                    seen |= targets
             seen |= touched.get(rid, {}).get(d, set())
             rows.append({"rumour_id": rid, "day": d, "reach": len(seen)})
     return pd.DataFrame(rows, columns=cols)
@@ -368,13 +374,14 @@ def resource_behaviour(resources_df: pd.DataFrame, agents: list[str] | None = No
     return pd.DataFrame(rows, columns=cols)
 
 
-def psychometric_trajectories(measures_df: pd.DataFrame, shocked: set[str]) -> pd.DataFrame:
+def psychometric_trajectories(measures_df: pd.DataFrame, shocked: set[str],
+                              controls: set[str]) -> pd.DataFrame:  # fmt: skip
+    """Per-day mean/sd/n of each individual score, shocked vs control cohort (others left out)."""
     cols = ["day", "instrument", "score_name", "cohort", "mean", "sd", "n"]
     if measures_df.empty:
         return pd.DataFrame(columns=cols)
     df = measures_df[(measures_df["level"] == "individual")
-                     & ~((measures_df["instrument"] == "esm_affect")
-                         & (measures_df["score_name"] == "total"))].copy()
+                     & measures_df["agent_id"].isin(shocked | controls)].copy()
     if df.empty:
         return pd.DataFrame(columns=cols)
     df["cohort"] = np.where(df["agent_id"].isin(shocked), "shocked", "control")

@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from llm_island.config import ConfigError, ExperimentConfig, expand_conditions, load_config
@@ -108,3 +110,174 @@ def test_empty_factor_values_is_config_error(smoke_dict):
     smoke_dict["factors"] = {"logic": []}
     with pytest.raises(ConfigError, match=r"factors\.logic"):
         build(smoke_dict)
+
+
+# --- review fixes: impossible and ambiguous input --------------------------------------
+
+
+@pytest.mark.parametrize("section, key", [("individual", "swls"), ("group", "cohesion")])
+def test_explicit_schedule_day_beyond_days_is_config_error(smoke_dict, section, key):
+    smoke_dict["measurement"][section][key] = [1, 99]
+    with pytest.raises(ConfigError, match=rf"measurement\.{section}\.{key}"):
+        build(smoke_dict)
+
+
+def test_probe_schedule_day_beyond_days_is_config_error(smoke_dict):
+    smoke_dict["measurement"]["attitude_probes"][0]["schedule"] = [3]
+    with pytest.raises(ConfigError, match=r"attitude_probes\[trust\]\.schedule"):
+        build(smoke_dict)
+
+
+def test_explicit_schedule_up_to_days_is_valid(smoke_dict):
+    smoke_dict["measurement"]["individual"]["swls"] = [1, 2]
+    assert build(smoke_dict).measurement.individual["swls"] == [1, 2]
+
+
+@pytest.mark.parametrize("fractions", [[-0.2, 1.2], [float("nan"), 1.0], [1.5, -0.5]])
+def test_mix_fraction_outside_unit_interval_is_config_error(smoke_dict, fractions):
+    for s, f in zip(smoke_dict["population"]["mix"], fractions):
+        s["fraction"] = f
+    with pytest.raises(ConfigError, match=r"population\.mix\.\d\.fraction"):
+        build(smoke_dict)
+
+
+def test_shorthand_and_full_path_factor_collision_is_config_error(smoke_dict):
+    smoke_dict["factors"] = {"logic": ["minimal", "esa"], "population.mix[*].logic": ["rational"]}
+    with pytest.raises(ConfigError, match=r"logic.*population\.mix\[\*\]\.logic"):
+        expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("a, b", [
+    ("population.mix[*].logic", "population.mix[0].logic"),
+    ("population.mix[1].logic", "population.mix[*].logic"),
+    ("logic", "population.mix[0].logic"),
+    ("population.mix", "population.mix[0].logic"),
+    ("population.mix[0]", "population.mix[0].logic"),
+    ("population", "population.mix[1].model"),
+    ("population.mix[0].logic", "population.mix[00].logic"),
+])
+def test_overlapping_factor_paths_are_config_errors(smoke_dict, a, b):
+    slices = smoke_dict["population"]["mix"]
+    values = {"logic": ["rational"], "population.mix": [slices]}
+    smoke_dict["factors"] = {a: values.get(a, ["rational"]), b: ["minimal"]}
+    with pytest.raises(ConfigError, match=rf"{re.escape(repr(a))} and {re.escape(repr(b))} overlap"):
+        expand_conditions(build(smoke_dict))
+
+
+def test_disjoint_factor_paths_on_one_list_are_allowed(smoke_dict):
+    smoke_dict["factors"] = {"population.mix[0].logic": ["minimal", "rational"],
+                             "population.mix[1].logic": ["esa"],
+                             "population.mix[*].model": ["mock"]}
+    conds = expand_conditions(build(smoke_dict))
+    assert [[s.logic for s in c.config.population.mix] for c in conds] == [
+        ["minimal", "esa"], ["rational", "esa"]]
+
+
+@pytest.mark.parametrize("path, values, setup", [
+    ("population.personas[*].age", [30, 40], lambda d: d["population"].update(personas=[])),
+    ("structure.groups[*].fraction", [0.2, 0.8], lambda d: d.update(structure={})),
+])
+def test_wildcard_over_empty_list_is_config_error(smoke_dict, path, values, setup):
+    setup(smoke_dict)
+    smoke_dict["factors"] = {path: values}
+    with pytest.raises(ConfigError, match=re.escape(path)):
+        expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("field, value", [
+    ("ticks_per_day", 0), ("tick_minutes", 0), ("start_hour", -1), ("start_hour", 24)])
+def test_clock_fields_out_of_range_are_config_errors(smoke_dict, field, value):
+    smoke_dict["shocks"] = []
+    smoke_dict[field] = value
+    with pytest.raises(ConfigError, match=field):
+        build(smoke_dict)
+
+
+def test_clock_rejects_zero_ticks_per_day():
+    from llm_island.world.clock import Clock
+
+    with pytest.raises(ValueError, match="ticks_per_day"):
+        Clock(0)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("max_participants", 1), ("max_turns", 0), ("max_conversations_per_location", -1)])
+def test_conversation_bounds_are_config_errors(smoke_dict, field, value):
+    smoke_dict["conversation"] = {field: value}
+    with pytest.raises(ConfigError, match=rf"conversation.*{field}"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("section, spec, field", [
+    ("groups", {"name": "G", "member": ["a00", "a01"]}, r"structure\.groups\.0\.member"),
+    ("workplaces", {"name": "W", "sise": 3}, r"structure\.workplaces\.0\.sise"),
+    ("households", {"size_rang": [1, 2]}, r"structure\.households\.size_rang"),
+])
+def test_structure_spec_typos_are_config_errors(smoke_dict, section, spec, field):
+    smoke_dict["structure"][section] = [spec] if section != "households" else spec
+    with pytest.raises(ConfigError, match=field):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("section, spec", [
+    ("households", {"size_range": [3, 2]}),
+    ("households", {"size_range": [0, 2]}),
+    ("workplaces", [{"name": "W", "fraction": 1.5}]),
+    ("groups", [{"name": "G", "size": -1}]),
+])
+def test_structure_spec_values_out_of_range_are_config_errors(smoke_dict, section, spec):
+    smoke_dict["structure"][section] = spec
+    with pytest.raises(ConfigError, match=rf"structure\.{section}"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("field", ["max_tokens", "structured_max_tokens", "temperature"])
+@pytest.mark.parametrize("value", [True, False])
+def test_boolean_is_not_a_model_number(smoke_dict, field, value):
+    smoke_dict["models"]["mock"][field] = value
+    with pytest.raises(ConfigError, match=rf"models\.mock\.{field}: expected a number, not true/false$"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("setup, where", [
+    (lambda d: d["population"].update(size=True), r"population\.size"),
+    (lambda d: d["population"]["mix"][0].update(fraction=True), r"population\.mix\.0\.fraction"),
+    (lambda d: d.update(days=True), r"days"),
+    (lambda d: d.update(seeds=[1, True]), r"seeds"),
+    (lambda d: d["structure"]["households"].update(size_range=[True, 3]), r"size_range"),
+    (lambda d: d["resources"][0].update(quantity=True), r"resources\.0\.quantity"),
+    (lambda d: d["shocks"][0].update(tick=False), r"shocks\.0\.tick"),
+    (lambda d: d["measurement"]["attitude_probes"][0].update(scale=[True, 7]), r"scale"),
+    (lambda d: d["runtime"].update(concurrency=True) if "runtime" in d
+     else d.update(runtime={"concurrency": True}), r"runtime\.concurrency"),
+])
+def test_boolean_is_not_a_number_anywhere(smoke_dict, setup, where):
+    setup(smoke_dict)
+    with pytest.raises(ConfigError, match=rf"{where}: expected a number, not true/false"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("setup, where", [
+    (lambda d: d["measurement"]["individual"].update(swls=True), r"measurement\.individual"),
+    (lambda d: d["measurement"]["group"].update(cohesion=[1, False]), r"measurement\.group"),
+    (lambda d: d["measurement"]["attitude_probes"][0].update(schedule=True),
+     r"measurement\.attitude_probes\.0\.schedule"),
+])
+def test_boolean_is_not_a_schedule(smoke_dict, setup, where):
+    setup(smoke_dict)
+    with pytest.raises(ConfigError, match=rf"{where}: expected a list of days or a schedule name, not true/false"):
+        build(smoke_dict)
+
+
+def test_max_tokens_must_be_positive(smoke_dict):
+    smoke_dict["models"]["mock"]["max_tokens"] = 0
+    with pytest.raises(ConfigError, match=r"models\.mock\.max_tokens: must be >= 1"):
+        build(smoke_dict)
+
+
+def test_whole_numbers_still_accepted_for_float_fields(smoke_dict):
+    smoke_dict["models"]["mock"].update(temperature=1, max_tokens=50, structured_max_tokens=1)
+    smoke_dict["population"]["mix"][0]["fraction"] = 0.5
+    smoke_dict["resources"][0].update(quantity=100, regen_per_day=0)
+    m = build(smoke_dict).models["mock"]
+    assert m.temperature == 1.0 and isinstance(m.temperature, float) and m.max_tokens == 50

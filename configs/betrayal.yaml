@@ -1,6 +1,8 @@
-# Betrayal: on day 5 a00 (Helen Okafor; planted, trusted, warm) secretly takes 40 from the Garden Club fund
-# (resource scoped to g00); two members, a01 and a02, discover it. Nobody else is told directly,
-# so any wider reaction travels by conversation.
+# Betrayal: on day 5 a00 (Helen Okafor; planted, trusted, warm) secretly takes up to 40 from the Garden Club
+# fund (resource scoped to g00; members can spend it before then, so the shock's `details.taken` and `ok`
+# record what was actually taken, and summary `shocks_failed` counts a theft from an empty fund). If the theft
+# succeeds, two members, a01 and a02, discover it; a theft from an empty fund tells nobody. Nobody else is told
+# directly, so any wider reaction travels by conversation.
 # Look at: intragroup_trust and cohesion for g00 (before vs after), hostile_rate, blame_gini (is a00 blamed?),
 # rumour-like spread via tone gossip flags, free_rider_index_mean, sociometric trust ratings of a00.
 

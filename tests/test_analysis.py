@@ -279,14 +279,21 @@ def test_psychometric_trajectories_cohorts():
         {"type": "measure", "agent_id": a, "day": 1, "tick": 7, "instrument": "swls",
          "level": "individual", "scores": {"total": v}} for a, v in [("a", 2), ("b", 4), ("c", 6)]
     ] + [{"type": "measure", "agent_id": "a", "day": 1, "tick": 3, "instrument": "esm_affect",
-          "level": "individual", "scores": {"anger": 2, "anxiety": 4, "happiness": 6, "total": 9}}])
-    out = psychometric_trajectories(m, {"a", "b"})
+          "level": "individual", "scores": {"anger": 2, "anxiety": 4, "happiness": 6}}]
+      + [{"type": "measure", "agent_id": "a", "day": 1, "tick": 7, "instrument": "bfi2s",
+          "level": "individual", "scores": {"extraversion": 3.0}}])
+    out = psychometric_trajectories(m, {"a", "b"}, {"c"})
     sw = out[out["instrument"] == "swls"].set_index("cohort")
     assert sw.loc["shocked", "mean"] == 3 and sw.loc["shocked", "n"] == 2
     assert sw.loc["control", "mean"] == 6
     assert "negative_affect" in set(out["score_name"]) and "total" not in set(
         out[out["instrument"] == "esm_affect"]["score_name"])
-    assert psychometric_trajectories(measures_to_long([]), set()).empty
+    assert set(out[out["instrument"] == "bfi2s"]["score_name"]) == {"extraversion"}
+    assert psychometric_trajectories(measures_to_long([]), set(), set()).empty
+    # agents in neither cohort are left out
+    out = psychometric_trajectories(m, {"a"}, {"c"})
+    sw = out[out["instrument"] == "swls"].set_index("cohort")
+    assert sw.loc["shocked", "n"] == 1 and sw.loc["control", "n"] == 1 and sw.loc["control", "mean"] == 6
 
 
 def _shock(kind, targets=("t1", "t2"), **details):
@@ -365,3 +372,127 @@ def test_summarize_run_on_bare_run(tmp_path):
     s = summarize_run(tmp_path)
     assert s["headline"]["parse_failures"] == 0 and s["headline"]["blame_gini"] == 0.0
     assert list(summarize_experiment(tmp_path)["seed"]) == [2]
+
+
+def _write_bare_run(run_dir, shock, swls):
+    """events.jsonl with one shock on day 2, assignment.json and swls totals for days 1-2."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    events = [{"type": "run_start", "condition": "c", "seed": 1},
+              {"type": "shock", "day": 2, "tick": 0, **shock}]
+    (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    (run_dir / "assignment.json").write_text(json.dumps({a: {} for a in swls}))
+    rows = [{"type": "measure", "agent_id": a, "day": d, "tick": 7, "instrument": "swls",
+             "level": "individual", "scores": {"total": v}} for a, v in swls.items() for d in (1, 2)]
+    (run_dir / "measures.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_control_cohort_is_the_logged_controls(tmp_path):
+    # a laid off; b employed and not targeted (control); c never employed (neither)
+    _write_bare_run(tmp_path, {"shock_type": "job_loss", "targets": ["a"], "controls": ["b"],
+                               "details": {}}, {"a": 2.0, "b": 4.0, "c": 7.0})  # fmt: skip
+    run = load_run(tmp_path)
+    assert run.shocked_cohort == {"a"} and run.control_cohort == {"b"}
+    s = summarize_run(tmp_path)
+    assert s["control_cohort"] == ["b"]
+    assert s["headline"]["swls_control_pre"] == 4.0 and s["headline"]["swls_control_post"] == 4.0
+    assert s["headline"]["swls_shocked_post"] == 2.0
+    traj = pd.read_csv(tmp_path / "metrics" / "trajectories.csv")
+    assert set(traj["cohort"]) == {"shocked", "control"}
+    assert traj[traj["cohort"] == "control"]["mean"].tolist() == [4.0, 4.0]
+
+
+def test_control_cohort_excludes_agents_shocked_by_another_shock(tmp_path):
+    _write_bare_run(tmp_path, {"shock_type": "mugging", "targets": ["a"], "controls": ["b", "c"],
+                               "details": {}}, {"a": 2.0, "b": 4.0, "c": 7.0})  # fmt: skip
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(ev.read_text() + json.dumps({"type": "shock", "day": 2, "tick": 1, "shock_type": "mugging",
+                                               "targets": ["c"], "controls": ["a", "b"], "details": {}}) + "\n")
+    run = load_run(tmp_path)
+    assert run.shocked_cohort == {"a", "c"} and run.control_cohort == {"b"}
+
+
+def test_without_shocks_everyone_is_a_control(tmp_path):
+    (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start"}) + "\n")
+    (tmp_path / "assignment.json").write_text(json.dumps({"a": {}, "b": {}}))
+    assert load_run(tmp_path).control_cohort == {"a", "b"}
+
+
+def test_rumour_reach_keeps_every_seed_of_a_repeated_id():
+    ev = pd.DataFrame([
+        {"type": "shock", "shock_type": "rumour", "day": 2, "tick": 0, "targets": ["a", "b"],
+         "details": {"id": "r"}},
+        {"type": "shock", "shock_type": "rumour", "day": 4, "tick": 0, "targets": ["c"],
+         "details": {"id": "r"}},
+        *({"type": "tick", "day": d, "tick": 8 * (d - 1)} for d in (1, 2, 3, 4)),
+    ])
+    out = rumour_reach(_tone([]).iloc[0:0], ev)
+    assert out.to_dict("records") == [{"rumour_id": "r", "day": 2, "reach": 2},
+                                      {"rumour_id": "r", "day": 3, "reach": 2},
+                                      {"rumour_id": "r", "day": 4, "reach": 3}]
+
+
+def test_ostracism_ignores_conversations_without_utterances():
+    ev = pd.DataFrame([
+        {"type": "tick", "day": 1, "tick": 0, "locations": {"a": "p", "b": "p"}},
+        {"type": "conversation", "day": 1, "tick": 0, "participant_ids": ["a", "b"], "utterances": []},
+    ])
+    out = ostracism_index(ev, 5).set_index("agent_id")
+    assert out.loc["a", "incoming_before"] == 0 and out.loc["b", "incoming_before"] == 0
+
+
+def test_summary_records_analyzer_version(smoke_run):
+    from llm_island.analysis.summary import ANALYZER_VERSION
+
+    _, run_dir = smoke_run
+    assert summarize_run(run_dir)["analyzer_version"] == ANALYZER_VERSION
+
+
+@pytest.mark.parametrize("version", [None, -1])
+def test_summary_from_another_analyzer_is_recomputed(tmp_path, version):
+    import os
+
+    run = tmp_path / "exp" / "c" / "seed_1"
+    run.mkdir(parents=True)
+    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    (run / "metrics").mkdir()
+    stale = {"headline": {"blame_gini": 0.99}}
+    if version is not None:
+        stale["analyzer_version"] = version
+    sj = run / "metrics" / "summary.json"
+    sj.write_text(json.dumps(stale))
+    later = (run / "events.jsonl").stat().st_mtime + 100
+    os.utime(sj, (later, later))  # newer than the run's events
+    df = summarize_experiment(tmp_path / "exp")
+    assert df["blame_gini"].tolist() == [0.0]
+    assert "analyzer_version" in json.loads(sj.read_text())
+
+
+def test_fresh_summary_of_this_analyzer_is_reused(tmp_path):
+    import os
+
+    from llm_island.analysis.summary import ANALYZER_VERSION
+
+    run = tmp_path / "exp" / "c" / "seed_1"
+    run.mkdir(parents=True)
+    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    (run / "metrics").mkdir()
+    sj = run / "metrics" / "summary.json"
+    sj.write_text(json.dumps({"analyzer_version": ANALYZER_VERSION, "headline": {"blame_gini": 0.5}}))
+    later = (run / "events.jsonl").stat().st_mtime + 100
+    os.utime(sj, (later, later))
+    assert summarize_experiment(tmp_path / "exp")["blame_gini"].tolist() == [0.5]
+
+
+def test_summary_lists_each_shock_and_counts_failed_ones(tmp_path):
+    rows = [{"type": "run_start", "condition": "c", "seed": 1},
+            {"type": "shock", "shock_type": "betrayal", "day": 5, "tick": 32, "targets": [],
+             "controls": [], "details": {"agent": "a0", "resource": "fund", "requested": 40,
+                                         "taken": 0.0, "ok": False, "reason": "empty"}},
+            {"type": "shock", "shock_type": "mugging", "day": 6, "tick": 40, "targets": ["a1"],
+             "controls": ["a2"], "details": {"items": {"a1": "phone"}}}]
+    (tmp_path / "events.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    s = summarize_run(tmp_path)
+    assert s["shocks"] == [
+        {"shock_type": "betrayal", "day": 5, "tick": 32, "n_targets": 0, "ok": False, "taken": 0.0},
+        {"shock_type": "mugging", "day": 6, "tick": 40, "n_targets": 1, "ok": True}]
+    assert s["headline"]["shocks_failed"] == 1

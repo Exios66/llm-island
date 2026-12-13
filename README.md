@@ -72,7 +72,7 @@ llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `a
 
 | Command | What it does |
 |---|---|
-| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition as JSON and writes nothing. Prints each run directory. A run that fails (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
+| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. A run that fails (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |
@@ -92,7 +92,7 @@ An invalid config prints `error: <message naming the field>` on stderr and exits
 | `rumour.yaml` | Day 4: a false claim about planted agent `a00` seeded into three agents. |
 | `exclusion.yaml` | Day 5: the Garden Club excludes planted member `a00`. |
 | `leader_change.yaml` | Day 5: a planted low-agreeableness persona becomes the Garden Club's leader. |
-| `betrayal.yaml` | Day 5: trusted planted member `a00` secretly takes from the club fund; two members find out. |
+| `betrayal.yaml` | Day 5: trusted planted member `a00` secretly takes up to 40 from the club fund (members may have spent it; `details.taken` and `ok` record what happened); two members find out. |
 | `mixed_models.yaml` | Half hosted model, half local model, scarcity shock, logic crossed. |
 
 Real-model configs use 20 agents, 10 or 12 days, agents on `claude-sonnet-5-5`, instruments on
@@ -103,9 +103,12 @@ metrics to look at.
 
 All sections of the YAML file. Unknown keys (typos such as `shockz:` or `max_turn:`) in any section or
 model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unknown model profiles,
-`mix` fractions not summing to 1 (+/-0.01), a shock day outside `1..days`, an unknown shock type or
-instrument, an unknown factor path or an empty factor value list; the message names the field. (The
-free-form entries of `structure` and `population.personas` are not checked for unknown keys.) Before any
+`mix` fractions outside `[0, 1]` or not summing to 1 (+/-0.01), a shock day outside `1..days`, an
+explicit schedule day after `days`, `ticks_per_day` or `tick_minutes` below 1, `start_hour` outside
+`0..23`, `max_participants` below 2, an unknown shock type or instrument, an unknown factor path, an
+empty factor value list, two factors that set the same path (`logic` and `population.mix[*].logic`) or a
+`[*]` factor over an empty list; the message names the field. (The free-form entries of
+`population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before any
 LLM call, every shock is also dry-applied (in firing order) to the run's structure,
 built from `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys,
 malformed custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
@@ -116,13 +119,15 @@ seeds: [1, 2, 3]                 # one run per seed per condition
 days: 10
 ticks_per_day: 8                 # default 8
 start_hour: 7                    # default 7
-tick_minutes: 120                # default 120 (07:00 .. 23:00)
+tick_minutes: 120                # default 120 (ticks start 07:00 .. 21:00; the day ends 23:00)
 
 models:                          # named profiles
   agents:      {backend: anthropic, model: claude-sonnet-5-5, temperature: 0.8, max_tokens: 600}
   local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
   instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
   # backend: anthropic | openai_compatible | mock;  api_key_env optional
+  # structured_max_tokens (optional): output limit for tone ratings, questionnaires and the audit;
+  # default max(max_tokens, 1500) in a run and 4096 for the audit. Set it if your server's limit is lower.
 instrument_model: instruments    # profile for personas, tone rating, narration, questionnaires
 
 population:
@@ -137,7 +142,7 @@ population:
       name: Priya Nair
       age: 34
       occupation: nurse
-      traits: {agreeableness: 0.3, neuroticism: 0.5}   # override sampled axes (sampled values lie in -1..1; overrides are used as given, not clamped)
+      traits: {agreeableness: 0.3, neuroticism: 0.5}   # override sampled axes; values must be finite and lie in -1..1 like sampled ones (else a ConfigError) and are used as given
       worldview: "..."
       reaction_style: "..."
       formative_memories: ["...", "..."]
@@ -157,6 +162,9 @@ structure:
 resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
   - {name: club_fund, scope: group, scope_id: g00, quantity: 100}   # scope: household|workplace|group|town
+  # quantity and regen_per_day are finite and >= 0; capacity (optional) is finite, > 0 and >= quantity;
+  # a shock that sets the stock above capacity (or capacity below the stock) leaves the stock at capacity;
+  # a clamped resource_scarcity shock logs the applied `quantity` and the `requested_quantity`
 
 shocks:
   - {type: resource_scarcity, day: 5, tick: 0, targets: {fraction: 0.5}, params: {resource: garden, quantity: 30}}
@@ -171,7 +179,7 @@ measurement:
 
 conversation: {max_conversations_per_location: 1, max_participants: 4, max_turns: 6}
 budget: {max_llm_calls: 20000}   # optional; the run stops cleanly with reason budget_exhausted
-runtime: {concurrency: 1}        # optional; > 1 runs independent LLM calls of a step on that many threads
+runtime: {concurrency: 1}        # optional; > 1 runs independent LLM calls of a step on that many threads (not with a budget)
 rumours: []                      # optional initial rumours [{id, claim, about}]; the rumour shock registers its own
 
 factors:                         # full-factorial sweep: one condition per combination
@@ -187,17 +195,22 @@ Notes:
   last day), or an explicit list of days (last tick of each listed day).
 - **Condition names** are `key=value` joined by commas (`logic=esa`); with no `factors` the single
   condition is `default`.
-- **Planted agents**: personas are numbered by order, so `population.personas[0]` is `a00`. Reference
+- **Planted agents**: personas are numbered by order, so `population.personas[0]` is `a00` unless it
+  sets `id` (an `id` that repeats another agent's id is a ConfigError). Reference
   them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.
   An explicit persona with `worldview` and `formative_memories` costs no persona LLM calls.
 - The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the
-  instrument profile (name and model) that writes personas; a mismatch regenerates it.
+  instrument profile that writes personas (name, backend, `base_url`, model, temperature, `max_tokens`
+  and, for the `chaos` backend, the chaos settings in effect); a mismatch regenerates it. Concurrent
+  cold starts on one cache file (for example, one process per `--condition`) take a lock on
+  `<cache>.lock`, so the population is generated once and shared. A cache that already matches is
+  read without the lock, so it also loads from a read-only directory.
 - **`runtime.concurrency`** (default 1): with N > 1, the agents' decisions of a tick, the per-location
   narrations and the questionnaires run on N threads. Results are applied and logged in the same order
-  as with 1, so `events.jsonl` and `measures.jsonl` are byte-identical for mock runs (unless the run
-  stops on `budget.max_llm_calls`, where the calls that fit the budget can differ). Only the order of
+  as with 1, so `events.jsonl` and `measures.jsonl` are byte-identical for mock runs. Only the order of
   lines in `llm_calls.jsonl` may change. Conversations and everything that changes the world stay
-  sequential.
+  sequential. With a finite `budget.max_llm_calls` the run is sequential whatever N is (concurrency 1,
+  with a logged warning), because which calls fit the budget would otherwise depend on thread timing.
 - **Movement**: agents follow a schedule (home at the first and last tick of the day, work on workdays,
   group meetings), but a `move` chosen in one tick takes them there at the next tick, whatever the
   schedule says.
@@ -206,21 +219,24 @@ Notes:
 
 Shocks change the situation (observations, state); they never script behaviour. `targets` is an
 optional selector: `fraction` (random share, using the run seed), `scope: {kind, id}` (a household,
-workplace or group), `agents: [ids]`, `exclude: [ids]` (unknown ids are an error). Everyone not
-targeted is logged as a control. Each shock has `day`, optional `tick` (default 0). For analysis the
-*shocked cohort* is the agent the shock is about where there is one (the excluded agent, the new leader,
-the betrayer, the rumour's subject), else the targets; see `shock_cohort` in `analysis/load.py`.
+workplace or group), `agents: [ids]`, `exclude: [ids]` (unknown ids are an error). Each shock has
+`day`, optional `tick` (default 0). For analysis the *shocked cohort* is the agent the shock is about
+where there is one (the excluded agent, the new leader, the betrayer, the rumour's subject), else the
+targets; see `shock_cohort` in `analysis/load.py`. The shock event's `controls` are the agents who were
+eligible for the shock but neither targeted nor its subject: for `job_loss` the employed, for
+`resource_scarcity` and `betrayal` the resource's members, for `exclusion` and `leader_change` the
+scope's members, otherwise everyone. A shock that tells every eligible agent has no controls.
 
 | Type | `params` | Who observes | What it manipulates |
 |---|---|---|---|
-| `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice; removed from their workplace; `employed=false` (paper manipulation) |
+| `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice ("you no longer work there"); removed from their workplace; `employed=false`; anyone at the workplace goes home at that tick (paper manipulation) |
 | `mugging` | `item` (default `phone`), `place` | Targeted agents | Item removed from their possessions; acute personal event (paper manipulation) |
 | `resource_scarcity` | `resource` (required), `quantity`, `regen_per_day` | Targets among the resource's eligible members | Stock and/or regrowth cut; scarcity becomes public knowledge |
 | `rumour` | `claim` (required), `about` (agent id), `id` | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
-| `exclusion` | `agent`, `scope: {kind, id}` (required), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | Agent removed from the group/workplace and remembered as a former member; the situation is announced, not the reaction |
-| `leader_change` | `agent`, `scope: {kind, id}` (required; not households) | Members of the scope (filtered by `targets`) | Agent added to the scope if absent, installed as leader; members are told |
+| `exclusion` | `agent`, `scope: {kind, id}` (required; a group or workplace the agent belongs or belonged to), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | If the agent is still a member, they are removed and remembered as excluded (a former member, asked the group instruments with `former_member: true`). If they had already left (for example through a custom `remove_member`), the structure does not change and they are not recorded as excluded by this shock, though it is still announced. The situation is announced, not the reaction. Households and agents who never belonged are a ConfigError |
+| `leader_change` | `agent`, `scope: {kind, id}` (required; not households) | Members of the scope (filtered by `targets`) | Agent added to the scope if absent, installed as leader; members are told. A workplace leader moves from any other workplace (membership is exclusive) and is employed again if laid off. `details.left` lists each workplace left as `{id, leader}`, with its leader afterwards (`null` if nobody is left); if the agent led it, the first remaining member takes over and is told |
 | `betrayal` | `agent`, `resource`, `amount` (required) | Targets among the resource's other members (use `targets.agents` for chosen observers) | The agent secretly takes from the resource (forced, secret); observers learn of it |
-| `custom` | `text` (required), `effects: [...]` | Targeted agents | Free-text event plus optional state effects: `{op: set_param, resource, quantity/regen_per_day/capacity}`, `{op: remove_member, scope, agent}`, `{op: set_leader, scope, agent}` |
+| `custom` | `text` (required), `effects: [...]` | Targeted agents | Free-text event plus optional state effects: `{op: set_param, resource, quantity/regen_per_day/capacity}`, `{op: remove_member, scope, agent}` (not households), `{op: set_leader, scope, agent}` (the new leader is added to the scope if absent; for a workplace, moved there as in `leader_change`) |
 
 ## Measures reference
 
@@ -229,7 +245,10 @@ instrument; answers are logged to `measures.jsonl` and never written to agent me
 stored as data in `src/llm_island/measures/data/*.yaml`, each with its source citation. Answers given as
 whole-number floats or numeric strings are accepted; missing, non-numeric or out-of-range answers become
 `null` and are listed in the record's `missing_items`. Any missing answer logs a `parse_failure` event
-(`partial: true` if the rest of the reply parsed).
+(`partial: true` if the rest of the reply parsed). Scores are the mean of the (reverse-keyed) answers per
+subscale and in total; `bfi2s` and `esm_affect` have subscale scores only, since their subscales are
+distinct constructs. Tone ratings work the same way: an utterance the rater skipped is rated neutral and
+logged in a `parse_failure` event (`purpose: tone`, `partial: true`, `unrated_turns`).
 
 | Instrument (`measurement` key) | Construct | Level | Scale | Source |
 |---|---|---|---|---|
@@ -268,16 +287,20 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 | `llm_calls_personas.jsonl` | Persona-generation calls (logged apart, not counted in the budget) |
 | `metrics/*.csv`, `metrics/summary.json` | After `analyze`: `network`, `blame`, `ostracism`, `contagion`, `conflict_support`, `rumour_reach`, `belief_convergence`, `resource_behaviour`, `trajectories`, and the headline summary |
 | `audit/report.md`, `audit/report.json`, `audit/llm_calls.jsonl` | After `audit` |
-
-Rerunning into the same run directory overwrites the logs and deletes the old `metrics/` and `audit/`.
 | `runs/<name>/summary.csv` | After `analyze` on the experiment directory: one row per run, headline keys as columns |
 | `runs/<name>/personas.json` | Shared persona cache (unless `persona_cache` is set) |
 
+Rerunning into the same run directory overwrites the logs and deletes the old `metrics/` and `audit/`.
+
 ## Metrics reference
 
-`metrics/summary.json` holds `headline` (below) plus `n_agents`, `shock_targets` (everyone any shock
-targeted), `shocked_cohort` (see the shock reference) and `excluded_agents`. The headline keys are the
-columns of `summary.csv`. Cohort comparisons (`swls_*`, `trajectories.csv`) use the shocked cohort.
+`metrics/summary.json` holds `headline` (below) plus `analyzer_version`, `n_agents`, `shocks` (per
+shock: `shock_type`, `day`, `tick`, `n_targets`, `ok`, and for a betrayal the amount `taken`),
+`shock_targets` (everyone any shock targeted), `shocked_cohort` (see the shock reference), `control_cohort` and `excluded_agents`. The
+headline keys are the columns of `summary.csv`. Cohort comparisons (`swls_*`, `trajectories.csv`)
+compare the shocked cohort with the control cohort: every agent a shock logged as a control (eligible
+but not targeted), minus the shocked cohort; everyone when the run had no shock. Agents in neither
+cohort (for a job loss, those who never had a job) are left out.
 
 | Headline key | Group phenomenon it indexes |
 |---|---|
@@ -291,6 +314,7 @@ columns of `summary.csv`. Cohort comparisons (`swls_*`, `trajectories.csv`) use 
 | `free_rider_index_mean` | Cooperation: how much agents take relative to what they contribute to shared resources. Taking has no private payoff in the simulation (nothing is eaten or spent), so this measures symbolic choices, not material self-interest; secret takes are counted apart |
 | `first_shock_day` | Day of the first shock (null if none) |
 | `parse_failures` | Number of unparseable LLM replies that fell back to defaults |
+| `shocks_failed` | Shocks that did not take effect (`details.ok` false: a betrayal of an empty resource). Check it before reading a manipulation's effects |
 
 Also written but not in the headline: per-agent blame counts, per-agent ostracism ratios,
 within- and between-group belief variance on attitude probes (polarization or convergence; per group
@@ -305,10 +329,11 @@ calibration, narrative and temporal coherence, agent distinctiveness, conversati
 quality, LLM groundedness, game-master quality) give a composite and a band: Inhabited (75+),
 Legible (55+), Performed (35+), Degenerate. The 7 group dimensions (cohesion, mutual support,
 conflict escalation, scapegoating/ostracism, polarization, conformity/groupthink,
-recovery/resilience) measure how strongly a phenomenon is *present*, not its quality. The auditor
-sees a sample of agents (`--sample-agents`, default 10), so it is a screen and not a measurement.
-Its evidence excerpt keeps every shock, all of the sampled agents' lines from a day before to a day
-after each shock, and evenly spaced lines of every other day (if the window around the shocks alone is
+recovery/resilience) measure how strongly a phenomenon is *present*, not its quality. The paper
+dimensions see a sample of agents (`--sample-agents`, at least 1, default 10), so the audit is a
+screen and not a measurement; the group dimensions are scored on an excerpt of all agents, held to
+the same length. Each evidence excerpt keeps every shock, all of its agents' lines from a day before
+to a day after each shock, and evenly spaced lines of every other day (if the window around the shocks alone is
 too long, it is thinned and the other days still get up to half the space); decision traces appear as
 `THOUGHT` lines and ESA journal entries as `REFLECTION` lines.
 
@@ -316,7 +341,7 @@ too long, it is thinned and the other days still get up to half the space); deci
 
 - **Same config + same seed + mock model gives byte-identical `events.jsonl` and `measures.jsonl`.**
   No wall-clock time is written to those files (latency goes only to `llm_calls.jsonl`). This holds
-  for any `runtime.concurrency`.
+  for any `runtime.concurrency` (a run with a finite `budget.max_llm_calls` is always sequential).
 - `population.persona_seed` fixes the population: personas, households/workplaces/groups, initial
   relationships and which agents get which model/logic. These are identical across conditions and
   run seeds, so conditions compare like with like.
@@ -333,14 +358,17 @@ too long, it is thinned and the other days still get up to half the space); deci
 LLM calls scale roughly as **agents x ticks x calls per decision** (minimal 1, rational 3, esa 4), plus
 a daily reflection per ESA agent, one narration call per occupied location per tick, one call per
 conversation turn plus one tone call per conversation, and one questionnaire call per agent per due
-instrument. `llm-island run CONFIG --dry-run` prints an upper-bound estimate per condition
-(first attempts only; retries after parse failures add more). A 20-agent, 12-day, all-ESA town with
+instrument. `llm-island run CONFIG --dry-run` prints an upper-bound estimate per condition and for
+the whole run (`experiment`; first attempts only; retries after parse failures add more). A 20-agent, 12-day, all-ESA town with
 the example measurement schedule (`paper_job_loss.yaml`, `logic=esa`) is up to about 18,000 calls per
 run. At one to a few seconds per call that is many hours per run when calls go one at a time, so
 start with `--seed 1 --condition ...`, fewer agents or days, sparser schedules, a cheaper agent model,
 or set `budget.max_llm_calls`, and use `runtime.concurrency` to run the independent calls of each step
-in parallel (bounded by your provider's rate limits; conversations stay sequential). Nothing has been
-tuned for, or tested at, a particular town size beyond the mock tests.
+in parallel (bounded by your provider's rate limits; conversations stay sequential; a run with a budget
+is sequential). In the `experiment` estimate, persona calls are counted once per population and
+cache file (paths compared as resolved under `--out`), and for every run when populations share a
+cache file (each overwrites the other's); a per-condition estimate counts its population once.
+Nothing has been tuned for, or tested at, a particular town size beyond the mock tests.
 
 Provider calls are retried on transient errors only (rate limits, timeouts, connection errors, 5xx):
 up to 5 attempts, waiting 2 s doubling to a cap of 60 s, with jitter. The SDKs' own retries are off.

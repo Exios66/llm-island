@@ -37,6 +37,9 @@ class RunData:
     excluded_agents: set[str]
     shocked_cohort: set[str] = field(default_factory=set)
     agents: list[str] = field(default_factory=list)
+    # Agents logged as controls by any shock (eligible but not targeted), minus the shocked
+    # cohort; everyone when the run had no shock.
+    control_cohort: set[str] = field(default_factory=set)
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -140,10 +143,12 @@ def load_run(run_dir: str | Path) -> RunData:
     shock_events = [e for e in events_rows if e.get("type") == "shock"]
     shock_targets: set[str] = set()
     cohort: set[str] = set()
+    controls: set[str] = set()
     excluded: set[str] = set()
     for e in shock_events:
         shock_targets |= set(e.get("targets") or [])
         cohort |= set(shock_cohort(e))
+        controls |= set(e.get("controls") or [])
         if e.get("shock_type") == "exclusion" and (e.get("details") or {}).get("agent"):
             excluded.add(e["details"]["agent"])
 
@@ -164,4 +169,5 @@ def load_run(run_dir: str | Path) -> RunData:
         excluded_agents=excluded,
         shocked_cohort=cohort,
         agents=sorted(assignment),
+        control_cohort=(controls - cohort) if shock_events else set(assignment),
     )

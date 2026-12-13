@@ -91,9 +91,28 @@ def test_dry_run_prints_estimate_no_files(tmp_path):
     r = CliRunner().invoke(main, ["run", str(CONFIGS / "paper_job_loss.yaml"), "--out", str(out), "--dry-run"])
     assert r.exit_code == 0, r.output
     est = json.loads(r.output)
-    assert set(est) == {"logic=minimal", "logic=rational", "logic=esa"}
+    conds = {"logic=minimal", "logic=rational", "logic=esa"}
+    assert set(est) == conds | {"experiment"}
     assert est["logic=esa"]["total"] > est["logic=minimal"]["total"] > 0
+    # The experiment estimate generates the shared population once, not once per condition.
+    personas = est["logic=esa"]["personas"]
+    assert est["experiment"]["personas"] == personas > 0
+    assert est["experiment"]["total"] == sum(est[c]["total"] for c in conds) - 2 * personas
     assert not out.exists()
+
+
+def test_dry_run_experiment_estimate_counts_a_shared_cache_file_per_run(tmp_path, smoke_dict):
+    smoke_dict["seeds"] = [1, 2]
+    smoke_dict["factors"] = {"population.size": [4, 8]}  # two populations, one default file
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    args = ["run", str(path), "--out", str(tmp_path / "runs"), "--dry-run"]
+    est = json.loads(CliRunner().invoke(main, args).output)
+    assert est["size=4"]["personas"] == 2 * 4 and est["size=8"]["personas"] == 2 * 8
+    assert est["experiment"]["personas"] == 2 * 2 * (4 + 8) and est["experiment"]["runs"] == 4
+    sel = json.loads(CliRunner().invoke(main, args + ["--condition", "size=8", "--seed", "3"]).output)
+    assert set(sel) == {"size=8", "experiment"} and sel["experiment"]["runs"] == 1
+    assert sel["experiment"]["personas"] == 2 * 8
 
 
 def test_run_unknown_condition_exit_2(tmp_path):
@@ -101,3 +120,99 @@ def test_run_unknown_condition_exit_2(tmp_path):
                                   "--condition", "nope"])
     assert r.exit_code == 2
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("profile, expected", [
+    ({"backend": "mock", "structured_max_tokens": 512}, 512),
+    ({"backend": "mock"}, 4096),
+])
+def test_audit_uses_structured_max_tokens(tmp_path, monkeypatch, profile, expected):
+    from llm_island.audit import auditor
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load((CONFIGS / "smoke_mock.yaml").read_text())
+    cfg["days"] = 1
+    cfg["shocks"] = []
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    resolved["models"][resolved["instrument_model"]] = profile
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    seen = []
+    real = auditor.complete_json
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("max_tokens"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "complete_json", spy)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "3"])
+    assert r.exit_code == 0, r.output
+    assert seen and set(seen) == {expected}
+
+
+def test_audit_rejects_zero_sample_agents_before_touching_old_logs(tmp_path):
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load((CONFIGS / "smoke_mock.yaml").read_text())
+    cfg["days"] = 1
+    cfg["shocks"] = []
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    (run_dir / "audit").mkdir()
+    old = run_dir / "audit" / "llm_calls.jsonl"
+    old.write_text('{"old": true}\n')
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "0"])
+    assert r.exit_code == 2
+    assert "--sample-agents" in r.output
+    assert old.read_text() == '{"old": true}\n'
+
+
+_UNUSED_LOCAL_PROFILE = """
+name: t
+seeds: [1]
+days: 1
+models:
+  agents: {backend: mock}
+  local: {backend: openai_compatible, base_url: "http://localhost:1/v1", model: x}
+  instruments: {backend: mock}
+instrument_model: instruments
+population:
+  size: 3
+  mix: [{fraction: 1.0, model: agents, logic: minimal}]
+"""
+
+
+@pytest.fixture
+def no_openai(monkeypatch):
+    import builtins
+
+    real = builtins.__import__
+
+    def fake(name, *args, **kwargs):
+        if name == "openai" or name.startswith("openai."):
+            raise ImportError("no openai")
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake)
+
+
+def test_personas_builds_only_the_instrument_profile(tmp_path, no_openai):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(_UNUSED_LOCAL_PROFILE)
+    r = CliRunner().invoke(main, ["personas", str(cfg), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 0, r.output
+    assert "3 personas cached" in r.output
+
+
+def test_audit_builds_only_the_audit_profile(tmp_path, no_openai):
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    resolved["models"]["local"] = {"backend": "openai_compatible",
+                                   "base_url": "http://localhost:1/v1", "model": "x"}
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert "composite:" in r.output

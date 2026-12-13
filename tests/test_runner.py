@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -597,6 +598,27 @@ def test_validate_checks_resource_scope_and_explicit_members(smoke_dict):
         validate_run_config(cfg_of(smoke_dict))
 
 
+@pytest.mark.parametrize("personas, match", [
+    ([{"id": "a01"}], r"population\.personas\[0\]\.id: duplicate agent id 'a01'"),
+    ([{}, {"id": "a00"}], r"population\.personas\[1\]\.id: duplicate agent id 'a00'"),
+    ([{"id": 7}], r"population\.personas\[0\]\.id: must be a non-empty string"),
+])
+def test_validate_rejects_bad_planted_ids(smoke_dict, personas, match):
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["population"]["personas"] = personas
+    with pytest.raises(ConfigError, match=match):
+        validate_run_config(cfg_of(smoke_dict))
+
+
+def test_validate_accepts_unique_planted_id(smoke_dict):
+    from llm_island.sim.runner import agent_ids, validate_run_config
+
+    smoke_dict["population"]["personas"] = [{"id": "zed"}]
+    validate_run_config(cfg_of(smoke_dict))
+    assert agent_ids(cfg_of(smoke_dict)) == ["a01", "a02", "a03", "a04", "a05", "zed"]
+
+
 class DropsAnswers:
     """Mock-backed client whose questionnaire replies miss one item and garble another."""
 
@@ -638,6 +660,37 @@ def test_partial_questionnaire_logged_as_partial_parse_failure(smoke_dict, tmp_p
     assert set(agent.client.max_tokens) == {1500}  # max(profile max_tokens, 1500)
     others = [m for m in read_jsonl(run / "measures.jsonl") if m["agent_id"] != "a00"]
     assert all(m["missing_items"] == [] for m in others)
+
+
+class RatesFirstTurnOnly:
+    """Mock-backed instrument client whose tone replies rate only the first utterance."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = inner.name
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        resp = self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id)
+        if purpose == "tone":
+            ratings = json.loads(resp.text)["ratings"][:1]
+            resp = LLMResponse(json.dumps({"ratings": ratings}), "stub", 1, 1, 0.0)
+        return resp
+
+
+def test_partial_tone_rating_logged_as_partial_parse_failure(smoke_dict, tmp_path):
+    smoke_dict["structure"]["households"] = {"size_range": [6, 6]}  # everyone together at tick 0
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    gm.instrument_client = RatesFirstTurnOnly(gm.instrument_client)
+    for tick in range(8):
+        gm.step(tick)
+    logger.close()
+    convs = {e["id"]: e for e in events_of(tmp_path / "run", "conversation")}
+    fails = [e for e in events_of(tmp_path / "run", "parse_failure") if e["purpose"] == "tone"]
+    multi = [c for c in convs.values() if len(c["utterances"]) > 1]
+    assert multi and len(fails) == len(multi)
+    for e in fails:
+        n = len(convs[e["conversation_id"]]["utterances"])
+        assert e["partial"] is True and e["unrated_turns"] == list(range(1, n))
 
 
 # --- order, secrecy, conversation context ------------------------------------------------
@@ -749,11 +802,14 @@ class FailsAt:
     def __init__(self, inner, n):
         self.inner, self.n, self.name = inner, n, inner.name
         self.seen = 0
+        self._lock = threading.Lock()  # runs with concurrency > 1 call from several threads
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         if purpose == "narration":
-            self.seen += 1
-            if self.seen >= self.n:
+            with self._lock:
+                self.seen += 1
+                explode = self.seen >= self.n
+            if explode:
                 raise RuntimeError("provider exploded")
         return self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id,
                                    max_tokens=max_tokens)  # fmt: skip
@@ -824,3 +880,208 @@ def test_rerun_clears_stale_metrics_and_audit(smoke_dict, tmp_path):
     os.utime(sj, (ev.stat().st_mtime - 100, ev.stat().st_mtime - 100))
     assert summarize_experiment(tmp_path / "smoke")["blame_gini"].tolist() == \
         first["blame_gini"].tolist()  # older than events.jsonl: recomputed
+
+
+# --- review fixes: job loss, estimates, structured tokens, budget --------------------------
+
+
+def test_laid_off_worker_at_workplace_is_sent_home(smoke_dict, tmp_path):
+    smoke_dict["shocks"] = [{"type": "job_loss", "day": 1, "tick": 2, "targets": {"fraction": 1.0}}]
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    wp = gm.world.structure.workplaces[0]
+    workers = list(wp.member_ids)
+    for a in gm.world.agents.values():
+        a.logic = Recording()
+    for tick in range(3):
+        gm.step(tick)
+    logger.close()
+    ticks = {e["tick"]: e["locations"] for e in events_of(tmp_path / "run", "tick")}
+    assert all(ticks[1][a] == wp.location_id for a in workers)  # at work when the notice comes
+    assert all(ticks[2][a] == gm.homes[a] for a in workers)  # sent home at the shock's tick
+    assert not any(a in wp.member_ids for a in workers)
+
+
+def test_estimate_counts_personas_per_distinct_population(smoke_dict):
+    smoke_dict["factors"] = {"population.size": [4, 8]}
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * (4 + 8)
+    smoke_dict["factors"] = {"logic": ["minimal", "esa"]}  # same population in both conditions
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * 6
+
+
+def test_estimate_counts_personas_once_per_cache_file_and_population(smoke_dict):
+    smoke_dict["seeds"] = [1, 2, 3]
+    smoke_dict["factors"] = {"logic": ["minimal", "esa"]}  # one population, one file, 6 runs
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * 6
+    smoke_dict["factors"] = {"population.persona_cache": ["p.json", "./p.json"]}  # the same file
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * 6
+
+
+def test_estimate_counts_personas_per_cache_file(smoke_dict, tmp_path):
+    # Same population, different cache files: each file is filled by its own generation.
+    smoke_dict["seeds"] = [1, 2, 3]
+    smoke_dict["factors"] = {"population.persona_cache": [str(tmp_path / "a.json"),
+                                                          str(tmp_path / "b.json")]}
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * (2 * 6)
+
+
+def test_estimate_sees_an_explicit_path_to_the_default_cache_file(smoke_dict, tmp_path, monkeypatch):
+    # One condition names the default file (<out>/<name>/personas.json) explicitly, the other
+    # uses it by default: the same file and population, so one generation in all.
+    monkeypatch.chdir(tmp_path)
+    smoke_dict["seeds"] = [1, 2, 3]
+    smoke_dict["factors"] = {"population.persona_cache": ["out/./smoke/personas.json", None]}
+    assert estimate_calls(cfg_of(smoke_dict), out_dir="out")["personas"] == 2 * 6
+    assert estimate_calls(cfg_of(smoke_dict), out_dir=tmp_path / "out")["personas"] == 2 * 6
+    assert estimate_calls(cfg_of(smoke_dict), out_dir="elsewhere")["personas"] == 2 * (2 * 6)
+
+
+def test_estimate_selects_conditions_and_replaces_seeds_like_run_experiment(smoke_dict):
+    smoke_dict["factors"] = {"population.size": [4, 8]}
+    cfg = cfg_of(smoke_dict)
+    one = estimate_calls(cfg, conditions=["size=4"], seeds=[1, 2])
+    assert one["runs"] == 2 and one["personas"] == 2 * 4  # one population in the file: once
+    assert estimate_calls(cfg, seeds=[1, 2])["personas"] == 2 * 2 * (4 + 8)
+    with pytest.raises(ConfigError, match="conditions"):
+        estimate_calls(cfg, conditions=["size=5"])
+
+
+@pytest.mark.parametrize("cache", [None, "shared.json"])
+def test_estimate_counts_personas_per_run_when_populations_share_a_cache_file(smoke_dict, cache):
+    # Two populations take turns overwriting one file (the default exp_dir/personas.json, or an
+    # explicit one), so any run can regenerate: the upper bound counts every run.
+    smoke_dict["seeds"] = [1, 2, 3]
+    if cache:
+        smoke_dict["population"]["persona_cache"] = cache
+    smoke_dict["factors"] = {"population.size": [4, 8]}
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 3 * 2 * (4 + 8)
+
+
+def test_estimate_skips_persona_calls_planted_personas_do_not_need(smoke_dict):
+    smoke_dict["population"]["personas"] = [
+        {"worldview": "w", "formative_memories": ["m"]},  # no calls
+        {"worldview": "w"},                                # memories only
+    ]
+    assert estimate_calls(cfg_of(smoke_dict))["personas"] == 0 + 1 + 2 * 4
+
+
+class TokenRecorder:
+    """Mock-backed client that records max_tokens per purpose."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = inner.name
+        self.max_tokens: dict[str, set] = {}
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        self.max_tokens.setdefault(purpose, set()).add(max_tokens)
+        return self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id)
+
+
+@pytest.mark.parametrize("profile, expected", [
+    ({"backend": "mock", "structured_max_tokens": 512}, 512),
+    ({"backend": "mock", "max_tokens": 300}, 1500),
+    ({"backend": "mock", "max_tokens": 2000}, 2000),
+])
+def test_structured_max_tokens_used_for_tone_and_questionnaires(smoke_dict, tmp_path, profile, expected):
+    smoke_dict["models"]["mock"] = profile
+    smoke_dict["structure"]["households"] = {"size_range": [6, 6]}  # conversations at tick 0
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    gm.instrument_client = rec = TokenRecorder(gm.instrument_client)
+    for a in gm.world.agents.values():
+        a.client = TokenRecorder(a.client)
+    for tick in range(8):
+        gm.step(tick)
+    logger.close()
+    assert rec.max_tokens["tone"] == {expected}
+    questionnaire = set().union(*(a.client.max_tokens.get("questionnaire", set())
+                                  for a in gm.world.agents.values()))  # fmt: skip
+    assert questionnaire == {expected}
+
+
+def test_structured_max_tokens_must_be_positive(smoke_dict):
+    smoke_dict["models"]["mock"]["structured_max_tokens"] = 1
+    assert cfg_of(smoke_dict).models["mock"].structured_max_tokens == 1  # a known field
+    for bad in (0, -5):
+        smoke_dict["models"]["mock"]["structured_max_tokens"] = bad
+        with pytest.raises(ConfigError, match=rf"structured_max_tokens: .*must be >= 1, got {bad}"):
+            cfg_of(smoke_dict)
+
+
+def test_finite_budget_runs_sequentially_with_warning(smoke_dict, tmp_path, caplog):
+    smoke_dict["population"]["mix"] = [
+        {"fraction": 0.5, "model": "mock", "logic": "rational"},
+        {"fraction": 0.5, "model": "mock", "logic": "esa"},
+    ]
+    smoke_dict["budget"] = {"max_llm_calls": 150}
+    a = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "seq")
+    assert events_of(a)[-1]["reason"] == "budget_exhausted"
+    smoke_dict["runtime"] = {"concurrency": 3}
+    with caplog.at_level("WARNING"):
+        b = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "par")
+    assert any("budget" in r.getMessage() and "concurrency" in r.getMessage() for r in caplog.records)
+    for f in ("events.jsonl", "measures.jsonl"):
+        assert (a / f).read_bytes() == (b / f).read_bytes(), f
+
+    def calls(run_dir):  # latencies differ; compare the calls, in order, without them
+        return [{k: v for k, v in json.loads(x).items() if k != "latency_s"}
+                for x in (run_dir / "llm_calls.jsonl").read_text().splitlines()]
+
+    assert calls(a) == calls(b)
+
+
+def test_budgeted_game_master_has_no_pool(smoke_dict, tmp_path):
+    smoke_dict["budget"] = {"max_llm_calls": 1000}
+    smoke_dict["runtime"] = {"concurrency": 4}
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    assert gm._pool is None
+    logger.close()
+
+
+def _job_loss_then_workplace_leader(smoke_dict, leader, job_loss_targets):
+    smoke_dict["population"]["size"] = 10
+    smoke_dict["days"] = 1
+    smoke_dict["measurement"] = {}
+    smoke_dict["structure"]["workplaces"] = [{"name": "A", "size": 3}, {"name": "B", "size": 3}]
+    smoke_dict["shocks"] = [
+        {"type": "job_loss", "day": 1, "tick": 0, "targets": job_loss_targets},
+        {"type": "leader_change", "day": 1, "tick": 1,
+         "params": {"agent": leader, "scope": {"kind": "workplace", "id": "w00"}}}]
+    return cfg_of(smoke_dict)
+
+
+@pytest.mark.parametrize("leader", ["a09", "a00"])  # w00 = a04 a05 a07; w01 = a00 a08 a09
+def test_workplace_leader_change_after_random_layoffs_runs_for_every_seed(smoke_dict, tmp_path, leader):
+    # Who is still employed elsewhere depends on the seed (fraction-targeted job_loss), so the
+    # outcome must not: the dry run and every seed agree, and every run completes.
+    from llm_island.sim.runner import validate_run_config
+
+    cfg = _job_loss_then_workplace_leader(smoke_dict, leader, {"fraction": 0.5})
+    cfg = cfg.model_copy(update={"seeds": [1, 2, 3, 4, 5, 6]})
+    validate_run_config(cfg)
+    runs = run_experiment(cfg, tmp_path)
+    assert not runs.failed and len(runs) == 6
+    for run_dir in runs:
+        ev = next(e for e in events_of(run_dir, "shock") if e["shock_type"] == "leader_change")
+        assert ev["details"]["agent"] == leader
+
+
+def test_laid_off_agent_made_workplace_leader_works_there_again(smoke_dict, tmp_path):
+    cfg = _job_loss_then_workplace_leader(smoke_dict, "a09", {"agents": ["a09"]})
+    gm, logger = make_gm(cfg, tmp_path)
+    assert [w.id for w in gm.world.structure.workplaces if "a09" in w.member_ids] == ["w01"]
+    for tick in range(3):
+        gm.step(tick)
+    logger.close()
+    assert gm.world.agents["a09"].employed
+    assert gm._workplace("a09").id == "w00" and gm.world.structure.workplaces[0].leader_id == "a09"
+    assert [w.id for w in gm.world.structure.workplaces if "a09" in w.member_ids] == ["w00"]
+
+
+def test_leader_moved_from_a_workplace_it_led_is_logged_and_schema_valid(smoke_dict, tmp_path):
+    from llm_island.chaos.invariants import RunContext, check_log_schema
+
+    cfg = _job_loss_then_workplace_leader(smoke_dict, "a00", {"agents": ["a05"]})  # a00 leads w01
+    run_dir = run_single(cfg, "default", 1, tmp_path)
+    ev = next(e for e in events_of(run_dir, "shock") if e["shock_type"] == "leader_change")
+    assert ev["details"]["left"] == [{"id": "w01", "leader": "a08"}]
+    assert check_log_schema(RunContext(scenario=None, run_dir=run_dir)) == []

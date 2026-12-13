@@ -14,6 +14,9 @@ from . import dynamics as dyn
 from .load import RunData, load_run, read_jsonl
 from .network import network_metrics
 
+# Bump when summary.json's content changes, so cached summaries are recomputed.
+ANALYZER_VERSION = 3
+
 
 def _clean(v):
     if isinstance(v, dict):
@@ -44,12 +47,26 @@ def _swls_means(run: RunData, first_shock_day: int | None) -> dict:
         sw = m
     else:
         sw = m[(m["instrument"] == "swls") & (m["score_name"] == "total")]
-    for cohort, inside in (("shocked", True), ("control", False)):
-        sel = sw[sw["agent_id"].isin(run.shocked_cohort) == inside] if not sw.empty else sw
+    for cohort, members in (("shocked", run.shocked_cohort), ("control", run.control_cohort)):
+        sel = sw[sw["agent_id"].isin(members)] if not sw.empty else sw
         pre = sel[sel["day"] < first_shock_day] if first_shock_day is not None and not sel.empty else sel
         post = sel[sel["day"] >= first_shock_day] if first_shock_day is not None and not sel.empty else sel.iloc[0:0]
         out[f"swls_{cohort}_pre"] = _mean_or_none(pre["value"]) if not pre.empty else None
         out[f"swls_{cohort}_post"] = _mean_or_none(post["value"]) if not post.empty else None
+    return out
+
+
+def _shock_outcomes(run: RunData) -> list[dict]:
+    """Each shock's type, time, target count and whether it took effect (`details.ok`, else
+    true); a betrayal adds what it actually `taken`, which a spent resource can cap or zero."""
+    out = []
+    for e in run.shock_events:
+        details = e.get("details") or {}
+        row = {"shock_type": e.get("shock_type"), "day": e.get("day"), "tick": e.get("tick"),
+               "n_targets": len(e.get("targets") or []), "ok": bool(details.get("ok", True))}
+        if "taken" in details:
+            row["taken"] = details["taken"]
+        out.append(row)
     return out
 
 
@@ -71,7 +88,7 @@ def summarize_run(run_dir: str | Path) -> dict:
     rum = dyn.rumour_reach(run.tone, run.events)
     belief = dyn.belief_convergence(run.attitudes, run.structure_groups)
     res = dyn.resource_behaviour(run.resources, run.agents)
-    traj = dyn.psychometric_trajectories(run.measures, run.shocked_cohort)
+    traj = dyn.psychometric_trajectories(run.measures, run.shocked_cohort, run.control_cohort)
 
     blame_df = pd.DataFrame([{"agent_id": a, "blame_count": c} for a, c in blame["per_agent"].items()],
                             columns=["agent_id", "blame_count"])
@@ -102,9 +119,13 @@ def summarize_run(run_dir: str | Path) -> dict:
     headline["first_shock_day"] = first_shock
     headline["parse_failures"] = (int((run.events["type"] == "parse_failure").sum())
                                   if not run.events.empty else 0)
+    shocks = _shock_outcomes(run)
+    headline["shocks_failed"] = sum(not x["ok"] for x in shocks)
 
-    summary = {"n_agents": len(run.agents), "shock_targets": sorted(run.shock_targets),
+    summary = {"analyzer_version": ANALYZER_VERSION, "n_agents": len(run.agents),
+               "shocks": shocks, "shock_targets": sorted(run.shock_targets),
                "shocked_cohort": sorted(run.shocked_cohort),
+               "control_cohort": sorted(run.control_cohort),
                "excluded_agents": sorted(run.excluded_agents), "contagion": cont,
                "headline": headline}
     summary = _clean(summary)
@@ -116,15 +137,21 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     """One row per run below `exp_dir`, written to `summary.csv`.
 
     A run's `metrics/summary.json` is reused unless it is missing, older than the run's
-    `events.jsonl`, or `force` is set; then the run is summarised again.
+    `events.jsonl`, written by another `ANALYZER_VERSION`, or `force` is set; then the run
+    is summarised again.
     """
     exp_dir = Path(exp_dir)
     rows = []
     for ev in sorted(exp_dir.rglob("events.jsonl")):
         run_dir = ev.parent
         sj = run_dir / "metrics" / "summary.json"
-        fresh = sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime
-        summary = json.loads(sj.read_text()) if fresh and not force else summarize_run(run_dir)
+        summary = None
+        if not force and sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime:
+            cached = json.loads(sj.read_text())
+            if cached.get("analyzer_version") == ANALYZER_VERSION:
+                summary = cached
+        if summary is None:
+            summary = summarize_run(run_dir)
         start = next((r for r in read_jsonl(ev) if r.get("type") == "run_start"), {})
         condition = start.get("condition", run_dir.parent.name)
         seed = start.get("seed")

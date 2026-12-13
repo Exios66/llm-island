@@ -15,6 +15,10 @@ class Clock:
     start_hour: int = 7
     tick_minutes: int = 120
 
+    def __post_init__(self) -> None:
+        if self.ticks_per_day < 1:
+            raise ValueError(f"ticks_per_day must be >= 1, got {self.ticks_per_day}")
+
     def day(self, tick: int) -> int:
         return tick // self.ticks_per_day + 1
 

@@ -38,7 +38,8 @@ def main() -> None:
 @click.option("--out", default="runs", show_default=True, help="Output directory.")
 @click.option("--seed", "seeds", type=int, multiple=True, help="Run only these seeds (repeatable).")
 @click.option("--condition", "conditions", multiple=True, help="Run only these conditions (repeatable).")
-@click.option("--dry-run", is_flag=True, help="Print the LLM-call estimate per condition; write nothing.")
+@click.option("--dry-run", is_flag=True,
+              help="Print the LLM-call estimate per condition and for the experiment; write nothing.")
 def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool) -> None:
     """Run every (condition, seed) of an experiment CONFIG."""
     from llm_island.sim.runner import estimate_calls, run_experiment, validate_run_config
@@ -55,12 +56,16 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         for c in conds:
             validate_run_config(c.config)
         if dry_run:
+            # Each condition on its own, plus the whole run (key "experiment"), where conditions
+            # that share a persona cache file share or contend for its population.
             estimates = {}
             for c in conds:
                 one = c.config.model_copy(update={"factors": {}})
                 if seeds:
                     one = one.model_copy(update={"seeds": list(seeds)})
-                estimates[c.name] = estimate_calls(one)
+                estimates[c.name] = estimate_calls(one, out_dir=out)
+            estimates["experiment"] = estimate_calls(cfg, out_dir=out, seeds=list(seeds) or None,
+                                                     conditions=list(conditions) or None)  # fmt: skip
             click.echo(json.dumps(estimates, indent=2, sort_keys=True))
             return
         dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
@@ -85,7 +90,7 @@ def personas(config: str, out: str) -> None:
     """Generate (and cache) the personas of CONFIG without running a simulation."""
     from llm_island.agents.persona import load_or_generate_personas
     from llm_island.llm.base import CallLog
-    from llm_island.llm.registry import build_clients
+    from llm_island.llm.registry import build_client
     from llm_island.sim.runner import _PERSONA_STREAM, _stream, persona_generator
 
     cfg = _load(config)
@@ -93,7 +98,7 @@ def personas(config: str, out: str) -> None:
     exp_dir.mkdir(parents=True, exist_ok=True)
     cache = Path(cfg.population.persona_cache) if cfg.population.persona_cache else exp_dir / "personas.json"
     try:
-        client = build_clients(cfg, cfg.population.persona_seed, CallLog(None, None))[cfg.instrument_model]
+        client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed, CallLog(None, None))
         ps = load_or_generate_personas(
             cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache,
             generator_model=persona_generator(cfg))
@@ -123,12 +128,12 @@ def analyze(path: str) -> None:
 @main.command()
 @click.argument("run_dir", type=click.Path(exists=True, file_okay=False))
 @click.option("--model", default=None, help="Model profile from the run's config (default: its instrument_model).")
-@click.option("--sample-agents", default=10, show_default=True, type=int, help="Agents sampled into the audit excerpt.")
+@click.option("--sample-agents", default=10, show_default=True, type=click.IntRange(min=1), help="Agents sampled into the audit excerpt.")
 def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
     """Score a finished run with the LLM auditor."""
     from llm_island.audit.auditor import audit_run
     from llm_island.llm.base import CallLog
-    from llm_island.llm.registry import build_clients
+    from llm_island.llm.registry import build_client
 
     rd = Path(run_dir)
     resolved = rd / "config.resolved.yaml"
@@ -142,8 +147,10 @@ def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
         (rd / "audit").mkdir(exist_ok=True)
         calls = rd / "audit" / "llm_calls.jsonl"
         calls.unlink(missing_ok=True)
-        client = build_clients(cfg, 0, CallLog(calls, None))[profile]
-        report = audit_run(rd, client, sample_agents=sample_agents)
+        client = build_client(cfg, profile, 0, CallLog(calls, None))
+        tokens = cfg.models[profile].structured_max_tokens
+        report = audit_run(rd, client, sample_agents=sample_agents,
+                           **({} if tokens is None else {"max_tokens": tokens}))
     except ConfigError as e:
         _fail(str(e))
     except ValueError as e:

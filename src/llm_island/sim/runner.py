@@ -10,6 +10,7 @@ randomness) and the mock clients.
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import asdict
 from pathlib import Path
 
@@ -19,15 +20,17 @@ import yaml
 from llm_island.agents.agent import Agent
 from llm_island.agents.logics import make_logic
 from llm_island.agents.memory import AssociativeMemory
-from llm_island.agents.persona import Persona, load_or_generate_personas
+from llm_island.agents.persona import Persona, cache_key, load_or_generate_personas
 from llm_island.config import (
+    ChaosSettings,
+    Condition,
     ConfigError,
     ExperimentConfig,
     PopulationSlice,
     expand_conditions,
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
-from llm_island.llm.registry import build_clients
+from llm_island.llm.registry import build_client, build_clients
 from llm_island.measures.instruments import due_instruments
 from llm_island.sim.game_master import GameMaster, load_instruments
 from llm_island.sim.logging import RunLogger, dumps
@@ -44,7 +47,6 @@ FORMATIVE_IMPORTANCE = 0.7
 _PERSONA_STREAM, _STRUCTURE_STREAM, _GRAPH_STREAM, _SLICE_STREAM = range(4)
 # LLM calls per decision (first attempts) for each logic.
 CALLS_PER_DECISION = {"minimal": 1, "rational": 3, "esa": 4}
-PERSONA_CALLS = 2  # worldview + formative memories
 
 
 def _stream(persona_seed: int, stream: int) -> np.random.Generator:
@@ -64,6 +66,23 @@ def agent_ids(cfg: ExperimentConfig) -> list[str]:
         (explicit[i].get("id") if i < len(explicit) else None) or f"a{i:02d}"
         for i in range(cfg.population.size)
     )
+
+
+def _check_planted_ids(cfg: ExperimentConfig) -> None:
+    """A planted persona's `id` must be text and must not repeat another agent's id."""
+    explicit = cfg.population.personas
+    for i, spec in enumerate(explicit):
+        given = spec.get("id")
+        if given is not None and (not isinstance(given, str) or not given):
+            raise ConfigError(f"population.personas[{i}].id: must be a non-empty string, got {given!r}")
+    ids = [(explicit[i].get("id") if i < len(explicit) else None) or f"a{i:02d}"
+           for i in range(cfg.population.size)]  # fmt: skip
+    # Unplanted ids are unique by position, so a clash always involves a planted `id`.
+    for j, spec in enumerate(explicit):
+        aid = spec.get("id")
+        if aid is not None and ids.count(aid) > 1:
+            raise ConfigError(f"population.personas[{j}].id: duplicate agent id {aid!r} "
+                              "(agents without an `id` are numbered a00, a01, ... by position)")
 
 
 def _dry_world(cfg: ExperimentConfig, ids: list[str]) -> World:
@@ -91,9 +110,10 @@ def validate_run_config(cfg: ExperimentConfig) -> None:
     copy of the run's deterministic structure (from `persona_seed`) with stand-in agents.
     """
     load_instruments(cfg)
+    _check_planted_ids(cfg)
     town = default_island_map()
     for i, spec in enumerate(cfg.structure.groups or DEFAULT_GROUPS):
-        venue = spec.get("venue", "town_square")
+        venue = spec.venue
         if venue not in town:
             raise ConfigError(
                 f"structure.groups[{i}].venue: unknown location {venue!r}; "
@@ -154,8 +174,20 @@ def assign_slices(persona_ids: list[str], mix: list[PopulationSlice],
 
 
 def persona_generator(cfg: ExperimentConfig) -> str:
-    """The instrument profile that writes personas, as "<profile>/<model>" (part of the cache key)."""
-    return f"{cfg.instrument_model}/{cfg.models[cfg.instrument_model].model}"
+    """The instrument profile that writes personas (part of the persona cache key).
+
+    Canonical JSON of the profile name and the settings that change what it writes:
+    backend, base_url, model, temperature, max_tokens (the output limit of persona calls, which
+    can truncate them) and, for a chaos backend, the chaos settings in effect (the defaults when
+    the block is absent; other backends ignore the block). Not api_key_env, nor
+    structured_max_tokens, which persona generation does not use.
+    """
+    p = cfg.models[cfg.instrument_model]
+    chaos = (p.chaos or ChaosSettings()).model_dump(mode="json") if p.backend == "chaos" else None
+    return json.dumps({"profile": cfg.instrument_model, "backend": p.backend, "base_url": p.base_url,
+                       "model": p.model, "temperature": p.temperature, "max_tokens": p.max_tokens,
+                       "chaos": chaos},
+                      sort_keys=True, separators=(",", ":"))  # fmt: skip
 
 
 def build_world(
@@ -260,10 +292,9 @@ def run_single_checked(
         # Personas come from the instrument model seeded by persona_seed, so the same
         # population is generated whichever run happens to fill the cache. Their calls are
         # logged apart and not budgeted, so a cold or warm cache leaves the simulation unchanged.
-        persona_client = build_clients(cfg, cfg.population.persona_seed,
-                                       persona_log)[cfg.instrument_model]  # fmt: skip
-        cache = (Path(cfg.population.persona_cache) if cfg.population.persona_cache
-                 else exp_dir / "personas.json")  # fmt: skip
+        persona_client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed,
+                                      persona_log)  # fmt: skip
+        cache = persona_cache_path(cfg, out_dir)
         world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,
                                                   persona_cache=cache)  # fmt: skip
         (run_dir / "config.resolved.yaml").write_text(
@@ -311,13 +342,7 @@ def run_experiment(
     A run that fails is logged as such and the experiment goes on; failures are listed in
     the result's `failed`.
     """
-    conds = expand_conditions(cfg)
-    if conditions is not None:
-        known = [c.name for c in conds]
-        unknown = [n for n in conditions if n not in known]
-        if unknown:
-            raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
-        conds = [c for c in conds if c.name in conditions]
+    conds = _select(cfg, conditions)
     for c in conds:
         validate_run_config(c.config)
     runs = ExperimentRuns()
@@ -358,17 +383,75 @@ def _estimate_run(cfg: ExperimentConfig) -> dict[str, int]:
     return out
 
 
-def estimate_calls(cfg: ExperimentConfig) -> dict[str, int]:
+def _persona_calls(cfg: ExperimentConfig) -> int:
+    """Persona-generation calls for one population: a worldview and memories per agent,
+    except what planted personas already give."""
+    explicit = cfg.population.personas
+    calls = 0
+    for i in range(cfg.population.size):
+        spec = explicit[i] if i < len(explicit) else {}
+        calls += (spec.get("worldview") is None) + (spec.get("formative_memories") is None)
+    return calls
+
+
+def persona_cache_path(cfg: ExperimentConfig, out_dir: str | Path) -> Path:
+    """The persona cache file of a run of `cfg` written under `out_dir`.
+
+    An explicit `population.persona_cache` (relative to the working directory), else
+    `personas.json` in the experiment directory `<out_dir>/<name>`.
+    """
+    if cfg.population.persona_cache:
+        return Path(cfg.population.persona_cache)
+    return Path(out_dir) / cfg.name / "personas.json"
+
+
+def _select(cfg: ExperimentConfig, conditions: list[str] | None) -> list[Condition]:
+    """The conditions of `cfg`, or those named in `conditions` (an unknown name is a ConfigError)."""
+    conds = expand_conditions(cfg)
+    if conditions is not None:
+        known = [c.name for c in conds]
+        unknown = [n for n in conditions if n not in known]
+        if unknown:
+            raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
+        conds = [c for c in conds if c.name in conditions]
+    return conds
+
+
+def _persona_key(cfg: ExperimentConfig) -> str:
+    return json.dumps(cache_key(cfg.population, persona_generator(cfg)), sort_keys=True)
+
+
+def estimate_calls(cfg: ExperimentConfig, *, out_dir: str | Path = "runs",
+                   seeds: list[int] | None = None,
+                   conditions: list[str] | None = None) -> dict[str, int]:  # fmt: skip
     """Rough upper bound of LLM calls for the whole experiment, by category.
 
-    Counts first attempts only (parse-failure retries can add up to two calls each).
-    Personas are counted once: they are cached and shared by all runs.
+    `out_dir`, `seeds` and `conditions` are as for `run_experiment` (`out_dir` defaults to the
+    CLI's `--out`). Counts first attempts only (parse-failure retries can add up to two calls
+    each). Personas are cached in a file and shared by the runs that use that file for the same
+    population (persona cache key), so they are counted once per (cache file, population); files
+    are compared by resolved path. A file used by more than one population is overwritten as
+    they take turns, so any run may regenerate: those conditions count persona calls for every run.
     """
-    totals: dict[str, int] = {"personas": PERSONA_CALLS * cfg.population.size}
+    selected = [c.config if seeds is None else c.config.model_copy(update={"seeds": list(seeds)})
+                for c in _select(cfg, conditions)]  # fmt: skip
+    caches = [(c, str(persona_cache_path(c, out_dir).resolve()), _persona_key(c)) for c in selected]
+    keys_by_file: dict[str, set[str]] = {}
+    for _, file, key in caches:
+        keys_by_file.setdefault(file, set()).add(key)
+    counted: set[tuple[str, str]] = set()
+    personas = 0
+    for c, file, key in caches:
+        if len(keys_by_file[file]) > 1:
+            personas += _persona_calls(c) * len(c.seeds)
+        elif (file, key) not in counted:
+            counted.add((file, key))
+            personas += _persona_calls(c)
+    totals: dict[str, int] = {"personas": personas}
     runs = 0
-    for c in expand_conditions(cfg):
-        per_run = _estimate_run(c.config)
-        n_seeds = len(c.config.seeds)
+    for c in selected:
+        per_run = _estimate_run(c)
+        n_seeds = len(c.seeds)
         runs += n_seeds
         for k, v in per_run.items():
             totals[k] = totals.get(k, 0) + v * n_seeds
