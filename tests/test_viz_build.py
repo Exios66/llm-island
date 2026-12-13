@@ -407,3 +407,105 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     webgl = "WebGL is not available in this browser; the replay needs WebGL."
     for key in ("nullContext", "rendererThrows"):
         assert out[key] == [{"error": webgl}, False, webgl], key
+
+
+# agents.js in node with the real three.js (no browser, no WebGL): a fake 2D canvas, a scene
+# and a camera are all initAgents needs. Prints one JSON object.
+_AGENTS_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, agentsJs, three] = process.argv.slice(2);
+global.window = { vizTest: {} };
+const ctx = { font: "10px x", scale() {}, fillRect() {}, fillText() {},
+  measureText(t) { return { width: [...t].length * parseFloat(this.font.split(" ")[1]) * 0.6 }; } };
+global.document = { createElement: () => ({ width: 300, height: 150, getContext: () => ctx }) };
+eval(fs.readFileSync(util, "utf8") + "\n" + fs.readFileSync(agentsJs, "utf8") + "; global.VIZ = VIZ;");
+
+const layout = {
+  square: { x: 0, z: 0 },
+  locations: {
+    p: { name: "Plaza", door: [10, 0], angle: 0 },
+    q: { name: "Quay of the very long harbour name indeed", door: [0, 10], angle: 90 },
+  },
+  paths: [],
+};
+const agentsOf = (n) => Array.from({ length: n }, (_, a) => ({ id: "a" + a, name: "Agent " + a, household: a % 3 }));
+
+import(pathToFileURL(three).href).then((THREE) => {
+  const init = VIZ.modules[0];
+  const start = (digest) => {
+    VIZ.world = { scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(45, 1, 0.5, 1200),
+                  renderer: { domElement: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) } } };
+    VIZ.state = { tick: 0, phase: 1 };
+    VIZ.frameHooks = [];
+    VIZ.requestRender = () => {};
+    init(THREE, digest);
+  };
+  const out = {};
+
+  // The text alternative: names and places, bounded for a big population.
+  const big = agentsOf(500);
+  big[3].name = "<b>Bold</b> & a name far longer than the twenty-four code point clip";
+  const loc = big.map((_, a) => (a % 50 === 7 ? null : a % 50 === 8 ? "nowhere" : a % 2 ? "p" : "q"));
+  start({ agents: big, ticks: [{ t: 0, loc }], layout });
+  out.big = VIZ.describeAgents(0);
+  out.bigTexture = window.vizTest.labelTextureSize();
+  const small = agentsOf(5);
+  start({ agents: small, ticks: [{ t: 0, loc: ["p", "q", null, "nowhere", "p"] }], layout });
+  out.small = VIZ.describeAgents(0);
+  out.smallTexture = window.vizTest.labelTextureSize();
+  out.scales = [VIZ.labelScale(100), VIZ.labelScale(101)];
+
+  // The slot cache stays bounded over a scrub across many ticks, and gives the same positions.
+  const n = 30, T = 300;
+  const ticks = Array.from({ length: T }, (_, t) => ({ t, loc: Array.from({ length: n }, (_, a) => ((a * 7 + t * (a % 5)) % 3 === 0 ? "p" : (a + t) % 4 ? "q" : null)) }));
+  start({ agents: agentsOf(n), ticks, layout });
+  const forward = [];
+  let most = 0;
+  for (let t = 0; t < T; t++) {
+    for (let a = 0; a < n; a++) forward.push(VIZ.agentPositionAt(a, t, 0.2));
+    most = Math.max(most, window.vizTest.slotCacheSize());
+  }
+  const backward = [];
+  for (let t = T - 1; t >= 0; t--) for (let a = n - 1; a >= 0; a--) backward.push(VIZ.agentPositionAt(a, t, 0.2));
+  backward.reverse();
+  out.cache = { most, after: window.vizTest.slotCacheSize(), same: JSON.stringify(forward) === JSON.stringify(backward) };
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+def _run_agents_check(tmp_path, script_text=_AGENTS_CHECK) -> dict:
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "agents_check.js"
+    script.write_text(script_text, encoding="utf-8")
+    proc = subprocess.run(["node", str(script), str(APP_DIR / "util.js"), str(APP_DIR / "agents.js"), str(three)],
+                          capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_agents_summary_names_textures_and_slot_cache(tmp_path):
+    """agents.js in node: the scene's text alternative names each agent and its place (clipped,
+    at most 40 names, the rest counted); label textures are half resolution beyond 100 agents;
+    the per-tick slot cache stays bounded over a long scrub and changes no position."""
+    out = _run_agents_check(tmp_path)
+    small = out["small"]
+    assert small.startswith("3 agents at 2 locations, most at Plaza (2).")
+    assert "At Plaza: Agent 0, Agent 4." in small
+    assert "At Quay of the very long h…: Agent 1." in small  # the place clipped as a name is
+    assert "At a location the layout does not have: Agent 3." in small
+    assert "No logged location: Agent 2." in small and "more" not in small
+    big = out["big"]
+    named = [f"Agent {a}" for a in range(500) if f"Agent {a}," in big or f"Agent {a}." in big]
+    assert len(named) == 39 and big.endswith("And 460 more.")  # 40 names in all: 39 plain, one clipped
+    assert "At Plaza: Agent 1, <b>Bold</b> & a name fa…, Agent 5," in big  # text as logged, clipped to 24 code points
+    assert len(big) < 1200
+    assert out["smallTexture"] == [128, 256] and out["bigTexture"] == [64, 128]
+    assert out["scales"] == [1, 0.5]
+    assert out["cache"]["most"] <= 8 and out["cache"]["after"] <= 8
+    assert out["cache"]["same"] is True
