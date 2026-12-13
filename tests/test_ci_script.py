@@ -127,6 +127,19 @@ def test_stopping_a_process_also_stops_its_children():
 
 
 @_needs_proc
+def test_without_waitid_the_stop_path_still_reaps_the_group(monkeypatch):
+    """macOS has no os.waitid: exits are seen with poll(), and the group is still killed."""
+    monkeypatch.delattr(ci.os, "waitid", raising=False)
+    t0 = time.monotonic()
+    res = ci.run_processes([[sys.executable, "-c", code] for code in (_LEAVES_A_GRANDCHILD, _QUICK)],
+                           budget_s=0.5, grace_s=2.0)  # fmt: skip
+    assert res["stopped"] == [1] and res["codes"] == [2, 0]
+    assert time.monotonic() - t0 < 2.0
+    monkeypatch.undo()
+    assert _gone(_worker_pid(res["outputs"][0]))
+
+
+@_needs_proc
 def test_an_interrupted_run_leaves_no_process_behind(monkeypatch):
     printed = []
     real_print, real_sleep = print, time.sleep

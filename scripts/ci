@@ -139,12 +139,16 @@ def _interrupt(proc: subprocess.Popen) -> None:
 
 
 def _exited(proc: subprocess.Popen) -> bool:
-    """Whether the process has exited. On POSIX it is not reaped (WNOWAIT): its pid stays a
-    zombie, so the process group id it leads cannot be reused before `_kill_group` runs."""
-    if os.name != "posix":
-        return proc.poll() is not None
+    """Whether the process has exited. Where `os.waitid` exists (Linux, most POSIX systems) it
+    is not reaped (WNOWAIT): its pid stays a zombie, so the process group id it leads cannot be
+    reused before `_kill_group` runs. Elsewhere (macOS, Windows) `poll()` reaps it."""
     if proc.returncode is not None:
         return True
+    if os.name != "posix" or not hasattr(os, "waitid"):
+        # Reaped here, so on macOS the group id could in principle be recycled before the final
+        # killpg: only once the group is empty (a live group keeps its id) and a new process
+        # becomes a group leader under that very pid. Accepted; killpg's errors are ignored.
+        return proc.poll() is not None
     try:
         return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:  # already reaped
@@ -169,8 +173,8 @@ def run_processes(cmds: list[list[str]], budget_s: float, grace_s: float) -> dic
 
     At the deadline every process still running gets SIGINT, then `grace_s` seconds to finish
     printing. Then, however the run ends (normally, at the deadline or by an exception such as
-    Ctrl-C), each process's whole group is killed before the process is reaped, so no worker
-    it started survives or keeps the output pipe open. Returns each process's output, exit code
+    Ctrl-C), each process's whole group is killed, so no worker it started survives or keeps
+    the output pipe open (before the process is reaped, where `os.waitid` exists; see `_exited`). Returns each process's output, exit code
     and seconds, the wall-clock, and the 1-based numbers of the processes stopped at the deadline.
     """
     t0 = time.monotonic()
