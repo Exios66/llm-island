@@ -478,11 +478,12 @@ def _mutate(cfg: dict, rng: np.random.Generator) -> str:
 
 
 def mutation_kind(sc: Scenario) -> str | None:
-    """The mutation a `config_error` scenario's note names (None for any other scenario)."""
+    """The mutation a `config_error` scenario's note names in any of its "; "-separated parts,
+    wherever it stands (text may be appended after it); None for any other scenario."""
     if sc.expect != "config_error":
         return None
-    m = re.search(r"(?:^|; )mutation=(\w+)$", sc.note)
-    return m.group(1) if m else None
+    kinds = [m.group(1) for part in sc.note.split("; ") if (m := re.fullmatch(r"mutation=(\w+)", part))]
+    return kinds[0] if kinds else None
 
 
 def describe(cfg: dict) -> str:

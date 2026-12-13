@@ -1,3 +1,4 @@
+import dataclasses
 import functools
 import json
 import math
@@ -71,6 +72,9 @@ def test_every_mutation_kind_has_its_reason():
     assert list(MUTATION_REASONS) == list(MUTATION_KINDS)
     assert mutation_kind(generate(10, "fast")) == "non_finite_number"
     assert mutation_kind(generate(0, "fast")) is None  # expect == "runs"
+    sc = generate(10, "fast")
+    suffixed = Scenario.from_json(dataclasses.replace(sc, note=sc.note + "; shrunk from 0123abcd").to_json())
+    assert mutation_kind(suffixed) == "non_finite_number"
 
 
 def test_fast_tier_sizes():

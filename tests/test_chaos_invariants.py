@@ -9,7 +9,7 @@ from llm_island.chaos import CANARY_RE
 from llm_island.chaos import invariants as inv
 from llm_island.chaos.execute import build_context, modes_seen, run_scenario
 from llm_island.chaos.invariants import INVARIANTS, RunContext, Violation
-from llm_island.chaos.scenario import generate
+from llm_island.chaos.scenario import Scenario, generate
 from llm_island.config import ExperimentConfig
 
 ALL_IDS = ["robustness", "locality", "measurement_isolation", "resources", "config_gate",
@@ -320,6 +320,25 @@ def test_config_gate_detects_a_mutation_rejected_for_another_reason(seed, kind, 
     found = inv.check_config_gate(ctx)
     assert [v.invariant for v in found] == ["config_gate"]
     assert kind in found[0].detail and other in found[0].detail
+
+
+@pytest.mark.parametrize("suffix", ["; shrunk from 0123abcd", "; edited by hand; again"])
+def test_config_gate_checks_the_reason_when_the_note_has_a_suffix(suffix):
+    """Text appended after `mutation=<kind>` (as the shrinker appends to notes) keeps the check."""
+    sc = generate(39, "fast")
+    noted = dataclasses.replace(sc, note=sc.note + suffix)
+    ctx = RunContext(scenario=noted, config_error="days: expected a finite number, got nan")
+    found = inv.check_config_gate(ctx)
+    assert [v.invariant for v in found] == ["config_gate"] and "non_text_param" in found[0].detail
+
+
+def test_config_gate_checks_the_reason_after_a_json_round_trip():
+    sc = Scenario.from_json(dataclasses.replace(generate(39, "fast"), note=generate(39, "fast").note
+                                                + "; shrunk from 0123abcd").to_json())  # fmt: skip
+    ctx = RunContext(scenario=sc, config_error="days: expected a finite number, got nan")
+    assert [v.invariant for v in inv.check_config_gate(ctx)] == ["config_gate"]
+    ok = RunContext(scenario=sc, config_error="shocks[0]: shock 'job_loss': params.reason: expected text, got 7")
+    assert inv.check_config_gate(ok) == []
 
 
 def test_config_gate_accepts_the_planted_reason_and_unknown_kinds(tmp_path):
