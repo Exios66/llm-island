@@ -303,9 +303,17 @@ def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10
     return report
 
 
+_MD_LINK_CHARS = re.compile(r"([\\\[\]()!])")
+
+
 def _md(text: object) -> str:
-    """Log text and model output as inert Markdown text: HTML in them is shown, not rendered."""
-    return html.escape(str(text), quote=False)
+    """Log text and model output as inert Markdown text, shown and not rendered.
+
+    HTML is escaped, and so are the characters of Markdown links and images (`[`, `]`, `(`,
+    `)`, `!`, and the backslash itself, so text cannot undo an escape), so a quoted
+    `![x](https://...)` neither fetches an image nor becomes a link.
+    """
+    return _MD_LINK_CHARS.sub(r"\\\1", html.escape(str(text), quote=False))
 
 
 def _markdown(report: dict, rubric: dict, excerpts: dict[str, str]) -> str:

@@ -225,7 +225,7 @@ def test_audit_on_smoke_run_with_mock(smoke_run_dir):
     on_disk = json.loads((audit_dir / "report.json").read_text())
     assert on_disk == rep
     md = (audit_dir / "report.md").read_text()
-    assert "Appropriateness" in md and "> [E" in md
+    assert "Appropriateness" in md and r"> \[E" in md
     again = audit_run(smoke_run_dir, MockLLM("mock", 0), sample_agents=3, seed=0)
     assert again == rep
 
@@ -342,8 +342,8 @@ def test_report_md_escapes_html_from_logs_and_model(tmp_path):
     rep = audit_run(run.run_dir, FakeClient(scores), sample_agents=4, seed=0)
     assert all(r["status"] == "OK" for r in rep["dimensions"].values())
     md = (run.run_dir / "audit" / "report.md").read_text()
-    assert "&lt;img src=x onerror=alert(1)&gt; &amp; bye" in md
-    assert "&lt;script&gt;alert(2)&lt;/script&gt;" in md
+    assert r"&lt;img src=x onerror=alert\(1\)&gt; &amp; bye" in md
+    assert r"&lt;script&gt;alert\(2\)&lt;/script&gt;" in md
     assert "<img" not in md and "<script" not in md
 
 
@@ -359,3 +359,26 @@ def test_report_md_escapes_html_in_status_reasons():
     md = _markdown(report, rubric, {"paper": "", "group": ""})
     assert "&lt;b&gt;bad&lt;/b&gt;" in md and "> &lt;i&gt;E7&lt;/i&gt;" in md
     assert "<b>" not in md and "<i>" not in md
+
+
+def test_report_md_does_not_render_markdown_links_or_images(tmp_path):
+    run = _synthetic_run(tmp_path, days=2, shock_day=1)
+    (run.run_dir / "assignment.json").write_text(
+        json.dumps({a: "m" for a in ("a00", "a01", "a02", "a03")}))
+    said = r"look ![x](https://e.invalid/p.png) [click](https://e.invalid/) \![y](https://e.invalid/q.png)"
+    conv = {"type": "conversation", "id": "c1", "day": 2, "tick": 9, "location_id": "cafe",
+            "participant_ids": ["a00", "a01"], "utterances": [{"speaker_id": "a00", "text": said}]}
+    with open(run.run_dir / "events.jsonl", "a") as f:
+        f.write(json.dumps(conv) + "\n")
+
+    def scores(prompt):
+        ref = next(ln.split("]")[0][1:] for ln in prompt.splitlines() if "e.invalid" in ln)
+        return {i: {"score": 50, "rationale": "see ![x](https://e.invalid/r.png)", "citations": [ref]}
+                for i in _dim_ids(prompt)}
+
+    audit_run(run.run_dir, FakeClient(scores), sample_agents=4, seed=0)
+    md = (run.run_dir / "audit" / "report.md").read_text()
+    assert r"look \!\[x\]\(https://e.invalid/p.png\) \[click\]\(https://e.invalid/\)" in md
+    assert r"\\\!\[y\]\(https://e.invalid/q.png\)" in md  # a backslash cannot undo the escape
+    assert r"see \!\[x\]\(https://e.invalid/r.png\)" in md
+    assert "](" not in md.replace(r"\](", "")
