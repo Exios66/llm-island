@@ -1,0 +1,93 @@
+{
+ "harness_version": 1,
+ "scenario": {
+  "check_concurrency": false,
+  "check_determinism": false,
+  "config": {
+   "budget": {},
+   "conversation": {
+    "max_turns": 2
+   },
+   "days": 1,
+   "instrument_model": "m1",
+   "measurement": {
+    "attitude_probes": [],
+    "group": {},
+    "individual": {},
+    "sociometric_k": 5
+   },
+   "models": {
+    "m0": {
+     "backend": "chaos",
+     "chaos": {
+      "modes": {
+       "wrong_types": 5.0
+      },
+      "permanent_error_share": 0.0,
+      "rate": 0.0
+     }
+    },
+    "m1": {
+     "backend": "chaos",
+     "chaos": {
+      "modes": {
+       "wrong_types": 1.0
+      },
+      "permanent_error_share": 0.0,
+      "rate": 1.0
+     }
+    }
+   },
+   "name": "chaos_deep_66824775",
+   "population": {
+    "mix": [
+     {
+      "fraction": 0.4,
+      "logic": "minimal",
+      "model": "m1"
+     },
+     {
+      "fraction": 0.6,
+      "logic": "esa",
+      "model": "m1"
+     }
+    ],
+    "persona_seed": 9578,
+    "size": 1
+   },
+   "resources": [],
+   "runtime": {
+    "concurrency": 1
+   },
+   "seeds": [
+    9400
+   ],
+   "shocks": [],
+   "structure": {
+    "groups": [],
+    "households": {
+     "size_range": [
+      2,
+      2
+     ]
+    },
+    "workplaces": [
+     {
+      "name": "Work 0",
+      "size": 1
+     }
+    ]
+   },
+   "ticks_per_day": 2
+  },
+  "expect": "runs",
+  "harness_version": 1,
+  "note": "agents=2; days=4; ticks=2; profiles=2; shocks=job_loss,job_loss; hostile_personas; shrunk from 733d880d",
+  "seed": 66824775,
+  "tier": "deep"
+ },
+ "violation": {
+  "detail": "events.jsonl line 3: not valid JSON (non-finite number NaN): '{\"agent_id\": \"a00\", \"day\": 1, \"intent\": {\"amount\": null, \"cap\": null, \"destination\": null, \"kind\": \"rest\", \"resource\": null, \"rule_id\": null, \"secret\": false, \"target\": null, \"text\": \"parse_failure\", ... (569 chars)'",
+  "invariant": "log_schema"
+ }
+}

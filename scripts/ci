@@ -34,13 +34,14 @@ when the branch moved, and CI clones have no reflog. A manual deep run (`scripts
 the workflow's manual dispatch, which skips should-deep) always runs.
 - tests/test_chaos.py::test_fast_sample runs FAST_N = 43 scenarios, fast seeds 0..42
   (FAST_SEED = 0), with 2 worker processes, then the fast statistical checks. Every chaos mode
-  is hit by seed 7, every invariant by seed 3; FAST_N = 43 is the smallest count that also
-  reaches the resources cap check twice (seeds 37 and 42), at about 0.1 s wall per scenario.
+  and every invariant is hit by seed 7 (seed 3 misses only concurrency); FAST_N = 43 is the
+  smallest count that also reaches the resources cap check twice (seeds 37 and 42), at about
+  0.1 s wall per scenario.
 
 Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinned with
 `taskset -c 0,1`:
 - One fast scenario costs 0.19 s CPU on average (median 0.18 s, max 1.16 s on seed 13) over
-  fast seeds 0..299; seeds 0..42 cost 8.8 s CPU in all. Corpus replay: 0 s (empty corpus).
+  fast seeds 0..299; seeds 0..42 cost 8.8 s CPU in all. Corpus replay: 0.13 s (2 files).
 - test_fast_sample alone: 5.3 s wall on 2 cores (the 43 scenarios on 2 workers, about 1 s of
   fast stat checks, the worker start-up); 8.8 s while the other pytest process runs.
 - The suite in one pytest process: before this tier 51-54 s on 2 cores (900 passed,
