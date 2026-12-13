@@ -8,13 +8,14 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import yaml
 from pydantic import (
     BaseModel,
     ConfigDict,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -41,10 +42,39 @@ def _check_schedule(value: Any, where: str) -> None:
         raise ValueError(f"{where}: invalid schedule {value!r}")
 
 
+def _has_number(annotation: Any) -> bool:
+    """Whether a field annotation is, or contains, int or float (e.g. `int | None`, `list[int]`)."""
+    if annotation in (int, float):
+        return True
+    return any(_has_number(arg) for arg in get_args(annotation))
+
+
+def _has_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, dict):
+        value = list(value.values())
+    return isinstance(value, (list, tuple)) and any(_has_bool(v) for v in value)
+
+
 class _Strict(BaseModel):
-    """Base for every config model: unknown keys (typos) are errors, not silently ignored."""
+    """Base for every config model: unknown keys (typos) are errors, not silently ignored.
+
+    YAML `true`/`false` are not numbers either: pydantic would read them as 1/0, so a boolean
+    where a number (or a list or mapping of numbers) is expected is an error. Whole numbers
+    are still accepted for float fields (`temperature: 1`).
+    """
 
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _no_booleans_for_numbers(cls, value: Any, info: ValidationInfo) -> Any:
+        field = cls.model_fields.get(info.field_name or "")
+        if field is not None and _has_number(field.annotation) and _has_bool(value):
+            got = f"{value!r}" if isinstance(value, bool) else f"a boolean in {value!r}"
+            raise ValueError(f"expected a number, got {got}")
+        return value
 
 
 class ChaosSettings(_Strict):
@@ -83,7 +113,7 @@ class ModelProfile(_Strict):
     structured_max_tokens: int | None = None
     chaos: ChaosSettings | None = None
 
-    @field_validator("structured_max_tokens")
+    @field_validator("max_tokens", "structured_max_tokens")
     @classmethod
     def _positive_tokens(cls, value: int | None) -> int | None:
         if value is not None and value < 1:
