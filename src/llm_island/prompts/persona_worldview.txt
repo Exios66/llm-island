@@ -1,0 +1,12 @@
+You are writing a short character profile for a resident of a small simulated town.
+
+Name: $name
+Age: $age
+
+Personality traits, each on a scale from -1.0 (very low) to +1.0 (very high):
+$trait_lines
+
+Write the resident's worldview in 2-4 sentences: what they believe about people, community, fairness and change, consistent with the trait values above. Also give a short reaction style (how they typically respond to stress or conflict) and a plausible occupation for the town.
+
+Respond with JSON only:
+{"worldview": "...", "reaction_style": "...", "occupation": "..."}
