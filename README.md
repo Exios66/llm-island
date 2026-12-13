@@ -228,6 +228,8 @@ targets; a betrayal whose take failed (`details.ok` false) has none. See `shock_
 eligible for the shock but neither targeted nor its subject: for `job_loss` the employed, for
 `resource_scarcity` and `betrayal` the resource's members, for `exclusion` and `leader_change` the
 scope's members, otherwise everyone. A shock that tells every eligible agent has no controls.
+Text params must be text (`reason`, `item`, `place`, `claim`, rumour `id`, `text` and resource names);
+anything else is a ConfigError. So is a NaN or infinite number anywhere in a config, named by its path.
 
 | Type | `params` | Who observes | What it manipulates |
 |---|---|---|---|

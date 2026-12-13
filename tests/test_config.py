@@ -281,3 +281,28 @@ def test_whole_numbers_still_accepted_for_float_fields(smoke_dict):
     smoke_dict["resources"][0].update(quantity=100, regen_per_day=0)
     m = build(smoke_dict).models["mock"]
     assert m.temperature == 1.0 and isinstance(m.temperature, float) and m.max_tokens == 50
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("path, put", [
+    ("shocks.0.params.reason",
+     lambda d, v: d.update(shocks=[{"type": "job_loss", "day": 1, "params": {"reason": v}}])),
+    ("shocks.0.params.effects.0.quantity",
+     lambda d, v: d.update(shocks=[{"type": "custom", "day": 1, "params": {
+         "text": "x", "effects": [{"op": "set_param", "resource": "r", "quantity": v}]}}])),
+    ("models.m.temperature", lambda d, v: d["models"].setdefault("m", {"backend": "mock"}).update(temperature=v)),
+    ("rumours.0.extra", lambda d, v: d.setdefault("rumours", []).append({"id": "r", "claim": "c", "extra": v})),
+    ("factors.x.1", lambda d, v: d.setdefault("factors", {}).update(x=[1, v])),
+])
+def test_non_finite_number_anywhere_is_config_error_naming_the_path(smoke_dict, path, put, bad):
+    # NaN and Infinity cannot be written as JSON, and no field means anything by them.
+    put(smoke_dict, bad)
+    with pytest.raises(ConfigError, match=re.escape(f"{path}: expected a finite number")):
+        build(smoke_dict)
+
+
+def test_non_finite_number_in_yaml_is_config_error(smoke_path, tmp_path):
+    text = smoke_path.read_text() + "\nrumours:\n  - {id: r, claim: c, about: .nan}\n"
+    (tmp_path / "c.yaml").write_text(text)
+    with pytest.raises(ConfigError, match=r"rumours\.0\.about: expected a finite number"):
+        load_config(tmp_path / "c.yaml")

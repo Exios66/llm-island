@@ -38,6 +38,18 @@ PARAM_KEYS = {
     "betrayal": ("agent", "resource", "amount"),
     "custom": ("text", "effects"),
 }
+# Params that are text by meaning (a reason, an item or place, an id, a resource name, an
+# announcement): any other value is a ConfigError, checked once in `apply_shock` for every
+# shock. Agent params are checked by `_agent`; scopes by `_scope_of`.
+TEXT_PARAMS = {
+    "job_loss": ("reason",),
+    "mugging": ("item", "place"),
+    "resource_scarcity": ("resource",),
+    "rumour": ("claim", "id"),
+    "exclusion": ("text",),
+    "betrayal": ("resource",),
+    "custom": ("text",),
+}
 EFFECT_KEYS = {
     "set_param": ("op", "resource", "quantity", "regen_per_day", "capacity"),
     "remove_member": ("op", "scope", "agent"),
@@ -234,9 +246,7 @@ def _resource_scarcity(world: World, shock: ShockConfig, tick: int, rng):
 
 def _rumour(world: World, shock: ShockConfig, tick: int, rng):
     p = shock.params
-    claim = _req(p, "claim", "rumour")
-    if not isinstance(claim, str):
-        raise ConfigError("shock 'rumour': params.claim: expected text")
+    claim = _req(p, "claim", "rumour")  # text: checked in apply_shock (TEXT_PARAMS)
     about = _agent(world, p, "about", "rumour") if p.get("about") is not None else None
     rid = str(p.get("id") or f"rum{len(world.rumours):02d}")
     world.rumours.append({"id": rid, "claim": claim, "about": about})
@@ -318,6 +328,8 @@ def _custom_effect(world: World, i: int, e: Any) -> tuple:
                           f"known: {list(EFFECT_KEYS[op])}")
     if op == "set_param":
         name = e.get("resource")
+        if not isinstance(name, str):
+            raise ConfigError(f"{where}.resource: expected text (a resource name), got {name!r}")
         try:
             world.resources.state(name)
         except KeyError:
@@ -379,6 +391,10 @@ def apply_shock(world: World, shock: ShockConfig, tick: int, rng: np.random.Gene
         unknown = sorted(set(shock.params) - set(PARAM_KEYS[shock.type]))
         if unknown:
             raise ConfigError(f"params: unknown key(s) {unknown}; known: {list(PARAM_KEYS[shock.type])}")
+        for key in TEXT_PARAMS.get(shock.type, ()):
+            value = shock.params.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ConfigError(f"shock {shock.type!r}: params.{key}: expected text, got {value!r}")
         _check_targets(world, shock.targets)
         targets, details, pool = handler(world, shock, tick, rng)
     except ConfigError as e:
