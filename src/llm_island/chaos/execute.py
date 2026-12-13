@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +14,7 @@ from llm_island.chaos.invariants import (
     INVARIANTS,
     RunContext,
     Violation,
-    call_records,
+    snippet,
 )
 from llm_island.chaos.scenario import Scenario
 from llm_island.config import ConfigError, ExperimentConfig, expand_conditions
@@ -108,10 +109,28 @@ def modes_seen(run_dir: Path | None) -> dict[str, int]:
     Answered calls report "chaos:<mode>" as their model; an injected provider error that
     reached the log (permanent, or transient after retries) counts as `provider_error`.
     """
+    return _modes_and_problems(run_dir)[0]
+
+
+def _modes_and_problems(run_dir: Path | None) -> tuple[dict[str, int], list[str]]:
+    """`modes_seen` from the readable lines, plus a description of each unreadable one."""
     counts: dict[str, int] = {}
-    if run_dir is None:
-        return counts
-    for rec in call_records(run_dir):
+    problems: list[str] = []
+    path = None if run_dir is None else run_dir / "llm_calls.jsonl"
+    if path is None or not path.exists():
+        return counts, problems
+    lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+    for no, line in enumerate(lines, 1):
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError as e:
+            problems.append(f"llm_calls.jsonl line {no}: not valid JSON ({e}): {snippet(line)!r}")
+            continue
+        if not isinstance(rec, dict):
+            problems.append(f"llm_calls.jsonl line {no}: not a JSON object: {snippet(line)!r}")
+            continue
         model, error = rec.get("model"), rec.get("error")
         mode = None
         if isinstance(model, str) and model.startswith("chaos:"):
@@ -121,7 +140,7 @@ def modes_seen(run_dir: Path | None) -> dict[str, int]:
         if mode is not None:
             counts[mode] = counts.get(mode, 0) + 1
     rank = {m: i for i, m in enumerate(MODES)}
-    return dict(sorted(counts.items(), key=lambda kv: (rank.get(kv[0], len(MODES)), kv[0])))
+    return dict(sorted(counts.items(), key=lambda kv: (rank.get(kv[0], len(MODES)), kv[0]))), problems
 
 
 def check(ctx: RunContext, names: list[str]) -> list[Violation]:
@@ -141,5 +160,8 @@ def run_scenario(sc: Scenario, workdir: Path, only: set[str] | None = None) -> S
     names = selected(only)
     ctx = build_context(sc, workdir, only)
     violations = check(ctx, names)
-    return ScenarioResult(scenario_id=sc.id, violations=violations, modes_seen=modes_seen(ctx.run_dir),
+    modes, problems = _modes_and_problems(ctx.run_dir)
+    if "log_schema" not in names:  # log_schema reports these lines itself
+        violations += [Violation("log_schema", f"modes_seen: {p}") for p in problems]
+    return ScenarioResult(scenario_id=sc.id, violations=violations, modes_seen=modes,
                           invariants_run=names, seconds=time.perf_counter() - t0)  # fmt: skip

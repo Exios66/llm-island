@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
+import itertools
 import json
 import random
-import threading
 import zlib
 
 from llm_island.chaos import MODES
@@ -64,11 +63,6 @@ def _shape(node):
     return type(node).__name__
 
 
-def _attempt_key(purpose: str, prompt: str) -> tuple[str, bytes]:
-    """The attempt counter's key: a digest, so the counter holds no prompt text."""
-    return purpose, hashlib.sha256(prompt.encode()).digest()
-
-
 def _count_strings(node, skip_keys=frozenset()) -> int:
     n = 0
 
@@ -82,15 +76,18 @@ def _count_strings(node, skip_keys=frozenset()) -> int:
 
 
 class ChaosLLM:
-    """Same interface as MockLLM. Thread-safe: the per-prompt attempt counter is locked."""
+    """Same interface as MockLLM, and thread-safe: it keeps no state between calls.
+
+    A call's draws are keyed by (seed, purpose, prompt, attempt), where `attempt` is the retry
+    index within that call (0 for the first try). Two agents sending the same prompt at once
+    therefore get the same draws whichever thread runs first.
+    """
 
     def __init__(self, name: str, seed: int, settings: ChaosSettings):
         self.name = name
         self.seed = seed
         self.settings = settings
         self._mock = MockLLM(name, seed)
-        self._attempts: dict[tuple[str, bytes], int] = {}
-        self._lock = threading.Lock()
         weights = settings.modes or {m: 1.0 for m in _DEFAULT_MODES}
         self._mode_names = sorted(weights, key=MODES.index)
         self._mode_weights = [weights[m] for m in self._mode_names]
@@ -112,11 +109,10 @@ class ChaosLLM:
     # -- the call -------------------------------------------------------------
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        attempts = itertools.count()  # this call's retry index, not shared with other calls
+
         def once() -> LLMResponse:
-            with self._lock:
-                key = _attempt_key(purpose, prompt)
-                attempt = self._attempts.get(key, 0)
-                self._attempts[key] = attempt + 1
+            attempt = next(attempts)
             mode, rng = self._draw(purpose, prompt, attempt)
             if mode == "provider_error":
                 if rng.random() < self.settings.permanent_error_share:

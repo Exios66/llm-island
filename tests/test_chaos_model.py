@@ -4,12 +4,7 @@ import threading
 import pytest
 
 from llm_island.chaos import CANARY_RE, MODES
-from llm_island.chaos.model import (
-    ChaosLLM,
-    ChaosPermanentError,
-    ChaosTransientError,
-    _attempt_key,
-)
+from llm_island.chaos.model import ChaosLLM, ChaosPermanentError, ChaosTransientError
 from llm_island.config import ChaosSettings, ConfigError, ExperimentConfig
 from llm_island.llm.base import CallLog
 from llm_island.llm.mock import MockLLM
@@ -40,12 +35,9 @@ def test_same_inputs_same_output():
         assert (ra.text, ra.model) == (rb.text, rb.model)
 
 
-def test_attempt_counter_varies_mode():
+def test_retry_index_varies_mode():
     chaos = ChaosLLM("m", 1, ChaosSettings(rate=0.9))
-    varied = 0
-    for p in _prompts(20):
-        modes = {chaos.complete(p, purpose="intent").model for _ in range(3)}
-        varied += len(modes) > 1
+    varied = sum(len({chaos.mode_for("intent", p, a) for a in range(3)}) > 1 for p in _prompts(20))
     assert varied >= 1
 
 
@@ -53,7 +45,19 @@ def test_mode_for_matches_draw_keying():
     chaos = ChaosLLM("m", 1, ChaosSettings(rate=1.0))
     first = chaos.complete("p", purpose="intent").model
     assert first == f"chaos:{chaos.mode_for('intent', 'p', 0)}"
-    assert chaos.complete("p", purpose="intent").model == f"chaos:{chaos.mode_for('intent', 'p', 1)}"
+    assert chaos.complete("p", purpose="intent").model == first  # a new call starts at attempt 0
+
+
+def _spy_attempts(chaos, monkeypatch):
+    seen = []
+    real = chaos._draw
+
+    def draw(purpose, prompt, attempt):
+        seen.append(attempt)
+        return real(purpose, prompt, attempt)
+
+    monkeypatch.setattr(chaos, "_draw", draw)
+    return seen
 
 
 def test_every_mode_reachable():
@@ -133,17 +137,58 @@ def test_wrong_types_turns_a_string_into_a_non_string():
     assert out != {"kind": "rest", "text": "3"}
 
 
-def test_attempt_keys_hold_no_prompt_text():
+def test_chaos_llm_keeps_no_prompt_text_between_calls():
     chaos = ChaosLLM("m", 1, ChaosSettings(rate=0.0))
-    ref = ChaosLLM("m", 1, ChaosSettings(rate=0.9))
-    prompts = [c * 1000 for c in "abc"]
-    for p in prompts:
+    before = repr(vars(chaos))
+    for p in [c * 1000 for c in "abc"]:
         chaos.complete(p, purpose="intent")
-    assert len(chaos._attempts) == 3
-    assert all(len(repr(k)) < 200 and "aaaa" not in repr(k) for k in chaos._attempts)
-    # the draw sequence per prompt is unchanged: attempt 0, then 1, ...
-    assert [ref.mode_for("intent", "p", a) for a in range(3)] == [
-        ref._draw("intent", "p", a)[0] for a in range(3)]
+    assert repr(vars(chaos)) == before and "aaaa" not in before
+
+
+def test_identical_concurrent_prompts_are_order_independent():
+    """Two agents can send byte-identical prompts at once (e.g. a questionnaire); each call's
+    draws must not depend on which thread got there first."""
+    settings = ChaosSettings(rate=0.8, modes={"provider_error": 1, "malformed": 1, "canary": 1})
+    prompts = _prompts(12)
+
+    def outcome(chaos, p):
+        try:
+            r = chaos.complete(p, purpose="questionnaire")
+            return r.model, r.text
+        except (ChaosTransientError, ChaosPermanentError) as e:
+            return type(e).__name__, ""
+
+    solo = {p: outcome(ChaosLLM("m", 3, settings), p) for p in prompts}
+    chaos = ChaosLLM("m", 3, settings)
+    barrier = threading.Barrier(6)
+    seen = [[] for _ in range(6)]
+
+    def agent(i):
+        barrier.wait()
+        for p in prompts:
+            seen[i].append(outcome(chaos, p))
+
+    ts = [threading.Thread(target=agent, args=(i,)) for i in range(6)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert all(s == [solo[p] for p in prompts] for s in seen)
+
+
+def test_identical_prompts_of_two_agents_are_possible():
+    """Why the test above matters: the questionnaire prompt does not name the agent."""
+    from llm_island.agents.agent import Agent
+    from llm_island.agents.memory import AssociativeMemory
+    from llm_island.agents.persona import Persona
+    from llm_island.measures.instruments import _prompt
+
+    traits = {"openness": 0.9, "agreeableness": 0.8, "neuroticism": -0.7, "extraversion": 0.6}
+    twins = [Agent(Persona(id=aid, name="Sam Lee", age=40, traits=traits, worldview="w",
+                           reaction_style="calm", formative_memories=[]),
+                   AssociativeMemory(), None, None, "m") for aid in ("a00", "a01")]
+    kw = {"tick": 0, "title": "t", "query": "q", "instructions": "i", "scale": (1, 5),
+          "anchors": ("lo", "hi"), "items": [("i1", "I am calm")]}
+    assert twins[0].id != twins[1].id
+    assert _prompt(twins[0], **kw) == _prompt(twins[1], **kw)
 
 
 def test_malformed_is_not_a_json_object():
@@ -217,11 +262,12 @@ def test_canary_present():
     assert CANARY_RE.fullmatch(q["answers"]["comment"])
 
 
-def test_transient_retried_then_gives_up():
+def test_transient_retried_then_gives_up(monkeypatch):
     chaos = ChaosLLM("m", 2, ChaosSettings(rate=1.0, modes={"provider_error": 1}))
+    seen = _spy_attempts(chaos, monkeypatch)
     with pytest.raises(ChaosTransientError):
         chaos.complete("p", purpose="intent")
-    assert chaos._attempts[_attempt_key("intent", "p")] == ATTEMPTS  # retried, never permanent
+    assert seen == list(range(ATTEMPTS))  # retried, never permanent
 
 
 def test_transient_retried_then_ok():
@@ -234,23 +280,15 @@ def test_transient_retried_then_ok():
             outcomes.add("raised")
         except ChaosPermanentError:
             pytest.fail("permanent error with share 0")
-    assert "chaos:ok" in outcomes and chaos._attempts[_attempt_key("intent", _prompts(1)[0])] >= 1
+    assert "chaos:ok" in outcomes and "raised" in outcomes
 
 
-def test_permanent_raises_once():
+def test_permanent_raises_once(monkeypatch):
     chaos = ChaosLLM("m", 2, ChaosSettings(rate=1.0, modes={"provider_error": 1}, permanent_error_share=1.0))
+    seen = _spy_attempts(chaos, monkeypatch)
     with pytest.raises(ChaosPermanentError):
         chaos.complete("p", purpose="intent")
-    assert chaos._attempts[_attempt_key("intent", "p")] == 1
-
-
-def test_attempt_counter_thread_safe():
-    chaos = ChaosLLM("m", 2, ChaosSettings(rate=0.0))
-    ts = [threading.Thread(target=lambda: [chaos.complete("p", purpose="intent") for _ in range(50)])
-          for _ in range(8)]
-    [t.start() for t in ts]
-    [t.join() for t in ts]
-    assert chaos._attempts[_attempt_key("intent", "p")] == 400
+    assert seen == [0]
 
 
 def test_config_chaos_backend(smoke_dict):

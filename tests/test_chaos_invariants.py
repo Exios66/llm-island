@@ -430,6 +430,55 @@ def test_log_schema_detects_bad_utf8_and_missing_newline(base, tmp_path):
     assert "UTF-8" in details and "no newline" in details
 
 
+@pytest.mark.parametrize("stream, line, expect", [
+    ("events.jsonl", '{"type":"teleport","day":1,"tick":0}', "unknown event type 'teleport'"),
+    ("events.jsonl", '{"type":"action","agent_id":"a00","day":1,"tick":0}', "action event lacks"),
+    ("events.jsonl", '{"type":"run_start","seed":1}', "run_start event lacks"),
+    ("events.jsonl", '{"type":"parse_failure","day":1,"tick":0}', "lacks ['purpose']"),
+    ("events.jsonl", '{"type":"reflection","agent_id":"a00","day":1,"tick":7}', "lacks ['text']"),
+    ("events.jsonl", '{"type":"rule","day":1,"tick":0}', "rule event lacks"),
+    ("resources.jsonl", '{"type":"ledger","tick":0,"op":"take"}', "ledger resource record lacks"),
+    ("resources.jsonl", '{"type":"state","tick":7,"day":1}', "state resource record lacks"),
+    ("resources.jsonl", '{"type":"weather"}', "unknown resource record type 'weather'"),
+])
+def test_log_schema_checks_every_event_type(base, tmp_path, stream, line, expect):
+    ctx = _copy(base, tmp_path)
+    path = ctx.run_dir / stream
+    path.write_text(path.read_text(encoding="utf-8") + line + "\n", encoding="utf-8")
+    details = " | ".join(v.detail for v in inv.check_log_schema(ctx))
+    assert expect in details
+
+
+def test_event_keys_cover_what_the_product_writes(tmp_path):
+    from conftest import FIXTURES
+
+    from llm_island.config import load_config
+    from llm_island.sim.runner import run_single
+
+    run_dir = run_single(load_config(FIXTURES / "smoke.yaml"), "default", 1, tmp_path)
+    kinds = {json.loads(x)["type"] for x in _lines(run_dir / "events.jsonl")}
+    res_kinds = {json.loads(x)["type"] for x in _lines(run_dir / "resources.jsonl")}
+    assert {"run_start", "tick", "decision", "action", "narration", "conversation", "shock",
+            "run_end"} <= kinds
+    assert kinds <= set(inv.EVENT_KEYS) and res_kinds <= set(inv.RESOURCE_KEYS)
+    ctx = RunContext(scenario=generate(BASE_SEED, "fast"), cfg=None, run_dir=run_dir, error=None,
+                     config_error=None)
+    assert inv.check_log_schema(ctx) == []
+
+
+def test_corrupt_call_log_is_a_violation_not_an_escape(base, tmp_path, monkeypatch):
+    from llm_island.chaos import execute
+
+    ctx = _copy(base, tmp_path / "copy")
+    path = ctx.run_dir / "llm_calls.jsonl"
+    path.write_text(path.read_text(encoding="utf-8") + '{"model": "chaos:ok", "trunc', encoding="utf-8")
+    monkeypatch.setattr(execute, "build_context", lambda sc, workdir, only=None: ctx)
+    result = run_scenario(generate(BASE_SEED, "fast"), tmp_path / "w", only={"config_gate"})
+    assert any(v.invariant == "log_schema" and "llm_calls.jsonl" in v.detail
+               for v in result.violations)
+    assert result.modes_seen.get("ok", 0) > 0  # the readable lines still count
+
+
 # --- checker crashes -----------------------------------------------------------------------
 
 

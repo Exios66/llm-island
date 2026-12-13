@@ -219,9 +219,10 @@ p-value for contagion, `run_end.error`, run-level error capture with `run_experi
      with a non-empty `error`, and only when permanent provider errors were injected.
 3. **I8 and retries.**
    - I8 becomes `actual ≤ estimate × (1 + max_parse_retries)`.
-   - The chaos draw is keyed on crc32(seed|purpose|prompt|attempt). Attempt is a per-prompt counter, held in
-     ChaosLLM under a lock, so retries can succeed. Prompts are agent-specific, so this stays order-independent
-     under concurrency.
+   - The chaos draw is keyed on crc32(seed|purpose|prompt|attempt). Attempt is the retry index within one
+     call (0 for the first try), so retries can succeed. It is not shared between calls: prompts are not
+     always agent-specific (two agents with the same planted persona can send the same questionnaire
+     prompt at once), and a shared counter would make the draws depend on thread timing.
    - The parse_failure part of I1 counts per final attempt.
 4. **I2 locality.** The bar is the same-tick check: a canary emitted at location L in tick t appears in no prompt
    of tick t for an agent who was not at L or not in that conversation. Full information-flow tracking is out of
