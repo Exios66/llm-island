@@ -66,6 +66,23 @@ def agent_ids(cfg: ExperimentConfig) -> list[str]:
     )
 
 
+def _check_planted_ids(cfg: ExperimentConfig) -> None:
+    """A planted persona's `id` must be text and must not repeat another agent's id."""
+    explicit = cfg.population.personas
+    for i, spec in enumerate(explicit):
+        given = spec.get("id")
+        if given is not None and (not isinstance(given, str) or not given):
+            raise ConfigError(f"population.personas[{i}].id: must be a non-empty string, got {given!r}")
+    ids = [(explicit[i].get("id") if i < len(explicit) else None) or f"a{i:02d}"
+           for i in range(cfg.population.size)]  # fmt: skip
+    # Unplanted ids are unique by position, so a clash always involves a planted `id`.
+    for j, spec in enumerate(explicit):
+        aid = spec.get("id")
+        if aid is not None and ids.count(aid) > 1:
+            raise ConfigError(f"population.personas[{j}].id: duplicate agent id {aid!r} "
+                              "(agents without an `id` are numbered a00, a01, ... by position)")
+
+
 def _dry_world(cfg: ExperimentConfig, ids: list[str]) -> World:
     """The run's deterministic structure and resources with stand-in agents (no LLM calls)."""
     town = default_island_map()
@@ -91,9 +108,10 @@ def validate_run_config(cfg: ExperimentConfig) -> None:
     copy of the run's deterministic structure (from `persona_seed`) with stand-in agents.
     """
     load_instruments(cfg)
+    _check_planted_ids(cfg)
     town = default_island_map()
     for i, spec in enumerate(cfg.structure.groups or DEFAULT_GROUPS):
-        venue = spec.get("venue", "town_square")
+        venue = spec.venue
         if venue not in town:
             raise ConfigError(
                 f"structure.groups[{i}].venue: unknown location {venue!r}; "

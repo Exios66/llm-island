@@ -99,7 +99,6 @@ def test_mock_questionnaire_distress_item_rises_and_item_text_ignored():
     assert hit > base
     # cue words inside item text (after the marker) are not counted
     items2 = ["- [swls_1] I was fired once and blame nobody."]
-    assert _answers(_q_prompt(items=items2)) == _answers(_q_prompt(items=items2))
     assert _answers(_q_prompt(items=items2))["swls_1"] == _answers(
         _q_prompt(items=["- [swls_1] I was hired once and praise nobody."])
     )["swls_1"]

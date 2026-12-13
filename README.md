@@ -103,9 +103,12 @@ metrics to look at.
 
 All sections of the YAML file. Unknown keys (typos such as `shockz:` or `max_turn:`) in any section or
 model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unknown model profiles,
-`mix` fractions not summing to 1 (+/-0.01), a shock day outside `1..days`, an unknown shock type or
-instrument, an unknown factor path or an empty factor value list; the message names the field. (The
-free-form entries of `structure` and `population.personas` are not checked for unknown keys.) Before any
+`mix` fractions outside `[0, 1]` or not summing to 1 (+/-0.01), a shock day outside `1..days`, an
+explicit schedule day after `days`, `ticks_per_day` or `tick_minutes` below 1, `start_hour` outside
+`0..23`, `max_participants` below 2, an unknown shock type or instrument, an unknown factor path, an
+empty factor value list, two factors that set the same path (`logic` and `population.mix[*].logic`) or a
+`[*]` factor over an empty list; the message names the field. (The free-form entries of
+`population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before any
 LLM call, every shock is also dry-applied (in firing order) to the run's structure,
 built from `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys,
 malformed custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
@@ -187,7 +190,8 @@ Notes:
   last day), or an explicit list of days (last tick of each listed day).
 - **Condition names** are `key=value` joined by commas (`logic=esa`); with no `factors` the single
   condition is `default`.
-- **Planted agents**: personas are numbered by order, so `population.personas[0]` is `a00`. Reference
+- **Planted agents**: personas are numbered by order, so `population.personas[0]` is `a00` unless it
+  sets `id` (an `id` that repeats another agent's id is a ConfigError). Reference
   them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.
   An explicit persona with `worldview` and `formative_memories` costs no persona LLM calls.
 - The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the

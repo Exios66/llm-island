@@ -31,7 +31,7 @@ def make_world():
     town = default_island_map()
     s = build_structure(
         StructureConfig(
-            workplaces=[{"name": "Harbour Logistics", "members": None, "size": 4},
+            workplaces=[{"name": "Harbour Logistics", "size": 4},
                         {"name": "Island Clinic", "size": 3}],
             groups=[{"name": "Garden Club", "members": ["a0", "a1", "a2", "a3"]}]),
         IDS, town, np.random.default_rng(0))

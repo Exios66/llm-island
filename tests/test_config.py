@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from llm_island.config import ConfigError, ExperimentConfig, expand_conditions, load_config
@@ -107,4 +109,97 @@ def test_unknown_keys_are_config_errors(smoke_dict, mutate, field):
 def test_empty_factor_values_is_config_error(smoke_dict):
     smoke_dict["factors"] = {"logic": []}
     with pytest.raises(ConfigError, match=r"factors\.logic"):
+        build(smoke_dict)
+
+
+# --- review fixes: impossible and ambiguous input --------------------------------------
+
+
+@pytest.mark.parametrize("section, key", [("individual", "swls"), ("group", "cohesion")])
+def test_explicit_schedule_day_beyond_days_is_config_error(smoke_dict, section, key):
+    smoke_dict["measurement"][section][key] = [1, 99]
+    with pytest.raises(ConfigError, match=rf"measurement\.{section}\.{key}"):
+        build(smoke_dict)
+
+
+def test_probe_schedule_day_beyond_days_is_config_error(smoke_dict):
+    smoke_dict["measurement"]["attitude_probes"][0]["schedule"] = [3]
+    with pytest.raises(ConfigError, match=r"attitude_probes\[trust\]\.schedule"):
+        build(smoke_dict)
+
+
+def test_explicit_schedule_up_to_days_is_valid(smoke_dict):
+    smoke_dict["measurement"]["individual"]["swls"] = [1, 2]
+    assert build(smoke_dict).measurement.individual["swls"] == [1, 2]
+
+
+@pytest.mark.parametrize("fractions", [[-0.2, 1.2], [float("nan"), 1.0], [1.5, -0.5]])
+def test_mix_fraction_outside_unit_interval_is_config_error(smoke_dict, fractions):
+    for s, f in zip(smoke_dict["population"]["mix"], fractions):
+        s["fraction"] = f
+    with pytest.raises(ConfigError, match=r"population\.mix\.\d\.fraction"):
+        build(smoke_dict)
+
+
+def test_shorthand_and_full_path_factor_collision_is_config_error(smoke_dict):
+    smoke_dict["factors"] = {"logic": ["minimal", "esa"], "population.mix[*].logic": ["rational"]}
+    with pytest.raises(ConfigError, match=r"logic.*population\.mix\[\*\]\.logic"):
+        expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("path, values, setup", [
+    ("population.personas[*].age", [30, 40], lambda d: d["population"].update(personas=[])),
+    ("structure.groups[*].fraction", [0.2, 0.8], lambda d: d.update(structure={})),
+])
+def test_wildcard_over_empty_list_is_config_error(smoke_dict, path, values, setup):
+    setup(smoke_dict)
+    smoke_dict["factors"] = {path: values}
+    with pytest.raises(ConfigError, match=re.escape(path)):
+        expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("field, value", [
+    ("ticks_per_day", 0), ("tick_minutes", 0), ("start_hour", -1), ("start_hour", 24)])
+def test_clock_fields_out_of_range_are_config_errors(smoke_dict, field, value):
+    smoke_dict["shocks"] = []
+    smoke_dict[field] = value
+    with pytest.raises(ConfigError, match=field):
+        build(smoke_dict)
+
+
+def test_clock_rejects_zero_ticks_per_day():
+    from llm_island.world.clock import Clock
+
+    with pytest.raises(ValueError, match="ticks_per_day"):
+        Clock(0)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("max_participants", 1), ("max_turns", 0), ("max_conversations_per_location", -1)])
+def test_conversation_bounds_are_config_errors(smoke_dict, field, value):
+    smoke_dict["conversation"] = {field: value}
+    with pytest.raises(ConfigError, match=rf"conversation.*{field}"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("section, spec, field", [
+    ("groups", {"name": "G", "member": ["a00", "a01"]}, r"structure\.groups\.0\.member"),
+    ("workplaces", {"name": "W", "sise": 3}, r"structure\.workplaces\.0\.sise"),
+    ("households", {"size_rang": [1, 2]}, r"structure\.households\.size_rang"),
+])
+def test_structure_spec_typos_are_config_errors(smoke_dict, section, spec, field):
+    smoke_dict["structure"][section] = [spec] if section != "households" else spec
+    with pytest.raises(ConfigError, match=field):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("section, spec", [
+    ("households", {"size_range": [3, 2]}),
+    ("households", {"size_range": [0, 2]}),
+    ("workplaces", [{"name": "W", "fraction": 1.5}]),
+    ("groups", [{"name": "G", "size": -1}]),
+])
+def test_structure_spec_values_out_of_range_are_config_errors(smoke_dict, section, spec):
+    smoke_dict["structure"][section] = spec
+    with pytest.raises(ConfigError, match=rf"structure\.{section}"):
         build(smoke_dict)

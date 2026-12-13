@@ -597,6 +597,27 @@ def test_validate_checks_resource_scope_and_explicit_members(smoke_dict):
         validate_run_config(cfg_of(smoke_dict))
 
 
+@pytest.mark.parametrize("personas, match", [
+    ([{"id": "a01"}], r"population\.personas\[0\]\.id: duplicate agent id 'a01'"),
+    ([{}, {"id": "a00"}], r"population\.personas\[1\]\.id: duplicate agent id 'a00'"),
+    ([{"id": 7}], r"population\.personas\[0\]\.id: must be a non-empty string"),
+])
+def test_validate_rejects_bad_planted_ids(smoke_dict, personas, match):
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["population"]["personas"] = personas
+    with pytest.raises(ConfigError, match=match):
+        validate_run_config(cfg_of(smoke_dict))
+
+
+def test_validate_accepts_unique_planted_id(smoke_dict):
+    from llm_island.sim.runner import agent_ids, validate_run_config
+
+    smoke_dict["population"]["personas"] = [{"id": "zed"}]
+    validate_run_config(cfg_of(smoke_dict))
+    assert agent_ids(cfg_of(smoke_dict)) == ["a01", "a02", "a03", "a04", "a05", "zed"]
+
+
 class DropsAnswers:
     """Mock-backed client whose questionnaire replies miss one item and garble another."""
 
