@@ -8,12 +8,14 @@ import pytest
 from llm_island.chaos import HARNESS_VERSION, MODES
 from llm_island.chaos.scenario import (
     MUTATION_KINDS,
+    MUTATION_REASONS,
     Scenario,
     ScenarioVersionError,
     describe,
     generate,
+    mutation_kind,
 )
-from llm_island.config import KNOWN_SHOCKS, ConfigError, ExperimentConfig, _non_finite
+from llm_island.config import KNOWN_SHOCKS, ConfigError, ExperimentConfig
 from llm_island.sim.runner import validate_run_config
 from llm_island.sim.shocks import TEXT_PARAMS
 
@@ -58,10 +60,17 @@ def test_error_scenarios_rejected():
         for s in range(200):
             sc = generate(s, tier)
             if sc.expect == "config_error":
-                with pytest.raises(ConfigError):
+                kind = mutation_kind(sc)
+                with pytest.raises(ConfigError, match=MUTATION_REASONS[kind]):  # its own reason
                     _gate(sc)
                 seen += 1
     assert seen > 40
+
+
+def test_every_mutation_kind_has_its_reason():
+    assert list(MUTATION_REASONS) == list(MUTATION_KINDS)
+    assert mutation_kind(generate(10, "fast")) == "non_finite_number"
+    assert mutation_kind(generate(0, "fast")) is None  # expect == "runs"
 
 
 def test_fast_tier_sizes():
@@ -212,6 +221,18 @@ def test_generated_note_describes_the_config():
                 describe(sc.config)  # a mutated (invalid) config is still described, not an error
 
 
+def _non_finite_leaves(node, path=""):
+    """(path, value) of every NaN or infinite float in a config."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield from _non_finite_leaves(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _non_finite_leaves(v, f"{path}[{i}]")
+    elif isinstance(node, float) and not math.isfinite(node):
+        yield path, node
+
+
 def _has_nan(node) -> bool:
     if isinstance(node, dict):
         return any(_has_nan(v) for v in node.values())
@@ -232,10 +253,9 @@ def test_non_finite_number_mutation_plants_nan_or_inf_in_varied_fields():
     assert len(found) >= 10
     paths, values = set(), set()
     for sc in found:
-        bad = _non_finite(sc.config, "")
-        assert bad is not None, sc.note
-        paths.add(bad[0])
-        values.add(repr(bad[1]))
+        [(path, bad)] = _non_finite_leaves(sc.config)
+        paths.add(path)
+        values.add(repr(bad))
         with pytest.raises(ConfigError, match="expected a finite number"):
             _gate(sc)
         assert Scenario.from_json(sc.to_json()).to_json() == sc.to_json()
@@ -246,15 +266,16 @@ def test_non_finite_number_mutation_plants_nan_or_inf_in_varied_fields():
 def test_non_text_param_mutation_plants_a_non_string_in_a_text_param():
     found = _mutated("non_text_param")
     assert len(found) >= 10
-    planted_types, shock_types = set(), set()
+    planted_types, pairs = set(), set()
     for sc in found:
-        planted = [(s["type"], type(s["params"][k]).__name__) for s in sc.config["shocks"]
+        planted = [(s["type"], k, type(s["params"][k]).__name__) for s in sc.config["shocks"]
                    for k in TEXT_PARAMS.get(s["type"], ())
                    if s["params"].get(k) is not None and not isinstance(s["params"][k], str)]  # fmt: skip
         assert len(planted) == 1, (sc.note, planted)
-        shock_types.add(planted[0][0])
-        planted_types.add(planted[0][1])
-        with pytest.raises(ConfigError, match="expected text"):
+        pairs.add(planted[0][:2])
+        planted_types.add(planted[0][2])
+        with pytest.raises(ConfigError, match=rf"params\.{planted[0][1]}: expected text"):
             _gate(sc)
     assert planted_types >= {"int", "list", "dict", "bool"}, planted_types
-    assert len(shock_types) >= 4, shock_types
+    # Every (shock type, text param) the product checks is planted somewhere in seeds 0..399.
+    assert pairs == {(t, k) for t, keys in TEXT_PARAMS.items() for k in keys}, pairs

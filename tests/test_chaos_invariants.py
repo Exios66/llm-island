@@ -307,6 +307,30 @@ def test_config_gate_detects_missing_config_error(tmp_path):
     assert any("no ConfigError" in v.detail for v in inv.check_config_gate(ctx))
 
 
+@pytest.mark.parametrize("seed, kind, other", [
+    (10, "non_finite_number", "shocks[0]: shock 'exclusion': params.agent: required"),
+    (39, "non_text_param", "shocks[0]: shock 'betrayal': params.agent: required"),
+    (39, "non_text_param", "days: expected a finite number, got nan"),
+])
+def test_config_gate_detects_a_mutation_rejected_for_another_reason(seed, kind, other):
+    """A mutated config must be rejected for the reason its mutation plants, not any other."""
+    sc = generate(seed, "fast")
+    assert sc.note.endswith(f"mutation={kind}")
+    ctx = RunContext(scenario=sc, config_error=other)
+    found = inv.check_config_gate(ctx)
+    assert [v.invariant for v in found] == ["config_gate"]
+    assert kind in found[0].detail and other in found[0].detail
+
+
+def test_config_gate_accepts_the_planted_reason_and_unknown_kinds(tmp_path):
+    sc = generate(39, "fast")
+    ctx = build_context(sc, tmp_path / "w")
+    assert "expected text" in ctx.config_error and inv.check_config_gate(ctx) == []
+    # A scenario without a known mutation (e.g. a hand-written file) is held to any ConfigError.
+    plain = dataclasses.replace(sc, note="agents=2; hand-written")
+    assert inv.check_config_gate(RunContext(scenario=plain, config_error="anything")) == []
+
+
 def test_config_gate_detects_unexpected_config_error(base):
     ctx = RunContext(**{**base.__dict__, "config_error": "days: bad"})
     assert any("days: bad" in v.detail for v in inv.check_config_gate(ctx))

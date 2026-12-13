@@ -28,11 +28,12 @@ def test_validate_all_example_configs(path):
 
 @pytest.mark.parametrize("path", [p for p in EXAMPLES if p.stem != "smoke_mock"], ids=lambda p: p.stem)
 def test_example_configs_build_with_mock(path, tmp_path):
-    """Planted personas, shocks and structure in each example are valid: run it on the mock backend.
+    """Planted personas, shocks, structure and measurement in each example are valid: run it on
+    the mock backend.
 
-    The whole example passes validation (instruments and schedules included); the run itself
-    leaves measurement out, since the chaos `measures` invariant checks administration on every
-    generated run (and the generator draws every shipped instrument)."""
+    The whole example passes validation (schedules included). The run administers each of its
+    instruments and attitude probes once, on the last day, rather than on every scheduled day:
+    which days a schedule picks is validated here and unit-tested in test_instruments."""
     raw = yaml.safe_load(path.read_text())
     raw["models"] = {name: {"backend": "mock"} for name in raw["models"]}
     raw["days"] = max([s["day"] for s in raw.get("shocks", [])] + [1])
@@ -41,12 +42,21 @@ def test_example_configs_build_with_mock(path, tmp_path):
     from llm_island.config import ExperimentConfig
 
     validate_run_config(ExperimentConfig.model_validate(raw))
-    raw["measurement"] = {}
+    m = raw.get("measurement", {})
+    for section in ("individual", "group"):
+        m[section] = {name: [raw["days"]] for name in m.get(section, {})}
+    for probe in m.get("attitude_probes", []):
+        probe["schedule"] = [raw["days"]]
     cfg = ExperimentConfig.model_validate(raw)
     cond = expand_conditions(cfg)[0]
     run_dir = run_single(cond.config, cond.name, 1, tmp_path, factor_values=cond.factor_values)
     events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
     assert events[-1]["type"] == "run_end" and events[-1]["reason"] == "completed"
+    records = [json.loads(line) for line in (run_dir / "measures.jsonl").read_text().splitlines()]
+    assert {r["instrument"] for r in records if r["type"] == "measure"} == \
+        {*m.get("individual", {}), *m.get("group", {})}
+    assert {r["probe_id"] for r in records if r["type"] == "attitude"} == \
+        {p["id"] for p in m.get("attitude_probes", [])}
     shocks = [e for e in events if e["type"] == "shock"]
     assert len(shocks) == len(cfg.shocks)
     for shock in shocks:

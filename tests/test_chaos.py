@@ -13,10 +13,10 @@ from llm_island.chaos import MODES
 from llm_island.chaos.invariants import INVARIANT_IDS
 from llm_island.chaos.runner import CORPUS_DIR, escape, format_report, replay, run_batch
 
-# Fast seeds 0..42. Every chaos mode is hit by seed 7 and every invariant by seed 3; locality is
-# exercised on seeds 3, 7, 13, 17 and 21; the resources cap check is reached on seeds 37 and
-# 42 (the only fast seeds below 100 where it is); seeds 176 and 270 (outside the range) are
-# avoided. Cost and headroom are recorded in scripts/ci.
+# Fast seeds 0..42. Every chaos mode and every invariant is hit by seed 7 (seed 3 hits every
+# invariant but concurrency); locality is exercised on seeds 3, 7, 13, 17 and 21; the resources
+# cap check is reached on seeds 37 and 42 (the only fast seeds below 100 where it is); seeds 176
+# and 270 (outside the range) are avoided. Cost and headroom are recorded in scripts/ci.
 FAST_SEED = 0
 FAST_N = 43
 

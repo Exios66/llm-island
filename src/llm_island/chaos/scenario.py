@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
@@ -39,6 +40,27 @@ MUTATION_KINDS = (
     "unknown_agent", "unknown_group", "unknown_resource", "unknown_profile",
     "unknown_instrument", "mix_sum", "non_finite_number", "non_text_param",
 )  # fmt: skip
+# Why each mutation must be rejected: a pattern its ConfigError message must match (re.search),
+# so a config rejected for some other reason fails `config_gate`. Keyed by kind in code, so
+# scenario JSON (and the regression corpus) is unchanged; the kind is read from the note.
+MUTATION_REASONS = {
+    "typo_key_top": r"\b(dayz|populaton): Extra inputs are not permitted",
+    "typo_key_nested": r"\b(population|budget|conversation|runtime|measurement)\.persona_sed: "
+                       r"Extra inputs are not permitted",
+    "wrong_type": r"\b((days|population\.size): Input should be a valid integer|seeds: Input should "
+                  r"be a valid list|measurement\.individual: Input should be a valid dictionary)",
+    "day_out_of_range": r"\bshocks\[\d+\]\.day: \d+ is outside 1\.\.\d+",
+    "tick_out_of_range": r"\bshocks\[\d+\]\.tick: \d+ is outside 0\.\.\d+",
+    "unknown_agent": r"shock 'rumour': params\.about: unknown agent 'a99'",
+    "unknown_group": r"shock 'exclusion': params\.scope: unknown group 'g99'",
+    "unknown_resource": r"shock 'resource_scarcity': params\.resource: unknown resource 'no_such_resource'",
+    "unknown_profile": r"\b(instrument_model|population\.mix\[0\]\.model): unknown model profile "
+                       r"'no_such_model'",
+    "unknown_instrument": r"\bmeasurement\.(individual|group)\.no_such_instrument: unknown instrument",
+    "mix_sum": r"\bpopulation\.mix fractions must sum to 1",
+    "non_finite_number": r": expected a finite number, got (nan|inf|-inf)",
+    "non_text_param": r"shock '\w+': params\.\w+: expected text, got ",
+}  # fmt: skip
 NON_FINITE = (float("nan"), float("inf"), float("-inf"))
 NON_TEXT = (7, 2.5, True, ["phone"], {"text": "closure"})  # a number, a bool, a list, a mapping
 
@@ -436,13 +458,16 @@ def _mutate(cfg: dict, rng: np.random.Generator) -> str:
             node = node[step]
         node[key] = _pick(rng, NON_FINITE)
     elif kind == "non_text_param":  # a number, bool, list or mapping in a text-by-meaning param
-        texty = [s for s in cfg["shocks"] if s["type"] in TEXT_PARAMS]
-        if texty and _chance(rng, 0.5):
-            shock = _pick(rng, texty)
+        # One (shock type, param) pair, uniform over all of them, so every pair is reachable.
+        pairs = sorted((t, key) for t, keys in TEXT_PARAMS.items() for key in keys)
+        shock_type, key = _pick(rng, pairs)
+        same = [s for s in cfg["shocks"] if s["type"] == shock_type]
+        if same and _chance(rng, 0.5):
+            shock = _pick(rng, same)
         else:
-            shock = {"type": _pick(rng, sorted(TEXT_PARAMS)), "day": 1, "tick": 0, "targets": {}, "params": {}}
+            shock = {"type": shock_type, "day": 1, "tick": 0, "targets": {}, "params": {}}
             cfg["shocks"].append(shock)
-        shock["params"][_pick(rng, TEXT_PARAMS[shock["type"]])] = copy.deepcopy(_pick(rng, NON_TEXT))
+        shock["params"][key] = copy.deepcopy(_pick(rng, NON_TEXT))
     else:  # mix_sum
         for s in cfg["population"]["mix"]:
             s["fraction"] = round(s["fraction"] * 0.5, 6)
@@ -450,6 +475,14 @@ def _mutate(cfg: dict, rng: np.random.Generator) -> str:
 
 
 # --- the generator ------------------------------------------------------------------------
+
+
+def mutation_kind(sc: Scenario) -> str | None:
+    """The mutation a `config_error` scenario's note names (None for any other scenario)."""
+    if sc.expect != "config_error":
+        return None
+    m = re.search(r"(?:^|; )mutation=(\w+)$", sc.note)
+    return m.group(1) if m else None
 
 
 def describe(cfg: dict) -> str:
