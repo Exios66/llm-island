@@ -144,6 +144,37 @@ def test_excerpt_keeps_other_days_when_shock_window_overflows(tmp_path):
     assert {1, 5, 6} <= set(days) and window >= len(days) // 2
 
 
+def _with_shock_details(run_dir, details_by_shock):
+    """`run_dir`'s events with its one shock replaced by one shock per details mapping."""
+    events = [json.loads(x) for x in (run_dir / "events.jsonl").read_text().splitlines()]
+    shock = next(e for e in events if e["type"] == "shock")
+    i = events.index(shock)
+    events[i:i + 1] = [{**shock, "details": d} for d in details_by_shock]
+    (run_dir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    return load_run(run_dir)
+
+
+def test_excerpt_bounds_a_shock_with_a_huge_custom_text(tmp_path):
+    """A shock's details can carry config text of any length; the shock line is kept but cut,
+    with a visible marker, so the excerpt stays within max_chars (CodeAnt #28, B)."""
+    run = _synthetic_run(tmp_path, days=6, shock_day=3)
+    run = _with_shock_details(run.run_dir, [{"item": "phone", "text": "rumour " * 50_000}])
+    for max_chars in (8000, 60000):
+        ex = build_excerpt(run, ["a00", "a01"], max_chars=max_chars)
+        assert len(ex) <= max_chars
+        [shock] = [ln for ln in ex.splitlines() if " SHOCK mugging" in ln]
+        assert '"item": "phone"' in shock and "more chars]" in shock
+
+
+def test_excerpt_keeps_every_shock_within_max_chars(tmp_path):
+    run = _synthetic_run(tmp_path, days=6, shock_day=3)
+    run = _with_shock_details(run.run_dir, [{"n": k, "text": "y" * 3000} for k in range(40)])
+    ex = build_excerpt(run, ["a00", "a01"], max_chars=8000)
+    assert len(ex) <= 8000
+    shocks = [ln for ln in ex.splitlines() if " SHOCK " in ln]
+    assert len(shocks) == 40 and all(f'"n": {k},' in ln for k, ln in enumerate(shocks))
+
+
 def test_excerpt_labels_reflections_and_thoughts(smoke_run_dir, tmp_path):
     run = _synthetic_run(tmp_path, days=2, shock_day=1)
     assert "REFLECTION a00: journal of day 1" in build_excerpt(run)

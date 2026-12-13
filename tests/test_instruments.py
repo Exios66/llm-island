@@ -477,3 +477,18 @@ def test_instrument_total_flag_must_be_bool():
     d["total"] = "no"
     with pytest.raises(TypeError, match="total"):
         Instrument.from_dict(d)
+
+
+def test_a_loaded_instrument_cannot_be_changed_for_later_loads():
+    """`Instrument.load` caches its result, so the instrument it returns must be immutable all
+    the way down: a caller changing it would change every later load (CodeAnt #28, A)."""
+    import dataclasses
+
+    inst = Instrument.load("swls")
+    lo = inst.anchors["lo"]
+    with pytest.raises(TypeError):
+        inst.anchors["lo"] = "changed"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        inst.items[0].text = "changed"
+    assert isinstance(inst.items, tuple) and isinstance(inst.scale, tuple)
+    assert Instrument.load("swls").anchors["lo"] == lo

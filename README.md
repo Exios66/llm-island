@@ -76,6 +76,9 @@ llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `a
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |
+| `llm-island chaos run --tier fast\|deep (--n N \| --budget-minutes M) [--seed N] [--workers N] [--scenario-timeout S] [--out chaos-out]` | Runs generated chaos scenarios `seed`, `seed + 1`, ... through the real runner and checks every invariant; failures are shrunk and written to `OUT/failures/`. With more than one worker, a scenario that takes longer than `--scenario-timeout` seconds (default 300) is stopped and reported as a harness error of its seed; when a worker process dies, the scenarios it took with it run again one at a time, and only one whose worker dies again is a harness error. The batch goes on either way. With `--workers 1` scenarios run in-process with no time limit, and `--scenario-timeout` is refused. `--budget-minutes` may be at most 10080 (one week) and `--scenario-timeout` at most 86400 (one day): a longer budget would keep a batch running practically forever, and the per-scenario watchdog overflows on longer limits. Prints a report and exits with code 1 unless the batch is ok. See [Testing](#testing). |
+| `llm-island chaos replay PATH...` | Replays failure or regression files (a directory means its `*.json`); exits with code 1 if any still fails. |
+| `llm-island chaos promote FAILURES_DIR [--corpus DIR]` | Copies fixed failure files into the regression corpus (default `tests/chaos/regressions/`); refuses, with exit code 1, while any still fails or when the corpus replay would outgrow its share of the fast tier's budget. |
 | `llm-island validate CONFIG` | Checks the config (schema, instruments, venues, factors, explicit members and leaders, resource scopes, rumours, and every shock dry-applied to the town's structure) without any LLM call, and prints the conditions. `run` makes the same checks first. |
 
 An invalid config prints `error: <message naming the field>` on stderr and exits with code 2.
@@ -200,9 +203,15 @@ Notes:
   sets `id` (an `id` that repeats another agent's id is a ConfigError). Reference
   them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.
   An explicit persona with `worldview` and `formative_memories` costs no persona LLM calls.
+- **Formative memories**: the prompt asks for 3 to 5. A reply with fewer than 3 counts as a failed
+  parse and is asked again, like an unparseable one: at most 2 more calls per persona, after which
+  the longest reply is kept. `--dry-run` counts first attempts only.
 - The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the
   instrument profile that writes personas (name, backend, `base_url`, model, temperature, `max_tokens`
-  and, for the `chaos` backend, the chaos settings in effect); a mismatch regenerates it. Concurrent
+  and, for the `chaos` backend, the chaos settings in effect); a mismatch regenerates it. Upgrading
+  from a version whose key held only the profile name and model: every existing cache stops matching
+  and is regenerated once on its next run, so with a paid model the persona calls are paid again
+  once (`--dry-run` shows how many). Concurrent
   cold starts on one cache file (for example, one process per `--condition`) take a lock on
   `<cache>.lock`, so the population is generated once and shared. A cache that already matches is
   read without the lock, so it also loads from a read-only directory.
@@ -341,7 +350,10 @@ screen and not a measurement; the group dimensions are scored on an excerpt of a
 the same length. Each evidence excerpt keeps every shock, all of its agents' lines from a day before
 to a day after each shock, and evenly spaced lines of every other day (if the window around the shocks alone is
 too long, it is thinned and the other days still get up to half the space); decision traces appear as
-`THOUGHT` lines and ESA journal entries as `REFLECTION` lines.
+`THOUGHT` lines and ESA journal entries as `REFLECTION` lines. A shock line is cut, with a marker
+such as `...[1200 more chars]`, when its details hold long text: each text value to 300 characters
+and the line to at most 2,000 characters and its share of half the excerpt, so the excerpt keeps
+to its length.
 
 ## Reproducibility
 
@@ -443,7 +455,17 @@ scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or 
   On Windows, which has no process groups, a stopped pytest is terminated rather than
   interrupted, so its durations may not be printed and workers it started are not killed.
 - **Deep**: `llm-island chaos run --tier deep` on random seeds until the time budget is spent (a
-  running scenario finishes), then the deep statistical checks. Failures are shrunk and written to
+  running scenario finishes), then the deep statistical checks. Scenarios run in worker processes
+  (`--workers auto`: one per core, at least 2). One that hangs is stopped after
+  `--scenario-timeout` seconds (default 300; its stacks are printed) and is a harness error naming
+  its seed. If a worker process dies (killed, crashed or exited), every scenario in flight with it,
+  even a lone one, runs again on its own: a scenario whose worker dies again is a harness error
+  naming its seed, and if none does the death came from outside (a signal, an out-of-memory
+  kill), so nothing is reported and a note goes to stderr. A worker that stops responding, so
+  that its own time limit cannot fire, is killed 30 s past the limit and treated as a death. If
+  the worker pool cannot start, the batch stops with a harness error. The run goes on after any
+  of these, so it still stops near its budget and prints its report; on Ctrl-C the worker
+  processes are killed at once rather than waited for. Failures are shrunk and written to
   `chaos-out/failures/`, and the command to promote them is printed; it exits nonzero.
 
 **When to run them** (guidance for any CI service; `.github/workflows/ci.yml` is one optional
@@ -482,6 +504,12 @@ base=$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD~1)
 4. Commit the new regression files with the fix. Every fast run replays them from then on. A file
    from another harness version, or one that no longer loads, fails loudly; migrate or delete it.
 
+A regression file's name records the invariant that caught the failure when it was found, not the
+one that catches it today. A replay checks every invariant, so the file still guards its fix when a
+later change makes the same scenario fail another way: with its fix reverted,
+`log_schema-a49e0e7a.json` now fails as `robustness`, because the strict log writers turn the NaN
+into a run error instead of an invalid log line.
+
 **Stress your own config.** Set a model profile's `backend: chaos` and the run uses a seeded model
 that misbehaves on purpose (malformed and off-protocol replies, wrong types, oversized and Unicode
 text, prompt injection, canary tokens, provider errors) on top of the mock:
@@ -492,6 +520,8 @@ models:
 ```
 
 `rate` is the share of calls that misbehave (default 0.3), `modes` weights the chaos modes (default:
-all equally) and `permanent_error_share` the share of injected provider errors that are not retried
-(default 0). The run must still complete, or end with `run_end.reason` = `error` only when permanent
-errors were injected; `llm_calls.jsonl` records the mode of each call as `model` = `chaos:<mode>`.
+every mode except `provider_error`, equally; name `provider_error` in `modes` to inject provider
+errors) and `permanent_error_share` the share of injected provider errors that are not retried
+(default 0). The run must still complete, or end with `run_end.reason` = `error` only because of an
+injected provider error: a permanent one, or a transient one that outlasted the retries (5 attempts,
+as for a real provider). `llm_calls.jsonl` records the mode of each call as `model` = `chaos:<mode>`.

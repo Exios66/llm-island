@@ -1,9 +1,15 @@
 import copy
 import dataclasses
 import json
+import math
+import multiprocessing
+import os
 import shutil
+import signal
+import time
 from pathlib import Path
 
+import chaos_pool_tasks
 import pytest
 from click.testing import CliRunner
 
@@ -356,11 +362,21 @@ def test_cli_run_passes_its_options_and_exits_zero_when_ok(tmp_path, monkeypatch
 
     monkeypatch.setattr(chaos_runner, "run_batch", fake)
     args = ["chaos", "run", "--tier", "deep", "--budget-minutes", "2.5", "--seed", "7", "--workers", "3",
-            "--out", str(tmp_path)]  # fmt: skip
+            "--scenario-timeout", "90", "--out", str(tmp_path)]  # fmt: skip
     result = CliRunner().invoke(main, args)
     assert result.exit_code == 0, result.output
-    assert seen == {"tier": "deep", "n": None, "budget_minutes": 2.5, "seed": 7, "workers": 3, "out": tmp_path}
+    assert seen == {"tier": "deep", "n": None, "budget_minutes": 2.5, "seed": 7, "workers": 3, "out": tmp_path,
+                    "scenario_timeout": 90.0}  # fmt: skip
     assert result.output.rstrip().endswith("OK")
+    seen.clear()
+    result = CliRunner().invoke(main, ["chaos", "run", "--tier", "fast", "--n", "1", "--out", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert seen["scenario_timeout"] is None  # run_batch's default; with --workers 1 none applies
+
+
+def test_cli_run_help_states_the_scenario_timeout_default():
+    result = CliRunner().invoke(main, ["chaos", "run", "--help"])
+    assert f"[default: {chaos_runner.SCENARIO_TIMEOUT_S:g}]" in " ".join(result.output.split())
 
 
 def test_cli_run_needs_n_or_budget(tmp_path):
@@ -546,12 +562,257 @@ def test_failing_shrink_saves_the_unshrunk_scenario(tmp_path, monkeypatch, no_st
 
 def test_a_worker_exception_is_reported_not_raised():
     class Failed:
-        def get(self):
-            raise EOFError("worker died")
+        def result(self):
+            raise EOFError("the result could not be read back")
 
     result, failures, errors = chaos_runner._collect(5, Failed())
     assert result.scenario_id == "seed-5" and result.violations == [] and failures == []
-    assert errors == ["seed 5: the worker failed: EOFError: worker died"]
+    assert errors == ["seed 5: the worker failed: EOFError: the result could not be read back"]
+
+
+DIED = ("seed {seed}: its worker process died while running it, and again when it ran alone "
+        "(killed, crashed or exited)")
+
+
+def test_a_worker_that_dies_is_a_harness_error_of_its_seed_only(tmp_path, monkeypatch, no_stats):
+    """Seed 1's worker calls os._exit while seed 0 runs beside it: the pool loses both, each
+    runs again on its own, and only seed 1 is a harness error; the batch completes."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.dies_on_seed_1)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.seeds == [0, 1]
+    assert [r.scenario_id for r in report.results] == ["stub-0", "seed-1"]
+    assert report.harness_errors == [DIED.format(seed=1)]
+    assert not report.ok and "harness error" in format_report(report)
+
+
+def test_a_scenario_past_the_time_limit_is_stopped_and_a_harness_error(tmp_path, monkeypatch, no_stats, capfd):
+    """Seed 0 hangs: its worker is stopped after the limit, and seed 1, lost with the pool
+    while it ran, runs again and keeps its real result; the batch completes promptly."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.hangs_on_seed_0)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=1.0)
+    assert report.seeds == [0, 1]
+    assert [r.scenario_id for r in report.results] == ["seed-0", "stub-1"]
+    assert report.harness_errors == [
+        "seed 0: did not finish within the per-scenario limit of 1 s; its worker process was stopped"]
+    assert not (tmp_path / "seed-1-was-not-stopped").exists()  # stopped with the pool, not waited for
+    err = capfd.readouterr().err
+    assert "seed 0 ran past its limit of 1 s" in err and "hangs_on_seed_0" in err  # where it hung
+
+
+def test_scenario_timeout_must_be_positive(tmp_path):
+    with pytest.raises(ValueError, match="scenario_timeout"):
+        run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=0)
+
+
+def _runs(out: Path, seed: int) -> int:
+    runs = out / f"seed-{seed}-runs"
+    return len(runs.read_text()) if runs.exists() else 0
+
+
+def test_a_lone_lost_seed_is_blamed_only_when_it_dies_again_alone(tmp_path, monkeypatch, no_stats):
+    """With one seed in flight its worker's death is not yet its fault: it runs once more on
+    its own, and only a second death makes it a harness error."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.seed_0_dies_every_time)
+    report = run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.harness_errors == [DIED.format(seed=0)]
+    assert _runs(tmp_path, 0) == 2
+
+
+def test_a_worker_killed_from_outside_blames_no_seed(tmp_path, monkeypatch, no_stats, capfd):
+    """A death that does not recur when the seed runs alone (a signal, an out-of-memory kill)
+    leaves the report as if it never happened, and is noted on stderr."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.seed_0_dies_the_first_time)
+    report = run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.harness_errors == [] and [r.scenario_id for r in report.results] == ["stub-0"]
+    assert _runs(tmp_path, 0) == 2
+    err = capfd.readouterr().err
+    assert "seed 0" in err and "no seed is blamed" in err
+
+
+def test_a_frozen_worker_is_killed_after_the_limit_and_its_grace(tmp_path, monkeypatch, no_stats):
+    """Workers that stop (SIGSTOP), so their own watchdogs cannot fire, are killed from the batch
+    once a scenario is `scenario_timeout` plus a grace period overdue. Run alone, seed 0 freezes
+    again, so it is a harness error; seed 1 does not, so it keeps its result."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.seed_0_freezes_and_seed_1_once)
+    monkeypatch.setattr(chaos_runner, "BACKSTOP_GRACE_S", 0.5)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=0.5)
+    assert [r.scenario_id for r in report.results] == ["seed-0", "stub-1"]
+    assert report.harness_errors == [
+        ("seed 0: did not finish within the per-scenario limit of 0.5 s, and its worker process stopped "
+         "responding, also when it ran alone; the batch killed it")]  # fmt: skip
+    assert _runs(tmp_path, 0) == 2 and _runs(tmp_path, 1) == 2
+
+
+def test_the_warm_up_must_start_every_worker(tmp_path, monkeypatch, no_stats):
+    """Workers that do not all start (fewer distinct processes than `workers`) are retried, then
+    reported as a harness error of the batch; nothing is raised."""
+    monkeypatch.setattr(chaos_runner, "_new_children", lambda before: set())  # none seen to start
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.results == [] and not report.ok
+    assert report.harness_errors == [
+        ("the batch stopped: the worker pool could not be started: 0 of 2 worker processes started, "
+         f"in each of {chaos_runner.POOL_START_TRIES} tries")]  # fmt: skip
+
+
+def test_a_pool_that_cannot_start_is_a_harness_error(tmp_path, monkeypatch, no_stats):
+    monkeypatch.setattr(chaos_runner, "WARM_UP", chaos_pool_tasks.exit_at_once)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.results == [] and len(report.harness_errors) == 1
+    assert report.harness_errors[0].startswith(
+        "the batch stopped: the worker pool could not be started: BrokenProcessPool")
+
+
+def test_seeds_waiting_for_a_new_pool_are_reported_when_it_cannot_start(tmp_path, monkeypatch, no_stats):
+    """The pool breaks (seed 1 dies), and the next one cannot start: both seeds lost with the
+    first pool are harness errors, not missing from the report."""
+    starts = []
+    real = chaos_runner._start_pool
+
+    def first_only(workers, context):
+        starts.append(1)
+        if len(starts) > 1:
+            raise chaos_runner.PoolStartError("no more processes")
+        return real(workers, context)
+
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.dies_on_seed_1)
+    monkeypatch.setattr(chaos_runner, "_start_pool", first_only)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.seeds == [0, 1]
+    assert report.harness_errors == [
+        "seed 0: lost when a worker process died, and not run again: no more processes",
+        "seed 1: lost when a worker process died, and not run again: no more processes",
+        "the batch stopped: no more processes"]  # fmt: skip
+
+
+def test_an_interrupt_kills_the_workers_without_waiting_for_their_scenarios(tmp_path, monkeypatch):
+    """Ctrl-C (here raised by the budget check) cancels what has not started and kills the
+    worker processes, rather than waiting up to the time limit for the scenarios in flight."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.seed_0_sleeps)
+
+    def more(k):
+        if k == 2:
+            raise KeyboardInterrupt
+        return True
+
+    t0 = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        chaos_runner._run_pool(0, "fast", tmp_path, 2, more, 3600.0)
+    assert time.monotonic() - t0 < 10
+    pid = int((tmp_path / "seed-0-pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_an_interrupt_during_pool_start_kills_its_workers(monkeypatch):
+    """Ctrl-C while the workers start (here a timer's KeyboardInterrupt during a warm-up task
+    that never finishes) stops them and is raised; no worker outlives it (CodeAnt #29, 1)."""
+    monkeypatch.setattr(chaos_runner, "WARM_UP", chaos_pool_tasks.sleep_an_hour)
+    before = {p.pid for p in multiprocessing.active_children()}
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    old = signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, 0.3)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            chaos_runner._start_pool(2, multiprocessing.get_context("spawn"))
+        assert time.monotonic() - t0 < 10
+        assert {p.pid for p in multiprocessing.active_children()} - before == set()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+        for p in multiprocessing.active_children():  # so a failing run does not hang pytest's exit
+            if p.pid not in before:
+                p.kill()
+
+
+@pytest.mark.parametrize("value", [math.inf, math.nan, 1e300, 86400.5, 0, -1])
+def test_scenario_timeout_must_be_a_finite_time_the_watchdog_can_take(tmp_path, monkeypatch, value):
+    """faulthandler cannot schedule inf, NaN or a huge timeout: every worker would fail
+    (CodeAnt #29, 2), so the batch refuses them up front."""
+    monkeypatch.setattr(chaos_runner, "_run_pool", lambda *a: pytest.fail("the batch ran"))
+    with pytest.raises(ValueError, match="scenario_timeout"):
+        run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=value)
+
+
+def test_the_longest_scenario_timeout_is_accepted(tmp_path, monkeypatch, no_stats):
+    seen = []
+    monkeypatch.setattr(chaos_runner, "_run_pool", lambda *args: seen.append(args[-1]) or ({}, []))
+    limit = chaos_runner.MAX_SCENARIO_TIMEOUT_S
+    run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=limit)
+    assert seen == [limit]
+
+
+@pytest.mark.parametrize("value", [math.inf, math.nan, 0, -1])
+def test_budget_minutes_must_be_finite_and_positive(tmp_path, monkeypatch, value):
+    """An infinite budget never stops a budget-only batch; NaN stops it after one scenario."""
+    monkeypatch.setattr(chaos_runner, "run_one", lambda *a: pytest.fail("the batch ran"))
+    with pytest.raises(ValueError, match="budget_minutes"):
+        run_batch("fast", n=None, budget_minutes=value, seed=0, workers=1, out=tmp_path)
+
+
+@pytest.mark.parametrize("value", [1e300, 10080.5])
+def test_budget_minutes_has_a_cap_and_says_why(tmp_path, monkeypatch, value):
+    """A finite but absurd budget would keep a budget-only batch running practically forever
+    (and past about 3e306 minutes its deadline overflows to inf)."""
+    monkeypatch.setattr(chaos_runner, "run_one", lambda *a: pytest.fail("the batch ran"))
+    with pytest.raises(ValueError, match="budget_minutes must be .* at most 10080 .*would never stop"):
+        run_batch("fast", n=None, budget_minutes=value, seed=0, workers=1, out=tmp_path)
+
+
+def test_the_longest_budget_is_accepted(tmp_path, monkeypatch, no_stats):
+    seen = []
+    monkeypatch.setattr(chaos_runner, "_run_pool", lambda *args: seen.append(args) or ({}, []))
+    run_batch("fast", n=None, budget_minutes=chaos_runner.MAX_BUDGET_MINUTES, seed=0, workers=2, out=tmp_path)
+    assert len(seen) == 1
+
+
+def test_scenario_timeout_error_says_why_it_has_a_cap(tmp_path):
+    with pytest.raises(ValueError, match="faulthandler watchdog"):
+        run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=1e300)
+
+
+@pytest.mark.parametrize(("option", "why"), [(["--budget-minutes", "1e300"], "would never stop"),
+                                             (["--budget-minutes", "10080.5"], "would never stop"),
+                                             (["--scenario-timeout", "1e300"], "faulthandler watchdog")])  # fmt: skip
+def test_cli_run_refuses_times_past_their_caps_and_says_why(tmp_path, option, why, monkeypatch):
+    monkeypatch.setattr(chaos_runner, "run_batch", lambda *a, **kw: pytest.fail("run_batch was called"))
+    args = ["chaos", "run", "--tier", "fast", "--n", "1", "--workers", "2", *option, "--out", str(tmp_path)]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert option[0] in result.output and why in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("option", [["--scenario-timeout", "inf"], ["--scenario-timeout", "nan"],
+                                    ["--scenario-timeout", "1e300"], ["--budget-minutes", "inf"],
+                                    ["--budget-minutes", "nan"]])  # fmt: skip
+def test_cli_run_refuses_non_finite_or_out_of_range_times(tmp_path, option, monkeypatch):
+    monkeypatch.setattr(chaos_runner, "run_batch", lambda *a, **kw: pytest.fail("run_batch was called"))
+    args = ["chaos", "run", "--tier", "fast", "--n", "1", "--workers", "2", *option, "--out", str(tmp_path)]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert option[0] in result.output
+
+
+def test_a_scenario_timeout_with_one_worker_is_refused(tmp_path):
+    """In this process a scenario cannot be stopped safely, so a limit there would be a lie."""
+    with pytest.raises(ValueError, match="needs workers >= 2"):
+        run_batch("fast", n=1, budget_minutes=None, seed=0, workers=1, out=tmp_path, scenario_timeout=5)
+
+
+def test_a_pool_uses_the_default_scenario_timeout(tmp_path, monkeypatch, no_stats):
+    seen = []
+    monkeypatch.setattr(chaos_runner, "_run_pool", lambda *args: seen.append(args[-1]) or ({}, []))
+    run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert seen == [chaos_runner.SCENARIO_TIMEOUT_S]
+
+
+def test_cli_run_refuses_a_scenario_timeout_with_one_worker(tmp_path):
+    result = CliRunner().invoke(main, ["chaos", "run", "--tier", "fast", "--n", "1", "--scenario-timeout", "5",
+                                       "--out", str(tmp_path)])  # fmt: skip
+    assert result.exit_code == 2 and "--scenario-timeout needs --workers 2 or more" in result.output
 
 
 def test_a_scenario_that_cannot_run_is_reported_not_raised(tmp_path, monkeypatch, no_stats):
