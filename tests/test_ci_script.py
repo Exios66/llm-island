@@ -334,3 +334,47 @@ def test_changed_says_no_for_docs_and_yes_for_code(repo):
 def test_changed_assumes_yes_for_an_unknown_ref(repo):
     r = _run(repo, "changed", "--base", "no-such-ref")
     assert (r.returncode, r.stdout) == (0, "yes\n") and "assuming a change" in r.stderr
+
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+
+
+def _should_step_script() -> str:
+    lines = WORKFLOW.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if "id: should" in line)
+    run = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |")
+    body = []
+    for line in lines[run + 1 :]:
+        if line.strip() and not line.startswith(" " * 10):
+            break
+        body.append(line[10:])
+    return "\n".join(body) + "\n"
+
+
+@pytest.mark.parametrize(
+    "code, event, expected_output, expected_rc",
+    [
+        (0, "schedule", "run=yes", 0),
+        (1, "schedule", "run=no", 0),
+        (1, "workflow_dispatch", "run=yes", 0),
+        (2, "schedule", "", 1),
+        (2, "workflow_dispatch", "run=yes", 0),
+        (3, "schedule", "", 1),
+    ],
+)
+def test_deep_gate_treats_a_should_deep_error_as_a_failure(
+    tmp_path, code, event, expected_output, expected_rc
+):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "ci").write_text(f"import sys\nsys.exit({code})\n")
+    out = tmp_path / "out"
+    out.write_text("")
+    env = {**os.environ, "EVENT": event, "GITHUB_OUTPUT": str(out)}
+    result = subprocess.run(
+        ["bash", "-e", "-c", _should_step_script()],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == expected_rc, result.stderr
+    assert out.read_text().strip() == expected_output
+    if expected_rc:
+        assert f"exit code {code}" in result.stderr

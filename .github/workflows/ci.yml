@@ -77,10 +77,16 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
-          if [ "$EVENT" = workflow_dispatch ] || python3 scripts/ci should-deep --since 7d; then
+          # should-deep exits 0 (yes), 1 (no) or 2 (error, e.g. git log failed): only 1 skips.
+          rc=0
+          python3 scripts/ci should-deep --since 7d || rc=$?
+          if [ "$EVENT" = workflow_dispatch ] || [ "$rc" -eq 0 ]; then
             echo "run=yes" >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$rc" -eq 1 ]; then
             echo "run=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "scripts/ci should-deep failed with exit code $rc" >&2
+            exit 1
           fi
       - uses: actions/setup-python@v5
         if: steps.should.outputs.run == 'yes'
