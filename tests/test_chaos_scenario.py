@@ -1,3 +1,4 @@
+import copy
 import dataclasses
 import functools
 import json
@@ -29,11 +30,18 @@ def _gate(sc):
 
 
 @functools.cache
-def _generated(seed: int, tier: str) -> Scenario:
+def _made(seed: int, tier: str) -> Scenario:
     """`generate(seed, tier)`, made once per process: the tests below scan overlapping seed
     ranges (seeds 0..399 of both tiers), and a scenario is the same however often it is made
-    (`test_generate_is_deterministic` makes them afresh). Read-only: tests only look."""
+    (`test_generate_is_deterministic` makes them afresh). Never handed to a test: see `_generated`."""
     return generate(seed, tier)
+
+
+def _generated(seed: int, tier: str) -> Scenario:
+    """`generate(seed, tier)`: a copy of the scenario made once, with a config of its own, so no
+    test can change what another one sees (Scenario is frozen; its config dict is not)."""
+    sc = _made(seed, tier)
+    return dataclasses.replace(sc, config=copy.deepcopy(sc.config))
 
 
 def test_generate_is_deterministic():
@@ -253,11 +261,10 @@ def _has_nan(node) -> bool:
     return isinstance(node, float) and math.isnan(node)
 
 
-@functools.cache
 def _mutated(kind: str) -> tuple:
-    """The scenarios of seeds 0..399 of both tiers that carry mutation `kind`."""
-    return tuple(sc for tier in TIERS for s in range(400)
-                 if (sc := _generated(s, tier)).note.endswith(f"mutation={kind}"))  # fmt: skip
+    """The scenarios of seeds 0..399 of both tiers that carry mutation `kind` (fresh copies)."""
+    return tuple(_generated(s, tier) for tier in TIERS for s in range(400)
+                 if _made(s, tier).note.endswith(f"mutation={kind}"))  # fmt: skip
 
 
 def test_non_finite_number_mutation_plants_nan_or_inf_in_varied_fields():
