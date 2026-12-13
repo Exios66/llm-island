@@ -882,6 +882,29 @@ def _signs(digest: dict, i: int) -> dict[str, dict]:
 
 
 PENDING_SIGNS = 3
+# Hidden-rule id lists for the "+k more pending" board text: one id, a few that fit, many that do
+# not, and ids longer than the per-id clip.
+MORE_CASES = [["r07"], ["r1", "r2", "r3", "r4"], [f"r{k:02d}" for k in range(40)], ["x" * 30, "y" * 30, "z" * 30, "w" * 30]]
+
+
+def _more_lines(ids: list[str]) -> list[str]:
+    """The board's lines restated: the count, then the ids (clipped to 12 code points) joined by
+    commas, at most 20 code points a line on 3 lines, the last ending in "…" when not all fit."""
+    tokens = [i if len(i) <= 12 else i[:12] + "…" for i in ids]
+    lines, k = [], 0
+    while k < len(tokens) and len(lines) < 3:
+        line = tokens[k]
+        k += 1
+        while k < len(tokens) and len(line + ", " + tokens[k]) <= 20:
+            line += ", " + tokens[k]
+            k += 1
+        lines.append(line)
+    if k < len(tokens):
+        last = lines.pop().split(", ")
+        while last and len(", ".join(last) + ", …") > 20:
+            last.pop()
+        lines.append(", ".join(last) + ", …" if last else "…")
+    return [f"+{len(ids)} more pending", *lines]
 
 
 def _boards(digest: dict, i: int) -> tuple[dict[str, dict], dict[str, list[str]]]:
@@ -1028,6 +1051,7 @@ def social_page(viz_town_run, tmp_path_factory):
               bubblePe: getComputedStyle(document.querySelector('#bubbles .bubble')).pointerEvents,
               hit: hit === canvas, labels }); })()""".replace("__I__", str(i_excl))
                          .replace("__FRAMES__", _FRAMES))),
+        ("more_lines", _eval("JSON.stringify(" + json.dumps(MORE_CASES) + ".map((ids) => vizTest.moreLines(ids)))")),
         ("stack", _eval(STACK_CHECK)),  # leaves the page at that tick: the evidence of the stacking
         ("stack_shot", {"do": "screenshot", "path": str(evidence_dir(tmp) / "viz-labels-over-bubbles.png")}),
         ("textures", _eval(f"""(async () => {{ const count = () => VIZ.world.renderer.info.memory.textures, out = [];
@@ -1152,6 +1176,7 @@ def test_rule_signs(social_page, viz_town_run):
         # at most PENDING_SIGNS pending boards per place; the rest are counted on its "+k more" board
         assert {loc: m["ids"] for loc, m in more.items()} == hidden, i
         assert all(m["more"] == len(m["ids"]) and m["loc"] == loc for loc, m in more.items()), i
+        assert all(m["lines"] == _more_lines(m["ids"]) for m in more.values()), i  # the board names them
         assert len(drawn) + sum(map(len, hidden.values())) == len(expected), i  # every rule counted once
         if expected:
             assert f"{len(expected)} rule sign" in summary, i  # the summary counts every rule
@@ -1179,6 +1204,18 @@ def test_rule_signs(social_page, viz_town_run):
             info = seen[_index(digest, e["tick"])][1][e["rule_id"]]
             yes = sum(e["votes"].values())
             assert [info["yes"], info["no"]] == [yes, len(e["votes"]) - yes], e["rule_id"]
+
+
+@needs_browser
+def test_more_pending_board_names_the_rules(social_page):
+    """The "+k more pending" board lists the hidden rules' ids, clipped, as far as they fit, then "…"."""
+    assert_clean(social_page["out"])
+    seen = json.loads(social_page["r"]["more_lines"])
+    assert seen == [_more_lines(ids) for ids in MORE_CASES]
+    assert seen[0] == ["+1 more pending", "r07"] and seen[1] == ["+4 more pending", "r1, r2, r3, r4"]
+    assert seen[2][0] == "+40 more pending" and len(seen[2]) == 4 and seen[2][-1].endswith(", …")
+    assert seen[3] == ["+4 more pending", "x" * 12 + "…", "y" * 12 + "…", "z" * 12 + "…, …"]  # w… did not fit
+    assert all(len(line) <= 20 for lines in seen for line in lines[1:])
 
 
 @needs_browser

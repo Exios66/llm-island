@@ -270,6 +270,31 @@
     return boards;
   }
 
+  // The lines of a "+k more pending" board: the count, then the hidden rules' ids (latest first,
+  // each clipped to MORE_ID code points) joined by commas, at most MORE_CHARS code points a line
+  // on MORE_LINES lines; when they do not all fit, the last line ends in "…".
+  const MORE_LINES = 3;
+  const MORE_CHARS = 20;
+  const MORE_ID = 12;
+  function moreLines(ids) {
+    const cps = (x) => [...x].length;
+    const clipId = (id) => (cps(id) > MORE_ID ? [...id].slice(0, MORE_ID).join("") + "…" : id);
+    const tokens = ids.map((id) => clipId(String(id)));
+    const lines = [];
+    let k = 0;
+    while (k < tokens.length && lines.length < MORE_LINES) {
+      let line = tokens[k++];
+      while (k < tokens.length && cps(line + ", " + tokens[k]) <= MORE_CHARS) line += ", " + tokens[k++];
+      lines.push(line);
+    }
+    if (k < tokens.length) {
+      const last = lines.pop().split(", ");
+      while (last.length && cps(last.join(", ") + ", …") > MORE_CHARS) last.pop();
+      lines.push(last.length ? last.join(", ") + ", …" : "…");
+    }
+    return ["+" + ids.length + " more pending"].concat(lines);
+  }
+
   // Everything shown at tick index i that does not depend on the phase.
   function tickView(ix, i) {
     const row = ix.ticks[i];
@@ -745,8 +770,9 @@
           if (board.hidden.length) {
             shownMore.add(board.loc);
             const sign = place(moreSigns, board.loc, "signs-more:" + board.loc, at(board.shown.length));
-            if (drawSign(sign, ["+" + board.hidden.length + " more pending", "rule" + (board.hidden.length === 1 ? "" : "s") + " here"])) dirty = true;
-            sign.info = { loc: board.loc, more: board.hidden.length, ids: board.hidden.slice() };
+            const lines = moreLines(board.hidden);
+            if (drawSign(sign, lines)) dirty = true;
+            sign.info = { loc: board.loc, more: board.hidden.length, ids: board.hidden.slice(), lines };
           }
         }
         for (const [map, keep] of [[signs, shownSigns], [moreSigns, shownMore]]) {
@@ -858,7 +884,8 @@
       const sign = signs.get(id);
       return sign ? Object.assign({}, sign.info) : null;
     };
-    // The "+k more pending" boards: {location id: {loc, more, ids}}.
+    test.moreLines = (ids) => moreLines(ids);
+    // The "+k more pending" boards: {location id: {loc, more, ids, lines}}.
     test.moreSigns = () => {
       sync();
       return Object.fromEntries([...moreSigns].map(([loc, sign]) => [loc, Object.assign({}, sign.info)]));
