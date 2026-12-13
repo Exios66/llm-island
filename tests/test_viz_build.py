@@ -22,6 +22,7 @@ from llm_island.viz.build import (
     write_html,
 )
 from llm_island.viz.digest import DETAIL_LEVELS, build_digest, load_run
+from llm_island.viz.vendored import read_three
 
 APP_DIR = Path(build.__file__).parent / "app"
 
@@ -100,12 +101,21 @@ def test_large_run_degrades_within_budget(viz_town_run, tmp_path, monkeypatch):
 
     _rewrite_events(run, fat)
     full_conversations = len(fit_digest(load_run(run))[0]["conversations"])
-    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 250_000)
-    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", 1_000_000)
+    # A scaled-down page budget: what the page holds besides the digest (three.js, the app, its
+    # CSS and the template, measured from the files, so app growth moves it), the patched 250 KB
+    # digest budget, and 4 KB for the CSP hash, the title and the template's own placeholders.
+    digest_budget = 250_000
+    fixed = len(read_three().encode()) + len(build._read_app().encode())
+    fixed += sum(len((build._VIZ_DIR / name).read_bytes()) for name in ("app/viz.css", "template.html"))
+    html_budget = fixed + digest_budget + 4_000
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", digest_budget)
+    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", html_budget)
+    # Without the ladder the run would not fit: its full-detail digest alone is over the budget.
+    assert len(embed_json(build_digest(load_run(run), "full"))) > html_budget - fixed
     html = build_html(run)
     digest = json.loads(_digest_part(html))
     assert digest["meta"]["detail"] != "full"
-    assert len(html.encode()) <= 1_000_000
+    assert len(html.encode()) <= html_budget
     assert len(digest["conversations"]) == full_conversations
 
 
@@ -499,3 +509,27 @@ def test_agents_summary_names_textures_and_slot_cache(tmp_path):
     assert out["scales"] == [1, 0.5]
     assert out["cache"]["most"] <= 8 and out["cache"]["after"] <= 8
     assert out["cache"]["same"] is True
+
+
+def _contrast(fg: str, bg: str) -> float:
+    """WCAG 2 contrast ratio of two #rrggbb colours."""
+
+    def luminance(hex_colour: str) -> float:
+        rgb = [int(hex_colour[k : k + 2], 16) / 255 for k in (1, 3, 5)]
+        lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    hi, lo = sorted((luminance(fg), luminance(bg)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_pressed_buttons_text_contrast():
+    """The pressed state of the overlay toggle and Follow (aria-pressed=true): its text colour
+    on its background reaches 4.5:1 (WCAG AA for normal text)."""
+    css = (APP_DIR / "viz.css").read_text(encoding="utf-8")
+    rule = re.search(r'#overlay-toggle\[aria-pressed="true"\], #follow\[aria-pressed="true"\] \{([^}]*)\}', css)
+    assert rule, "the pressed-state rule"
+    decl = {k: v if len(v) == 7 else "#" + "".join(c * 2 for c in v[1:])
+            for k, v in re.findall(r"(?<![-\w])([\w-]+):\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3})\b", rule.group(1))}  # fmt: skip
+    assert _contrast(decl["color"], decl["background"]) >= 4.5, decl
+    assert _contrast("#ffffff", "#2e9e4a") < 4.5  # the colour it replaced did not

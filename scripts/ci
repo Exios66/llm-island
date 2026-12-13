@@ -29,7 +29,7 @@ Browser tests (tests/test_viz_browser.py: Node + Playwright + headless Chromium)
   always runs. Without Node or Playwright the browser tests skip in fast.
 - fast runs only the SMOKE subset of the file: the tests marked browser_smoke (the availability
   gate, the page load under the CSP with three.js and a rendered frame, and the agent count and
-  playback checks: 2 Chromium launches, about 8 s against 37 s for the file, which
+  playback checks: 2 Chromium launches, about 8 s against 59 s for the file, which
   --browser-full partitions by as BROWSER_FULL_SECONDS). Every browser test
   carries the module-wide viz_browser marker, and fast passes `-m "browser_smoke or not
   viz_browser"` to its pytest processes, which keeps every non-browser test and filters only the
@@ -127,13 +127,21 @@ FILE_SECONDS = {
 # test_viz_browser.py: 8.0 is the smoke subset alone (its 4 tests, the town run built, 2 Chromium
 # launches; 8.0-8.7 s with the social layer, 7.1-7.6 s without it, pinned to 2 cores), what fast
 # runs; --browser-full runs the whole file, weighed with BROWSER_FULL_SECONDS.
+# Task 9 (the panel; its own browser tests are deep-only) re-measured the subset on a slower box,
+# against the tree before it in the same hour: 8.9-12.6 s with the panel, 9.5-10.4 s without. It
+# costs the same, so the entry stays 8.0: the table holds relative weights, and raising only some
+# entries to a slower box's figures reshuffles the split (it put test_chaos.py and
+# test_chaos_runner.py, both multi-process, in one process: fast --browser 60.8-65.2 s against
+# 59.3 s for the tree before, the same hour). Re-measure the whole table together, not one entry.
 # test_viz_build.py and test_viz_layout.py were measured alone, not with the other viz files: in a
 # shared run they look cheaper (1.3 s and 0.5 s) because the session fixtures are built once.
+# (test_viz_build.py measured 3.6-4.5 s alone in that same Task 9 hour, 3.4-4.0 s before it.)
 DEFAULT_FILE_SECONDS = 0.3
-# The whole of tests/test_viz_browser.py (30 tests with the social layer), measured as FILE_SECONDS
-# is (summed durations, one process, `taskset -c 0,1`; 2026-12-13, two runs of 36.9 s each; 12.5-13.5 s
-# before the social layer): what `_partition` weighs it with under --browser-full.
-BROWSER_FULL_SECONDS = 37.0
+# The whole of tests/test_viz_browser.py (43 tests with the panel), measured as FILE_SECONDS is
+# (summed durations, one process, `taskset -c 0,1`; 2026-12-13, two runs: 60.5 and 58.0 s, mean
+# 59.3 s; 36.9 s before the panel, 12.5-13.5 s before the social layer): what `_partition` weighs
+# it with under --browser-full.
+BROWSER_FULL_SECONDS = 59.3
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
 # that they agree), with why each cap exists.
 MAX_SCENARIO_TIMEOUT_S = 86400.0  # one day
