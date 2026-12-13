@@ -11,7 +11,7 @@ from llm_island.analysis.dynamics import (
     ostracism_index, psychometric_trajectories, resource_behaviour, rumour_reach)
 from llm_island.analysis.load import RunData, load_run, measures_to_long, shock_cohort
 from llm_island.analysis.network import network_metrics, within_between_affinity_ratio
-from llm_island.analysis.summary import summarize_experiment, summarize_run
+from llm_island.analysis.summary import ANALYZER_VERSION, summarize_experiment, summarize_run
 from llm_island.config import ExperimentConfig, load_config
 from llm_island.sim.runner import run_single
 
@@ -486,6 +486,43 @@ def test_summary_from_another_analyzer_is_recomputed(tmp_path, version):
     df = summarize_experiment(tmp_path / "exp")
     assert df["blame_gini"].tolist() == [0.0]
     assert "analyzer_version" in json.loads(sj.read_text())
+
+
+@pytest.mark.parametrize("text", ['{"analyzer_version": 4, "headl', "[]", "",
+                                  json.dumps({"analyzer_version": ANALYZER_VERSION})],
+                         ids=["truncated", "non_object_root", "empty", "no_headline"])
+def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
+    import os
+
+    run = tmp_path / "exp" / "c" / "seed_1"
+    run.mkdir(parents=True)
+    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    (run / "metrics").mkdir()
+    sj = run / "metrics" / "summary.json"
+    sj.write_text(text)  # e.g. an interrupted earlier write
+    later = (run / "events.jsonl").stat().st_mtime + 100
+    os.utime(sj, (later, later))  # newer than the run's events, so it would be reused
+    df = summarize_experiment(tmp_path / "exp")
+    assert df["seed"].tolist() == [1] and df["blame_gini"].tolist() == [0.0]
+    assert isinstance(json.loads(sj.read_text()), dict)
+
+
+def test_summary_json_is_written_atomically(tmp_path, monkeypatch):
+    import os
+
+    (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    summarize_run(tmp_path)
+    sj = tmp_path / "metrics" / "summary.json"
+    before = sj.read_text()
+
+    def crash(*a, **k):
+        raise OSError("interrupted before the new summary was in place")
+
+    monkeypatch.setattr(os, "replace", crash)
+    with pytest.raises(OSError, match="interrupted"):
+        summarize_run(tmp_path)
+    assert sj.read_text() == before  # a failed write leaves the previous summary intact
+    assert sorted(p.name for p in sj.parent.iterdir() if "summary" in p.name) == ["summary.json"]
 
 
 def test_fresh_summary_of_this_analyzer_is_reused(tmp_path):
