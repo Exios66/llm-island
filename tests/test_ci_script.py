@@ -276,7 +276,7 @@ def _commit(root: Path, message: str, days_ago: int = 0) -> None:
 
 def _run(root: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(root / "scripts" / "ci"), *args], cwd=root,
-                          capture_output=True, text=True)  # fmt: skip
+                          capture_output=True, text=True, check=False)  # fmt: skip
 
 
 def test_should_deep_is_no_on_an_idle_repo(repo):
@@ -384,7 +384,7 @@ def test_deep_gate_treats_a_should_deep_error_as_a_failure(
     env = {**os.environ, "EVENT": event, "GITHUB_OUTPUT": str(out)}
     result = subprocess.run(
         ["bash", "-e", "-c", _should_step_script()],
-        cwd=tmp_path, env=env, capture_output=True, text=True,
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
     )
     assert result.returncode == expected_rc, result.stderr
     assert out.read_text().strip() == expected_output

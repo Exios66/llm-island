@@ -126,12 +126,12 @@ class RationalLogic(DecisionLogic):
     name = "rational"
 
     def decide(self, agent: Agent, ctx: DecisionContext) -> Intent:
-        base = dict(
-            persona=agent.describe(),
-            time_str=ctx.time_str,
-            location_desc=ctx.location_desc,
-            present_line=_present_line(ctx),
-        )
+        base = {
+            "persona": agent.describe(),
+            "time_str": ctx.time_str,
+            "location_desc": ctx.location_desc,
+            "present_line": _present_line(ctx),
+        }
         assess = _text(
             _call(
                 agent,

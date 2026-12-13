@@ -46,7 +46,7 @@ def _with_backoff(fn, prompt: str, sleep=time.sleep):
     for attempt in range(ATTEMPTS):
         try:
             return fn()
-        except Exception as exc:  # noqa: BLE001 - classified by _retryable
+        except Exception as exc:
             if attempt == ATTEMPTS - 1 or not _retryable(exc):
                 raise
             sleep(delays[attempt])

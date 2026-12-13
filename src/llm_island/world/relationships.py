@@ -92,7 +92,7 @@ class RelationshipGraph:
         }
 
     @classmethod
-    def from_snapshot(cls, d: dict) -> "RelationshipGraph":
+    def from_snapshot(cls, d: dict) -> RelationshipGraph:
         rg = cls(list(d["nodes"]))
         for e in d["edges"]:
             rg.g.add_edge(e["source"], e["target"], affinity=e["affinity"], trust=e["trust"],

@@ -1,6 +1,8 @@
 import importlib.util
+import math
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -97,7 +99,7 @@ FIXES = [
     ("6 end of line", body(Summary=SESSION), SRC, "link to an AI assistant"),
     ("6 percent encoded", body(Summary=SESSION.replace("s", "%73")), SRC, "link to an AI assistant"),
     ("6 numeric entity in word", body(Summary=SESSION.replace("session", "sess&#105;on")), SRC, "link to an AI assistant"),
-    ("6 zero width", body(Summary=SESSION.replace("session", "ses​sion")), SRC, "link to an AI assistant"),
+    ("6 zero width", body(Summary=SESSION.replace("session", "ses\u200bsion")), SRC, "link to an AI assistant"),
     ("6 word joiner and bom", body(Summary=SESSION.replace("code", "co⁠de﻿")), SRC, "link to an AI assistant"),
     ("6 uppercase", body(Summary=SESSION.upper()), SRC, "link to an AI assistant"),
     ("6 claude.com host", body(Summary=SESSION.replace(".ai", ".com")), SRC, "link to an AI assistant"),
@@ -222,7 +224,7 @@ def test_render_log_smoke(tmp_path):
     log.write_text("\x1b[1m\x1b[32m337 passed\x1b[0m in 1.2s <ok>\n\x1b[31mred\x1b[0m\n")
     out = tmp_path / "out.png"
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "render_log.py"), str(log), str(out), "--title", "$ pytest -q"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
     produced = [p for p in (out, out.with_suffix(".html")) if p.exists()]
     assert produced and produced[0].stat().st_size > 0
@@ -235,7 +237,7 @@ def run_cli(args=(), env_extra=None, stdin_text=""):
     env = {k: v for k, v in __import__("os").environ.items() if k not in ("PR_BODY", "CHANGED_FILES")}
     env.update(env_extra or {})
     return subprocess.run([sys.executable, str(ROOT / "scripts" / "check_pr_body.py"), *args],
-                          input=stdin_text, capture_output=True, text=True, env=env)
+                          input=stdin_text, capture_output=True, text=True, env=env, check=False)
 
 
 def test_template_fails_only_as_unfilled():
@@ -307,27 +309,62 @@ LINEAR_UNITS = [
 ]
 
 
+# Growing an input LINEAR_GROWTH times costs about LINEAR_GROWTH times as much in a linear scan
+# (up to about 28x measured, with allocation and cache effects), and its square (256x) in a quadratic
+# one, such as a regex that backtracks over the rest of the text from every start. A ratio measured
+# within one process does not depend on how loaded the machine is, so small inputs suffice. The
+# limit sits between the two: a scan fails it once a quadratic part costs more than about 10-13% of
+# it at LINEAR_SMALL chars (a planted one at a sixth of the heaviest units' cost measured 74-81).
+LINEAR_SMALL, LINEAR_GROWTH = 2_000, 16
+LINEAR_MAX_RATIO = 3 * LINEAR_GROWTH
+
+
+def _unit_text(unit, size, padded):
+    """`unit` repeated to `size` chars; `padded` ends it with a whitespace run an eighth as long."""
+    text = unit * (size // len(unit))
+    return text + " " * (size // 8) + "x" if padded else text
+
+
+def _scan_calls(text):
+    third = text[: len(text) * 3 // 10]
+    return (
+        lambda: checker.collect_media(text),
+        lambda: checker.check("## Evidence\n" + text),
+        lambda: checker.check("## Summary\n" + third + "\n## How it was verified\n" + third + "\n## Checklist\n" + third),
+    )
+
+
+def _growth(unit, padded, small_reps, big_reps):
+    """Per scanning call, how many times slower the LINEAR_GROWTH times longer input is.
+
+    Compares the fastest runs of each. The small and big runs alternate, so a change in machine load
+    during the measurement slows both rather than only one.
+    """
+    small = _scan_calls(_unit_text(unit, LINEAR_SMALL, padded))
+    big = _scan_calls(_unit_text(unit, LINEAR_SMALL * LINEAR_GROWTH, padded))
+    ratios = []
+    for calls in zip(small, big, strict=True):
+        best = [math.inf, math.inf]
+        for i in range(max(small_reps, big_reps)):
+            for k, reps in enumerate((small_reps, big_reps)):
+                if i < reps:
+                    start = time.perf_counter()
+                    calls[k]()
+                    best[k] = min(best[k], time.perf_counter() - start)
+        ratios.append(best[1] / best[0])
+    return ratios
+
+
 @pytest.mark.parametrize("unit", LINEAR_UNITS, ids=[repr(u) for u in LINEAR_UNITS])
 def test_scanning_is_linear(unit):
-    import time
-
-    text = unit * (200_000 // len(unit))
-    for pad in ("", " " * 5000 + "x"):
-        t = text + pad
-        start = time.perf_counter()
-        checker.collect_media(t)
-        assert time.perf_counter() - start < 1.0
-        start = time.perf_counter()
-        checker.check("## Evidence\n" + t)
-        assert time.perf_counter() - start < 1.0
-        start = time.perf_counter()
-        checker.check("## Summary\n" + t[:60_000] + "\n## How it was verified\n" + t[:60_000] + "\n## Checklist\n" + t[:60_000])
-        assert time.perf_counter() - start < 1.0
+    for padded in (False, True):
+        ratios = _growth(unit, padded, small_reps=3, big_reps=2)
+        if max(ratios) > LINEAR_MAX_RATIO:  # measure again, longer, so one descheduling cannot fail it
+            ratios = _growth(unit, padded, small_reps=7, big_reps=7)
+        assert max(ratios) <= LINEAR_MAX_RATIO, (padded, ratios)
 
 
 def test_single_huge_whitespace_runs_are_linear():
-    import time
-
     ws = " " * 200_000
     start = time.perf_counter()
     checker.check(f"## Evidence\n## a{ws}b\n- [x] a{ws}b\n![pytest{ws}x](https://x.io/a.png)\n1{ws}x")

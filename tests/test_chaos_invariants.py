@@ -9,7 +9,7 @@ from llm_island.chaos import CANARY_RE
 from llm_island.chaos import invariants as inv
 from llm_island.chaos.execute import build_context, modes_seen, run_scenario
 from llm_island.chaos.invariants import INVARIANTS, RunContext, Violation
-from llm_island.chaos.scenario import generate
+from llm_island.chaos.scenario import Scenario, generate
 from llm_island.config import ExperimentConfig
 
 ALL_IDS = ["robustness", "locality", "measurement_isolation", "resources", "config_gate",
@@ -23,8 +23,8 @@ CLEAN_SEEDS = (7, 4, 11)
 BASE_SEED = 7  # completed, many chaos modes, with determinism and concurrency re-runs
 # Deep seed 11 completes with a narration call whose every attempt failed to parse.
 PARSE_SEED, PARSE_PURPOSE = 11, "narration"
-# Deep seeds whose completed run holds a gave-up group for each parse-checked purpose.
-PARSE_SEEDS = {"intent": 218, "narration": 11, "utterance": 155, "tone": 30, "questionnaire": 30}
+# Fast seeds whose completed run holds a gave-up group for each parse-checked purpose.
+PARSE_SEEDS = {"intent": 95, "narration": 7, "utterance": 53, "tone": 181, "questionnaire": 40}
 PROVIDER_ERROR_SEED = 1  # deep: ends with an injected permanent error on a simulation call
 CONFIG_ERROR_SEED = 10  # expect == "config_error"
 
@@ -265,7 +265,9 @@ def test_gave_up_calls_counts_final_attempts():
 def test_parse_check_is_not_vacuous_for_any_purpose(purpose, tmp_path):
     """Guards drift between `PARSE_CHECKED`/`_retry_suffix` and the product's re-ask prompts."""
     assert set(PARSE_SEEDS) == set(inv.PARSE_CHECKED)
-    ctx = build_context(generate(PARSE_SEEDS[purpose], "deep"), tmp_path, only={"robustness"})
+    ctx = build_context(generate(PARSE_SEEDS[purpose], "fast"), tmp_path, only={"robustness"})
+    # robustness compares gave-up calls with parse_failure events only in a completed run
+    assert json.loads(_lines(ctx.run_dir / "events.jsonl")[-1])["reason"] == "completed"
     gave_up = inv.gave_up_calls(inv.call_records(ctx.run_dir))
     assert sum(n for (p, _), n in gave_up.items() if p == purpose) > 0
     assert inv.check_robustness(ctx) == []
@@ -305,6 +307,49 @@ def test_config_gate_detects_missing_config_error(tmp_path):
     ctx = RunContext(scenario=sc, cfg=None, run_dir=None, error=None, config_error=None,
                      rerun_dir=None, concurrent_dir=None)  # fmt: skip
     assert any("no ConfigError" in v.detail for v in inv.check_config_gate(ctx))
+
+
+@pytest.mark.parametrize("seed, kind, other", [
+    (10, "non_finite_number", "shocks[0]: shock 'exclusion': params.agent: required"),
+    (39, "non_text_param", "shocks[0]: shock 'betrayal': params.agent: required"),
+    (39, "non_text_param", "days: expected a finite number, got nan"),
+])
+def test_config_gate_detects_a_mutation_rejected_for_another_reason(seed, kind, other):
+    """A mutated config must be rejected for the reason its mutation plants, not any other."""
+    sc = generate(seed, "fast")
+    assert sc.note.endswith(f"mutation={kind}")
+    ctx = RunContext(scenario=sc, config_error=other)
+    found = inv.check_config_gate(ctx)
+    assert [v.invariant for v in found] == ["config_gate"]
+    assert kind in found[0].detail and other in found[0].detail
+
+
+@pytest.mark.parametrize("suffix", ["; shrunk from 0123abcd", "; edited by hand; again"])
+def test_config_gate_checks_the_reason_when_the_note_has_a_suffix(suffix):
+    """Text appended after `mutation=<kind>` (as the shrinker appends to notes) keeps the check."""
+    sc = generate(39, "fast")
+    noted = dataclasses.replace(sc, note=sc.note + suffix)
+    ctx = RunContext(scenario=noted, config_error="days: expected a finite number, got nan")
+    found = inv.check_config_gate(ctx)
+    assert [v.invariant for v in found] == ["config_gate"] and "non_text_param" in found[0].detail
+
+
+def test_config_gate_checks_the_reason_after_a_json_round_trip():
+    sc = Scenario.from_json(dataclasses.replace(generate(39, "fast"), note=generate(39, "fast").note
+                                                + "; shrunk from 0123abcd").to_json())  # fmt: skip
+    ctx = RunContext(scenario=sc, config_error="days: expected a finite number, got nan")
+    assert [v.invariant for v in inv.check_config_gate(ctx)] == ["config_gate"]
+    ok = RunContext(scenario=sc, config_error="shocks[0]: shock 'job_loss': params.reason: expected text, got 7")
+    assert inv.check_config_gate(ok) == []
+
+
+def test_config_gate_accepts_the_planted_reason_and_unknown_kinds(tmp_path):
+    sc = generate(39, "fast")
+    ctx = build_context(sc, tmp_path / "w")
+    assert "expected text" in ctx.config_error and inv.check_config_gate(ctx) == []
+    # A scenario without a known mutation (e.g. a hand-written file) is held to any ConfigError.
+    plain = dataclasses.replace(sc, note="agents=2; hand-written")
+    assert inv.check_config_gate(RunContext(scenario=plain, config_error="anything")) == []
 
 
 def test_config_gate_detects_unexpected_config_error(base):

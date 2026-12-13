@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from llm_island.chaos.invariants.core import (
     read_events,
     snippet,
 )
+from llm_island.chaos.scenario import MUTATION_REASONS, mutation_kind
 from llm_island.llm.base import _extract_object
 from llm_island.sim.runner import estimate_calls
 
@@ -159,14 +161,23 @@ def check_robustness(ctx: RunContext) -> list[Violation]:
 
 @invariant("config_gate")
 def check_config_gate(ctx: RunContext) -> list[Violation]:
-    """Bad configs are rejected with ConfigError before any model call; good ones never are."""
+    """Bad configs are rejected with ConfigError before any model call; good ones never are.
+
+    A config of a known mutation kind (`mutation_kind`) must be rejected for that mutation's
+    reason: its ConfigError message matches `MUTATION_REASONS[kind]`, so a config rejected for
+    some other mistake does not count. Scenarios without a known kind accept any ConfigError.
+    """
     v = []
     if ctx.cfg is None and ctx.config_error is None and ctx.error is not None:
         v.append(Violation("config_gate",
                            f"validation raised something other than ConfigError: {snippet(ctx.error)}"))
     if ctx.scenario.expect == "config_error":
+        kind = mutation_kind(ctx.scenario)
         if ctx.config_error is None:
             v.append(Violation("config_gate", "expected a ConfigError but no ConfigError was raised"))
+        elif kind in MUTATION_REASONS and not re.search(MUTATION_REASONS[kind], ctx.config_error):
+            v.append(Violation("config_gate", f"the {kind} mutation was rejected for another reason: "
+                                              f"{snippet(ctx.config_error)}"))  # fmt: skip
         if ctx.run_dir is not None:
             n = sum(len(call_records(ctx.run_dir, name)) for name in CALL_LOGS)
             if n:

@@ -61,7 +61,10 @@ def _flat(text: object) -> str:
 def _lines(run: RunData) -> list[tuple[set[str] | None, int | None, str]]:
     """(agents involved or None for always-kept, day, text) in chronological order."""
     names = _names(run.run_dir)
-    nm = lambda a: names.get(a, a)  # noqa: E731
+
+    def nm(a):
+        return names.get(a, a)
+
     out: list[tuple[set[str] | None, int | None, str]] = []
     for ev in read_jsonl(run.run_dir / "events.jsonl"):
         t = ev.get("type")
@@ -69,15 +72,15 @@ def _lines(run: RunData) -> list[tuple[set[str] | None, int | None, str]]:
         when = f"Day {ev.get('day')} tick {ev.get('tick')}"
         if t == "shock":
             tg = ", ".join(nm(a) for a in ev.get("targets") or []) or "nobody"
-            out.append((None, day, f"{when} SHOCK {ev.get('shock_type')} targets=[{tg}] "
-                                   f"details={_flat(json.dumps(ev.get('details'), sort_keys=True))}"))
+            out.append((None, day, (f"{when} SHOCK {ev.get('shock_type')} targets=[{tg}] "
+                                    f"details={_flat(json.dumps(ev.get('details'), sort_keys=True))}")))
         elif t == "action":
             a = ev["agent_id"]
             intent = ev.get("intent") or {}
             said = _flat(intent.get("text") or "")
             outcome = "ok" if ev.get("ok") else f"refused ({ev.get('reason')})"
-            out.append(({a}, day, f"{when} ACTION {nm(a)} at {ev.get('location_id')}: "
-                                  f"{_intent_desc(ev)}; says \"{said}\"; outcome={outcome}"))
+            out.append(({a}, day, (f"{when} ACTION {nm(a)} at {ev.get('location_id')}: "
+                                   f"{_intent_desc(ev)}; says \"{said}\"; outcome={outcome}")))
         elif t == "conversation":
             ps = set(ev.get("participant_ids") or [])
             for u in ev.get("utterances") or []:
@@ -338,8 +341,8 @@ def _markdown(report: dict, rubric: dict, excerpts: dict[str, str]) -> str:
     comp = report["paper_composite"]
     lines = ["# Audit report", "", f"Run: {_md_code(report['run_dir'])}",
              f"Sampled agents: {', '.join(_md(a) for a in report['sampled_agents'])}",
-             f"Paper composite: {'n/a' if comp is None else f'{comp:.1f}'} "
-             f"(band: {report['band'] or 'n/a'})",
+             (f"Paper composite: {'n/a' if comp is None else f'{comp:.1f}'} "
+              f"(band: {report['band'] or 'n/a'})"),
              f"Incomplete dimensions: {report['n_incomplete']}", "",
              "| Dimension | Set | Score | Status |", "|---|---|---|---|"]
     for d in rubric["dimensions"]:

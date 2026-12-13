@@ -15,10 +15,10 @@ def build_client(cfg: ExperimentConfig, name: str, seed: int, call_log: CallLog)
     """The logged client of profile `name` alone, so other profiles' SDKs are not needed."""
     profile = cfg.models[name]
     if profile.backend == "mock":
-        client: LLMClient = MockLLM(name, zlib.crc32(f"{seed}|{name}".encode("utf-8")))
+        client: LLMClient = MockLLM(name, zlib.crc32(f"{seed}|{name}".encode()))
     elif profile.backend == "chaos":
         client = ChaosLLM(
-            name, zlib.crc32(f"{seed}|{name}".encode("utf-8")), profile.chaos or ChaosSettings()
+            name, zlib.crc32(f"{seed}|{name}".encode()), profile.chaos or ChaosSettings()
         )
     elif profile.backend == "anthropic":
         client = AnthropicClient(name, profile)

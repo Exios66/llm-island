@@ -56,7 +56,7 @@ def _seconds(value: Any) -> float | None:
 
 
 class _LoggedClient:
-    def __init__(self, inner: LLMClient, log: "CallLog"):
+    def __init__(self, inner: LLMClient, log: CallLog):
         self._inner = inner
         self._log = log
         self.name = inner.name
