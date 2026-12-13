@@ -80,7 +80,7 @@ def personas(config: str, out: str) -> None:
     from llm_island.agents.persona import load_or_generate_personas
     from llm_island.llm.base import CallLog
     from llm_island.llm.registry import build_clients
-    from llm_island.sim.runner import _PERSONA_STREAM, _stream
+    from llm_island.sim.runner import _PERSONA_STREAM, _stream, persona_generator
 
     cfg = _load(config)
     exp_dir = Path(out) / cfg.name
@@ -89,7 +89,8 @@ def personas(config: str, out: str) -> None:
     try:
         client = build_clients(cfg, cfg.population.persona_seed, CallLog(None, None))[cfg.instrument_model]
         ps = load_or_generate_personas(
-            cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache)
+            cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache,
+            generator_model=persona_generator(cfg))
     except ImportError as e:
         _fail(f"{e}")
     click.echo(f"{len(ps)} personas cached at {cache}")

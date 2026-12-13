@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from llm_island.config import StructureConfig
+from llm_island.config import ConfigError, StructureConfig
 from llm_island.world.map import Location, TownMap
 
 DEFAULT_WORKDAYS = [0, 1, 2, 3, 4]
@@ -130,16 +130,23 @@ def _draw(pool: list[str], k: int, rng: np.random.Generator) -> list[str]:
     return sorted(pool[int(i)] for i in idx)
 
 
-def _leader(spec: dict, members: list[str]) -> str | None:
-    if not members:
-        return None
+def _leader(spec: dict, members: list[str], known: set[str], where: str) -> str | None:
+    """The configured leader (added to `members` if not drawn), else the first member."""
     given = spec.get("leader")
-    return given if given in members else members[0]
+    if given is not None:
+        if given not in known:
+            raise ConfigError(f"{where}.leader: unknown agent id {given!r}")
+        if given not in members:
+            members.append(given)
+            members.sort()
+        return given
+    return members[0] if members else None
 
 
 def build_structure(cfg: StructureConfig, agent_ids: list[str], town: TownMap,
                     rng: np.random.Generator) -> SocialStructure:
     agents = sorted(agent_ids)
+    known = set(agents)
     n = len(agents)
 
     # Households
@@ -164,23 +171,33 @@ def build_structure(cfg: StructureConfig, agent_ids: list[str], town: TownMap,
         loc_id = f"work_{wid}"
         town.add(Location(id=loc_id, name=spec["name"], kind="workplace",
                           description=f"{spec['name']}, a workplace."))
+        where = f"structure.workplaces[{i}]"
         members = _draw(unassigned, _count(spec, n), rng)
+        given = spec.get("leader")
+        if given is not None and given in known and given not in unassigned:
+            raise ConfigError(f"{where}.leader: {given!r} already works at another workplace")
+        leader = _leader(spec, members, known, where)
         unassigned = [a for a in unassigned if a not in members]
         workplaces.append(Workplace(
-            wid, spec["name"], members, _leader(spec, members), loc_id,
+            wid, spec["name"], members, leader, loc_id,
             list(spec.get("workdays", DEFAULT_WORKDAYS))))
 
     # Groups (may overlap)
     gspecs = cfg.groups or DEFAULT_GROUPS
     groups: list[Group] = []
     for i, spec in enumerate(gspecs):
+        where = f"structure.groups[{i}]"
         if spec.get("members") is not None:
-            members = sorted(set(a for a in spec["members"] if a in set(agents)))
+            unknown = sorted(set(spec["members"]) - known)
+            if unknown:
+                raise ConfigError(f"{where}.members: unknown agent id(s) {unknown}")
+            members = sorted(set(spec["members"]))
         else:
             members = _draw(agents, _count(spec, n), rng)
+        leader = _leader(spec, members, known, where)
         groups.append(Group(
             f"g{i:02d}", spec["name"], spec.get("kind", "club"), members,
-            _leader(spec, members), spec.get("venue", "town_square"),
+            leader, spec.get("venue", "town_square"),
             list(spec.get("meeting_days", [])), int(spec.get("meeting_tick", 0)),
             spec.get("norms", "")))
 

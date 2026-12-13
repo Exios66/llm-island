@@ -163,6 +163,39 @@ def test_tone_nonfinite_valence_and_mock():
     assert ok and rs[1].label == "hostile" and rs[1].valence == -2
 
 
+def _ratings(*turns, label="hostile", valence=-2):
+    return json.dumps({"ratings": [
+        {"label": label, "valence": valence} if t is None else
+        {"turn": t, "label": label, "valence": valence} for t in turns]})  # fmt: skip
+
+
+def test_tone_one_based_turns_accepted():
+    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(1, 2, 3)), _conv(), NAMES, [])
+    assert ok and [r.label for r in rs] == ["hostile"] * 3
+
+
+def test_tone_positional_fallback_when_no_turn_matches():
+    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(None, None, None)), _conv(), NAMES, [])
+    assert ok and [r.valence for r in rs] == [-2, -2, -2]
+    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(7, 8, 9)), _conv(), NAMES, [])
+    assert ok and [r.valence for r in rs] == [-2, -2, -2]
+
+
+def test_tone_unmatchable_ratings_not_ok():
+    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(None, None)), _conv(), NAMES, [])
+    assert not ok and all(r.label == "neutral" and r.valence == 0 for r in rs)
+    rs, ok = rate_conversation(Fake(fn=lambda p: '{"ratings": []}'), _conv(), NAMES, [])
+    assert not ok
+
+
+def test_tone_valence_rounded_not_truncated():
+    rs, ok = rate_conversation(Fake(fn=lambda p: _ratings(0, 1, 2, valence=-1.6)), _conv(),
+                               NAMES, [])  # fmt: skip
+    assert ok and [r.valence for r in rs] == [-2, -2, -2]
+    rs, _ = rate_conversation(Fake(fn=lambda p: _ratings(0, 1, 2, valence=0.7)), _conv(), NAMES, [])
+    assert [r.valence for r in rs] == [1, 1, 1]
+
+
 def test_tone_parse_failure_neutral():
     f = Fake(fn=lambda p: "nope")
     rs, ok = rate_conversation(f, _conv(), NAMES, [])

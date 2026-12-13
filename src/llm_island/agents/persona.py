@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import warnings
@@ -209,25 +210,43 @@ def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Per
     return personas
 
 
+def cache_key(pop: PopulationConfig, generator_model: str = "") -> dict:
+    """What a cached population depends on: size, seed, planted personas and generating model.
+
+    `generator_model` names the profile that writes worldviews and memories
+    (e.g. "<profile name>/<model>"); planted personas are hashed as canonical JSON.
+    """
+    canonical = json.dumps(pop.personas, sort_keys=True, separators=(",", ":"), default=str)
+    return {
+        "size": pop.size,
+        "persona_seed": pop.persona_seed,
+        "personas_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "generator_model": generator_model,
+    }
+
+
 def load_or_generate_personas(
-    pop: PopulationConfig, client: LLMClient, rng, cache_path: Path | None
+    pop: PopulationConfig,
+    client: LLMClient,
+    rng,
+    cache_path: Path | None,
+    *,
+    generator_model: str = "",
 ) -> list[Persona]:
+    """Personas from `cache_path` if its key matches, else generated (and cached)."""
+    key = cache_key(pop, generator_model)
     if cache_path is not None:
         cache_path = Path(cache_path)
         if cache_path.exists():
             try:
                 blob = json.loads(cache_path.read_text(encoding="utf-8"))
-                if blob.get("size") == pop.size and blob.get("persona_seed") == pop.persona_seed:
+                if all(blob.get(k) == v for k, v in key.items()):
                     return [Persona.from_dict(d) for d in blob["personas"]]
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, AttributeError):
                 pass  # unreadable cache: regenerate
     personas = generate_personas(pop, client, rng)
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        blob = {
-            "size": pop.size,
-            "persona_seed": pop.persona_seed,
-            "personas": [p.to_dict() for p in personas],
-        }
+        blob = {**key, "personas": [p.to_dict() for p in personas]}
         cache_path.write_text(json.dumps(blob, indent=2, sort_keys=True), encoding="utf-8")
     return personas

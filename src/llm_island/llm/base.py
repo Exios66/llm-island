@@ -107,11 +107,16 @@ def complete_json(
     required: Sequence[str] = (),
     retries: int = 2,
     system: str | None = None,
+    max_tokens: int | None = None,
 ) -> dict | None:
-    """Call the client expecting a JSON object; re-prompt on failure, None after retries."""
+    """Call the client expecting a JSON object; re-prompt on failure, None after retries.
+
+    `max_tokens` overrides the profile's output limit for this call (the mock ignores it).
+    """
     current = prompt
     for _ in range(retries + 1):
-        text = client.complete(current, system=system, purpose=purpose, agent_id=agent_id).text
+        text = client.complete(current, system=system, purpose=purpose, agent_id=agent_id,
+                               max_tokens=max_tokens).text  # fmt: skip
         obj = _extract_object(text)
         if obj is not None and all(k in obj for k in required):
             return obj

@@ -72,7 +72,7 @@ def test_job_loss():
 
 def test_mugging():
     w = make_world()
-    ev = apply_shock(w, shock("mugging", {"place": "market"}, {"agents": ["a1", "a2", "zz"]}),
+    ev = apply_shock(w, shock("mugging", {"place": "market"}, {"agents": ["a1", "a2"]}),
                      3, rng())
     assert ev["targets"] == ["a1", "a2"]
     assert "phone" not in w.agents["a1"].possessions and "phone" in w.agents["a0"].possessions
@@ -184,6 +184,36 @@ def test_bad_params_raise_config_error(type, params, field):
     with pytest.raises(ConfigError) as ei:
         apply_shock(w, shock(type, params), 3, rng())
     assert type in str(ei.value) and field in str(ei.value)
+
+
+@pytest.mark.parametrize("type,params,targets,field", [
+    ("mugging", {}, {"agents": ["a1", "zz"]}, "targets.agents"),
+    ("mugging", {}, {"fraction": 1.5}, "targets.fraction"),
+    ("mugging", {}, {"fractoin": 0.5}, "targets"),
+    ("mugging", {"itme": "wallet"}, {}, "params"),
+    ("resource_scarcity", {"resource": "fish", "quantity": "lots"}, {}, "params.quantity"),
+    ("betrayal", {"agent": "a0", "resource": "well", "amount": -2}, {}, "params.amount"),
+    ("custom", {"text": "x", "effects": ["set_param"]}, {}, "effects[0]"),
+    ("custom", {"text": "x", "effects": [{"op": "set_param", "resource": "fish",
+                                          "quantity": "nan"}]}, {}, "effects[0].quantity"),
+    ("custom", {"text": "x", "effects": [{"op": "set_param", "resource": "fish",
+                                          "quantitty": 3}]}, {}, "effects[0]"),
+    ("custom", {"text": "x", "effects": {"op": "set_param"}}, {}, "effects"),
+])
+def test_bad_targets_and_values_raise_config_error(type, params, targets, field):
+    w = make_world()
+    with pytest.raises(ConfigError) as ei:
+        apply_shock(w, shock(type, params, targets), 3, rng())
+    assert field in str(ei.value)
+
+
+def test_custom_effects_validated_before_any_applies():
+    w = make_world()
+    effects = [{"op": "set_param", "resource": "fish", "quantity": 1},
+               {"op": "remove_member", "scope": {"kind": "group", "id": "g00"}, "agent": "zz"}]
+    with pytest.raises(ConfigError):
+        apply_shock(w, shock("custom", {"text": "x", "effects": effects}), 3, rng())
+    assert w.resources.state("fish")["quantity"] == 20
 
 
 def test_unknown_shock_type_rejected_in_config(smoke_dict):

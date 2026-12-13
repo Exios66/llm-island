@@ -362,7 +362,7 @@ def test_unemployed_agents_not_employed(smoke_dict, tmp_path):
     assert len(staff) == 3
 
 
-def test_move_takes_effect_next_tick_and_schedule_overrides(smoke_dict, tmp_path):
+def test_move_takes_effect_next_tick_and_beats_schedule(smoke_dict, tmp_path):
     smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 0}]
     smoke_dict["structure"]["groups"] = [{"name": "Empty Club", "size": 0, "venue": "park"}]
     cfg = cfg_of(smoke_dict)
@@ -374,9 +374,29 @@ def test_move_takes_effect_next_tick_and_schedule_overrides(smoke_dict, tmp_path
     assert agent.location_id == home  # moves apply at the next tick
     gm.step(1)
     assert agent.location_id == "cafe"
-    gm.step(7)  # last tick of the day: everyone goes home, the pending move is overridden
+    agent.logic = ScriptedLogic(Intent.rest())
+    gm.step(7)  # last tick of the day: the move decided at tick 1 still wins over going home
+    assert agent.location_id == "cafe"
+    gm.step(8)  # no pending move: the schedule (home at the start of the day) applies
     assert agent.location_id == home
     logger.close()
+
+
+def test_explicit_move_beats_work_schedule(smoke_dict, tmp_path):
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    worker = gm.world.structure.workplaces[0].member_ids[0]
+    agent = gm.world.agents[worker]
+    for a in gm.world.agents.values():
+        a.logic = Recording()
+    agent.logic = Recording({1: Intent(kind="move", destination="cafe")})
+    gm.step(0)
+    gm.step(1)  # Monday 09:00, a work tick: at work, decides to go to the cafe
+    assert agent.location_id == gm.world.structure.workplaces[0].location_id
+    gm.step(2)  # 11:00, still a work tick
+    assert agent.location_id == "cafe"
+    logger.close()
+    tick2 = next(e for e in events_of(tmp_path / "run", "tick") if e["tick"] == 2)
+    assert tick2["locations"][worker] == "cafe"
 
 
 def test_unparseable_output_logged_and_run_continues(smoke_dict, tmp_path):
@@ -507,3 +527,185 @@ def test_estimate_bounds_actual_smoke_run(smoke_dict, tmp_path):
     run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
     actual = len((run_dir / "llm_calls.jsonl").read_text().splitlines())
     assert actual <= estimate_calls(cfg_of(smoke_dict))["total"]
+
+
+# --- validation before any LLM call -------------------------------------------------------
+
+
+class NoCalls:
+    name = "nocalls"
+
+    def complete(self, *a, **kw):  # pragma: no cover - must never be reached
+        raise AssertionError("validation must not call an LLM")
+
+
+@pytest.mark.parametrize("shock, field", [
+    ({"type": "mugging", "day": 1, "targets": {"agents": ["a00", "a99"]}}, r"shocks\[1\].*a99"),
+    ({"type": "exclusion", "day": 2, "params": {"agent": "a99",
+      "scope": {"kind": "group", "id": "g00"}}}, r"shocks\[1\].*params\.agent"),
+    ({"type": "exclusion", "day": 2, "params": {"agent": "a00",
+      "scope": {"kind": "group", "id": "g07"}}}, r"shocks\[1\].*g07"),
+    ({"type": "custom", "day": 1, "params": {"text": "x", "effects": ["oops"]}},
+     r"shocks\[1\].*effects\[0\]"),
+    ({"type": "custom", "day": 1, "params": {"text": "x", "effects": [
+        {"op": "set_param", "resource": "water", "quantity": 1}]}}, r"shocks\[1\].*water"),
+    ({"type": "rumour", "day": 1, "params": {"claim": "x", "about": "a42"}}, r"shocks\[1\].*a42"),
+])
+def test_validate_dry_runs_every_shock(smoke_dict, shock, field, tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    smoke_dict["shocks"].append(shock)
+    cfg = cfg_of(smoke_dict)
+    monkeypatch.setattr(runner, "build_clients", lambda *a, **k: {"mock": NoCalls()})
+    with pytest.raises(ConfigError, match=field):
+        runner.validate_run_config(cfg)
+    with pytest.raises(ConfigError, match=field):
+        run_single(cfg, "default", 1, tmp_path)
+    assert not (tmp_path / "smoke").exists()
+
+
+@pytest.mark.parametrize("rumours, field", [
+    ([{"claim": "no id"}], r"rumours\[0\]\.id"),
+    ([{"id": "r1", "claim": "x", "about": "zz"}], r"rumours\[0\]\.about"),
+    (["just text"], r"rumours"),
+    ([{"id": "r1", "claim": "x", "abuot": "a00"}], r"rumours\[0\].*abuot"),
+])
+def test_validate_checks_config_rumours(smoke_dict, rumours, field):
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["rumours"] = rumours
+    with pytest.raises(ConfigError, match=field):
+        validate_run_config(cfg_of(smoke_dict))
+
+
+def test_validate_checks_resource_scope_and_explicit_members(smoke_dict):
+    from llm_island.sim.runner import validate_run_config
+
+    bad = {"name": "fund", "scope": "group", "scope_id": "g09", "quantity": 1}
+    smoke_dict["resources"].append(bad)
+    with pytest.raises(ConfigError, match=r"resources\[1\]\.scope_id"):
+        validate_run_config(cfg_of(smoke_dict))
+    smoke_dict["resources"].pop()
+    smoke_dict["structure"]["groups"][0]["members"] = ["a00", "a77"]
+    with pytest.raises(ConfigError, match=r"structure\.groups\[0\]\.members"):
+        validate_run_config(cfg_of(smoke_dict))
+
+
+class DropsAnswers:
+    """Mock-backed client whose questionnaire replies miss one item and garble another."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = inner.name
+        self.max_tokens = []
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        resp = self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id)
+        if purpose == "questionnaire":
+            self.max_tokens.append(max_tokens)
+            answers = json.loads(resp.text)["answers"]
+            keys = sorted(answers)
+            answers.pop(keys[0])
+            if len(keys) > 1:
+                answers[keys[1]] = "a lot"
+            resp = LLMResponse(json.dumps({"answers": answers}), "stub", 1, 1, 0.0)
+        return resp
+
+
+def test_partial_questionnaire_logged_as_partial_parse_failure(smoke_dict, tmp_path):
+    smoke_dict["models"]["mock"]["max_tokens"] = 300
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    agent = gm.world.agents["a00"]
+    agent.client = DropsAnswers(agent.client)
+    for tick in range(8):
+        gm.step(tick)
+    logger.close()
+    run = tmp_path / "run"
+    fails = [e for e in events_of(run, "parse_failure") if e.get("agent_id") == "a00"]
+    swls = next(e for e in fails if e.get("instrument") == "swls")
+    assert swls["purpose"] == "questionnaire" and swls["partial"] is True
+    assert swls["missing_items"] == ["swls_1", "swls_2"]
+    rec = next(m for m in read_jsonl(run / "measures.jsonl")
+               if m["agent_id"] == "a00" and m.get("instrument") == "swls")  # fmt: skip
+    assert rec["missing_items"] == ["swls_1", "swls_2"] and "parse_failure" not in rec
+    assert rec["scores"]["total"] is not None
+    assert set(agent.client.max_tokens) == {1500}  # max(profile max_tokens, 1500)
+    others = [m for m in read_jsonl(run / "measures.jsonl") if m["agent_id"] != "a00"]
+    assert all(m["missing_items"] == [] for m in others)
+
+
+# --- order, secrecy, conversation context ------------------------------------------------
+
+
+def test_application_and_initiation_order_not_fixed_by_id(smoke_dict, tmp_path):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    first_applied, initiators = set(), set()
+    for seed in range(1, 7):
+        run_dir = run_single(cfg_of(smoke_dict), "default", seed, tmp_path / str(seed))
+        actions = events_of(run_dir, "action")
+        for tick in {a["tick"] for a in actions}:
+            first_applied.add(next(a["agent_id"] for a in actions if a["tick"] == tick))
+        for c in events_of(run_dir, "conversation"):
+            if c["utterances"]:
+                initiators.add(c["utterances"][0]["speaker_id"])
+    assert len(first_applied) > 1 and first_applied != {"a00"}
+    assert len(initiators) > 1 and initiators != {"a00"}
+
+
+def test_secret_take_offered_and_recorded(smoke_dict, tmp_path):
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    agents = gm.world.agents
+    for a in agents.values():
+        a.logic = Recording()
+    agents["a00"].logic = Recording({0: Intent(kind="take", resource="food", amount=3, secret=True)})
+    gm.step(0)
+    logger.close()
+    opts = agents["a01"].logic.contexts[0].options
+    assert '- option: {"kind": "take", "resource": "food", "amount": 1, "secret": true}' in opts
+    assert '- option: {"kind": "take", "resource": "food", "amount": 3}' in opts
+    act = next(e for e in events_of(tmp_path / "run", "action") if e["agent_id"] == "a00")
+    assert act["ok"] and act["secret"] is True
+    ledger = [r for r in read_jsonl(tmp_path / "run" / "resources.jsonl") if r["type"] == "ledger"]
+    assert [(r["agent_id"], r["secret"]) for r in ledger] == [("a00", True)]
+
+
+def test_mock_picks_secret_takes(smoke_dict, tmp_path):
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    takes = [e for e in events_of(run_dir, "action") if e["kind"] == "take" and e["ok"]]
+    assert any(t["secret"] for t in takes)
+
+
+class PromptRecorder:
+    """Mock-backed client that keeps every utterance prompt."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = inner.name
+        self.utterances = []
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        if purpose == "utterance":
+            self.utterances.append((agent_id, prompt))
+        return self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id)
+
+
+def test_utterance_prompt_carries_memory_and_situation(smoke_dict, tmp_path):
+    smoke_dict["structure"]["households"] = {"size_range": [6, 6]}  # everyone together at tick 0
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    rumour = "Rumour has it that the harbour master sold the town's fishing rights."
+    for a in gm.world.agents.values():
+        a.memory.add(0, rumour, importance=0.9)
+        a.client = PromptRecorder(a.client)
+    gm.step(0)
+    logger.close()
+    prompts = [p for a in gm.world.agents.values() for p in a.client.utterances]
+    assert prompts
+    for aid, prompt in prompts:
+        remember = prompt.split("## What you remember\n", 1)[1].split("\n## ", 1)[0]
+        assert rumour in remember
+        happened = prompt.split("## What just happened\n", 1)[1].split("\n## ", 1)[0]
+        assert "At " in happened  # this tick's narration, not yet acted on
+        assert "You live at" in prompt.split("## Your place in town\n", 1)[1]
+    # peeking does not drain: the observations are still pending for the next decision
+    assert all(a.pending_observations for a in gm.world.agents.values())
