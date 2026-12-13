@@ -1,6 +1,7 @@
 """Digest of a run directory: timeline, conversations, shocks."""
 
 import json
+import math
 import shutil
 
 import pytest
@@ -8,7 +9,10 @@ import pytest
 from llm_island.config import ExperimentConfig
 from llm_island.sim.runner import run_single
 from llm_island.viz.digest import (
+    DEEP_MARKER,
+    DETAIL_LEVELS,
     NotARunError,
+    RunFiles,
     build_digest,
     clip,
     clip_details,
@@ -492,14 +496,14 @@ def test_deep_shock_details_bounded():
     node, depth = out["effects"], 0
     while isinstance(node, dict):
         node, depth = node["inner"], depth + 1
-    assert node == "…" and depth < 40
+    assert node == DEEP_MARKER and depth < 40
     chain: object = "x"
     for _ in range(5000):
         chain = [chain]
     node, depth = clip_details("custom", chain, "full"), 0
     while isinstance(node, list):
         node, depth = node[0], depth + 1
-    assert node == "…" and depth < 40
+    assert node == DEEP_MARKER and depth < 40
 
 
 def test_deep_shock_in_digest(tmp_path):
@@ -606,3 +610,600 @@ def test_non_string_persona_ids_skipped(viz_town_run, tmp_path):
     )
     d = build_digest(load_run(run_dir))
     assert len(d["agents"]) == 12 and all(isinstance(a["id"], str) and a["id"] for a in d["agents"])
+
+
+# ---- Task 2: decisions, inner state, economy, detail levels -----------------------------
+
+
+def read_events(run_dir):
+    return [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
+
+
+def write_all_events(run_dir, events):
+    (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+
+
+def decision(agent="a00", tick=0, trace=None, **intent):
+    base = {"kind": "rest", "text": "t", "destination": None, "target": None, "resource": None,
+            "amount": None, "cap": None, "rule_id": None, "vote": None, "secret": False}
+    base.update(intent)
+    return {"type": "decision", "agent_id": agent, "tick": tick, "day": 1, "intent": base,
+            "trace": {"intent": base} if trace is None else trace}
+
+
+def test_deep_marker_says_what_happened():
+    assert DEEP_MARKER.startswith("…") and "32" in DEEP_MARKER and "deeper" in DEEP_MARKER
+    deep: object = "x"
+    for _ in range(40):
+        deep = {"k": deep}
+    node = clip_details("custom", deep, "full")
+    while isinstance(node, dict):
+        node = node["k"]
+    assert node == "… (nested deeper than 32 levels)"
+
+
+def test_decisions_and_outcomes(viz_town_run):
+    run = load_run(viz_town_run)
+    d = build_digest(run)
+    decisions = [e for e in run.events if e["type"] == "decision"]
+    actions = {(e["agent_id"], e["tick"]): e for e in run.events if e["type"] == "action"}
+    ids = [a["id"] for a in d["agents"]]
+    assert len(d["decisions"]) == len(decisions) == 384
+    for row, raw in zip(d["decisions"], decisions, strict=True):
+        act = actions[(raw["agent_id"], raw["tick"])]
+        assert row["a"] == ids.index(raw["agent_id"]) and row["t"] == raw["tick"]
+        assert (row["ok"], row["reason"]) == (act["ok"], act["reason"])
+        assert row["kind"] == raw["intent"]["kind"] and row["pf"] is False
+
+
+def test_decision_fields_for_failures(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    events = read_events(run_dir)
+    i = next(i for i, e in enumerate(events) if e["type"] == "decision")
+    dec = events[i]
+    dec["intent"].update(kind="take", amount=None, resource="food", text="grab")
+    act = next(e for e in events[i:] if e["type"] == "action" and e["agent_id"] == dec["agent_id"]
+               and e["tick"] == dec["tick"])
+    act.update(kind="take", ok=False, reason="invalid_amount")
+    write_all_events(run_dir, events)
+    d = build_digest(load_run(run_dir))
+    row = d["decisions"][0]
+    assert (row["kind"], row["amt"], row["res"], row["ok"], row["reason"]) == (
+        "take", None, "food", False, "invalid_amount")
+    assert row["text"] == "grab"
+
+
+def test_decision_without_action_has_ok_none(tmp_path, smoke_dict):
+    smoke_dict["budget"] = {"max_llm_calls": 60}
+    cfg = ExperimentConfig.model_validate(smoke_dict)
+    run_dir = run_single(cfg, "default", 1, tmp_path)
+    d = build_digest(load_run(run_dir))
+    assert d["meta"]["end"]["reason"] == "budget_exhausted"
+    last = max(r["t"] for r in d["decisions"])
+    assert any(r["t"] == last and r["ok"] is None and r["reason"] is None for r in d["decisions"])
+    assert any(r["ok"] is not None for r in d["decisions"])
+
+
+def test_parse_failure_flag(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    events = read_events(run_dir)
+    events.append({"type": "parse_failure", "purpose": "intent", "agent_id": "a02", "tick": 3, "day": 1,
+                   "fallback": "rest"})
+    events.append({"type": "parse_failure", "purpose": "appraisal", "agent_id": "a03", "tick": 3, "day": 1})
+    write_all_events(run_dir, events)
+    d = build_digest(load_run(run_dir))
+    ids = [a["id"] for a in d["agents"]]
+    flagged = [(ids[r["a"]], r["t"]) for r in d["decisions"] if r["pf"]]
+    assert flagged == [("a02", 3)]
+
+
+def test_esa_thought_fields(viz_town_run):
+    d = build_digest(load_run(viz_town_run))
+    thoughts = [r["thought"] for r in d["decisions"]]
+    assert all(set(t) <= {"emotion", "valence", "self", "situation"} for t in thoughts)
+    assert any(t.get("emotion") for t in thoughts) and any(t == {} for t in thoughts)
+    assert any("valence" in t for t in thoughts)
+
+
+def test_thought_is_typed(tmp_path):
+    events = [
+        {"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}},
+        decision("a00", 0, trace={"appraisal": None, "intent": {}}),
+        decision("a00", 1, trace={"appraisal": {"emotion": 7, "valence": "high", "text": None}}),
+        decision("a00", 2, trace={"appraisal": {"emotion": "calm", "valence": 0.25, "text": None}}),
+        decision("a00", 3, trace={"appraisal": {"emotion": "x", "valence": True}, "assessment": "",
+                                  "self_perception": None, "situation_perception": "S" * 500}),
+        decision("a00", 4, trace={"assessment": "weighed it up"}),
+        decision("a00", 5, trace="not a dict"),
+    ]
+    d = build_digest(load_run(write_events(tmp_path / "r", events)))
+    th = [r["thought"] for r in d["decisions"]]
+    assert th[0] == {} and th[1] == {} and th[5] == {}
+    assert th[2] == {"emotion": "calm", "valence": 0.25}
+    assert th[3] == {"emotion": "x", "situation": "S" * 400 + "…"}
+    assert th[4] == {"assessment": "weighed it up"}
+
+
+def test_mood_from_esm_affect_only(viz_town_run):
+    run = load_run(viz_town_run)
+    d = build_digest(run)
+    ticks = {r["tick"] for r in run.measures if r.get("instrument") == "esm_affect"}
+    assert d["mood"] and {m[0] for m in d["mood"]} <= ticks and d["mood"][0][0] == 3
+    assert all(-1 <= m[2] <= 1 for m in d["mood"])
+    first = next(r for r in run.measures if r.get("instrument") == "esm_affect")
+    s = first["scores"]
+    pos = (s["relaxation"] + s["happiness"] + s["desire"]) / 3
+    neg = sum(s[k] for k in ("anger", "disgust", "fear", "anxiety", "sadness", "loneliness")) / 6
+    assert d["mood"][0][2] == round((pos - neg) / 6, 3)
+
+
+def test_mood_needs_both_means(tmp_path):
+    full = {"anger": 1, "happiness": 7}
+    run_dir = write_events(tmp_path / "r", [{"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}}])
+    lines = [
+        {"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": 3, "scores": full},
+        {"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": 4, "scores": {"anger": 1}},
+        {"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": 5, "scores": {"anger": None, "happiness": 2}},
+        {"type": "measure", "instrument": "cohesion", "agent_id": "a00", "tick": 6, "scores": full},
+        {"type": "measure", "instrument": "esm_affect", "agent_id": "zz", "tick": 7, "scores": full},
+    ]
+    (run_dir / "measures.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    d = build_digest(load_run(run_dir))
+    assert d["mood"] == [[3, 0, 1.0]]
+
+
+def test_graph_visible_only_after_day_end(viz_town_run):
+    d = build_digest(load_run(viz_town_run))
+    assert [g["day"] for g in d["graph"]] == [1, 2, 3, 4]
+    assert [g["from_t"] for g in d["graph"]] == [7, 15, 23, 31]
+
+
+def test_graph_edges_from_snapshot(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    snap = json.loads((run_dir / "graph" / "day_01.json").read_text())
+    snap["edges"] += [
+        {"source": "a00", "target": "nobody", "affinity": 0.1, "trust": 0.1, "familiarity": 1},
+        {"source": ["a00"], "target": "a01", "affinity": 0.1, "trust": 0.1, "familiarity": 1},
+        {"source": "a00", "target": "a01", "affinity": 1e308, "trust": 0.5, "familiarity": 1},
+        "junk",
+    ]
+    (run_dir / "graph" / "day_01.json").write_text(json.dumps(snap))
+    (run_dir / "graph" / "day_09.json").write_text(json.dumps(snap))   # a day with no logged ticks
+    d = build_digest(load_run(run_dir))
+    assert [g["day"] for g in d["graph"]] == [1, 2, 3, 4]
+    good = [e for e in snap["edges"][:-4]]
+    ids = [a["id"] for a in d["agents"]]
+    assert len(d["graph"][0]["edges"]) == len(good)
+    e0, raw = d["graph"][0]["edges"][0], good[0]
+    assert e0 == [ids.index(raw["source"]), ids.index(raw["target"]), round(raw["affinity"] * 100),
+                  round(raw["trust"] * 100), raw["familiarity"]]
+
+
+def test_resources_from_logs(viz_town_run):
+    run = load_run(viz_town_run)
+    food = next(r for r in build_digest(run)["resources"] if r["name"] == "food")
+    logged = [r for r in run.resources if r["type"] == "state" and r["resource"] == "food"]
+    assert food["initial"] == 100 and [s[0] for s in food["states"]] == [7, 15, 23, 31]
+    assert [s[1] for s in food["states"]] == [r["quantity"] for r in logged]
+    assert food["shock_stock"] == [[8, 30.0, False]]
+    assert food["scope"] == "town" and food["init_capacity"] == 150
+    ledger = [r for r in run.resources if r["type"] == "ledger" and r["resource"] == "food"]
+    assert len(food["ledger"]) == len(ledger) > 0
+    assert [r["name"] for r in build_digest(run)["resources"]] == sorted(r["name"] for r in build_digest(run)["resources"])
+
+
+def _with_custom_shock(viz_town_run, tmp_path, effects, tick=20):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    events = read_events(run_dir)
+    events.append({"type": "shock", "shock_type": "custom", "tick": tick, "day": 3, "targets": [],
+                   "controls": [], "details": {"text": "x", "effects": effects}})
+    write_all_events(run_dir, events)
+    return build_digest(load_run(run_dir))
+
+
+def food_of(d):
+    return next(r for r in d["resources"] if r["name"] == "food")
+
+
+def test_shock_stock_clamp_derived(viz_town_run, tmp_path):
+    d = _with_custom_shock(viz_town_run, tmp_path, [{"op": "set_param", "resource": "food", "capacity": 10}])
+    state15 = next(s for s in food_of(d)["states"] if s[0] == 15)[1]
+    assert state15 > 10
+    assert food_of(d)["shock_stock"] == [[8, 30.0, False], [20, 10.0, True]]
+    # capacity above the latest stock: nothing implied
+    d = _with_custom_shock(viz_town_run, tmp_path / "b", [{"op": "set_param", "resource": "food", "capacity": 1e6}])
+    assert food_of(d)["shock_stock"] == [[8, 30.0, False]]
+    # no earlier point at all: nothing invented
+    d = _with_custom_shock(viz_town_run, tmp_path / "c", [{"op": "set_param", "resource": "food", "capacity": 1}], tick=0)
+    assert food_of(d)["shock_stock"] == [[8, 30.0, False]]
+    # quantity + capacity: a logged point clamped by the capacity
+    d = _with_custom_shock(viz_town_run, tmp_path / "e", [{"op": "set_param", "resource": "food", "quantity": 5, "capacity": 3}])
+    assert food_of(d)["shock_stock"][-1] == [20, 3.0, True]   # requested 5, the sim clamps to 3
+    d = _with_custom_shock(viz_town_run, tmp_path / "f", [{"op": "other", "resource": "food", "quantity": 5},
+                                                          {"op": "set_param", "resource": 7, "quantity": 5}, "junk"])
+    assert food_of(d)["shock_stock"] == [[8, 30.0, False]]
+
+
+def test_no_config_means_no_initial(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    (run_dir / "config.resolved.yaml").unlink()
+    d = build_digest(load_run(run_dir))
+    assert d["resources"] and all(r["initial"] is None and r["init_capacity"] is None for r in d["resources"])
+
+
+def test_rules_and_votes(viz_town_run):
+    run = load_run(viz_town_run)
+    d = build_digest(run)
+    assert len(d["rules"]) == sum(e["type"] == "rule" for e in run.events) > 0
+    assert all("votes" not in r for r in d["rules"])
+    ok_votes = [e for e in run.events if e["type"] == "action" and e["kind"] == "vote" and e["ok"]]
+    assert len(d["votes"]) == len(ok_votes) > 0
+    for v, e in zip(d["votes"], ok_votes, strict=True):
+        assert v["rule"] == e["rule_id"] and v["yes"] == e["intent"]["vote"] and v["loc"] == e["location_id"]
+    proposed = next(r for r in d["rules"] if r["event"] == "proposed")
+    raw = next(e for e in run.events if e["type"] == "rule" and e["event"] == "proposed")
+    assert proposed["proposer"] == [a["id"] for a in d["agents"]].index(raw["proposer_id"])
+    assert proposed["cap"] == raw["max_take_per_agent_per_day"]
+
+
+def replay(d, rule_id, proposer, upto):
+    ids = [a["id"] for a in d["agents"]]
+    votes = {proposer: True}
+    for v in d["votes"]:
+        if v["rule"] == rule_id and v["t"] <= upto:
+            votes[ids[v["a"]]] = v["yes"]
+    return votes
+
+
+def test_vote_replay_matches_closing_event(viz_town_run):
+    run = load_run(viz_town_run)
+    d = build_digest(run)
+    closing = [e for e in run.events if e["type"] == "rule" and e["event"] != "proposed"]
+    assert closing
+    for e in closing:
+        assert replay(d, e["rule_id"], e["proposer_id"], e["tick"]) == e["votes"]
+
+
+def test_vote_replay_proposer_revote(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    events = read_events(run_dir)
+    prop = next(e for e in events if e["type"] == "rule" and e["event"] == "proposed")
+    events.append({"type": "action", "agent_id": prop["proposer_id"], "tick": prop["tick"] + 1, "kind": "vote",
+                   "ok": True, "reason": "ok", "rule_id": prop["rule_id"], "location_id": "town_square",
+                   "intent": {"kind": "vote", "vote": False, "rule_id": prop["rule_id"]}})
+    write_all_events(run_dir, events)
+    d = build_digest(load_run(run_dir))
+    ids = [a["id"] for a in d["agents"]]
+    mine = [v for v in d["votes"] if ids[v["a"]] == prop["proposer_id"] and v["rule"] == prop["rule_id"]]
+    assert mine[-1]["yes"] is False
+    votes = replay(d, prop["rule_id"], prop["proposer_id"], 10**6)
+    assert votes[prop["proposer_id"]] is False
+    assert sum(1 for _ in votes) == len(votes)   # one entry per agent
+
+
+def test_wrong_shaped_decision_rule_vote_records_skipped(tmp_path):
+    events = [
+        {"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}},
+        decision("zz", 0), decision(["a00"], 0),
+        {"type": "decision", "agent_id": "a00", "tick": 0, "intent": "oops"},
+        {"type": "rule", "event": "proposed", "rule_id": ["x"], "tick": 0},
+        {"type": "rule", "event": "proposed", "rule_id": "r1", "tick": 0, "proposer_id": ["a00"],
+         "max_take_per_agent_per_day": "lots"},
+        {"type": "action", "agent_id": "a00", "tick": 0, "kind": "vote", "ok": True, "intent": {"vote": "yes"},
+         "rule_id": "r1"},
+        {"type": "action", "agent_id": "a00", "tick": 0, "kind": "vote", "ok": False, "intent": {"vote": True},
+         "rule_id": "r1"},
+        {"type": "reflection", "agent_id": "zz", "tick": 0, "text": "x"},
+    ]
+    d = build_digest(load_run(write_events(tmp_path / "r", events)))
+    assert len(d["decisions"]) == 1 and d["decisions"][0]["kind"] is None and d["decisions"][0]["text"] is None
+    assert d["rules"] == [{"t": 0, "event": "proposed", "loc": None, "id": "r1", "resource": None,
+                           "cap": None, "proposer": None}]
+    assert d["votes"] == [] and d["reflections"] == []
+
+
+def test_detail_levels_shrink(viz_town_run):
+    run = load_run(viz_town_run)
+    def size(level):   # the level's own name must not count: mock texts are shorter than 120
+        d = build_digest(run, level)
+        d["meta"]["detail"] = ""
+        return len(json.dumps(d))
+
+    sizes = [size(lvl) for lvl in DETAIL_LEVELS]
+    assert sizes == sorted(sizes, reverse=True) and sizes[0] > sizes[2] > sizes[3]
+    full = build_digest(run)
+    assert full["reflections"] and any(r["thought"] for r in full["decisions"])
+    d = build_digest(run, "no_text")
+    assert all(u["text"] == "" for c in d["conversations"] for u in c["u"]) and d["reflections"] == []
+    assert all(r["thought"] == {} and r["text"] == "" for r in d["decisions"] if r["text"] is not None)
+    assert len(d["conversations"]) == len(full["conversations"])
+    assert len(d["decisions"]) == len(full["decisions"])
+    assert d["mood"] == full["mood"] and d["votes"] == full["votes"] and d["graph"] == full["graph"]
+    assert all(isinstance(s["details"], dict) and s["details"] for s in d["shocks"])
+    nt = build_digest(run, "no_thoughts")
+    assert nt["reflections"] == [] and all(r["thought"] == {} for r in nt["decisions"])
+    assert all(r["text"] != "" for r in nt["decisions"] if r["text"] is not None)
+
+
+def test_nan_becomes_none(tmp_path):
+    run_dir = write_events(
+        tmp_path / "r",
+        [{"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}}, decision("a00", 0)],
+    )
+    lines = [
+        {"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": 3,
+         "scores": {"happiness": float("nan"), "anger": 1}},
+        {"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": 4,
+         "scores": {"happiness": 5, "anger": 2}},
+    ]
+    (run_dir / "measures.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    d = build_digest(load_run(run_dir))
+    assert d["mood"] == [[4, 0, round(3 / 6, 3)]]
+    json.dumps(d, allow_nan=False)
+
+
+def test_nonfinite_raw_values_everywhere_become_none(tmp_path):
+    """In memory: file tokens are corrupt lines (see test_nan_tokens_are_corrupt_lines), but a value
+    can still reach the digest non-finite (a RunFiles built by hand), and `_scrub` must catch it."""
+    nan, inf = float("nan"), float("inf")
+    events = [
+        {"type": "run_start", "experiment": "e", "seed": nan, "factor_values": {"x": [inf, -inf]}},
+        {"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {"a00": "x"}},
+        {"type": "tick", "tick": nan, "day": inf, "locations": {"a00": "x"}},
+        decision("a00", 0, amount=nan, cap=inf),
+        {"type": "conversation", "id": nan, "tick": inf, "participant_ids": ["a00"],
+         "utterances": [{"speaker_id": "a00", "turn": nan, "text": "hi"}]},
+        {"type": "shock", "shock_type": "custom", "tick": 1, "day": 1, "targets": ["a00"],
+         "details": {"n": nan, "deep": [inf, {"m": -inf}], "text": "t", "effects": [
+             {"op": "set_param", "resource": "food", "quantity": nan, "capacity": inf}]}},
+        {"type": "rule", "event": "proposed", "rule_id": "r", "tick": inf, "max_take_per_agent_per_day": nan},
+    ]
+    run = RunFiles(
+        run_dir=tmp_path,
+        events=events,
+        personas=[{"id": "a00", "name": "A", "age": nan}],
+        resources=[{"type": "state", "tick": 7, "resource": "food", "quantity": nan, "capacity": inf, "cap": -inf}],
+    )
+    d = build_digest(run)
+    json.dumps(d, allow_nan=False)
+    assert d["agents"][0]["age"] is None
+    assert d["shocks"][0]["details"]["n"] is None and d["shocks"][0]["details"]["deep"] == [None, {"m": None}]
+    assert d["decisions"][0]["amt"] is None and d["decisions"][0]["cap"] is None
+    assert clip_details("custom", {"a": float("nan"), "b": [float("-inf")], "c": 1.5}, "full") == {
+        "a": None, "b": [None], "c": 1.5}
+
+
+BAD_TICKS = ["abc", [1], {"a": 1}, float("nan"), float("inf"), -1, True, 2.5, None]
+
+
+FILE_BAD_TICKS = [b for b in BAD_TICKS if not (isinstance(b, float) and not math.isfinite(b))]   # tokens are corrupt lines
+
+
+def test_wrong_typed_ticks_skip_records(tmp_path):
+    events = [{"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}}]
+    for i, bad in enumerate(FILE_BAD_TICKS):
+        events += [
+            decision("a00", bad),
+            {"type": "reflection", "agent_id": "a00", "tick": bad, "text": f"r{i}"},
+            {"type": "rule", "event": "proposed", "rule_id": f"r{i}", "tick": bad},
+            {"type": "action", "agent_id": "a00", "tick": bad, "kind": "vote", "ok": True, "rule_id": "r",
+             "intent": {"vote": True}},
+        ]
+    events += [decision("a00", 4), {"type": "reflection", "agent_id": "a00", "tick": 4, "text": "ok"}]
+    run_dir = write_events(tmp_path / "r", events)
+    lines = [{"type": "state", "tick": b, "resource": "food", "quantity": 1} for b in FILE_BAD_TICKS]
+    lines += [{"type": "ledger", "tick": b, "resource": "food", "agent_id": "a00", "op": "take", "amount": 1}
+              for b in FILE_BAD_TICKS]
+    lines += [{"type": "state", "tick": 4, "resource": "food", "quantity": 7, "capacity": None, "cap": None},
+              {"type": "ledger", "tick": 4, "resource": "food", "agent_id": "a00", "op": "take", "amount": 2,
+               "secret": False}]
+    (run_dir / "resources.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    scores = {"happiness": 5, "anger": 1}
+    measures = [{"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": b, "scores": scores}
+                for b in [*FILE_BAD_TICKS, 4]]
+    (run_dir / "measures.jsonl").write_text("".join(json.dumps(x) + "\n" for x in measures))
+    run = load_run(run_dir)
+    assert len(run.resources) == len(lines) and len(run.measures) == len(measures)   # real lines, not skipped
+    d = build_digest(run)
+    assert [r["t"] for r in d["decisions"]] == [4]
+    assert [r["t"] for r in d["reflections"]] == [4]
+    assert d["rules"] == [] and d["votes"] == []
+    assert d["mood"] == [[4, 0, round(4 / 6, 3)]]
+    assert [(r["name"], r["states"], r["ledger"]) for r in d["resources"]] == [
+        ("food", [[4, 7.0, None, None]], [[4, 0, "take", 2.0, False]])]
+    json.dumps(d, allow_nan=False)
+
+
+def test_action_join_uses_validated_tick(tmp_path):
+    def act(tick, ok):
+        return {"type": "action", "agent_id": "a00", "tick": tick, "kind": "rest", "ok": ok, "reason": "ok"}
+
+    events = [
+        {"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}},
+        decision("a00", 1), act(True, True),      # True == 1
+        decision("a00", 2), act(2.0, True),       # 2.0 == 2
+        decision("a00", 3), act(3, True),
+        {"type": "parse_failure", "purpose": "intent", "agent_id": "a00", "tick": 4.0},
+        decision("a00", 4),
+    ]
+    d = build_digest(load_run(write_events(tmp_path / "r", events)))
+    assert [(r["t"], r["ok"], r["pf"]) for r in d["decisions"]] == [
+        (1, None, False), (2, None, False), (3, True, False), (4, None, False)]
+
+
+def test_deep_details_cut_at_the_marked_depth(tmp_path):
+    def nest(n):
+        node: object = "leaf"
+        for _ in range(n):
+            node = {"k": node}
+        return node
+
+    def depth_to_leaf(out):
+        n = 0
+        while isinstance(out, dict):
+            out, n = out["k"], n + 1
+        return out, n
+
+    def digest_for(n, tmp):
+        ev = [{"type": "shock", "shock_type": "custom", "tick": 0, "day": 1, "targets": [], "details": nest(n)}]
+        return build_digest(load_run(write_events(tmp, ev)))["shocks"][0]["details"]
+
+    ok = digest_for(31, tmp_path / "a")
+    assert depth_to_leaf(ok) == ("leaf", 31)
+    cut = digest_for(33, tmp_path / "b")
+    leaf, n = depth_to_leaf(cut)
+    assert leaf == DEEP_MARKER and n == 32
+
+
+@pytest.mark.parametrize(("aff", "trust"), [(1e300, 0.5), (-1.5, 0.5), (0.5, 1.01), (0.5, -0.1), (1.0001, 1.0)])
+def test_graph_out_of_range_edges_skipped(viz_town_run, tmp_path, aff, trust):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    path = run_dir / "graph" / "day_01.json"
+    snap = json.loads(path.read_text())
+    n = len(snap["edges"])
+    snap["edges"].append({"source": "a00", "target": "a01", "affinity": aff, "trust": trust, "familiarity": 1})
+    snap["edges"].append({"source": "a00", "target": "a01", "affinity": -1.0, "trust": 1.0, "familiarity": 1})
+    path.write_text(json.dumps(snap))
+    edges = build_digest(load_run(run_dir))["graph"][0]["edges"]
+    assert len(edges) == n + 1 and edges[-1][2:4] == [-100, 100]
+
+
+def test_wrong_typed_ticks_skip_tick_conversation_shock_records(tmp_path):
+    events = [{"type": "run_start", "experiment": "e"}]
+    for bad in BAD_TICKS:
+        events += [
+            {"type": "tick", "tick": bad, "day": 1, "time": "Day 1, 07:00", "locations": {"zz": "x"}},
+            {"type": "conversation", "id": "c", "tick": bad, "participant_ids": ["a00"], "utterances": []},
+            {"type": "shock", "shock_type": "custom", "tick": bad, "day": 1, "targets": [], "details": {}},
+        ]
+    events += [
+        {"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {"a00": "x"}},
+        {"type": "tick", "tick": 1, "day": 1, "time": "Day 1, 08:00", "locations": {"a00": "y"}},
+        {"type": "conversation", "id": "ok", "tick": 1, "participant_ids": ["a00"], "utterances": []},
+        {"type": "shock", "shock_type": "custom", "tick": 1, "day": 1, "targets": [], "details": {}},
+        {"type": "run_end", "reason": "completed", "ticks_completed": "many"},
+    ]
+    d = build_digest(load_run(write_events(tmp_path / "r", events)))
+    assert [t["t"] for t in d["ticks"]] == [0, 1] and d["meta"]["n_ticks"] == 2
+    assert [a["id"] for a in d["agents"]] == ["a00"]   # a skipped tick record adds no agents
+    assert [c["id"] for c in d["conversations"]] == ["ok"] and [c["t"] for c in d["conversations"]] == [1]
+    assert [s["t"] for s in d["shocks"]] == [1]
+    assert d["meta"]["end"]["ticks_completed"] is None
+    json.dumps(d, allow_nan=False)
+    every_t = [x["t"] for k in ("ticks", "conversations", "shocks", "decisions", "reflections", "rules", "votes")
+               for x in d[k]]
+    assert all(isinstance(t, int) and t >= 0 for t in every_t)
+
+
+def test_nonfinite_ticks_in_memory_skip_records_across_keys(tmp_path):
+    nan, inf = float("nan"), float("inf")
+    events = [{"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}}]
+    for bad in (nan, inf, float("-inf")):
+        events += [
+            {"type": "tick", "tick": bad, "day": 1, "locations": {"a00": "x"}},
+            decision("a00", bad),
+            {"type": "reflection", "agent_id": "a00", "tick": bad, "text": "r"},
+            {"type": "rule", "event": "proposed", "rule_id": "r", "tick": bad},
+            {"type": "conversation", "id": "c", "tick": bad, "participant_ids": [], "utterances": []},
+            {"type": "shock", "shock_type": "custom", "tick": bad, "day": 1, "targets": [], "details": {}},
+        ]
+    run = RunFiles(run_dir=tmp_path, events=events, measures=[
+        {"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": nan,
+         "scores": {"happiness": 5, "anger": 1}}])
+    d = build_digest(run)
+    assert [len(d[k]) for k in ("decisions", "reflections", "rules", "conversations", "shocks", "mood")] == [0] * 6
+    assert len(d["ticks"]) == 1
+    json.dumps(d, allow_nan=False)
+
+
+# ---- CodeAnt #32 ------------------------------------------------------------------------
+
+
+def mem_run(tmp_path, shock_effects=(), states=(), config=None, extra_events=(), resources=()):
+    """A tiny in-memory run: one agent, ticks 0..30, state rows, custom shock effects at tick 20."""
+    events = [{"type": "tick", "tick": i, "day": 1 + i // 8, "locations": {"a00": "x"}} for i in range(31)]
+    if shock_effects:
+        events.append({"type": "shock", "shock_type": "custom", "tick": 20, "day": 3, "targets": [],
+                       "details": {"text": "x", "effects": list(shock_effects)}})
+    events += list(extra_events)
+    rows = [{"type": "state", "tick": t, "resource": "food", "quantity": q, "capacity": c, "cap": None}
+            for t, q, c in states]
+    return RunFiles(run_dir=tmp_path, events=events, resources=rows + list(resources), config=config)
+
+
+def stock(d, name="food"):
+    return next(r for r in d["resources"] if r["id"] == name)["shock_stock"]
+
+
+def test_resources_keyed_by_full_name_not_clipped_label(tmp_path):
+    a, b = "R" * 80 + "-alpha", "R" * 80 + "-beta"
+    rows = [
+        {"type": "state", "tick": 7, "resource": a, "quantity": 1, "capacity": None, "cap": None, "scope": "town"},
+        {"type": "state", "tick": 7, "resource": b, "quantity": 2, "capacity": None, "cap": None, "scope": "group",
+         "scope_id": "g1"},
+        {"type": "ledger", "tick": 3, "resource": b, "agent_id": "a00", "op": "take", "amount": 4},
+    ]
+    config = {"resources": [{"name": a, "quantity": 10}, {"name": b, "quantity": 20}]}
+    d = build_digest(mem_run(tmp_path, resources=rows, config=config))
+    by_id = {r["id"]: r for r in d["resources"]}
+    assert set(by_id) == {a, b} and len(d["resources"]) == 2
+    assert by_id[a]["states"] == [[7, 1.0, None, None]] and by_id[a]["ledger"] == [] and by_id[a]["initial"] == 10
+    assert by_id[b]["states"] == [[7, 2.0, None, None]] and len(by_id[b]["ledger"]) == 1
+    assert by_id[b]["scope"] == "group" and by_id[b]["initial"] == 20
+    assert by_id[a]["name"] == by_id[b]["name"] == "R" * 80 + "…"   # the display label is clipped
+    # control: short names are unchanged
+    d = build_digest(mem_run(tmp_path, states=[(7, 1, None)]))
+    assert d["resources"][0]["id"] == d["resources"][0]["name"] == "food"
+
+
+def test_same_tick_effects_apply_in_order(tmp_path):
+    # sim/shocks.py:363-366 applies effects in list order; world/resources.py:184-185 clamps after each
+    eff = [{"op": "set_param", "resource": "food", "quantity": 80},
+           {"op": "set_param", "resource": "food", "quantity": 20},
+           {"op": "set_param", "resource": "food", "capacity": 50}]
+    d = build_digest(mem_run(tmp_path, eff, states=[(7, 100, 150)]))
+    assert stock(d) == [[20, 80.0, False], [20, 20.0, False]]       # 20 <= 50: no clamp
+    # control: stock 80 then capacity 50 does clamp
+    d = build_digest(mem_run(tmp_path, [eff[0], eff[2]], states=[(7, 100, 150)]))
+    assert stock(d) == [[20, 80.0, False], [20, 50.0, True]]
+
+
+def test_state_row_at_the_shock_tick_is_after_the_shock(tmp_path):
+    # shocks run at the start of the tick (sim/game_master.py:146-148), states at its end (:660-663)
+    eff = [{"op": "set_param", "resource": "food", "capacity": 10}]
+    d = build_digest(mem_run(tmp_path, eff, states=[(7, 100, 150), (20, 5, 10)]))
+    assert stock(d) == [[20, 10.0, True]]                            # the clamp uses the tick-7 stock
+    d = build_digest(mem_run(tmp_path, eff, states=[(20, 100, 10)]))
+    assert stock(d) == []                                            # only a later state: nothing to clamp
+
+
+def test_custom_quantity_is_clamped_to_effective_capacity(tmp_path):
+    # world/resources.py:184-185: after setting, quantity is clamped to the capacity in force
+    def q(**kw):
+        return [{"op": "set_param", "resource": "food", **kw}]
+
+    run = lambda eff, **kw: stock(build_digest(mem_run(tmp_path, eff, **kw)))
+    assert run(q(quantity=500), states=[(7, 100, 150)]) == [[20, 150.0, True]]    # existing capacity
+    assert run(q(quantity=100), states=[(7, 100, 150)]) == [[20, 100.0, False]]   # control: fits
+    assert run(q(quantity=100, capacity=40), states=[(7, 100, 150)]) == [[20, 40.0, True]]   # own capacity
+    assert run(q(quantity=500), states=[(7, 100, None)]) == [[20, 500.0, False]]  # unbounded
+    assert run(q(quantity=500), config={"resources": [{"name": "food", "capacity": 200}]}) == [[20, 200.0, True]]
+    assert run(q(quantity=500)) == [[20, 500.0, False]]                           # no capacity known: as logged
+    # an earlier capacity effect is the capacity in force for a later one
+    eff = q(capacity=60) + q(quantity=90)
+    assert run(eff, states=[(7, 100, 150)]) == [[20, 60.0, True], [20, 60.0, True]]
+
+
+def test_huge_ints_become_none_but_large_finite_ones_stay(tmp_path):
+    big, ok = 10**400, 10**300
+    events = [{"type": "run_start", "seed": big, "factor_values": {"a": [big, ok]}},
+              {"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}},
+              {"type": "shock", "shock_type": "custom", "tick": 0, "day": 1, "targets": [],
+               "details": {"n": big, "m": ok, "l": [big]}}]
+    run = RunFiles(run_dir=tmp_path, events=events, personas=[{"id": "a00", "name": "A", "age": big}])
+    d = build_digest(run)
+    assert d["agents"][0]["age"] is None and d["meta"]["seed"] is None
+    assert d["meta"]["factor_values"] == {"a": [None, ok]}
+    assert d["shocks"][0]["details"] == {"n": None, "m": ok, "l": [None]}
+    assert clip_details("custom", {"n": big, "m": ok}, "full") == {"n": None, "m": ok}
+    assert float(json.loads(json.dumps(d))["agents"][0]["age"] or 0) == 0   # JSON.parse would give Infinity
