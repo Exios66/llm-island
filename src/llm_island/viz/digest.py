@@ -24,6 +24,7 @@ MAX_TEXT = {"full": 400, "short_text": 120, "no_thoughts": 120, "no_text": 0}
 NAME_MAX = 80
 ERROR_MAX = 400
 DETAILS_MIN = 120
+DETAILS_MAX_DEPTH = 32
 
 _FREE_TEXT_KEYS = ("text", "claim", "item", "place")
 _TIME_RE = re.compile(r"(\d{1,2}):(\d{2})")
@@ -150,16 +151,18 @@ def clip_details(shock_type: str, details: object, detail: str) -> object:
     limit = max(MAX_TEXT[detail], DETAILS_MIN)
     keys = _FREE_TEXT_KEYS + (("reason",) if shock_type == "job_loss" else ())
 
-    def walk(value: object, free: bool) -> object:
+    def walk(value: object, free: bool, depth: int) -> object:
+        if isinstance(value, (dict, list)) and depth >= DETAILS_MAX_DEPTH:
+            return "…"  # too deep to show: a visible clip marker, not the value
         if isinstance(value, dict):
-            return {k: walk(v, k in keys) for k, v in value.items()}
+            return {k: walk(v, k in keys, depth + 1) for k, v in value.items()}
         if isinstance(value, list):
-            return [walk(v, free) for v in value]
+            return [walk(v, free, depth + 1) for v in value]
         if free and isinstance(value, str):
             return clip(value, limit)
         return value
 
-    return walk(details, False)
+    return walk(details, False, 0)
 
 
 def _as_list(x: object) -> list:
@@ -174,6 +177,11 @@ def _key(*parts: object) -> tuple | None:
     except TypeError:
         return None
     return parts
+
+
+def _text(x: object, limit: int) -> str | None:
+    """Clipped free text; missing text stays `None`, present text is `""` only at limit 0."""
+    return None if x is None else clip(x, limit)
 
 
 def _name(x: object) -> str | None:
@@ -192,8 +200,12 @@ def _hour(time: object) -> float | None:
 
 
 def _finite(x: object) -> object:
-    ok = isinstance(x, (int, float)) and not isinstance(x, bool)
-    return x if ok and math.isfinite(x) else None
+    if not isinstance(x, (int, float)) or isinstance(x, bool):
+        return None
+    try:
+        return x if math.isfinite(x) else None
+    except (OverflowError, TypeError, ValueError):  # an int too large for a float
+        return None
 
 
 def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = None) -> dict:
@@ -245,9 +257,9 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
                 "id": aid,
                 "name": clip(p["name"], NAME_MAX) if p.get("name") not in (None, "") else aid,
                 "age": p.get("age"),
-                "occupation": clip(p.get("occupation"), limit),
-                "worldview": clip(p.get("worldview"), limit),
-                "reaction_style": clip(p.get("reaction_style"), limit),
+                "occupation": _text(p.get("occupation"), limit),
+                "worldview": _text(p.get("worldview"), limit),
+                "reaction_style": _text(p.get("reaction_style"), limit),
                 "household": household_of.get(aid, -1),
                 "workplace": workplace_of.get(aid),
                 "groups": groups_of.get(aid, []),
@@ -291,7 +303,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
             utterances.append(
                 {
                     "s": speaker,
-                    "text": clip(u.get("text"), limit),
+                    "text": _text(u.get("text"), limit),
                     "tone": row["label"] if row else None,
                     "val": _finite(row.get("valence")) if row else None,
                 }

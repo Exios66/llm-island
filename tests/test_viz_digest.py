@@ -387,12 +387,12 @@ def test_blank_persona_name_falls_back_to_id(viz_town_run, tmp_path):
     assert a["name"] == a["id"]
 
 
-@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "1" + "0" * 400])
 def test_nonfinite_valence_is_none(viz_town_run, tmp_path, bad):
     run_dir = copy_run(viz_town_run, tmp_path)
     lines = (run_dir / "tone.jsonl").read_text().splitlines()
     row = json.loads(lines[0])
-    row["valence"] = float(bad)
+    row["valence"] = int(bad) if bad.isdigit() else float(bad)
     lines[0] = json.dumps(row)  # writes NaN, which json.loads accepts
     (run_dir / "tone.jsonl").write_text("\n".join(lines) + "\n")
     d = build_digest(load_run(run_dir))
@@ -478,3 +478,55 @@ def test_deeply_nested_json_tolerated(viz_town_run, tmp_path):
     assert {"structure.json", "config.resolved.yaml"} <= set(run.missing)
     assert run.skipped_lines >= 1
     build_digest(run)
+
+
+def test_deep_shock_details_bounded():
+    deep: object = "x"
+    for _ in range(5000):
+        deep = {"inner": deep}
+    out = clip_details("custom", {"effects": deep, "text": "T" * 500}, "full")
+    assert out["text"] == "T" * 400 + "…"
+    node, depth = out["effects"], 0
+    while isinstance(node, dict):
+        node, depth = node["inner"], depth + 1
+    assert node == "…" and depth < 40
+    chain: object = "x"
+    for _ in range(5000):
+        chain = [chain]
+    node, depth = clip_details("custom", chain, "full"), 0
+    while isinstance(node, list):
+        node, depth = node[0], depth + 1
+    assert node == "…" and depth < 40
+
+
+def test_deep_shock_in_digest(tmp_path):
+    deep: object = "x"
+    for _ in range(990):
+        deep = {"inner": deep}
+    run_dir = write_events(
+        tmp_path / "r",
+        [{"type": "shock", "shock_type": "custom", "tick": 0, "day": 1, "targets": [], "details": deep}],
+    )
+    d = build_digest(load_run(run_dir))
+    json.dumps(d, allow_nan=False)
+
+
+def test_missing_text_stays_none_but_no_text_omits_present(viz_town_run, tmp_path):
+    run_dir = copy_run(viz_town_run, tmp_path)
+    personas = json.loads((run_dir / "personas.json").read_text())
+    for k in ("occupation", "worldview", "reaction_style"):
+        del personas[0][k]
+    (run_dir / "personas.json").write_text(json.dumps(personas))
+    events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
+    conv = next(e for e in events if e["type"] == "conversation")
+    del conv["utterances"][0]["text"]
+    (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    run = load_run(run_dir)
+    for detail in ("full", "no_text"):
+        d = build_digest(run, detail)
+        a1, a2 = d["agents"][0], d["agents"][1]
+        assert a1["occupation"] is a1["worldview"] is a1["reaction_style"] is None
+        assert d["conversations"][0]["u"][0]["text"] is None
+        # present text: kept at full, omitted ("") only at no_text
+        assert (a2["worldview"] == "") == (detail == "no_text")
+        assert (d["conversations"][0]["u"][1]["text"] == "") == (detail == "no_text")
