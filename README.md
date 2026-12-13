@@ -350,7 +350,10 @@ screen and not a measurement; the group dimensions are scored on an excerpt of a
 the same length. Each evidence excerpt keeps every shock, all of its agents' lines from a day before
 to a day after each shock, and evenly spaced lines of every other day (if the window around the shocks alone is
 too long, it is thinned and the other days still get up to half the space); decision traces appear as
-`THOUGHT` lines and ESA journal entries as `REFLECTION` lines.
+`THOUGHT` lines and ESA journal entries as `REFLECTION` lines. A shock line is cut, with a marker
+such as `...[1200 more chars]`, when its details hold long text: each text value to 300 characters
+and the line to at most 2,000 characters and its share of half the excerpt, so the excerpt keeps
+to its length.
 
 ## Reproducibility
 

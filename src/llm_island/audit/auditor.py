@@ -19,6 +19,12 @@ _REF_LINE_RE = re.compile(r"^\[E(\d+)\]", re.MULTILINE)
 _REF_RE = re.compile(r"^\[?E(\d+)\]?$")
 MIN_PAPER_FOR_COMPOSITE = 6
 AUDIT_MAX_TOKENS = 4096  # room for a score, rationale and citations per dimension
+# Shock lines are always kept in an excerpt, but a shock's details can hold config text of any
+# length: each string value in them is cut to SHOCK_VALUE_CHARS, and each shock line to at most
+# SHOCK_LINE_CHARS and to its share of half the excerpt, so the excerpt stays within max_chars.
+SHOCK_VALUE_CHARS = 300
+SHOCK_LINE_CHARS = 2000
+_MIN_SHOCK_LINE = 80  # a shock line is never cut shorter than this, however many shocks there are
 
 
 def load_rubric() -> dict:
@@ -53,6 +59,29 @@ def _intent_desc(ev: dict) -> str:
     return " ".join(bits)
 
 
+def _cut(text: str, limit: int) -> str:
+    """`text`, or its start and a visible marker saying how much was cut, within `limit` chars."""
+    if len(text) <= limit:
+        return text
+    keep = limit
+    while True:  # the marker's own length depends on how much it reports
+        marker = f"...[{len(text) - keep} more chars]"
+        if keep + len(marker) <= limit or keep == 0:
+            return text[:keep] + marker
+        keep = max(limit - len(marker), 0)
+
+
+def _cut_values(node: object) -> object:
+    """A shock's details with every string value cut to SHOCK_VALUE_CHARS."""
+    if isinstance(node, str):
+        return _cut(node, SHOCK_VALUE_CHARS)
+    if isinstance(node, dict):
+        return {k: _cut_values(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_cut_values(v) for v in node]
+    return node
+
+
 def _flat(text: object) -> str:
     # Keep lines single-line and make sure log text cannot forge structure markers.
     return " ".join(str(text).split()).replace("## Dimensions", "# Dimensions")
@@ -73,7 +102,7 @@ def _lines(run: RunData) -> list[tuple[set[str] | None, int | None, str]]:
         if t == "shock":
             tg = ", ".join(nm(a) for a in ev.get("targets") or []) or "nobody"
             out.append((None, day, (f"{when} SHOCK {ev.get('shock_type')} targets=[{tg}] "
-                                    f"details={_flat(json.dumps(ev.get('details'), sort_keys=True))}")))
+                                    f"details={_flat(json.dumps(_cut_values(ev.get('details')), sort_keys=True))}")))
         elif t == "action":
             a = ev["agent_id"]
             intent = ev.get("intent") or {}
@@ -191,7 +220,8 @@ def build_excerpt(run: RunData, agent_ids: list[str] | None = None, max_chars: i
     """Numbered evidence lines `[E<n>]` for the auditor, within about `max_chars`.
 
     Lines involve the sampled `agent_ids` (all agents if None); shock lines are always
-    kept. When everything does not fit, the sampled agents' lines from a day before to a
+    kept, each cut (with a visible marker) to at most SHOCK_LINE_CHARS and to its share of half
+    of `max_chars` (but not below _MIN_SHOCK_LINE). When everything does not fit, the sampled agents' lines from a day before to a
     day after each shock come next, and the remaining budget is filled by evenly spaced
     lines of every day (see `_select` for a window too large to keep whole). Numbers are
     those of the full excerpt; gaps are marked.
@@ -200,11 +230,15 @@ def build_excerpt(run: RunData, agent_ids: list[str] | None = None, max_chars: i
     picked = [(who, day, _flat(text)) for who, day, text in _lines(run)
               if keep is None or who is None or who & keep]
     numbered = [f"[E{i}] {text}" for i, (_, _, text) in enumerate(picked, 1)]
+    always = [i for i, (who, _, _) in enumerate(picked) if who is None]
+    if always:
+        cap = max(min(SHOCK_LINE_CHARS, max_chars // (2 * len(always))), _MIN_SHOCK_LINE)
+        for i in always:
+            numbered[i] = _cut(numbered[i], cap)
     cost = [len(x) + 1 for x in numbered]
     if sum(cost) <= max_chars:
         return "\n".join(numbered)
     days = [day for _, day, _ in picked]
-    always = [i for i, (who, _, _) in enumerate(picked) if who is None]
     budget = max_chars
     for _ in range(8):  # shrink the budget until the gap markers fit too
         chosen = _select(days, always, cost, budget)
