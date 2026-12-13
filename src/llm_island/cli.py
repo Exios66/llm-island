@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
 import click
 import yaml
 
+from llm_island.chaos import MAX_SCENARIO_TIMEOUT_S
 from llm_island.config import (
     ConfigError,
     ExperimentConfig,
@@ -23,6 +25,13 @@ EXIT_RUN_FAILED = 1
 def _fail(message: str) -> None:
     click.echo(f"error: {message}", err=True)
     sys.exit(EXIT_USAGE)
+
+
+def _finite(ctx: click.Context, param: click.Parameter, value: float | None) -> float | None:
+    """Refuse NaN and inf: FloatRange lets NaN through, and inf where it has no maximum."""
+    if value is not None and not math.isfinite(value):
+        raise click.BadParameter(f"{value} is not a finite number.")
+    return value
 
 
 def _load(path: str) -> ExperimentConfig:
@@ -194,17 +203,18 @@ def chaos() -> None:
 @chaos.command("run")
 @click.option("--tier", type=click.Choice(["fast", "deep"]), required=True, help="Scenario tier.")
 @click.option("--n", "n", type=click.IntRange(min=1), default=None, help="Number of scenarios.")
-@click.option("--budget-minutes", type=click.FloatRange(min=0, min_open=True), default=None,
+@click.option("--budget-minutes", type=click.FloatRange(min=0, min_open=True), default=None, callback=_finite,
               help="Start no scenario after this many minutes (a running one finishes).")
 @click.option("--seed", type=click.IntRange(min=0), default=0, show_default=True,
               help="First scenario seed; scenario i uses seed + i.")
 @click.option("--workers", type=click.IntRange(min=1), default=1, show_default=True,
               help="Worker processes. With 1, scenarios run in this process, with no time limit "
                    "(--scenario-timeout is refused).")
-@click.option("--scenario-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+@click.option("--scenario-timeout", type=click.FloatRange(min=0, min_open=True, max=MAX_SCENARIO_TIMEOUT_S),
+              default=None, callback=_finite,
               help="Seconds one scenario (run, shrink and failure file) may take in a worker process "
-                   "before it is stopped and reported as a harness error; needs --workers 2 or more "
-                   "[default: 300].")
+                   "before it is stopped and reported as a harness error; needs --workers 2 or more; "
+                   f"at most {MAX_SCENARIO_TIMEOUT_S:g} [default: 300].")
 @click.option("--out", default="chaos-out", show_default=True,
               help="Output directory; failures go to OUT/failures.")
 def chaos_run(tier: str, n: int | None, budget_minutes: float | None, seed: int, workers: int,

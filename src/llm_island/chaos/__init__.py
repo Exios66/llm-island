@@ -21,3 +21,9 @@ CANARY_RE = re.compile(r"CNRY[0-9a-f]{8}")
 # scripts/ci, whose header restates these two numbers (a test checks that they agree).
 FAST_SEED = 0
 FAST_N = 43
+
+# The longest per-scenario time limit of a chaos batch, one day (`chaos run --scenario-timeout`,
+# `scripts/ci deep`, which restates it; a test checks that they agree). Each worker arms
+# faulthandler's watchdog with the limit, and it cannot take inf, NaN or a time far past this
+# (it overflows near 1e10 s): every worker would fail.
+MAX_SCENARIO_TIMEOUT_S = 86400.0

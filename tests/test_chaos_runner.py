@@ -1,6 +1,7 @@
 import copy
 import dataclasses
 import json
+import math
 import os
 import shutil
 import time
@@ -698,6 +699,42 @@ def test_an_interrupt_kills_the_workers_without_waiting_for_their_scenarios(tmp_
     pid = int((tmp_path / "seed-0-pid").read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+@pytest.mark.parametrize("value", [math.inf, math.nan, 1e300, 86400.5, 0, -1])
+def test_scenario_timeout_must_be_a_finite_time_the_watchdog_can_take(tmp_path, monkeypatch, value):
+    """faulthandler cannot schedule inf, NaN or a huge timeout: every worker would fail
+    (CodeAnt #29, 2), so the batch refuses them up front."""
+    monkeypatch.setattr(chaos_runner, "_run_pool", lambda *a: pytest.fail("the batch ran"))
+    with pytest.raises(ValueError, match="scenario_timeout"):
+        run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=value)
+
+
+def test_the_longest_scenario_timeout_is_accepted(tmp_path, monkeypatch, no_stats):
+    seen = []
+    monkeypatch.setattr(chaos_runner, "_run_pool", lambda *args: seen.append(args[-1]) or ({}, []))
+    limit = chaos_runner.MAX_SCENARIO_TIMEOUT_S
+    run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=limit)
+    assert seen == [limit]
+
+
+@pytest.mark.parametrize("value", [math.inf, math.nan, 0, -1])
+def test_budget_minutes_must_be_finite_and_positive(tmp_path, monkeypatch, value):
+    """An infinite budget never stops a budget-only batch; NaN stops it after one scenario."""
+    monkeypatch.setattr(chaos_runner, "run_one", lambda *a: pytest.fail("the batch ran"))
+    with pytest.raises(ValueError, match="budget_minutes"):
+        run_batch("fast", n=None, budget_minutes=value, seed=0, workers=1, out=tmp_path)
+
+
+@pytest.mark.parametrize("option", [["--scenario-timeout", "inf"], ["--scenario-timeout", "nan"],
+                                    ["--scenario-timeout", "1e300"], ["--budget-minutes", "inf"],
+                                    ["--budget-minutes", "nan"]])  # fmt: skip
+def test_cli_run_refuses_non_finite_or_out_of_range_times(tmp_path, option, monkeypatch):
+    monkeypatch.setattr(chaos_runner, "run_batch", lambda *a, **kw: pytest.fail("run_batch was called"))
+    args = ["chaos", "run", "--tier", "fast", "--n", "1", "--workers", "2", *option, "--out", str(tmp_path)]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert option[0] in result.output
 
 
 def test_a_scenario_timeout_with_one_worker_is_refused(tmp_path):

@@ -266,6 +266,32 @@ def test_deep_rejects_a_scenario_timeout_that_is_not_positive():
         ci.main(["deep", "--scenario-timeout", "0"])
 
 
+@pytest.mark.parametrize("option", [["--budget-minutes", "inf"], ["--budget-minutes", "nan"],
+                                    ["--scenario-timeout", "inf"], ["--scenario-timeout", "nan"],
+                                    ["--scenario-timeout", "1e300"]])  # fmt: skip
+def test_deep_refuses_non_finite_or_out_of_range_times(monkeypatch, option, capsys):
+    """inf would let the deep tier run forever (CodeAnt #29, 3); NaN and a timeout past the
+    watchdog's range fail later, in chaos run. They are refused before anything runs."""
+    monkeypatch.setattr(ci.subprocess, "run", lambda cmd, **kw: pytest.fail(f"ran {cmd}"))
+    with pytest.raises(SystemExit) as e:
+        ci.main(["deep", *option])
+    assert e.value.code == 2 and option[0] in capsys.readouterr().err
+
+
+def test_deep_refuses_a_scenario_timeout_with_one_worker_however_it_is_written(monkeypatch, capsys):
+    """`--workers 01` is one worker too (CodeAnt #29, 4)."""
+    monkeypatch.setattr(ci.subprocess, "run", lambda cmd, **kw: pytest.fail(f"ran {cmd}"))
+    with pytest.raises(SystemExit):
+        ci.main(["deep", "--workers", "01", "--scenario-timeout", "60"])
+    assert "--scenario-timeout needs --workers auto or 2 or more" in capsys.readouterr().err
+
+
+def test_deep_and_chaos_run_share_the_longest_scenario_timeout():
+    from llm_island.chaos.runner import MAX_SCENARIO_TIMEOUT_S
+
+    assert ci.MAX_SCENARIO_TIMEOUT_S == MAX_SCENARIO_TIMEOUT_S
+
+
 def test_deep_refuses_a_scenario_timeout_with_one_worker(capsys):
     with pytest.raises(SystemExit):
         ci.main(["deep", "--workers", "1", "--scenario-timeout", "60"])

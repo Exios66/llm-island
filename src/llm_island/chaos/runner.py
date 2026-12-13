@@ -57,6 +57,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import json
+import math
 import multiprocessing
 import os
 import re
@@ -69,7 +70,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from llm_island.chaos import HARNESS_VERSION, MODES
+from llm_island.chaos import HARNESS_VERSION, MAX_SCENARIO_TIMEOUT_S, MODES
 from llm_island.chaos.execute import ScenarioResult, run_scenario
 from llm_island.chaos.invariants import INVARIANT_IDS, Violation
 from llm_island.chaos.scenario import Scenario, ScenarioVersionError, generate
@@ -604,8 +605,11 @@ def run_batch(tier: str, *, n: int | None, budget_minutes: float | None, seed: i
         raise ValueError("run_batch needs n or budget_minutes")
     if workers < 1:
         raise ValueError("workers must be >= 1")
-    if scenario_timeout is not None and not scenario_timeout > 0:
-        raise ValueError(f"scenario_timeout must be > 0, got {scenario_timeout!r}")
+    if budget_minutes is not None and not (math.isfinite(budget_minutes) and budget_minutes > 0):
+        raise ValueError(f"budget_minutes must be a finite number > 0, got {budget_minutes!r}")
+    if scenario_timeout is not None and not 0 < scenario_timeout <= MAX_SCENARIO_TIMEOUT_S:
+        raise ValueError(f"scenario_timeout must be > 0 and at most {MAX_SCENARIO_TIMEOUT_S:g} s, "
+                         f"got {scenario_timeout!r}")  # fmt: skip
     if scenario_timeout is not None and workers == 1:
         raise ValueError("scenario_timeout needs workers >= 2: with one worker scenarios run in this "
                          "process, where a scenario cannot be stopped safely")  # fmt: skip
