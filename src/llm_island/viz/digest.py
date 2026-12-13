@@ -17,12 +17,11 @@ import yaml
 
 from llm_island.analysis.load import NEGATIVE_AFFECT, POSITIVE_AFFECT, shock_cohort
 from llm_island.sim.tone import LABELS
-from llm_island.viz.layout import build_layout
+from llm_island.viz.layout import NAME_MAX, build_layout
 
 DIGEST_VERSION = 1
 DETAIL_LEVELS = ("full", "short_text", "no_thoughts", "no_text")
 MAX_TEXT = {"full": 400, "short_text": 120, "no_thoughts": 120, "no_text": 0}
-NAME_MAX = 80
 ERROR_MAX = 400
 DETAILS_MIN = 120
 DETAILS_MAX_DEPTH = 32

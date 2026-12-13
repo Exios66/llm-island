@@ -23,7 +23,7 @@ FOOTPRINT = {  # (w along the facade, d along the radial)
     "group_venue": (6, 6),
 }
 SQUARE_SIZE = 8
-NAME_MAX = 80  # same cap as digest.NAME_MAX (not imported: digest imports this module)
+NAME_MAX = 80  # the one name cap; digest.py imports it
 TREE_CLEARANCE_BUILDING = 4.0
 TREE_CLEARANCE_PATH = 2.0
 GAP_DEPTH = 5  # how far past the inner ring a home path runs along the gap line

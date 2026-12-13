@@ -141,7 +141,7 @@ def test_rings(viz_town_run):
     assert all(0 <= v["angle"] < 360 for v in locs.values())
     assert layout["radius"] > max(math.hypot(v["x"], v["z"]) for v in homes.values())
     # inner ring starts at 0 degrees, homes sit half an inner step later
-    assert others["cafe"]["angle"] == 0 or min(v["angle"] for v in others.values()) == 0
+    assert min(v["angle"] for v in others.values()) == 0
     assert angles[0] == round(180 / 9, 2)
 
 
