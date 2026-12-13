@@ -404,7 +404,7 @@
         let busiest = null;
         for (const id of [...counts.keys()].sort()) if (busiest === null || counts.get(id) > counts.get(busiest)) busiest = id;
         const placed = n - missing - unplaced;
-        parts.push(plural(placed, "agent") + " at " + plural(counts.size, "location") + ", most at " + frames.get(busiest).name + " (" + counts.get(busiest) + ").");
+        parts.push(plural(placed, "agent") + " at " + plural(counts.size, "location") + ", most at " + clipName(frames.get(busiest).name) + " (" + counts.get(busiest) + ").");
       }
       if (missing) parts.push(plural(missing, "agent") + " without a logged location.");
       if (unplaced) parts.push(plural(unplaced, "agent") + " at a logged location the layout does not have (not shown).");
@@ -416,7 +416,7 @@
     // agents at a location the layout lacks and those without one; SUMMARY_NAMES names at most.
     function whoIsWhere(i) {
       const byPlace = new Map(); // location id -> agent indices (two places may share a name)
-      const unplaced = [];
+      const unplaced = []; // agent indices, each listed with its logged location id
       const missing = [];
       for (let a = 0; a < n; a++) {
         const logged = Array.isArray(ticks[i].loc) ? ticks[i].loc[a] : null;
@@ -438,7 +438,8 @@
         if (named >= SUMMARY_NAMES) break;
         const shown = list.slice(0, SUMMARY_NAMES - named);
         named += shown.length;
-        out.push(heading + ": " + shown.map((a) => displayName(a)).join(", ") + ".");
+        const withId = heading.startsWith("At a location the layout");
+        out.push(heading + ": " + shown.map((a) => displayName(a) + (withId ? " (" + clipName(ticks[i].loc[a]) + ")" : "")).join(", ") + ".");
       }
       if (named < n) out.push("And " + (n - named) + " more.");
       return out;

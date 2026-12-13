@@ -201,7 +201,7 @@ def _factor_values(x: object) -> object:
     """run_start `factor_values` ({factor path: value}) with every string clipped at NAME_MAX,
     dict keys included, at any depth: a structured factor value (a dict or list of config
     choices) is walked like a flat one. Containers are bounded too: at most FACTOR_ITEMS_MAX
-    entries each (then one marker naming how many more there are) and FACTOR_DEPTH_MAX levels
+    entries each, the top-level dict excepted (then one marker naming how many more there are) and FACTOR_DEPTH_MAX levels
     (then DEEP_FACTOR_MARKER). Numbers and anything else as logged."""
     if not isinstance(x, dict):
         return x
@@ -211,9 +211,14 @@ def _factor_values(x: object) -> object:
             return DEEP_FACTOR_MARKER
         if isinstance(value, dict):
             items = list(value.items())
+            if depth == 0:  # the top level is the factor table itself: every factor is kept
+                return {_clipped(k): walk(v, depth + 1) for k, v in items}
             out = {_clipped(k): walk(v, depth + 1) for k, v in items[:FACTOR_ITEMS_MAX]}
             if len(items) > FACTOR_ITEMS_MAX:
-                out["…"] = f"{len(items) - FACTOR_ITEMS_MAX} more"
+                key = "…"
+                while key in out:  # never overwrite a real key
+                    key = "…" + str(int(key[1:] or 1) + 1)
+                out[key] = f"{len(items) - FACTOR_ITEMS_MAX} more"
             return out
         if isinstance(value, list):
             out = [walk(v, depth + 1) for v in value[:FACTOR_ITEMS_MAX]]

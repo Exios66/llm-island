@@ -165,10 +165,12 @@ DEFAULT_FILE_SECONDS = 0.3
 # test_viz_browser.py (Chromium, 1.2) is left to the balance by seconds: it starts no pool, and as
 # a third such file on 2 processes it would force a pair, which can then be the two pool files.
 PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"})
-# The whole of tests/test_viz_browser.py (43 tests), measured as FILE_SECONDS is (a fresh pytest
-# process on the file alone, without the smoke filter, `taskset -c 0,1`, no other pytest running,
-# median of 3 runs of the summed durations; 2026-12-13 on this tree: 58.8, 56.2, 56.1 s): what
-# `_partition` weighs it with under --browser-full, where the whole file runs.
+# The whole of tests/test_viz_browser.py, measured as FILE_SECONDS is (a fresh pytest process on
+# the file alone, without the smoke filter, `taskset -c 0,1`, no other pytest running, median of 3
+# runs of the summed durations: 58.8, 56.2, 56.1 s on 2026-12-13): what `_partition` weighs it with
+# under --browser-full, where the whole file runs. Measured when the file had 43 tests; it has 48
+# now and the weight was NOT re-measured since. It is still the one heavy file next to one pool
+# file whichever way the 5 added tests move it, so the split is unchanged.
 BROWSER_FULL_SECONDS = 56.2
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
 # that they agree), with why each cap exists.

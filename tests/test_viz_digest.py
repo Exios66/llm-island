@@ -341,6 +341,21 @@ def test_nested_factor_values_clipped(tmp_path):
         assert max(len(s) for _, s in _strings(fv)) <= NAME_MAX + 1
 
 
+def test_top_level_factors_all_kept_and_overflow_marker_never_overwrites(tmp_path):
+    """The container cap is for nested containers: every top-level factor is kept. A nested
+    dict's overflow marker takes a key that is not a real one."""
+    values = {f"f{i}": i for i in range(40)}
+    values["nest"] = {f"k{i}": i for i in range(40)}
+    values["real"] = {"…": "mine", **{f"k{i}": i for i in range(40)}}
+    run_dir = write_events(tmp_path / "run", [{"type": "run_start", "experiment": "x", "condition": "c", "seed": 1,
+                                               "factor_values": values}])  # fmt: skip
+    fv = build_digest(load_run(run_dir), "full")["meta"]["factor_values"]
+    assert all(fv[f"f{i}"] == i for i in range(40)) and len(fv) == 42
+    assert len(fv["nest"]) == FACTOR_ITEMS_MAX + 1 and fv["nest"]["…"] == f"{40 - FACTOR_ITEMS_MAX} more"
+    assert fv["real"]["…"] == "mine"  # the real key survives
+    assert fv["real"]["…2"] == f"{41 - FACTOR_ITEMS_MAX} more"
+
+
 def test_raw_labels_and_ids_clipped(tmp_path):
     """Hostile long values of logged labels and ids are clipped at the name cap (80 code points
     and `…`): time, experiment, condition, factor values, ids, model, logic, shock type. A clipped location id
