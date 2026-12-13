@@ -1000,3 +1000,29 @@ def test_record_invariants_unexercised_without_records(tmp_path):
     """Seed 4 ends during persona generation: no resource or measure record to check."""
     result = run_scenario(generate(CLEAN_SEEDS[1], "fast"), tmp_path, only={"resources", "measures"})
     assert result.violations == [] and result.invariants_run == []
+
+
+def _huge_flow_run(tmp_path, day2_quantity):
+    """Uncapped stock 2 on day 1; on day 2 a gift of 1e308 and a take of 1e308. In floats
+    2 + 1e308 == 1e308, so the product ends the day at 0 where exact arithmetic gives 2."""
+    run_dir = tmp_path / "huge"
+    run_dir.mkdir(parents=True)
+    state = {"type": "state", "resource": "food", "scope": "town", "scope_id": None,
+             "regen_per_day": 0.0, "capacity": None, "cap": None}  # fmt: skip
+    ledger = {"type": "ledger", "day": 2, "resource": "food", "agent_id": "a00", "secret": False, "forced": False}
+    _write(run_dir / "resources.jsonl", [
+        {**state, "tick": 1, "day": 1, "quantity": 2.0},
+        {**ledger, "tick": 2, "op": "contribute", "amount": 1e308},
+        {**ledger, "tick": 3, "op": "take", "amount": 1e308},
+        {**state, "tick": 4, "day": 2, "quantity": day2_quantity},
+    ])  # fmt: skip
+    _write(run_dir / "events.jsonl", [])
+    return RunContext(scenario=generate(BASE_SEED, "fast"), run_dir=run_dir)
+
+
+@pytest.mark.parametrize("quantity, ok", [(0.0, True), (2.0, True), (1e300, False), (float("inf"), False)])
+def test_resources_conservation_allows_float_rounding_of_huge_flows(tmp_path, quantity, ok):
+    # Conservation holds up to the rounding of the day's float arithmetic (relative to the
+    # largest magnitude involved), not to a fixed 1e-6: deep run seed 2820 lost 2 units this way.
+    found = inv.check_resources(_huge_flow_run(tmp_path, quantity))
+    assert (found == []) == ok, found

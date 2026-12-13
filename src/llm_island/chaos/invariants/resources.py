@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import sys
 from collections import defaultdict
 
 from llm_island.chaos.invariants.core import (
@@ -20,6 +22,13 @@ from llm_island.chaos.invariants.core import (
 # --- resources ----------------------------------------------------------------------------
 
 STOCK_TOLERANCE = 1e-6
+_EPS = sys.float_info.epsilon
+
+
+def _rounding(magnitude: float, operations: int) -> float:
+    """A bound on the rounding error of `operations` float additions whose operands and partial
+    sums are at most `magnitude` in size (each rounds by at most half an ulp of its result)."""
+    return operations * _EPS * magnitude if math.isfinite(magnitude) else 0.0
 
 
 def _stock_set(shock: dict) -> set:
@@ -47,7 +56,9 @@ def check_resources(ctx: RunContext) -> list[Violation]:
       to the next day's: regeneration comes first at the start of the day and is capped at
       capacity, then the ledger's takes (forced ones included) and contributions apply at
       their recorded, applied amounts. So
-      `q_next == min(capacity, q_prev + regen) - takes + contributions`, within 1e-6. Days
+      `q_next == min(capacity, q_prev + regen) - takes + contributions`, within 1e-6 plus
+      the rounding of those float additions at the size of their largest operand (a gift of
+      1e308 to a stock of 2 rounds the 2 away; exact arithmetic is not the product's). Days
       on which a shock set the resource's stock or parameters (resource_scarcity, custom
       set_param) are skipped.
 
@@ -71,6 +82,7 @@ def check_resources(ctx: RunContext) -> list[Violation]:
     taken: dict[tuple, float] = defaultdict(float)
     cap_checks = conservation_checks = 0
     flows: dict[tuple, float] = defaultdict(float)  # (resource, day) -> contributions - takes
+    sizes: dict[tuple, list[float]] = defaultdict(list)  # (resource, day) -> |amount| of each flow
     for r in records:
         if r.get("type") != "ledger":
             continue
@@ -79,6 +91,8 @@ def check_resources(ctx: RunContext) -> list[Violation]:
             found.append(f"ledger record without a numeric amount: {snippet(json.dumps(r, sort_keys=True))}")
             continue
         name, day, tick = r.get("resource"), r.get("day"), r.get("tick")
+        if r.get("op") in ("contribute", "take"):
+            sizes[(name, day)].append(abs(amount))
         if r.get("op") == "contribute":
             flows[(name, day)] += amount
             continue
@@ -116,7 +130,9 @@ def check_resources(ctx: RunContext) -> list[Violation]:
                     start = q_prev + regen if capacity is None else min(capacity, q_prev + regen)
                     expected = start + flows[(name, day)]
                     conservation_checks += 1
-                    if abs(q - expected) > STOCK_TOLERANCE:
+                    steps = sizes[(name, day)]
+                    slack = _rounding(max([abs(q_prev) + abs(regen), *steps]), len(steps) + 2)
+                    if not abs(q - expected) <= STOCK_TOLERANCE + slack:
                         found.append(f"stock not conserved: {name!r} holds {q:g} at the end of day "
                                      f"{day}, expected {expected:g} ({q_prev:g} after day {day - 1}, "
                                      f"regen {regen:g}, capacity {capacity!r}, net ledger "
