@@ -52,15 +52,12 @@
   }
 
   // The sky at an hour: zenith, horizon (also the fog colour), cloud tint (hex), the stars'
-  // opacity (1 at midnight, 0 from 08:00 to 17:00) and the exposure. Pure; no hour means noon.
+  // opacity (1 at night, 0 while there is daylight: 06:00 to 20:00) and the exposure. Pure; no hour means noon.
   VIZ.skyColours = function (hour) {
     const h = finite(hour) ? ((hour % 24) + 24) % 24 : 12;
     const f = daylight(h);
     const twilight = 1 - Math.abs(2 * f - 1); // 1 halfway through dawn or dusk
-    let stars = 1;
-    if (h > 4 && h < 8) stars = (8 - h) / 4;
-    else if (h >= 8 && h <= 17) stars = 0;
-    else if (h > 17 && h < 22) stars = (h - 17) / 5;
+    const stars = 1 - f; // none until the light has gone (the golden hours stay starless), all of them at night
     const gold = golden(h) * f; // warmth fades with the light, daylight() itself is untouched
     return {
       zenith: mixHex(mixHex(mixHex(ZENITH_NIGHT, ZENITH_DAY, f), ZENITH_GOLD, 0.35 * gold), ZENITH_TWILIGHT, 0.35 * twilight),
@@ -109,11 +106,15 @@
     return [(FORWARD[0] * Math.cos(lateral) + SIDE[0] * Math.sin(lateral)) * c, Math.sin(elevation), (FORWARD[1] * Math.cos(lateral) + SIDE[1] * Math.sin(lateral)) * c];
   }
   const RAD = Math.PI / 180;
-  VIZ.skyDiscs = function (hour) {
+  // `aspect` (the canvas's width over height) keeps the sun's sweep inside the horizontal field of
+  // view of the 45 degree camera: at most 80% of the half-angle, or the full 40 degrees when the
+  // view is wide enough (or no aspect is given).
+  VIZ.skyDiscs = function (hour, aspect) {
     const h = finite(hour) ? ((hour % 24) + 24) % 24 : 12;
     const a = (Math.PI * Math.min(Math.max(h - 6, 0), 14)) / 14; // 0 at sunrise, pi at sunset
+    const reach = finite(aspect) && aspect > 0 ? Math.min(40 * RAD, 0.8 * Math.atan(Math.tan(22.5 * RAD) * aspect)) : 40 * RAD;
     return {
-      sun: direction((0.5 - a / Math.PI) * 80 * RAD, (2 + 5 * Math.sin(a)) * RAD),
+      sun: direction((0.5 - a / Math.PI) * 2 * reach, (2 + 5 * Math.sin(a)) * RAD),
       moon: direction(-12 * RAD, 6 * RAD),
     };
   };
@@ -173,16 +174,17 @@
       });
       mesh.instanceMatrix.needsUpdate = true;
     };
-    // Hidden clouds (low quality) skip the work; drawn again, they catch up first.
+    // Hidden clouds (low quality) skip the work; sync() brings them to the latest time asked for.
+    // render() calls it before drawing (three uploads the matrices before onBeforeRender runs).
     const update = (time) => {
       wanted = time;
       if (mesh.visible) apply(time);
     };
-    mesh.onBeforeRender = () => {
-      if (applied !== wanted) apply(wanted);
+    const sync = () => {
+      if (mesh.visible && applied !== wanted) apply(wanted);
     };
     apply(0);
-    return { mesh, centres, update, span, zone: CLOUD_ZONE };
+    return { mesh, centres, update, sync, span, zone: CLOUD_ZONE };
   };
 
   // The sky objects: an inside-out vertex-coloured dome (replacing scene.background), sun and
@@ -251,9 +253,9 @@
 
   // Colour the sky objects for an hour: the dome, the discs (VIZ.skyDiscs),
   // the stars' opacity and the clouds' tint. `f` is the daylight of the hour.
-  VIZ.paintSky = function (three, objs, colours, lights, f, hour) {
+  VIZ.paintSky = function (three, objs, colours, lights, f, hour, aspect) {
     paintDome(three, objs.dome, colours.horizon, colours.zenith);
-    const discs = VIZ.skyDiscs(hour);
+    const discs = VIZ.skyDiscs(hour, aspect);
     objs.sun.position.set(...discs.sun).multiplyScalar(SKY_DISC_DISTANCE);
     objs.sun.material.color.copy(lights.sun.color);
     objs.sun.visible = f > 0;

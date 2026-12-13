@@ -447,7 +447,7 @@
     lights.hemi.intensity = 0.35 + 0.9 * f;
     world.renderer.toneMappingExposure = colours.exposure;
     world.water.tint(colours); // the water takes the sky's light
-    if (world.sky.objects) VIZ.paintSky(THREE, world.sky.objects, colours, lights, f, h);
+    if (world.sky.objects) VIZ.paintSky(THREE, world.sky.objects, colours, lights, f, h, world.camera.aspect);
     world.sky.hour = h;
     world.dirty = true;
   };
@@ -663,6 +663,7 @@
       renderer.setSize(w, h, false);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
+      VIZ.setSky(world.sky.hour); // the sun's sweep depends on the aspect
       world.dirty = true;
     }
   }
@@ -681,6 +682,7 @@
     const same = drawn.matrix.equals(camera.matrixWorld) && drawn.tick === state.tick && drawn.phase === state.phase;
     if (same && !world.dirty) return;
     VIZ.animate(VIZ.playbackTime()); // clouds drift with playback time, never the wall clock
+    if (world.sky.objects) world.sky.objects.clouds.sync(); // shown again after low: catch up before the upload
     renderer.render(scene, camera);
     world.dirty = false;
     drawn.matrix.copy(camera.matrixWorld);

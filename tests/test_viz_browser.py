@@ -538,6 +538,17 @@ ANIMATED_SKY_CHECK = """
     return { stars, island, horizon: (1 - v.y) / 2, sun: o.sun.visible && inside(o.sun.position), moon: o.moon.visible && inside(o.moon.position) };
   };
   out.defaultOrbit = [VIZ.orbit.polar, VIZ.world.camera.fov];
+  // clouds after low -> tick change -> medium: the first frame draws them at the new time's position
+  // (the offset of cell 0 from its cluster centre is the same at every time)
+  const clouds = VIZ.world.sky.objects.clouds;
+  const offset = () => vizTest.sky().cloudX - clouds.centres(VIZ.playbackTime())[0][0];
+  vizTest.setTick(__NOON__); await frames(); const offA = offset(), tA = VIZ.playbackTime();
+  VIZ.setQuality("low"); vizTest.setTick(__NOON__ + 5); await frames();
+  VIZ.setQuality("medium"); await new Promise((r) => requestAnimationFrame(r));
+  out.cloudSync = [offA, offset(), tA, VIZ.playbackTime()];
+  const sunAt = (h) => { VIZ.setSky(h); return VIZ.world.sky.objects.sun.position.clone(); };
+  out.sunClamp = [sunAt(6), sunAt(20)].map((v) => { const c = VIZ.world.camera.position.clone(); VIZ.orbit.update(); VIZ.world.camera.updateMatrixWorld(); v.project(VIZ.world.camera); return v.x; });
+  VIZ.setSky(12);
   vizTest.setTick(__NIGHT__); await frames(); out.night = vizTest.sky(); out.nightView = view();
   vizTest.setTick(__NOON__); await frames(); out.noon = vizTest.sky(); out.noonView = view();
   await frames(); out.noonAgain = vizTest.sky().cloudX;
@@ -911,6 +922,10 @@ def test_animated_sky(agents_page):
         assert sky[key]["island"] is True and 0.10 <= sky[key]["horizon"] <= 0.22, sky[key]
     assert sky["nightView"]["stars"] >= 5 and sky["nightView"]["moon"] is True, sky["nightView"]
     assert sky["noonView"]["sun"] is True and sky["noonView"]["moon"] is False, sky["noonView"]
+    assert sky["defaultOrbit"][0] == pytest.approx(1.31) and sky["defaultOrbit"][1] == 45
+    off_before, off_after, t_before, t_after = sky["cloudSync"]
+    assert t_after > t_before and off_after == pytest.approx(off_before, abs=1e-6)  # the first frame shows the new time
+    assert all(abs(x) < 1 for x in sky["sunClamp"]), sky["sunClamp"]  # the sun's whole sweep is inside the view
     assert 10 <= noon["cloudCount"]
     assert noon["raycast"] is True  # sky scenery is excluded from picking
 
@@ -1955,7 +1970,16 @@ def panel_page(viz_town_run, tmp_path_factory):
             (f"crowd_esc_{a}", {"do": "key", "key": "Escape"}),
             (f"crowd_closed_{a}", _eval("[vizTest.panelAgent(), getComputedStyle(document.getElementById('panel')).display]")),
         ]  # fmt: skip
-    crowd_steps.append(("crowd_camera_back", _eval(f"(async () => {{ VIZ.orbit.polar = 1.31; {_FRAMES} return true; }})()")))
+    crowd_steps.append(("crowd_camera_back", _eval(f"(async () => {{ VIZ.orbit.polar = 1.31; VIZ.closePanel(); vizTest.setTick({crowd_i}); {_FRAMES} return true; }})()")))
+    # and at the default camera (polar 1.31) a name plate still opens its agent, for at least one of the
+    # tick's placed agents (the crowd's own are behind their house from there, so the whole tick is tried)
+    placed = [a for a, loc in enumerate(ticks[crowd_i]["loc"]) if loc]
+    for a in placed:
+        crowd_steps += [
+            (f"crowd_default_click_{a}", {"do": "click", "js": _PLATE.replace("__A__", str(a))}),
+            (f"crowd_default_{a}", _eval("vizTest.panelAgent()")),
+            (f"crowd_default_esc_{a}", {"do": "key", "key": "Escape"}),
+        ]  # fmt: skip
     ev = evidence_dir(tmp)
     toggle = "document.getElementById('overlay-toggle')"
     out, r = _run_steps(html, [
@@ -2070,6 +2094,8 @@ def test_crowd_agents_are_clickable(panel_page):
     assert set(middles) <= set(crowd) and len(set(middles)) >= 3, middles
     for a in crowd:
         assert r[f"crowd_closed_{a}"] == [None, "none"]  # Escape closed it
+    placed = [a for a, loc in enumerate(panel_page["digest"]["ticks"][panel_page["crowd_i"]]["loc"]) if loc]
+    assert any(r[f"crowd_default_{a}"] == a for a in placed), [r[f"crowd_default_{a}"] for a in placed]  # at the default camera too
 
 
 @needs_browser

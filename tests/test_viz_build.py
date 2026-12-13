@@ -513,6 +513,16 @@ import(pathToFileURL(three).href).then((THREE) => {
   const hours = [null, NaN, "x", Infinity, ...Array.from({ length: 49 }, (_, i) => i / 2)];
   out.exposure = hours.map((h) => VIZ.skyColours(h).exposure);
   out.stars = [0, 12, 8, 17, 23, null].map((h) => VIZ.skyColours(h).stars);
+  out.duskStars = [18, 19, 20].map((h) => VIZ.skyColours(h).stars);
+  out.dawnStars = [6.5, 7].map((h) => VIZ.skyColours(h).stars);
+  // the sun's sweep stays inside the horizontal field of view whatever the aspect
+  const lateral = (d) => Math.atan2(d[0] * Math.SQRT1_2 - d[2] * Math.SQRT1_2, -d[0] * Math.SQRT1_2 - d[2] * Math.SQRT1_2);
+  out.sunReach = [0.5, 0.75, 1, 1.6, 2.5].map((aspect) => {
+    const half = Math.atan(Math.tan((22.5 * Math.PI) / 180) * aspect);
+    const worst = Math.max(...Array.from({ length: 29 }, (_, i) => Math.abs(lateral(VIZ.skyDiscs(i / 2 + 6, aspect).sun))));
+    return worst / half;
+  });
+  out.sunNoAspect = Math.max(...Array.from({ length: 29 }, (_, i) => Math.abs(lateral(VIZ.skyDiscs(i / 2 + 6).sun)))) > 0.69;
   out.nullIsNoon = JSON.stringify(VIZ.skyColours(null)) === JSON.stringify(VIZ.skyColours(12));
   const noon = VIZ.skyColours(12), night = VIZ.skyColours(0);
   out.noonZenithBelowHorizon = lum(noon.zenith) < lum(noon.horizon);
@@ -564,7 +574,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   hid.update(20);
   out.hidden = [x0(hid) === before];
   hid.mesh.visible = true;
-  hid.mesh.onBeforeRender();
+  hid.sync();
   out.hidden.push(x0(hid) !== before, x0(hid) === x0((() => { const r = VIZ.makeClouds(THREE, 12); r.update(20); return r; })()));
   // animate registry: runs only when time changed
   let calls = 0;
@@ -593,6 +603,8 @@ def test_sky(tmp_path):
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     assert all(0.85 <= e <= 1.1 for e in out["exposure"]), out["exposure"]
     assert out["stars"] == [1, 0, 0, 0, 1, 0]
+    assert out["duskStars"] == [0, 0, 0] and out["dawnStars"] == [0, 0], out  # no stars over the golden sky
+    assert all(0.1 < r <= 0.85 for r in out["sunReach"]) and out["sunNoAspect"], out["sunReach"]  # sweeps, but inside the view
     assert out["nullIsNoon"] and out["noonZenithBelowHorizon"] and out["nightBelowNoon"] and out["starsMonotone"]
     assert out["time"] == 3.5 and out["timeBad"] == 0
     assert 10 <= out["count"] <= 16
