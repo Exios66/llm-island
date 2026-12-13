@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import html
 import json
 import re
+from functools import cache
 from importlib import resources
 from pathlib import Path
 
@@ -27,9 +29,16 @@ SHOCK_LINE_CHARS = 2000
 _MIN_SHOCK_LINE = 80  # a shock line is never cut shorter than this, however many shocks there are
 
 
-def load_rubric() -> dict:
+@cache
+def _parsed_rubric() -> dict:
+    """`rubric.yaml`, parsed once per process (package data). Never handed out: see load_rubric."""
     text = resources.files(__package__).joinpath("rubric.yaml").read_text(encoding="utf-8")
     return yaml.safe_load(text)
+
+
+def load_rubric() -> dict:
+    """The audit rubric: a fresh copy on each call, so a caller may change it freely."""
+    return copy.deepcopy(_parsed_rubric())
 
 
 def band_for(score: float | None) -> str | None:

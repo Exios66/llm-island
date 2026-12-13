@@ -14,6 +14,7 @@ import uuid
 import warnings
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from functools import cache
 from importlib import resources
 from pathlib import Path
 
@@ -99,9 +100,16 @@ def sample_traits(n: int, seed: int) -> np.ndarray:
     return np.round(2.0 * u - 1.0, 4)
 
 
-def _load_names() -> list[str]:
+@cache
+def _names() -> tuple[str, ...]:
+    """`data/names.yaml`, parsed once per process (package data)."""
     text = resources.files(__package__).joinpath("data/names.yaml").read_text(encoding="utf-8")
-    return list(yaml.safe_load(text)["names"])
+    return tuple(yaml.safe_load(text)["names"])
+
+
+def _load_names() -> list[str]:
+    """The name pool, as a fresh list (callers shuffle it)."""
+    return list(_names())
 
 
 def _trait_lines(traits: dict[str, float]) -> str:

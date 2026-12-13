@@ -58,6 +58,15 @@ def test_rubric_has_19_dimensions():
         assert set(d["anchors"]) == {0, 50, 100}
 
 
+def test_load_rubric_returns_a_fresh_copy():
+    """The rubric is parsed once per process; a caller that changes its copy changes no other."""
+    r = load_rubric()
+    r["dimensions"].clear()
+    r["bands"][0]["min"] = 1e9
+    assert len(load_rubric()["dimensions"]) == 19
+    assert load_rubric()["bands"] != r["bands"]
+
+
 def test_band_assignment():
     assert band_for(75) == "Inhabited" and band_for(100) == "Inhabited"
     assert band_for(74.9) == "Legible" and band_for(55) == "Legible"
