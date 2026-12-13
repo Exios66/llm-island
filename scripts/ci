@@ -12,9 +12,9 @@
                                         chaos deep tier from a random (printed) seed until
                                         the budget is spent, then the whole browser file (required)
     scripts/ci changed --base REF       prints yes/no: did code paths change since REF (exit 0)
-    scripts/ci should-deep --since 7d   exit 0 only if src/, tests/chaos/ or scripts/ci changed
-                                        in the window (so a scheduled deep run on an idle repo
-                                        does nothing)
+    scripts/ci should-deep --since 7d   exit 0 only if src/, tests/chaos/, scripts/ci or the viz
+                                        test paths (VIZ_PATHS) changed in the window (so a
+                                        scheduled deep run on an idle repo does nothing)
 
 Standard library only; the repository is the parent of this script's directory.
 
@@ -182,7 +182,10 @@ BROWSER_MARK = "viz_browser"
 SMOKE_MARK = "browser_smoke"
 SMOKE_SELECT = f"{SMOKE_MARK} or not {BROWSER_MARK}"
 VIZ_PATHS = ("src/llm_island/viz/", "tests/test_viz_", "tests/viz_", "tests/conftest.py", "tests/fixtures/viz_")
-DEEP_PATHS = ("src/", "tests/chaos/", "scripts/ci")
+# What should-deep looks at (git pathspecs; `*` is a wildcard): the code, the chaos corpus, this
+# script, and the viz test paths, since most browser tests run only in deep.
+DEEP_PATHS = ("src/", "tests/chaos/", "scripts/ci",
+              *(p if p.endswith(".py") else p + "*" for p in VIZ_PATHS if p.startswith("tests/")))
 DEEP_SEED_RANGE = 100_000_000  # a deep run starts at a fresh random seed, printed with the command
 _DURATION_RE = re.compile(r"^(\d+\.\d+)s (call|setup|teardown)\s+(\S.*)$")
 _SINCE_RE = re.compile(r"(\d+)([hdw])")
@@ -530,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="first scenario seed (default: a random one, printed; give it to repeat a run)")
     c = sub.add_parser("changed", help="print yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change")
     c.add_argument("--base", required=True, help="git ref to compare the working tree with")
-    s = sub.add_parser("should-deep", help="exit 0 only if src/, tests/chaos/ or scripts/ci changed recently")
+    s = sub.add_parser("should-deep", help="exit 0 only if src/, tests/chaos/, scripts/ci or viz tests changed recently")
     s.add_argument("--since", default="7d", help="window, e.g. 7d, 36h, 2w")
     args = p.parse_args(argv)
     if args.command == "deep":

@@ -426,8 +426,22 @@ def test_should_deep_counts_src_chaos_tests_and_the_runner_itself(repo, rel):
     assert r.returncode == 0 and r.stdout.startswith("yes:"), r.stdout + r.stderr
 
 
-@pytest.mark.parametrize("rel", ["docs/notes.md", "README.md", "tests/test_x.py"])
+@pytest.mark.parametrize("rel", ["tests/test_viz_browser.py", "tests/viz_drive.js", "tests/viz_support.py",
+                                 "tests/conftest.py", "tests/fixtures/viz_town.yaml"])
+def test_should_deep_counts_the_viz_test_paths(repo, rel):
+    """Most browser tests run only in deep, so a change to them (or to their driver, support,
+    conftest or fixtures) alone must make a scheduled deep run happen."""
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("changed\n")
+    _commit(repo, f"change {rel}")
+    r = _run(repo, "should-deep", "--since", "7d")
+    assert r.returncode == 0 and r.stdout.startswith("yes:"), r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("rel", ["docs/notes.md", "README.md", "tests/test_x.py", "tests/fixtures/smoke.yaml"])
 def test_should_deep_ignores_other_paths(repo, rel):
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
     (repo / rel).write_text("v2\n")
     _commit(repo, f"change {rel}")
     r = _run(repo, "should-deep", "--since", "7d")

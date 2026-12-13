@@ -452,7 +452,7 @@ scripts/ci fast --browser                # ... with the browser smoke subset wha
 scripts/ci fast --browser-full           # ... with the whole browser file; usually over 60 s on 2 cores, use deep
 scripts/ci deep --budget-minutes 30      # chaos deep tier from a random (printed) seed; --seed N repeats one
 scripts/ci changed --base origin/main    # prints yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change
-scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or scripts/ci changed in 7 days
+scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/, scripts/ci or viz tests changed in 7 days
 ```
 
 **Two tiers.**
