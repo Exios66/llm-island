@@ -141,11 +141,12 @@ def personas(config: str, out: str) -> None:
 def viz(run_dir: str, out: str | None) -> None:
     """Write one self-contained HTML file that replays a run on a 3D voxel island."""
     from llm_island.viz import write_html
+    from llm_island.viz.build import OutputRefusedError
     from llm_island.viz.digest import NotARunError
 
     try:
         path = write_html(Path(run_dir), Path(out) if out else None)
-    except NotARunError as e:
+    except (NotARunError, OutputRefusedError) as e:
         _fail(str(e))
     click.echo(str(path))
 

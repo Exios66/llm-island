@@ -45,7 +45,7 @@
       return;
     }
     const row = ticks[state.tick];
-    label.textContent = "tick " + state.tick + " / " + (ticks.length - 1) + (row && row.time ? " · " + row.time : "");
+    label.textContent = "tick " + (row ? row.t : state.tick) + " (" + (state.tick + 1) + " of " + ticks.length + ")" + (row && row.time ? " · " + row.time : "");
   }
 
   function changed(digest) {
@@ -80,7 +80,7 @@
     play.addEventListener("click", () => {
       if (!state.playing && state.tick >= n - 1) setTick(digest, 0);
       state.playing = !state.playing;
-      if (state.playing) state.phase = 0;
+      if (state.playing && state.phase >= 1) state.phase = 0; // keep progress made before a pause
       changed(digest);
     });
     speed.addEventListener("change", () => {

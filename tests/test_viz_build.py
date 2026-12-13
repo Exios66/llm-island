@@ -261,3 +261,43 @@ console.log(JSON.stringify(out));
     for name in ("onclick", "ONERROR", "href", "src", "srcdoc", "style", "formaction"):
         assert result[name] == "refused", name
     assert result["ok"] is True and result["frozen"] is True
+
+
+@pytest.mark.parametrize("name", ["events.jsonl", "structure.json", "personas.json"])
+def test_cli_viz_refuses_to_overwrite_run_files(viz_town_run, tmp_path, name):
+    run = _copy(viz_town_run, tmp_path)
+    target = run / name
+    before = target.read_bytes()
+    for out in (target, run / "graph" / ".." / name):
+        res = CliRunner().invoke(main, ["viz", str(run), "--out", str(out)])
+        assert res.exit_code == 2 and "error:" in res.stderr
+        assert target.read_bytes() == before
+
+
+def test_cli_viz_refuses_symlink_to_run_file(viz_town_run, tmp_path):
+    run = _copy(viz_town_run, tmp_path)
+    link = tmp_path / "link.html"
+    link.symlink_to(run / "events.jsonl")
+    before = (run / "events.jsonl").read_bytes()
+    res = CliRunner().invoke(main, ["viz", str(run), "--out", str(link)])
+    assert res.exit_code == 2 and "error:" in res.stderr
+    assert (run / "events.jsonl").read_bytes() == before
+
+
+def test_write_html_controls_still_work(viz_town_run, tmp_path):
+    run = _copy(viz_town_run, tmp_path)
+    (run / "viz.html").write_text("old")
+    assert write_html(run) == run / "viz.html" and (run / "viz.html").read_text().startswith("<!DOCTYPE")
+    outside = write_html(run, tmp_path / "elsewhere" / "events.jsonl")
+    assert outside.exists()
+    fresh = write_html(run, run / "other.html")  # a new file in the run dir is not an overwrite
+    assert fresh.exists()
+
+
+def test_viewer_nits_in_source():
+    template = (Path(build.__file__).parent / "template.html").read_text(encoding="utf-8")
+    assert re.search(r'<input id="scrub"[^>]*aria-label="[^"]+"', template)
+    main_js = (APP_DIR / "main.js").read_text(encoding="utf-8")
+    assert "row.t" in main_js and '"tick " + state.tick' not in main_js
+    assert "if (state.playing) state.phase = 0" not in main_js and "state.phase >= 1) state.phase = 0" in main_js
+    assert "@media" in (APP_DIR / "viz.css").read_text(encoding="utf-8")

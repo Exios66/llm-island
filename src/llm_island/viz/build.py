@@ -86,9 +86,20 @@ def build_html(run_dir: Path) -> str:
     return _PLACEHOLDER.sub(lambda m: values[m.group(1)], template)
 
 
+class OutputRefusedError(ValueError):
+    """`--out` names an existing file of the run itself (its logs), which must never be overwritten."""
+
+
+def _check_out(run_dir: Path, out: Path) -> None:
+    target, root = out.resolve(), run_dir.resolve()
+    if target.is_file() and target.is_relative_to(root) and target.name != "viz.html":
+        raise OutputRefusedError(f"refusing to overwrite {out}: it is a file of the run (only viz.html may be replaced)")
+
+
 def write_html(run_dir: Path, out: Path | None = None) -> Path:
     run_dir = Path(run_dir)
     out = Path(out) if out is not None else run_dir / "viz.html"
+    _check_out(run_dir, out)
     page = build_html(run_dir)
     out.parent.mkdir(parents=True, exist_ok=True)
     data = page.encode("utf-8")
