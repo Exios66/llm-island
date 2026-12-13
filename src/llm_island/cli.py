@@ -199,21 +199,26 @@ def chaos() -> None:
 @click.option("--seed", type=click.IntRange(min=0), default=0, show_default=True,
               help="First scenario seed; scenario i uses seed + i.")
 @click.option("--workers", type=click.IntRange(min=1), default=1, show_default=True,
-              help="Worker processes. With 1, scenarios run in this process, with no time limit.")
+              help="Worker processes. With 1, scenarios run in this process, with no time limit "
+                   "(--scenario-timeout is refused).")
 @click.option("--scenario-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
               help="Seconds one scenario (run, shrink and failure file) may take in a worker process "
-                   "before it is stopped and reported as a harness error [default: 300].")
+                   "before it is stopped and reported as a harness error; needs --workers 2 or more "
+                   "[default: 300].")
 @click.option("--out", default="chaos-out", show_default=True,
               help="Output directory; failures go to OUT/failures.")
 def chaos_run(tier: str, n: int | None, budget_minutes: float | None, seed: int, workers: int,
               scenario_timeout: float | None, out: str) -> None:
     """Run a batch of generated scenarios and check every invariant; exit 1 if not ok."""
-    from llm_island.chaos.runner import SCENARIO_TIMEOUT_S, format_report, run_batch
+    from llm_island.chaos.runner import format_report, run_batch
 
     if n is None and budget_minutes is None:
         _fail("give --n or --budget-minutes (or both)")
+    if scenario_timeout is not None and workers == 1:
+        raise click.UsageError("--scenario-timeout needs --workers 2 or more: with --workers 1 scenarios "
+                               "run in this process, where one cannot be stopped safely")  # fmt: skip
     report = run_batch(tier, n=n, budget_minutes=budget_minutes, seed=seed, workers=workers, out=Path(out),
-                       scenario_timeout=SCENARIO_TIMEOUT_S if scenario_timeout is None else scenario_timeout)
+                       scenario_timeout=scenario_timeout)
     click.echo(format_report(report))
     if not report.ok:
         sys.exit(EXIT_RUN_FAILED)

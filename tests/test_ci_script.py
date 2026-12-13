@@ -266,6 +266,12 @@ def test_deep_rejects_a_scenario_timeout_that_is_not_positive():
         ci.main(["deep", "--scenario-timeout", "0"])
 
 
+def test_deep_refuses_a_scenario_timeout_with_one_worker(capsys):
+    with pytest.raises(SystemExit):
+        ci.main(["deep", "--workers", "1", "--scenario-timeout", "60"])
+    assert "--scenario-timeout needs --workers auto or 2 or more" in capsys.readouterr().err
+
+
 # --- changed / should-deep on a scratch repository ----------------------------------------
 
 

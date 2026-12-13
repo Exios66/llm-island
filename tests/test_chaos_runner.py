@@ -1,7 +1,9 @@
 import copy
 import dataclasses
 import json
+import os
 import shutil
+import time
 from pathlib import Path
 
 import chaos_pool_tasks
@@ -366,7 +368,7 @@ def test_cli_run_passes_its_options_and_exits_zero_when_ok(tmp_path, monkeypatch
     seen.clear()
     result = CliRunner().invoke(main, ["chaos", "run", "--tier", "fast", "--n", "1", "--out", str(tmp_path)])
     assert result.exit_code == 0, result.output
-    assert seen["scenario_timeout"] == chaos_runner.SCENARIO_TIMEOUT_S
+    assert seen["scenario_timeout"] is None  # run_batch's default; with --workers 1 none applies
 
 
 def test_cli_run_help_states_the_scenario_timeout_default():
@@ -565,6 +567,10 @@ def test_a_worker_exception_is_reported_not_raised():
     assert errors == ["seed 5: the worker failed: EOFError: the result could not be read back"]
 
 
+DIED = ("seed {seed}: its worker process died while running it, and again when it ran alone "
+        "(killed, crashed or exited)")
+
+
 def test_a_worker_that_dies_is_a_harness_error_of_its_seed_only(tmp_path, monkeypatch, no_stats):
     """Seed 1's worker calls os._exit while seed 0 runs beside it: the pool loses both, each
     runs again on its own, and only seed 1 is a harness error; the batch completes."""
@@ -572,7 +578,7 @@ def test_a_worker_that_dies_is_a_harness_error_of_its_seed_only(tmp_path, monkey
     report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path)
     assert report.seeds == [0, 1]
     assert [r.scenario_id for r in report.results] == ["stub-0", "seed-1"]
-    assert report.harness_errors == ["seed 1: its worker process died while running it (killed, crashed or exited)"]
+    assert report.harness_errors == [DIED.format(seed=1)]
     assert not report.ok and "harness error" in format_report(report)
 
 
@@ -593,6 +599,124 @@ def test_a_scenario_past_the_time_limit_is_stopped_and_a_harness_error(tmp_path,
 def test_scenario_timeout_must_be_positive(tmp_path):
     with pytest.raises(ValueError, match="scenario_timeout"):
         run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=0)
+
+
+def _runs(out: Path, seed: int) -> int:
+    runs = out / f"seed-{seed}-runs"
+    return len(runs.read_text()) if runs.exists() else 0
+
+
+def test_a_lone_lost_seed_is_blamed_only_when_it_dies_again_alone(tmp_path, monkeypatch, no_stats):
+    """With one seed in flight its worker's death is not yet its fault: it runs once more on
+    its own, and only a second death makes it a harness error."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.seed_0_dies_every_time)
+    report = run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.harness_errors == [DIED.format(seed=0)]
+    assert _runs(tmp_path, 0) == 2
+
+
+def test_a_worker_killed_from_outside_blames_no_seed(tmp_path, monkeypatch, no_stats, capfd):
+    """A death that does not recur when the seed runs alone (a signal, an out-of-memory kill)
+    leaves the report as if it never happened, and is noted on stderr."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.seed_0_dies_the_first_time)
+    report = run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.harness_errors == [] and [r.scenario_id for r in report.results] == ["stub-0"]
+    assert _runs(tmp_path, 0) == 2
+    err = capfd.readouterr().err
+    assert "seed 0" in err and "no seed is blamed" in err
+
+
+def test_a_frozen_worker_is_killed_after_the_limit_and_its_grace(tmp_path, monkeypatch, no_stats):
+    """Workers that stop (SIGSTOP), so their own watchdogs cannot fire, are killed from the batch
+    once a scenario is `scenario_timeout` plus a grace period overdue. Run alone, seed 0 freezes
+    again, so it is a harness error; seed 1 does not, so it keeps its result."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.seed_0_freezes_and_seed_1_once)
+    monkeypatch.setattr(chaos_runner, "BACKSTOP_GRACE_S", 0.5)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=0.5)
+    assert [r.scenario_id for r in report.results] == ["seed-0", "stub-1"]
+    assert report.harness_errors == [
+        ("seed 0: did not finish within the per-scenario limit of 0.5 s, and its worker process stopped "
+         "responding, also when it ran alone; the batch killed it")]  # fmt: skip
+    assert _runs(tmp_path, 0) == 2 and _runs(tmp_path, 1) == 2
+
+
+def test_the_warm_up_must_start_every_worker(tmp_path, monkeypatch, no_stats):
+    """Workers that do not all start (fewer distinct processes than `workers`) are retried, then
+    reported as a harness error of the batch; nothing is raised."""
+    monkeypatch.setattr(chaos_runner, "_new_children", lambda before: set())  # none seen to start
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.results == [] and not report.ok
+    assert report.harness_errors == [
+        ("the batch stopped: the worker pool could not be started: 0 of 2 worker processes started, "
+         f"in each of {chaos_runner.POOL_START_TRIES} tries")]  # fmt: skip
+
+
+def test_a_pool_that_cannot_start_is_a_harness_error(tmp_path, monkeypatch, no_stats):
+    monkeypatch.setattr(chaos_runner, "WARM_UP", chaos_pool_tasks.exit_at_once)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.results == [] and len(report.harness_errors) == 1
+    assert report.harness_errors[0].startswith(
+        "the batch stopped: the worker pool could not be started: BrokenProcessPool")
+
+
+def test_seeds_waiting_for_a_new_pool_are_reported_when_it_cannot_start(tmp_path, monkeypatch, no_stats):
+    """The pool breaks (seed 1 dies), and the next one cannot start: both seeds lost with the
+    first pool are harness errors, not missing from the report."""
+    starts = []
+    real = chaos_runner._start_pool
+
+    def first_only(workers, context):
+        starts.append(1)
+        if len(starts) > 1:
+            raise chaos_runner.PoolStartError("no more processes")
+        return real(workers, context)
+
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.dies_on_seed_1)
+    monkeypatch.setattr(chaos_runner, "_start_pool", first_only)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert report.seeds == [0, 1]
+    assert report.harness_errors == [
+        "seed 0: lost when a worker process died, and not run again: no more processes",
+        "seed 1: lost when a worker process died, and not run again: no more processes",
+        "the batch stopped: no more processes"]  # fmt: skip
+
+
+def test_an_interrupt_kills_the_workers_without_waiting_for_their_scenarios(tmp_path, monkeypatch):
+    """Ctrl-C (here raised by the budget check) cancels what has not started and kills the
+    worker processes, rather than waiting up to the time limit for the scenarios in flight."""
+    monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.seed_0_sleeps)
+
+    def more(k):
+        if k == 2:
+            raise KeyboardInterrupt
+        return True
+
+    t0 = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        chaos_runner._run_pool(0, "fast", tmp_path, 2, more, 3600.0)
+    assert time.monotonic() - t0 < 10
+    pid = int((tmp_path / "seed-0-pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_a_scenario_timeout_with_one_worker_is_refused(tmp_path):
+    """In this process a scenario cannot be stopped safely, so a limit there would be a lie."""
+    with pytest.raises(ValueError, match="needs workers >= 2"):
+        run_batch("fast", n=1, budget_minutes=None, seed=0, workers=1, out=tmp_path, scenario_timeout=5)
+
+
+def test_a_pool_uses_the_default_scenario_timeout(tmp_path, monkeypatch, no_stats):
+    seen = []
+    monkeypatch.setattr(chaos_runner, "_run_pool", lambda *args: seen.append(args[-1]) or ({}, []))
+    run_batch("fast", n=1, budget_minutes=None, seed=0, workers=2, out=tmp_path)
+    assert seen == [chaos_runner.SCENARIO_TIMEOUT_S]
+
+
+def test_cli_run_refuses_a_scenario_timeout_with_one_worker(tmp_path):
+    result = CliRunner().invoke(main, ["chaos", "run", "--tier", "fast", "--n", "1", "--scenario-timeout", "5",
+                                       "--out", str(tmp_path)])  # fmt: skip
+    assert result.exit_code == 2 and "--scenario-timeout needs --workers 2 or more" in result.output
 
 
 def test_a_scenario_that_cannot_run_is_reported_not_raised(tmp_path, monkeypatch, no_stats):

@@ -80,7 +80,7 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 # or missing entry only unbalances them; every file still runs. test_chaos.py is weighted above
 # its one-process 12 s because its 2 worker processes compete with the other pytest process.
 FILE_SECONDS = {
-    "tests/test_chaos.py": 13.5, "tests/test_chaos_runner.py": 12.0, "tests/test_cli.py": 11.0,
+    "tests/test_chaos.py": 13.5, "tests/test_chaos_runner.py": 15.5, "tests/test_cli.py": 11.0,
     "tests/test_chaos_stats.py": 5.5, "tests/test_chaos_invariants.py": 5.0, "tests/test_check_pr_body.py": 5.5,
     "tests/test_ci_script.py": 4.5, "tests/test_chaos_scenario.py": 4.0, "tests/test_runner.py": 3.5,
     "tests/test_analysis.py": 1.0, "tests/test_audit.py": 1.0, "tests/test_chaos_model.py": 0.5,
@@ -344,7 +344,8 @@ def main(argv: list[str] | None = None) -> int:
     d = sub.add_parser("deep", help="the chaos deep tier until the time budget is spent")
     d.add_argument("--budget-minutes", type=float, default=30.0)
     d.add_argument("--workers", default="auto",
-                   help="worker processes, or auto (one per core, at least 2); with 1 no time limit applies")
+                   help="worker processes, or auto (one per core, at least 2); with 1 no time limit applies "
+                        "and --scenario-timeout is refused")
     d.add_argument("--scenario-timeout", type=float, default=None,
                    help="seconds one scenario may take before it is stopped and reported "
                         "(default: chaos run's, 300)")
@@ -365,6 +366,8 @@ def main(argv: list[str] | None = None) -> int:
             p.error("--workers must be auto or a positive integer")
         if args.scenario_timeout is not None and not args.scenario_timeout > 0:
             p.error("--scenario-timeout must be positive")
+        if args.scenario_timeout is not None and args.workers == "1":
+            p.error("--scenario-timeout needs --workers auto or 2 or more (with 1, scenarios run in-process)")
     handler = {"fast": cmd_fast, "deep": cmd_deep, "changed": cmd_changed, "should-deep": cmd_should_deep}
     return handler[args.command](args)
 

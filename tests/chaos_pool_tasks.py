@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import faulthandler
 import os
+import signal
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,3 +60,53 @@ def hangs_on_seed_0(seed: int, tier: str, out: Path):
         time.sleep(WAIT_S)  # until the broken pool's workers are terminated
         (Path(out) / "seed-1-was-not-stopped").touch()
     return _result(seed)
+
+
+def _count_run(out: Path, seed: int) -> int:
+    """Record one more run of `seed` in this batch; returns how many runs that makes."""
+    runs = Path(out) / f"seed-{seed}-runs"
+    with runs.open("a", encoding="utf-8") as fh:
+        fh.write("x")
+    return len(runs.read_text(encoding="utf-8"))
+
+
+def seed_0_dies_every_time(seed: int, tier: str, out: Path):
+    """Seed 0's worker exits abruptly each time seed 0 runs."""
+    if seed == 0:
+        _count_run(out, seed)
+        os._exit(3)
+    return _result(seed)
+
+
+def seed_0_dies_the_first_time(seed: int, tier: str, out: Path):
+    """Seed 0's worker exits abruptly the first time only, as if killed from outside."""
+    if seed == 0 and _count_run(out, seed) == 1:
+        os._exit(3)
+    return _result(seed)
+
+
+def seed_0_freezes_and_seed_1_once(seed: int, tier: str, out: Path):
+    """Seed 0's worker stops itself (SIGSTOP, so its own watchdog cannot fire either) each time
+    seed 0 runs; seed 1's does the first time only."""
+    if seed in (0, 1):
+        runs = _count_run(out, seed)
+        if seed == 0 or runs == 1:
+            os.kill(os.getpid(), signal.SIGSTOP)
+    return _result(seed)
+
+
+def seed_0_sleeps(seed: int, tier: str, out: Path):
+    """Seed 0 writes its worker's pid and sleeps for an hour; other seeds return once it has."""
+    pid = Path(out) / "seed-0-pid"
+    if seed == 0:
+        tmp = pid.with_suffix(".tmp")
+        tmp.write_text(str(os.getpid()), encoding="utf-8")
+        tmp.replace(pid)  # whole, never half written
+        time.sleep(3600)
+    _wait_for(pid)
+    return _result(seed)
+
+
+def exit_at_once() -> int:
+    """A warm-up task whose worker exits, so the pool cannot start."""
+    os._exit(3)
