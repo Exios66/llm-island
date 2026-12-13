@@ -191,11 +191,13 @@ def test_check(name, text, changed, expected):
         assert any(expected in p for p in problems), problems
 
 
-def test_cli_output_and_exit_codes(tmp_path):
-    script = str(ROOT / "scripts" / "check_pr_body.py")
-    ok = subprocess.run([sys.executable, script], input=body(), capture_output=True, text=True)
+def test_cli_output_and_exit_codes(tmp_path, monkeypatch):
+    # CI sets PR_BODY (and CHANGED_FILES), which the CLI prefers over stdin; the test must not inherit them.
+    monkeypatch.setenv("PR_BODY", "nothing")
+    monkeypatch.setenv("CHANGED_FILES", "x")
+    ok = run_cli(stdin_text=body())
     assert (ok.returncode, ok.stdout) == (0, "The pull request description follows the template.\n")
-    bad = subprocess.run([sys.executable, script], input="nothing", capture_output=True, text=True)
+    bad = run_cli(stdin_text="nothing")
     assert bad.returncode == 1
     lines = bad.stdout.splitlines()
     assert lines[0] == "The pull request description does not follow the template:"
