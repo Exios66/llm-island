@@ -28,7 +28,7 @@ def test_regression_corpus(tmp_path):
     files = sorted(Path(CORPUS_DIR).glob("*.json"))
     failed = [(p, v) for p, v in replay(files, tmp_path) if v]
     assert not failed, "\n".join(
-        f"{p.name}: {escape(f'{v[0].invariant}: {v[0].detail}')}" for p, v in failed)  # fmt: skip
+        f"{p.name}: {escape(f'{v.invariant}: {v.detail}')}" for p, vs in failed for v in vs)  # fmt: skip
 
 
 def test_fast_sample(tmp_path):

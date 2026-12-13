@@ -16,8 +16,11 @@ Fast tier budget (spec §7 and §10.7)
 - FAST_BUDGET_S = 60 s of wall-clock for all of `scripts/ci fast`, on a 2-core machine, with at
   least 25% headroom: the target is under 45 s.
 - The suite runs as n pytest processes (n = one per core, at most FAST_MAX_JOBS = 2), each
-  running `python -m pytest -q --durations=15` on every n-th collected test
-  (LLM_ISLAND_TEST_SHARD, see tests/conftest.py). In one process the suite does not fit.
+  running `python -m pytest -q --durations=15` on whole test files, balanced by the measured
+  FILE_SECONDS (so module fixtures are built once). In one process the suite does not fit.
+- The budget is enforced while the processes run: at FAST_BUDGET_S they get SIGINT (pytest
+  still prints its durations), FAST_GRACE_S later SIGKILL; the slowest tests known are listed
+  and the run fails. Output is streamed live, each line prefixed with its process number.
 - tests/test_chaos.py::test_fast_sample runs FAST_N = 43 scenarios, fast seeds 0..42
   (FAST_SEED = 0), with 2 worker processes, then the fast statistical checks. Every chaos mode
   is hit by seed 7, every invariant by seed 3; FAST_N = 43 is the smallest count that also
@@ -29,10 +32,12 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
   fast seeds 0..299; seeds 0..42 cost 8.8 s CPU in all. Corpus replay: 0 s (empty corpus).
 - test_fast_sample alone: 5.3 s wall on 2 cores (the 43 scenarios on 2 workers, about 1 s of
   fast stat checks, the worker start-up); 8.8 s while the other pytest process runs.
-- The suite in one pytest process, before this tier: 51-54 s on 2 cores (900 passed,
-  1 skipped); with test_fast_sample about 59 s, at the hard limit, hence the 2 processes.
-- `scripts/ci fast` (2 processes): 2 cores 41.8 s and 40.9 s wall (processes 34 s and 41 s),
-  so 30-32% headroom under 60 s; 4 cores 36.7 s.
+- The suite in one pytest process: before this tier 51-54 s on 2 cores (900 passed,
+  1 skipped); with it 60.8 s measured on 4 cores (915 passed, 1 skipped), over the hard
+  limit, hence the 2 processes.
+- `scripts/ci fast` (2 processes, files balanced by FILE_SECONDS): 2 cores 36.8 s, 34.0 s and
+  35.1 s wall (the processes within 2 s of each other), so 39-43% headroom under 60 s;
+  4 cores 38.1 s (a noisy run). The earlier test-by-test split gave 40-42 s on 2 cores.
 """
 
 from __future__ import annotations
@@ -41,6 +46,7 @@ import argparse
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -50,6 +56,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FAST_BUDGET_S = 60
 FAST_MAX_JOBS = 2
+FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its durations
+# Seconds per test file in one process on 2 cores (2026-12-13), to balance the processes. A stale
+# or missing entry only unbalances them; every file still runs.
+FILE_SECONDS = {
+    "tests/test_chaos_invariants.py": 12.0, "tests/test_check_pr_body.py": 10.5,
+    "tests/test_cli.py": 9.5, "tests/test_chaos.py": 9.0,  # its 2 workers compete with the other process
+    "tests/test_chaos_runner.py": 8.5, "tests/test_runner.py": 4.0, "tests/test_chaos_stats.py": 4.0,
+    "tests/test_chaos_scenario.py": 2.0, "tests/test_ci_script.py": 2.0, "tests/test_analysis.py": 1.0,
+}  # fmt: skip
+DEFAULT_FILE_SECONDS = 0.3
+_POLL_S = 0.05
 SLOWEST_SHOWN = 15
 CHANGED_PATHS = ("src/", "tests/", "configs/", "scripts/", "pyproject.toml")
 DEEP_PATHS = ("src/", "tests/chaos/", "scripts/ci")
@@ -73,6 +90,26 @@ def _git(*args: str) -> subprocess.CompletedProcess:
 # --- fast ---------------------------------------------------------------------------------
 
 
+def _test_files() -> list[str]:
+    """The test modules pytest collects under tests/ (its default file patterns), sorted."""
+    tests = ROOT / "tests"
+    found = {p for pattern in ("test_*.py", "*_test.py") for p in tests.rglob(pattern)}
+    return sorted(p.relative_to(ROOT).as_posix() for p in found)
+
+
+def _partition(files: list[str], jobs: int) -> list[list[str]]:
+    """Whole files over `jobs` processes, balanced by FILE_SECONDS (longest first, each to the
+    least loaded process; ties by name). A file stays in one process, so its module and session
+    fixtures are built once. Every file lands in exactly one part; each part is sorted."""
+    parts: list[list[str]] = [[] for _ in range(jobs)]
+    load = [0.0] * jobs
+    for f in sorted(files, key=lambda f: (-FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS), f)):
+        k = min(range(jobs), key=lambda j: (load[j], j))
+        parts[k].append(f)
+        load[k] += FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS)
+    return [sorted(p) for p in parts if p]
+
+
 def _slowest(outputs: list[str], k: int = SLOWEST_SHOWN) -> list[str]:
     """The k slowest test phases across the processes' --durations reports, slowest first."""
     rows = [(float(m[1]), line) for out in outputs for line in out.splitlines()
@@ -80,43 +117,108 @@ def _slowest(outputs: list[str], k: int = SLOWEST_SHOWN) -> list[str]:
     return [line.strip() for _, line in sorted(rows, key=lambda r: -r[0])[:k]]
 
 
+def _interrupt(proc: subprocess.Popen) -> None:
+    """Ask a pytest process to stop: on SIGINT it still prints its summary and durations."""
+    if proc.poll() is not None:
+        return
+    if os.name == "posix":
+        proc.send_signal(signal.SIGINT)
+    else:
+        proc.terminate()
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    """Kill a process and, on POSIX, its process group (e.g. a test's worker pool)."""
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_processes(cmds: list[list[str]], budget_s: float, grace_s: float) -> dict:
+    """Run the commands at once, streaming their output prefixed "[i] ", within `budget_s`.
+
+    At the deadline every process still running gets SIGINT, then `grace_s` seconds to finish
+    printing, then SIGKILL (with its process group). Returns each process's output, exit code
+    and seconds, the wall-clock, and the 1-based numbers of the processes stopped this way.
+    """
+    t0 = time.monotonic()
+    env = dict(os.environ, PYTHONUNBUFFERED="1")  # stream, so a hang shows where it stopped
+    procs = [subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, bufsize=1, start_new_session=os.name == "posix")
+             for cmd in cmds]  # fmt: skip
+    lines: list[list[str]] = [[] for _ in cmds]
+    lock = threading.Lock()
+
+    def pump(i: int) -> None:  # read concurrently, so no process blocks on a full pipe
+        for line in procs[i].stdout:
+            lines[i].append(line)
+            with lock:
+                print(f"[{i + 1}] {line}", end="", flush=True)
+
+    readers = [threading.Thread(target=pump, args=(i,), daemon=True) for i in range(len(cmds))]
+    for r in readers:
+        r.start()
+    seconds = [0.0] * len(cmds)
+    deadline = t0 + budget_s
+    while True:
+        now = time.monotonic()
+        for i, proc in enumerate(procs):
+            if not seconds[i] and proc.poll() is not None:
+                seconds[i] = now - t0
+        if all(seconds) or now >= deadline:
+            break
+        time.sleep(_POLL_S)
+    stopped = [i for i in range(len(procs)) if not seconds[i]]
+    for i in stopped:
+        _interrupt(procs[i])
+    grace_end = time.monotonic() + grace_s
+    for i in stopped:
+        try:
+            procs[i].wait(timeout=max(0.0, grace_end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _kill(procs[i])  # before it is reaped, so its process group id is still its own
+            procs[i].wait()
+        seconds[i] = time.monotonic() - t0
+    for r in readers:
+        r.join(timeout=grace_s + 1)
+    return {"outputs": ["".join(x) for x in lines], "codes": [p.returncode for p in procs],
+            "seconds": seconds, "wall": time.monotonic() - t0, "stopped": [i + 1 for i in stopped]}  # fmt: skip
+
+
 def cmd_fast(args: argparse.Namespace) -> int:
     jobs = max(1, min(FAST_MAX_JOBS, _cpus()))
     base = [sys.executable, "-m", "pytest", "-q", f"--durations={SLOWEST_SHOWN}", "-p", "no:cacheprovider"]
-    t0 = time.monotonic()
-    procs = []
-    for i in range(jobs):
-        env = dict(os.environ, LLM_ISLAND_TEST_SHARD=f"{i}/{jobs}") if jobs > 1 else None
-        procs.append(subprocess.Popen(base, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, text=True))  # fmt: skip
-    outputs = [""] * jobs
-    seconds = [0.0] * jobs
-
-    def drain(i: int) -> None:  # read concurrently, so no process blocks on a full pipe
-        outputs[i] = procs[i].communicate()[0]
-        seconds[i] = time.monotonic() - t0
-
-    threads = [threading.Thread(target=drain, args=(i,)) for i in range(jobs)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    wall = time.monotonic() - t0
-    for i, out in enumerate(outputs):
-        print(f"===== pytest process {i + 1} of {jobs}: exit {procs[i].returncode}, {seconds[i]:.1f} s =====")
-        print(out.rstrip())
-    failed = [i + 1 for i, p in enumerate(procs) if p.returncode != 0]
-    print(f"===== fast tier: {wall:.1f} s wall-clock with {jobs} process(es); budget {FAST_BUDGET_S} s =====")
-    if wall > FAST_BUDGET_S:
-        print(f"FAIL: the fast tier took {wall:.1f} s, over its budget of {FAST_BUDGET_S} s. Slowest:")
-        for line in _slowest(outputs):
-            print(f"  {line}")
-        return 1
+    parts = _partition(_test_files(), jobs) if jobs > 1 else [[]]  # [] = pytest's own testpaths
+    for i, part in enumerate(parts):
+        print(f"[{i + 1}] {len(part) or 'all'} test file(s): {' '.join(part) or 'testpaths'}")
+    res = run_processes([base + part for part in parts], FAST_BUDGET_S, FAST_GRACE_S)
+    n = len(parts)
+    for i in range(n):
+        tail = next((ln for ln in reversed(res["outputs"][i].splitlines()) if ln.strip()), "(no output)")
+        print(f"===== pytest process {i + 1} of {n}: exit {res['codes'][i]}, {res['seconds'][i]:.1f} s: {tail}")
+    wall = res["wall"]
+    print(f"===== fast tier: {wall:.1f} s wall-clock with {n} process(es); budget {FAST_BUDGET_S} s =====")
+    ok = True
+    if res["stopped"] or wall > FAST_BUDGET_S:
+        ok = False
+        if res["stopped"]:
+            print(f"FAIL: over the budget of {FAST_BUDGET_S} s; stopped process(es) "
+                  f"{', '.join(map(str, res['stopped']))}. Slowest tests known:")  # fmt: skip
+        else:
+            print(f"FAIL: the fast tier took {wall:.1f} s, over its budget of {FAST_BUDGET_S} s. Slowest:")
+        slowest = _slowest(res["outputs"])
+        print("\n".join(f"  {line}" for line in slowest) if slowest else "  (no durations were reported)")
+    failed = [i + 1 for i in range(n) if res["codes"][i] != 0 and i + 1 not in res["stopped"]]
     if failed:
+        ok = False
         print(f"FAIL: pytest failed in process(es) {', '.join(map(str, failed))}")
-        return 1
-    print("OK")
-    return 0
+    if ok:
+        print("OK")
+    return 0 if ok else 1
 
 
 # --- deep ---------------------------------------------------------------------------------
@@ -163,7 +265,10 @@ def cmd_should_deep(args: argparse.Namespace) -> int:
         print(f"error: --since {args.since!r}: expected a number and h, d or w, e.g. 7d", file=sys.stderr)
         return 2
     since = f"{m[1]} {_SINCE_UNITS[m[2]]} ago"
-    r = _git("log", f"--since={since}", "--format=%h %cs %s", "--", *DEEP_PATHS)
+    # --first-parent: what landed on this branch in the window, merges included. Without it a
+    # --no-ff merge made today of commits dated earlier is hidden (the merge is TREESAME to the
+    # branch it brings in, and the branch's commits fall outside the window).
+    r = _git("log", "--first-parent", f"--since={since}", "--format=%h %cs %s", "--", *DEEP_PATHS)
     if r.returncode != 0:
         print(f"error: git log failed: {r.stderr.strip()}", file=sys.stderr)
         return 2

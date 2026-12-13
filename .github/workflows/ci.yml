@@ -23,8 +23,11 @@ jobs:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # A newer run supersedes an older one of the same pull request. Each push to main gets its
+    # own group, so a push never cancels (or replaces the queued run of) an earlier one: that
+    # run's diff, against the push's `before`, is the only one that sees its changes.
     concurrency:
-      group: ci-${{ github.ref }}
+      group: ci-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +47,9 @@ jobs:
           else
             base=HEAD~1
           fi
-          echo "run=$(python3 scripts/ci changed --base "$base")" >> "$GITHUB_OUTPUT"
+          run=$(python3 scripts/ci changed --base "$base")  # a crash fails the step (bash -e)
+          case "$run" in yes|no) ;; *) echo "unexpected answer from scripts/ci changed: $run"; exit 1 ;; esac
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         if: steps.changed.outputs.run == 'yes'
         with:
@@ -88,7 +93,8 @@ jobs:
         if: steps.should.outputs.run == 'yes'
         run: scripts/ci deep --budget-minutes 30
       - uses: actions/upload-artifact@v4
-        if: failure() && steps.should.outputs.run == 'yes'
+        # always(): also after a cancel or the job timeout, so shrunk failures are never lost
+        if: always() && steps.should.outputs.run == 'yes'
         with:
           name: chaos-failures
           path: chaos-out/failures

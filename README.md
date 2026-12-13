@@ -433,9 +433,9 @@ scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or 
 - **Fast**: every pytest test, including `tests/test_chaos.py`, which replays the whole regression
   corpus (`tests/chaos/regressions/`) and runs a fixed-seed sample of chaos scenarios (every chaos
   mode and every invariant must be exercised) plus the fast statistical checks. The budget is 60 s
-  of wall-clock for all of `scripts/ci fast` on a 2-core machine, with the target under 45 s; over
-  60 s it fails and lists the slowest tests. It runs one pytest process per core (at most 2); the
-  measured costs are recorded at the top of `scripts/ci`.
+  of wall-clock for all of `scripts/ci fast` on a 2-core machine, with the target under 45 s; at
+  60 s it stops the tests, lists the slowest ones and fails. It runs one pytest process per core
+  (at most 2) on whole test files; the measured costs are recorded at the top of `scripts/ci`.
 - **Deep**: `llm-island chaos run --tier deep` on random seeds until the time budget is spent (a
   running scenario finishes), then the deep statistical checks. Failures are shrunk and written to
   `chaos-out/failures/`, and the command to promote them is printed; it exits nonzero.
