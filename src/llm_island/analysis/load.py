@@ -38,7 +38,7 @@ class RunData:
     shocked_cohort: set[str] = field(default_factory=set)
     agents: list[str] = field(default_factory=list)
     # Agents logged as controls by any shock (eligible but not targeted), minus the shocked
-    # cohort; everyone when the run had no shock.
+    # cohort and minus every agent any shock targeted; everyone when the run had no shock.
     control_cohort: set[str] = field(default_factory=set)
 
 
@@ -169,5 +169,7 @@ def load_run(run_dir: str | Path) -> RunData:
         excluded_agents=excluded,
         shocked_cohort=cohort,
         agents=sorted(assignment),
-        control_cohort=(controls - cohort) if shock_events else set(assignment),
+        # A focal shock's told targets are not in the shocked cohort, but they were exposed, so a
+        # later shock that logs them as controls must not make them controls.
+        control_cohort=(controls - cohort - shock_targets) if shock_events else set(assignment),
     )

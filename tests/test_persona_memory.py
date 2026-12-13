@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 
@@ -449,10 +450,33 @@ def test_warm_cache_loads_without_taking_the_lock(tmp_path, monkeypatch):
     assert not list(d.glob("*.lock"))
 
 
+@pytest.mark.parametrize(
+    "field, raw",
+    [("trait", "1" + "0" * 400), ("age", "1e400"), ("trait", "Infinity"), ("trait", "NaN")],
+    ids=["trait_too_large_for_float", "age_overflows_to_inf", "trait_infinity", "trait_nan"],
+)
+def test_cache_with_out_of_range_number_is_regenerated(tmp_path, field, raw):
+    _, path, first = _warm_cache(tmp_path)
+    blob = json.loads(path.read_text())
+    if field == "age":
+        blob["personas"][0]["age"] = "__RAW__"
+    else:
+        blob["personas"][0]["traits"][TRAIT_AXES[0]] = "__RAW__"
+    path.write_text(json.dumps(blob).replace('"__RAW__"', raw))  # the key still matches
+    client = CountingClient(MockLLM("m", 1))
+    again = load_or_generate_personas(pop(2), client, np.random.default_rng(0), path)
+    assert client.calls > 0  # an unreadable cache regenerates instead of aborting the run
+    assert again == first
+    assert load_or_generate_personas(pop(2), NoCalls(), np.random.default_rng(0), path) == first
+
+
 def test_warm_cache_loads_from_a_read_only_directory(tmp_path):
     import os
     import stat
 
+    # Windows has no os.geteuid, and chmod there does not stop writes to a directory.
+    if not hasattr(os, "geteuid"):
+        pytest.skip("needs POSIX directory permissions")
     if os.geteuid() == 0:
         pytest.skip("root ignores directory permissions")
     d, path, first = _warm_cache(tmp_path)
@@ -462,3 +486,17 @@ def test_warm_cache_loads_from_a_read_only_directory(tmp_path):
     finally:
         d.chmod(stat.S_IRWXU)
     assert again == first
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+@pytest.mark.parametrize("umask", [0o022, 0o027])
+def test_persona_cache_gets_the_umask_default_mode(tmp_path, umask):
+    import stat
+
+    path = tmp_path / "personas.json"
+    old = os.umask(umask)
+    try:
+        load_or_generate_personas(pop(2), MockLLM("m", 1), np.random.default_rng(0), path)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o666 & ~umask

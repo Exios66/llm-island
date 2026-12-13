@@ -1,4 +1,5 @@
 import json
+import os
 
 import networkx as nx
 import numpy as np
@@ -11,7 +12,7 @@ from llm_island.analysis.dynamics import (
     ostracism_index, psychometric_trajectories, resource_behaviour, rumour_reach)
 from llm_island.analysis.load import RunData, load_run, measures_to_long, shock_cohort
 from llm_island.analysis.network import network_metrics, within_between_affinity_ratio
-from llm_island.analysis.summary import summarize_experiment, summarize_run
+from llm_island.analysis.summary import ANALYZER_VERSION, summarize_experiment, summarize_run
 from llm_island.config import ExperimentConfig, load_config
 from llm_island.sim.runner import run_single
 
@@ -411,6 +412,45 @@ def test_control_cohort_excludes_agents_shocked_by_another_shock(tmp_path):
     assert run.shocked_cohort == {"a", "c"} and run.control_cohort == {"b"}
 
 
+@pytest.mark.parametrize("kind, details", [
+    ("leader_change", {"agent": "a00", "scope": {"kind": "group", "id": "g00"}, "left": []}),
+    ("exclusion", {"agent": "a00"}),
+    ("betrayal", {"agent": "a00"}),
+    ("rumour", {"about": "a00", "id": "r"}),
+])
+def test_agents_told_by_a_focal_shock_are_not_controls_of_a_later_shock(tmp_path, kind, details):
+    # a00 is the focal agent; a01 and a02 were targeted and told, so they were exposed.
+    events = [{"type": "run_start", "condition": "c", "seed": 1},
+              {"type": "shock", "shock_type": kind, "day": 2, "tick": 8, "targets": ["a01", "a02"],
+               "controls": ["a03"], "details": details},
+              {"type": "shock", "shock_type": "mugging", "day": 3, "tick": 16, "targets": ["a04"],
+               "controls": ["a00", "a01", "a02", "a03", "a05"], "details": {"item": "phone", "place": None}}]
+    (tmp_path / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    (tmp_path / "assignment.json").write_text(json.dumps({f"a0{i}": {} for i in range(6)}))
+    run = load_run(tmp_path)
+    assert run.shocked_cohort == {"a00", "a04"}
+    assert run.control_cohort == {"a03", "a05"}
+    assert summarize_run(tmp_path)["control_cohort"] == ["a03", "a05"]
+
+
+def test_control_cohort_emptied_by_the_target_subtraction(tmp_path):
+    # a01 is told by the leader_change and later logged as the mugging's only control; removing
+    # exposed agents leaves no control at all, which must degrade to None, not raise.
+    _write_bare_run(tmp_path, {"shock_type": "leader_change", "targets": ["a01"], "controls": [],
+                               "details": {"agent": "a00", "scope": {"kind": "group", "id": "g"}}},
+                    {"a00": 2.0, "a01": 4.0})  # fmt: skip
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(ev.read_text() + json.dumps({"type": "shock", "day": 2, "tick": 1, "shock_type": "mugging",
+                                               "targets": ["a00"], "controls": ["a01"], "details": {}}) + "\n")
+    run = load_run(tmp_path)
+    assert run.shocked_cohort == {"a00"} and run.control_cohort == set()
+    s = summarize_run(tmp_path)
+    assert s["control_cohort"] == []
+    assert s["headline"]["swls_control_pre"] is None and s["headline"]["swls_control_post"] is None
+    assert s["headline"]["swls_shocked_pre"] == 2.0
+    assert summarize_experiment(tmp_path)["seed"].tolist() == [1]
+
+
 def test_without_shocks_everyone_is_a_control(tmp_path):
     (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start"}) + "\n")
     (tmp_path / "assignment.json").write_text(json.dumps({"a": {}, "b": {}}))
@@ -467,6 +507,59 @@ def test_summary_from_another_analyzer_is_recomputed(tmp_path, version):
     assert "analyzer_version" in json.loads(sj.read_text())
 
 
+@pytest.mark.parametrize("text", ['{"analyzer_version": 4, "headl', "[]", "",
+                                  json.dumps({"analyzer_version": ANALYZER_VERSION})],
+                         ids=["truncated", "non_object_root", "empty", "no_headline"])
+def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
+    import os
+
+    run = tmp_path / "exp" / "c" / "seed_1"
+    run.mkdir(parents=True)
+    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    (run / "metrics").mkdir()
+    sj = run / "metrics" / "summary.json"
+    sj.write_text(text)  # e.g. an interrupted earlier write
+    later = (run / "events.jsonl").stat().st_mtime + 100
+    os.utime(sj, (later, later))  # newer than the run's events, so it would be reused
+    df = summarize_experiment(tmp_path / "exp")
+    assert df["seed"].tolist() == [1] and df["blame_gini"].tolist() == [0.0]
+    assert isinstance(json.loads(sj.read_text()), dict)
+
+
+@pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "1e400"])
+def test_cached_summary_with_non_finite_number_is_recomputed(tmp_path, raw):
+    # summarize_run writes non-finite values as null, so a cache holding one was not written by it.
+    run = tmp_path / "exp" / "c" / "seed_1"
+    run.mkdir(parents=True)
+    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    (run / "metrics").mkdir()
+    sj = run / "metrics" / "summary.json"
+    sj.write_text('{"analyzer_version": %d, "headline": {"blame_gini": %s}}' % (ANALYZER_VERSION, raw))
+    later = (run / "events.jsonl").stat().st_mtime + 100
+    os.utime(sj, (later, later))  # newer than the run's events, so it would be reused
+    df = summarize_experiment(tmp_path / "exp")
+    assert df["blame_gini"].tolist() == [0.0]
+    assert json.loads(sj.read_text())["headline"]["blame_gini"] == 0.0
+
+
+def test_summary_json_is_written_atomically(tmp_path, monkeypatch):
+    import os
+
+    (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    summarize_run(tmp_path)
+    sj = tmp_path / "metrics" / "summary.json"
+    before = sj.read_text()
+
+    def crash(*a, **k):
+        raise OSError("interrupted before the new summary was in place")
+
+    monkeypatch.setattr(os, "replace", crash)
+    with pytest.raises(OSError, match="interrupted"):
+        summarize_run(tmp_path)
+    assert sj.read_text() == before  # a failed write leaves the previous summary intact
+    assert sorted(p.name for p in sj.parent.iterdir() if "summary" in p.name) == ["summary.json"]
+
+
 def test_fresh_summary_of_this_analyzer_is_reused(tmp_path):
     import os
 
@@ -496,3 +589,19 @@ def test_summary_lists_each_shock_and_counts_failed_ones(tmp_path):
         {"shock_type": "betrayal", "day": 5, "tick": 32, "n_targets": 0, "ok": False, "taken": 0.0},
         {"shock_type": "mugging", "day": 6, "tick": 40, "n_targets": 1, "ok": True}]
     assert s["headline"]["shocks_failed"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+@pytest.mark.parametrize("umask", [0o022, 0o027])
+def test_summary_json_gets_the_umask_default_mode(tmp_path, umask):
+    import os
+    import stat
+
+    (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    old = os.umask(umask)
+    try:
+        summarize_run(tmp_path)
+    finally:
+        os.umask(old)
+    mode = stat.S_IMODE((tmp_path / "metrics" / "summary.json").stat().st_mode)
+    assert mode == 0o666 & ~umask  # as a plain write gives, not mkstemp's 0600
