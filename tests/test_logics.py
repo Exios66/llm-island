@@ -201,3 +201,20 @@ def test_huge_integer_valence_keeps_previous_affect():
     intent = a.decide(ctx())
     assert intent.kind == "rest"
     assert a.affect == {"emotion": "calm", "valence": 0.4, "arousal": 0.2}
+
+
+
+@pytest.mark.parametrize(("bad", "nulled"), [
+    ('{"text": "t", "emotion": "rage", "valence": NaN, "arousal": 0.5, "kind": "rest"}',
+     {"text": "t", "emotion": "rage", "valence": None, "arousal": 0.5, "kind": "rest"}),
+    ('{"emotion": "rage", "valence": 0.1, "arousal": -Infinity}',
+     {"emotion": "rage", "valence": 0.1, "arousal": None}),
+    ('{"emotion": [NaN, {"x": Infinity}], "valence": 0.1, "arousal": 0.5, "extra_7": NaN}',
+     {"emotion": [None, {"x": None}], "valence": 0.1, "arousal": 0.5, "extra_7": None}),
+])
+def test_esa_trace_of_non_finite_appraisal_is_strict_json(bad, nulled):
+    # The trace goes into the decision event; NaN/Infinity would make events.jsonl invalid JSON.
+    a = make_agent("esa", Recorder(reply=bad))
+    a.decide(ctx())
+    json.dumps(a.last_trace, allow_nan=False)  # raises ValueError on NaN/Infinity
+    assert a.last_trace["appraisal"] == nulled

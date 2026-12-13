@@ -57,6 +57,21 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
+def _finite(value):
+    """`value` with every NaN or infinite float replaced by None, so it serialises as strict JSON.
+
+    A model's reply is parsed by `json`, which accepts NaN and Infinity; written back into a
+    log they would make the line invalid JSON.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_finite(v) for v in value]
+    return value
+
+
 def _text(data: dict | None) -> str:
     return str(data["text"]) if data and "text" in data else ""
 
@@ -193,7 +208,7 @@ class ESALogic(DecisionLogic):
                     "arousal": _clamp(arousal, 0.0, 1.0),
                 }
             # otherwise keep the previous affect
-        agent.last_trace["appraisal"] = appraisal
+        agent.last_trace["appraisal"] = _finite(appraisal)
         feeling = _feeling(agent)
 
         # 2. self-perception: "What kind of person is X?"
