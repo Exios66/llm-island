@@ -235,3 +235,21 @@ def test_resource_config_rejects_stock_above_capacity(smoke_dict):
         ExperimentConfig.model_validate(smoke_dict)
     smoke_dict["resources"][0].update(quantity=150)
     ExperimentConfig.model_validate(smoke_dict)
+
+
+def test_contribution_that_would_overflow_the_stock_is_refused():
+    # Chaos `wrong_types` replies can carry 1e308: two such gifts to a stock without a capacity
+    # would make it infinite, which the resource log cannot record (strict JSON).
+    r = make()
+    assert r.contribute("a0", "fish", 1e308, 1).ok
+    o = r.contribute("a1", "fish", 1e308, 1)
+    assert (o.ok, o.reason) == (False, "invalid_amount")
+    assert r.state("fish")["quantity"] == 1e308 + 5
+    assert [x["op"] for x in r.ledger].count("contribute") == 1
+
+
+def test_regrowth_that_would_overflow_the_stock_is_skipped():
+    s = build_structure(StructureConfig(), AGENTS, default_island_map(), np.random.default_rng(0))
+    r = ResourceSystem([ResourceConfig(name="f", scope="town", quantity=1.5e308, regen_per_day=1e308)], s, AGENTS)
+    r.regenerate()
+    assert r.state("f")["quantity"] == 1.5e308

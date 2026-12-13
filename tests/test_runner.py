@@ -1109,3 +1109,22 @@ def test_job_loss_naming_an_agent_without_a_job_skips_them(smoke_dict, tmp_path,
         assert second["details"].get("not_employed", []) == ([named] if laid_off else [])
         skipped.append(laid_off)
     assert any(skipped)
+
+
+def test_two_huge_contributions_cannot_make_a_stock_infinite(smoke_dict, tmp_path):
+    # Chaos `wrong_types` replies can carry 1e308 as an amount. The second such gift to an
+    # uncapped stock is a failed action (invalid_amount), and every log stays strict JSON.
+    smoke_dict["resources"] = [{"name": "food", "scope": "town", "quantity": 100}]
+    smoke_dict["shocks"] = []
+    cfg = cfg_of(smoke_dict)
+    gm, logger = make_gm(cfg, tmp_path)
+    for aid in ("a00", "a01"):
+        gm.world.agents[aid].logic = ScriptedLogic(Intent(kind="contribute", resource="food", amount=1e308))
+    gm.step(0)
+    logger.close()
+    actions = [e for e in events_of(tmp_path / "run", "action") if e["agent_id"] in ("a00", "a01")]
+    assert sorted((a["ok"], a["reason"]) for a in actions) == [(False, "invalid_amount"), (True, "ok")]
+    assert gm.world.resources.state("food")["quantity"] == 1e308
+    for name in ("events.jsonl", "resources.jsonl"):
+        for line in (tmp_path / "run" / name).read_text().splitlines():
+            json.loads(line, parse_constant=lambda c: pytest.fail(f"{name}: {c}"))
