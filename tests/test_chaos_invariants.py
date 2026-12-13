@@ -17,7 +17,7 @@ BASE_SEED = 7  # completed, many chaos modes, with determinism and concurrency r
 # Deep seed 11 completes with a narration call whose every attempt failed to parse.
 PARSE_SEED, PARSE_PURPOSE = 11, "narration"
 # Deep seeds whose completed run holds a gave-up group for each parse-checked purpose.
-PARSE_SEEDS = {"intent": 218, "narration": 11, "utterance": 155, "tone": 21, "questionnaire": 30}
+PARSE_SEEDS = {"intent": 218, "narration": 11, "utterance": 155, "tone": 30, "questionnaire": 30}
 PROVIDER_ERROR_SEED = 1  # deep: ends with an injected permanent error on a simulation call
 CONFIG_ERROR_SEED = 10  # expect == "config_error"
 

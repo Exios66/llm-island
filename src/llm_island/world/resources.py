@@ -174,3 +174,5 @@ class ResourceSystem:
         c = self._cfg[name]
         for k, v in kw.items():
             setattr(c, k, v)
+        if c.capacity is not None and c.quantity > c.capacity:  # stock never exceeds capacity
+            c.quantity = c.capacity

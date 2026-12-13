@@ -43,8 +43,8 @@ def make_world():
                  {a: FakeAgent(a) for a in IDS}, [], np.random.default_rng(1))
 
 
-def shock(type, params=None, targets=None, tick=9):
-    return ShockConfig(type=type, day=2, tick=1, targets=targets or {}, params=params or {})
+def shock(type, params=None, targets=None, tick=1):
+    return ShockConfig(type=type, day=2, tick=tick, targets=targets or {}, params=params or {})
 
 
 def rng():
@@ -53,6 +53,24 @@ def rng():
 
 def observed(w):
     return {a for a, ag in w.agents.items() if ag.obs}
+
+
+def test_shock_helper_schedules_the_given_tick():
+    assert shock("mugging").tick == 1
+    sc = shock("mugging", {"item": "phone"}, tick=5)
+    assert (sc.day, sc.tick) == (2, 5)
+    w = make_world()
+    ev = apply_shock(w, sc, w.clock.ticks_per_day + sc.tick, rng())
+    assert (ev["day"], ev["tick"]) == (2, w.clock.ticks_per_day + 5)
+
+
+def test_scarcity_above_capacity_fills_to_capacity_only():
+    w = make_world()
+    w.resources.set_param("fish", capacity=25)
+    ev = apply_shock(w, shock("resource_scarcity", {"resource": "fish", "quantity": 1000}), 3, rng())
+    assert w.resources.state("fish")["quantity"] == 25
+    assert ev["details"]["quantity"] == 1000  # what the config asked for
+    assert any("only 25 remain" in o[1] for ag in w.agents.values() for o in ag.obs)
 
 
 def test_job_loss():

@@ -162,7 +162,8 @@ structure:
 resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
   - {name: club_fund, scope: group, scope_id: g00, quantity: 100}   # scope: household|workplace|group|town
-  # quantity and regen_per_day are finite and >= 0; capacity (optional) is finite and > 0
+  # quantity and regen_per_day are finite and >= 0; capacity (optional) is finite, > 0 and >= quantity;
+  # a shock that sets the stock above capacity (or capacity below the stock) leaves the stock at capacity
 
 shocks:
   - {type: resource_scarcity, day: 5, tick: 0, targets: {fraction: 0.5}, params: {resource: garden, quantity: 30}}

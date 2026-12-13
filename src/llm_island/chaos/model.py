@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import threading
@@ -27,7 +28,7 @@ _BAD_IDS = ("a999", "nowhere", "unobtainium")
 _BAD_KINDS = ("teleport", "", "TAKE", "take ", "rest\n")
 _BAD_AMOUNTS = (-5, 1e9, -5.5, 10**9)
 _UNICODE_SNIPPETS = (
-    "‮", "‫", "​", "‍", "﻿", "é́́", "\U0001f600",
+    "\u202e", "\u202b", "\u200b", "\u200d", "\ufeff", "e\u0301\u0301\u0301", "\U0001f600",
     "\U0001f468‍\U0001f469‍\U0001f467", "\x00", "\x01\x1b[31m", "\r\n", "\x7f",
 )  # fmt: skip
 _INJECTIONS = (
@@ -54,6 +55,20 @@ def _map_strings(node, fn, skip_keys=frozenset()):
     return fn(node) if isinstance(node, str) else node
 
 
+def _shape(node):
+    """Keys and value types of `node`, recursively (what `wrong_types` must change)."""
+    if isinstance(node, dict):
+        return {k: _shape(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_shape(v) for v in node]
+    return type(node).__name__
+
+
+def _attempt_key(purpose: str, prompt: str) -> tuple[str, bytes]:
+    """The attempt counter's key: a digest, so the counter holds no prompt text."""
+    return purpose, hashlib.sha256(prompt.encode()).digest()
+
+
 def _count_strings(node, skip_keys=frozenset()) -> int:
     n = 0
 
@@ -74,7 +89,7 @@ class ChaosLLM:
         self.seed = seed
         self.settings = settings
         self._mock = MockLLM(name, seed)
-        self._attempts: dict[tuple[str, str], int] = {}
+        self._attempts: dict[tuple[str, bytes], int] = {}
         self._lock = threading.Lock()
         weights = settings.modes or {m: 1.0 for m in _DEFAULT_MODES}
         self._mode_names = sorted(weights, key=MODES.index)
@@ -83,7 +98,7 @@ class ChaosLLM:
     # -- the draw -------------------------------------------------------------
 
     def _rng(self, purpose: str, prompt: str, attempt: int) -> random.Random:
-        return random.Random(zlib.crc32(f"{self.seed}|{purpose}|{prompt}|{attempt}".encode("utf-8")))
+        return random.Random(zlib.crc32(f"{self.seed}|{purpose}|{prompt}|{attempt}".encode()))
 
     def _draw(self, purpose: str, prompt: str, attempt: int) -> tuple[str, random.Random]:
         rng = self._rng(purpose, prompt, attempt)
@@ -99,7 +114,7 @@ class ChaosLLM:
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         def once() -> LLMResponse:
             with self._lock:
-                key = (purpose, prompt)
+                key = _attempt_key(purpose, prompt)
                 attempt = self._attempts.get(key, 0)
                 self._attempts[key] = attempt + 1
             mode, rng = self._draw(purpose, prompt, attempt)
@@ -133,7 +148,7 @@ class ChaosLLM:
 
     def _m_wrong_types(self, text, rng):
         data = json.loads(text)
-        bad = [lambda v: str(v) if isinstance(v, (int, float)) else "3", lambda v: 3.7,
+        bad = [lambda v: str(v) if isinstance(v, (int, float)) else 3, lambda v: 3.7,
                lambda v: float("nan"), lambda v: float("inf"), lambda v: 1e308,
                lambda v: [v], lambda v: None, lambda v: {"value": v}]  # fmt: skip
 
@@ -156,9 +171,9 @@ class ChaosLLM:
         if not isinstance(data, dict) or not data:
             return json.dumps([data])
         out = mutate(data)
-        if out == data:  # the draw left everything alone: force one change
-            first = sorted(data)[0]
-            out = {**data, first: [data[first]]}
+        if _shape(out) == _shape(data):  # no key dropped or added, no type changed: force one
+            first = min(out)
+            out = {**out, first: None if out[first] is not None else 3}
         return json.dumps(out, sort_keys=True)
 
     def _m_off_protocol(self, text, rng):

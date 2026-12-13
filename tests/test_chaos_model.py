@@ -4,7 +4,12 @@ import threading
 import pytest
 
 from llm_island.chaos import CANARY_RE, MODES
-from llm_island.chaos.model import ChaosLLM, ChaosPermanentError, ChaosTransientError
+from llm_island.chaos.model import (
+    ChaosLLM,
+    ChaosPermanentError,
+    ChaosTransientError,
+    _attempt_key,
+)
 from llm_island.config import ChaosSettings, ConfigError, ExperimentConfig
 from llm_island.llm.base import CallLog
 from llm_island.llm.mock import MockLLM
@@ -100,6 +105,47 @@ def _parsed(text):
         return None
 
 
+def _shape(node):
+    if isinstance(node, dict):
+        return {k: _shape(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_shape(v) for v in node]
+    return type(node).__name__
+
+
+def test_wrong_types_always_changes_a_key_or_a_type():
+    import random
+
+    chaos = ChaosLLM("m", 1, ChaosSettings(rate=1.0, modes={"wrong_types": 1}))
+    for base in ({"kind": "rest", "text": "hello"}, {"answers": {"i1": 3, "i2": 4}, "note": "x"},
+                 {"kind": "take", "amount": 2, "target": "a01"}):
+        for seed in range(2000):
+            out = json.loads(chaos._m_wrong_types(json.dumps(base), random.Random(seed)))
+            assert _shape(out) != _shape(base), (base, seed, out)
+
+
+def test_wrong_types_turns_a_string_into_a_non_string():
+    import random
+
+    chaos = ChaosLLM("m", 1, ChaosSettings(rate=1.0, modes={"wrong_types": 1}))
+    out = json.loads(chaos._m_wrong_types(json.dumps({"kind": "rest", "text": "hello"}),
+                                          random.Random(30)))
+    assert out != {"kind": "rest", "text": "3"}
+
+
+def test_attempt_keys_hold_no_prompt_text():
+    chaos = ChaosLLM("m", 1, ChaosSettings(rate=0.0))
+    ref = ChaosLLM("m", 1, ChaosSettings(rate=0.9))
+    prompts = [c * 1000 for c in "abc"]
+    for p in prompts:
+        chaos.complete(p, purpose="intent")
+    assert len(chaos._attempts) == 3
+    assert all(len(repr(k)) < 200 and "aaaa" not in repr(k) for k in chaos._attempts)
+    # the draw sequence per prompt is unchanged: attempt 0, then 1, ...
+    assert [ref.mode_for("intent", "p", a) for a in range(3)] == [
+        ref._draw("intent", "p", a)[0] for a in range(3)]
+
+
 def test_malformed_is_not_a_json_object():
     for text, _ in _outputs("malformed"):
         assert not isinstance(_parsed(text), dict)
@@ -175,7 +221,7 @@ def test_transient_retried_then_gives_up():
     chaos = ChaosLLM("m", 2, ChaosSettings(rate=1.0, modes={"provider_error": 1}))
     with pytest.raises(ChaosTransientError):
         chaos.complete("p", purpose="intent")
-    assert chaos._attempts[("intent", "p")] == ATTEMPTS  # retried, never permanent
+    assert chaos._attempts[_attempt_key("intent", "p")] == ATTEMPTS  # retried, never permanent
 
 
 def test_transient_retried_then_ok():
@@ -188,14 +234,14 @@ def test_transient_retried_then_ok():
             outcomes.add("raised")
         except ChaosPermanentError:
             pytest.fail("permanent error with share 0")
-    assert "chaos:ok" in outcomes and chaos._attempts[("intent", _prompts(1)[0])] >= 1
+    assert "chaos:ok" in outcomes and chaos._attempts[_attempt_key("intent", _prompts(1)[0])] >= 1
 
 
 def test_permanent_raises_once():
     chaos = ChaosLLM("m", 2, ChaosSettings(rate=1.0, modes={"provider_error": 1}, permanent_error_share=1.0))
     with pytest.raises(ChaosPermanentError):
         chaos.complete("p", purpose="intent")
-    assert chaos._attempts[("intent", "p")] == 1
+    assert chaos._attempts[_attempt_key("intent", "p")] == 1
 
 
 def test_attempt_counter_thread_safe():
@@ -204,7 +250,7 @@ def test_attempt_counter_thread_safe():
           for _ in range(8)]
     [t.start() for t in ts]
     [t.join() for t in ts]
-    assert chaos._attempts[("intent", "p")] == 400
+    assert chaos._attempts[_attempt_key("intent", "p")] == 400
 
 
 def test_config_chaos_backend(smoke_dict):
@@ -214,7 +260,9 @@ def test_config_chaos_backend(smoke_dict):
     smoke_dict["models"]["c"]["chaos"] = {"modes": {"bogus": 1}}
     with pytest.raises(ConfigError, match="bogus"):
         ExperimentConfig.model_validate(smoke_dict)
-    for bad in ({"rate": 1.5}, {"permanent_error_share": -1}, {"modes": {"ok": 1}}, {"modes": {"canary": 0}}):
+    for bad in ({"rate": 1.5}, {"permanent_error_share": -1}, {"modes": {"ok": 1}}, {"modes": {"canary": 0}},
+                {"modes": {"malformed": float("inf")}}, {"modes": {"malformed": float("nan")}},
+                {"rate": float("nan")}, {"permanent_error_share": float("nan")}):
         smoke_dict["models"]["c"]["chaos"] = bad
         with pytest.raises(ConfigError):
             ExperimentConfig.model_validate(smoke_dict)

@@ -64,8 +64,8 @@ class ChaosSettings(_Strict):
         for name, weight in self.modes.items():
             if name not in allowed:
                 raise ValueError(f"chaos.modes: unknown mode {name!r}; expected one of {allowed}")
-            if not weight >= 0:
-                raise ValueError(f"chaos.modes[{name}]: weight must be >= 0")
+            if not (math.isfinite(weight) and weight >= 0):
+                raise ValueError(f"chaos.modes[{name}]: weight must be a finite number >= 0")
         if self.modes and sum(self.modes.values()) <= 0:
             raise ValueError("chaos.modes: at least one weight must be > 0")
         return self
@@ -228,6 +228,12 @@ class ResourceConfig(_Strict):
         if value is not None and not (math.isfinite(value) and value > 0):
             raise ValueError(f"must be a finite number > 0, got {value!r}")
         return value
+
+    @model_validator(mode="after")
+    def _within_capacity(self) -> ResourceConfig:
+        if self.capacity is not None and self.quantity > self.capacity:
+            raise ValueError(f"quantity {self.quantity:g} exceeds capacity {self.capacity:g}")
+        return self
 
 
 KNOWN_SHOCKS = ("job_loss", "mugging", "resource_scarcity", "rumour", "exclusion",

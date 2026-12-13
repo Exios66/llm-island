@@ -212,3 +212,25 @@ def test_set_param_rejects_bad_numbers(field, value):
         r.set_param("well", **{field: value})
     assert r.state("well")["quantity"] == 10
     assert r.take("a0", "well", 5, 1).ok and r.state("well")["quantity"] == 5
+
+
+def test_set_param_keeps_stock_within_capacity():
+    r = make()  # well: quantity 10, capacity 12
+    r.set_param("well", quantity=50)
+    assert r.state("well")["quantity"] == 12
+    r.set_param("well", capacity=4)  # a lower capacity spills the excess
+    assert r.state("well")["quantity"] == 4
+    r.set_param("well", quantity=30, capacity=40)  # both at once: the new capacity applies
+    assert r.state("well")["quantity"] == 30
+    r.set_param("fish", quantity=1e6)  # no capacity, no clamp
+    assert r.state("fish")["quantity"] == 1e6
+
+
+def test_resource_config_rejects_stock_above_capacity(smoke_dict):
+    from llm_island.config import ConfigError, ExperimentConfig
+
+    smoke_dict["resources"][0].update(quantity=200, capacity=150)
+    with pytest.raises(ConfigError, match=r"resources\.0.*quantity 200.*capacity 150"):
+        ExperimentConfig.model_validate(smoke_dict)
+    smoke_dict["resources"][0].update(quantity=150)
+    ExperimentConfig.model_validate(smoke_dict)
