@@ -21,6 +21,17 @@ Fast tier budget (spec §7 and §10.7)
 - The budget is enforced while the processes run: at FAST_BUDGET_S they get SIGINT (pytest
   still prints its durations), FAST_GRACE_S later SIGKILL; the slowest tests known are listed
   and the run fails. Output is streamed live, each line prefixed with its process number.
+  However the run ends, each pytest process's whole process group (its workers included) is
+  killed, so nothing it started outlives `scripts/ci fast`.
+- On Windows there are no process groups or SIGINT: at the deadline each pytest process gets
+  terminate() and later kill(), workers it started are not killed with it, and the durations
+  may not be printed (the run still fails, with whatever output it had).
+
+should-deep is a cost saver, not a guarantee. It reads `git log --first-parent --since`, so it
+sees commits and merge commits made on the current branch inside the window. A fast-forward
+that brings in commits dated before the window is invisible to it: history holds no record of
+when the branch moved, and CI clones have no reflog. A manual deep run (`scripts/ci deep`, or
+the workflow's manual dispatch, which skips should-deep) always runs.
 - tests/test_chaos.py::test_fast_sample runs FAST_N = 43 scenarios, fast seeds 0..42
   (FAST_SEED = 0), with 2 worker processes, then the fast statistical checks. Every chaos mode
   is hit by seed 7, every invariant by seed 3; FAST_N = 43 is the smallest count that also
@@ -119,7 +130,7 @@ def _slowest(outputs: list[str], k: int = SLOWEST_SHOWN) -> list[str]:
 
 def _interrupt(proc: subprocess.Popen) -> None:
     """Ask a pytest process to stop: on SIGINT it still prints its summary and durations."""
-    if proc.poll() is not None:
+    if _exited(proc):
         return
     if os.name == "posix":
         proc.send_signal(signal.SIGINT)
@@ -127,12 +138,27 @@ def _interrupt(proc: subprocess.Popen) -> None:
         proc.terminate()
 
 
-def _kill(proc: subprocess.Popen) -> None:
-    """Kill a process and, on POSIX, its process group (e.g. a test's worker pool)."""
+def _exited(proc: subprocess.Popen) -> bool:
+    """Whether the process has exited. On POSIX it is not reaped (WNOWAIT): its pid stays a
+    zombie, so the process group id it leads cannot be reused before `_kill_group` runs."""
+    if os.name != "posix":
+        return proc.poll() is not None
+    if proc.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:  # already reaped
+        return True
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the process and everything in its process group (e.g. a test's worker pool, even
+    after the process itself exited); a no-op when the group is already gone. Without process
+    groups (Windows) only the process itself is killed."""
     try:
         if os.name == "posix":
             os.killpg(proc.pid, signal.SIGKILL)
-        else:
+        elif proc.poll() is None:
             proc.kill()
     except (ProcessLookupError, PermissionError):
         pass
@@ -142,16 +168,19 @@ def run_processes(cmds: list[list[str]], budget_s: float, grace_s: float) -> dic
     """Run the commands at once, streaming their output prefixed "[i] ", within `budget_s`.
 
     At the deadline every process still running gets SIGINT, then `grace_s` seconds to finish
-    printing, then SIGKILL (with its process group). Returns each process's output, exit code
-    and seconds, the wall-clock, and the 1-based numbers of the processes stopped this way.
+    printing. Then, however the run ends (normally, at the deadline or by an exception such as
+    Ctrl-C), each process's whole group is killed before the process is reaped, so no worker
+    it started survives or keeps the output pipe open. Returns each process's output, exit code
+    and seconds, the wall-clock, and the 1-based numbers of the processes stopped at the deadline.
     """
     t0 = time.monotonic()
     env = dict(os.environ, PYTHONUNBUFFERED="1")  # stream, so a hang shows where it stopped
-    procs = [subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, bufsize=1, start_new_session=os.name == "posix")
-             for cmd in cmds]  # fmt: skip
+    procs: list[subprocess.Popen] = []
     lines: list[list[str]] = [[] for _ in cmds]
+    readers: list[threading.Thread] = []
     lock = threading.Lock()
+    seconds = [0.0] * len(cmds)
+    stopped: list[int] = []
 
     def pump(i: int) -> None:  # read concurrently, so no process blocks on a full pipe
         for line in procs[i].stdout:
@@ -159,30 +188,35 @@ def run_processes(cmds: list[list[str]], budget_s: float, grace_s: float) -> dic
             with lock:
                 print(f"[{i + 1}] {line}", end="", flush=True)
 
-    readers = [threading.Thread(target=pump, args=(i,), daemon=True) for i in range(len(cmds))]
-    for r in readers:
-        r.start()
-    seconds = [0.0] * len(cmds)
-    deadline = t0 + budget_s
-    while True:
-        now = time.monotonic()
-        for i, proc in enumerate(procs):
-            if not seconds[i] and proc.poll() is not None:
-                seconds[i] = now - t0
-        if all(seconds) or now >= deadline:
-            break
-        time.sleep(_POLL_S)
-    stopped = [i for i in range(len(procs)) if not seconds[i]]
-    for i in stopped:
-        _interrupt(procs[i])
-    grace_end = time.monotonic() + grace_s
-    for i in stopped:
-        try:
-            procs[i].wait(timeout=max(0.0, grace_end - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            _kill(procs[i])  # before it is reaped, so its process group id is still its own
-            procs[i].wait()
-        seconds[i] = time.monotonic() - t0
+    def wait_all(until: float) -> None:
+        while True:
+            now = time.monotonic()
+            for i, proc in enumerate(procs):
+                if not seconds[i] and _exited(proc):
+                    seconds[i] = now - t0
+            if all(seconds) or now >= until:
+                return
+            time.sleep(_POLL_S)
+
+    try:
+        for i, cmd in enumerate(cmds):
+            procs.append(subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                          start_new_session=os.name == "posix"))  # fmt: skip
+            readers.append(threading.Thread(target=pump, args=(i,), daemon=True))
+            readers[-1].start()
+        wait_all(t0 + budget_s)
+        stopped = [i for i in range(len(procs)) if not seconds[i]]
+        for i in stopped:
+            _interrupt(procs[i])
+        wait_all(time.monotonic() + grace_s)
+    finally:
+        for proc in procs:
+            _kill_group(proc)
+        for proc in procs:
+            proc.wait()  # reaps it, after its group is gone
+    end = time.monotonic() - t0
+    seconds = [x or end for x in seconds]
     for r in readers:
         r.join(timeout=grace_s + 1)
     return {"outputs": ["".join(x) for x in lines], "codes": [p.returncode for p in procs],

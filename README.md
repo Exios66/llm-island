@@ -436,6 +436,8 @@ scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or 
   of wall-clock for all of `scripts/ci fast` on a 2-core machine, with the target under 45 s; at
   60 s it stops the tests, lists the slowest ones and fails. It runs one pytest process per core
   (at most 2) on whole test files; the measured costs are recorded at the top of `scripts/ci`.
+  On Windows, which has no process groups, a stopped pytest is terminated rather than
+  interrupted, so its durations may not be printed and workers it started are not killed.
 - **Deep**: `llm-island chaos run --tier deep` on random seeds until the time budget is spent (a
   running scenario finishes), then the deep statistical checks. Failures are shrunk and written to
   `chaos-out/failures/`, and the command to promote them is printed; it exits nonzero.
@@ -448,7 +450,11 @@ adapter that follows it and only calls `scripts/ci`):
   of the same branch.
 - Pushes to feature branches trigger nothing; run `scripts/ci fast` yourself before pushing.
 - Deep tier weekly and on demand. A scheduled run first calls `scripts/ci should-deep --since 7d`
-  and does nothing when it exits nonzero (an idle repository).
+  and does nothing when it exits nonzero (an idle repository). `should-deep` only saves cost: it
+  sees commits and merges made on the branch in the window (`git log --first-parent`), but not a
+  fast-forward that brings in commits dated before the window, since a fresh clone has no record
+  of when the branch moved. A manual run (`scripts/ci deep`, or a manual dispatch of the
+  adapter's workflow) always runs the deep tier.
 - CI never commits or pushes.
 
 Optional pre-push hook (not installed automatically): save as `.git/hooks/pre-push` and make it

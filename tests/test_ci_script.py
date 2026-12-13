@@ -80,6 +80,74 @@ def test_processes_past_the_budget_are_stopped_with_their_output_kept(capsys):
     assert "[1] collected" in streamed and "[3] 0.20s setup" in streamed
 
 
+# A pytest stand-in with a worker: it starts a `sleep 60` grandchild (which shares its output
+# pipe), prints the grandchild's pid, and exits 2 at once on SIGINT, leaving the grandchild.
+_LEAVES_A_GRANDCHILD = """
+import subprocess, sys, time
+worker = subprocess.Popen(["sleep", "60"])
+print("worker", worker.pid, flush=True)
+try:
+    time.sleep(60)
+except KeyboardInterrupt:
+    sys.exit(2)
+"""
+
+
+def _alive(pid: int) -> bool:
+    """Whether `pid` is a live (not zombie) process."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return False
+    return state != "Z"
+
+
+def _worker_pid(output: str) -> int:
+    return int(next(line.split()[1] for line in output.splitlines() if line.startswith("worker")))
+
+
+def _gone(pid: int) -> bool:
+    deadline = time.monotonic() + 3
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return not _alive(pid)
+
+
+_needs_proc = pytest.mark.skipif(not Path("/proc/self/stat").exists() or shutil.which("sleep") is None,
+                                 reason="reads /proc and runs sleep")  # fmt: skip
+
+
+@_needs_proc
+def test_stopping_a_process_also_stops_its_children():
+    t0 = time.monotonic()
+    res = ci.run_processes([[sys.executable, "-c", _LEAVES_A_GRANDCHILD]], budget_s=0.5, grace_s=2.0)
+    assert res["stopped"] == [1] and res["codes"] == [2]
+    assert time.monotonic() - t0 < 2.0  # the reader did not wait on the grandchild's pipe
+    assert _gone(_worker_pid(res["outputs"][0]))
+
+
+@_needs_proc
+def test_an_interrupted_run_leaves_no_process_behind(monkeypatch):
+    printed = []
+    real_print, real_sleep = print, time.sleep
+
+    def interrupt_once_a_worker_started(seconds):
+        if printed:
+            raise KeyboardInterrupt
+        real_sleep(seconds)
+
+    def keep(*args, **kwargs):
+        printed.append(" ".join(map(str, args)))
+        real_print(*args, **kwargs)
+
+    monkeypatch.setattr(ci, "print", keep, raising=False)
+    monkeypatch.setattr(ci.time, "sleep", interrupt_once_a_worker_started)
+    with pytest.raises(KeyboardInterrupt):
+        ci.run_processes([[sys.executable, "-c", _LEAVES_A_GRANDCHILD]], budget_s=30, grace_s=1)
+    monkeypatch.undo()
+    assert _gone(_worker_pid("\n".join(p.removeprefix("[1] ") for p in printed)))
+
+
 def test_processes_within_the_budget_finish_normally():
     res = ci.run_processes([[sys.executable, "-c", _QUICK], [sys.executable, "-c", "raise SystemExit(3)"]],
                            budget_s=30, grace_s=1)  # fmt: skip
