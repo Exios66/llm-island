@@ -11,6 +11,7 @@ from llm_island.chaos.execute import build_context, modes_seen, run_scenario
 from llm_island.chaos.invariants import INVARIANTS, RunContext, Violation
 from llm_island.chaos.scenario import Scenario, generate
 from llm_island.config import ExperimentConfig
+from llm_island.llm.base import _extract_object
 
 ALL_IDS = ["robustness", "locality", "measurement_isolation", "resources", "config_gate",
            "determinism", "concurrency", "budget", "log_schema", "measures", "audit", "analysis"]  # fmt: skip
@@ -616,10 +617,12 @@ def _write(path, records):
     path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in records), encoding="utf-8")
 
 
-def _introduced(calls, purpose):
-    """(index, canary) of the first `purpose` call that drew the canary mode."""
+def _introduced(calls, purpose, *, prose=False):
+    """(index, canary) of the first `purpose` call that drew the canary mode: a canary from the
+    parsed JSON of its reply, or with `prose` one from the prose around it."""
     i = next(i for i, r in enumerate(calls) if r["purpose"] == purpose and r.get("model") == "chaos:canary")
-    return i, CANARY_RE.search(calls[i]["response"]).group(0)
+    parsed = set(CANARY_RE.findall(json.dumps(_extract_object(calls[i]["response"]))))
+    return i, next(c for c in CANARY_RE.findall(calls[i]["response"]) if (c in parsed) != prose)
 
 
 def _spoken(run_dir, kind, canary):
@@ -728,6 +731,19 @@ def test_isolation_detects_leak(base, tmp_path):
     found = inv.check_measurement_isolation(ctx)
     assert [v.invariant for v in found] == ["measurement_isolation"]
     assert canary in found[0].detail and f"call {len(calls)}" in found[0].detail
+
+
+def test_isolation_detects_a_leak_of_raw_reply_text(base, tmp_path):
+    """A canary from the prose around a questionnaire answer's JSON, which the parser drops,
+    reaching a later prompt (raw reply text fed back) is caught too."""
+    ctx = _copy(base, tmp_path)
+    calls = _records(ctx.run_dir / "llm_calls.jsonl")
+    i, canary = _introduced(calls, "questionnaire", prose=True)
+    assert canary not in json.dumps(_extract_object(calls[i]["response"]))
+    calls[-1]["prompt"] += f"\n- {canary}"
+    _write(ctx.run_dir / "llm_calls.jsonl", calls)
+    found = inv.check_measurement_isolation(ctx)
+    assert [v.invariant for v in found] == ["measurement_isolation"] and canary in found[0].detail
 
 
 def _strip_questionnaire_canaries(run_dir, model=None):

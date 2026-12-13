@@ -46,7 +46,11 @@ IMG_URL = re.compile(r"\s*<?([^\s>]{0,2048})")
 TAG_START = re.compile(r"<[a-zA-Z][a-zA-Z0-9]*(?=[\s/>])")
 TAG_DELIM = re.compile(r"[>\"']")
 BARE_ATTACHMENT = re.compile(r"^[ \t]*(https?://github\.com/user-attachments/assets/\S+)[ \t]*$", re.MULTILINE)
-MEDIA_URL = re.compile(r"\s*<?([^\s>\]]{1,2048}\.(?:mp4|mov|webm|gif))", re.IGNORECASE)
+# The extension ends the URL's path: only a ?query or #fragment may follow, then the end of the
+# link, a '>' or the whitespace before a title. So video.mp4.exe and clip.gif/page are not media.
+MEDIA_URL = re.compile(
+    r"\s*<?([^\s>\]?#]{1,2048}\.(?:mp4|mov|webm|gif))(?:[?#][^\s>\]]{0,2048})?(?=[\s>]|$)", re.IGNORECASE
+)
 TICK_RUN = re.compile(r"`+")
 RESULT_NUMBER = re.compile(
     r"\b(?!0+\b)\d+\s*/\s*(?!0+\b)\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
@@ -56,7 +60,9 @@ RESULT_NUMBER = re.compile(
     re.IGNORECASE,
 )
 FRACTION = re.compile(r"(\d+)\s*/\s*(\d+)")
-TEST_COMMAND = re.compile(r"pytest|scripts/ci|unittest", re.IGNORECASE)
+# Whole words only: notpytest or myscripts/ci is not a test command; ./scripts/ci and
+# python -m pytest are.
+TEST_COMMAND = re.compile(r"\b(?:pytest|scripts/ci|unittest)\b", re.IGNORECASE)
 TEST_RESULT = re.compile(
     r"\b(?!0+\b)\d+\s+(?:tests?\s+)?passed\b|\b\d+\s+(?:tests?\s+)?failed\b|\bOK\s*\((?!0+\s)\d+\s+tests?\)|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
     re.IGNORECASE,
@@ -280,7 +286,8 @@ def md_images(text: str):
 
 
 def media_links(text: str) -> list[str]:
-    """URLs of ](url.mp4|mov|webm|gif ...) links (url without ']' or whitespace, at most 2048 characters). Linear."""
+    """URLs of ](url.mp4|mov|webm|gif ...) links (url without ']' or whitespace, at most 2048 characters;
+    the extension ends the path, before any ?query or #fragment, which is not returned). Linear."""
     found, pos, cp = [], 0, -1
     while True:
         i = text.find("](", pos)

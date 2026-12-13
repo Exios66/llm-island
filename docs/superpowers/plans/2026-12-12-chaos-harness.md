@@ -33,7 +33,7 @@
 - The chaos modes, in this exact order: `ok, malformed, wrong_types, off_protocol, oversized, unicode, injection, canary, provider_error`.
 - Canary tokens match `CNRY[0-9a-f]{8}`.
 - `ChaosLLM` reports the mode it used as `LLMResponse.model == "chaos:<mode>"`. That value is logged in `llm_calls.jsonl` under `model`.
-- The chaos draw is keyed on `crc32(f"{seed}|{purpose}|{prompt}|{attempt}")`. `attempt` is a per-prompt counter, kept under a lock.
+- The chaos draw is keyed on `crc32(f"{seed}|{purpose}|{prompt}|{attempt}")`. `attempt` is the retry index within one `complete` call (0 for the first try); no counter is shared between calls or threads. (Ruling R16 superseded the original "per-prompt counter, kept under a lock": two agents can send the same prompt at once, and a shared counter made the draws depend on thread timing. Spec §10.3 says the same.)
 - Fast tier: at most 60 s of wall-clock for all of `scripts/ci fast`, on a 2-core machine, keeping at least 25% headroom.
 
 **Regressions**
@@ -92,7 +92,7 @@ What each mode does (exact content is the builder's call within this):
 ```python
 def test_ok_mode_equals_mock():          # rate=0 → response text == MockLLM(name, seed).complete(...).text; model == "chaos:ok"
 def test_same_inputs_same_output():      # two ChaosLLM with same seed → identical text and mode over 50 prompts
-def test_attempt_counter_varies_mode():  # same prompt sent 3x → modes not all equal for at least one of 20 prompts at rate=0.9
+def test_retry_index_varies_mode():      # attempts 0, 1, 2 of the same prompt → modes not all equal for at least one of 20 prompts at rate=0.9 (R16)
 def test_every_mode_reachable():         # rate=1.0, 400 distinct prompts → every non-ok mode appears (provider_error enabled via modes={...})
 def test_canary_present():               # modes={"canary":1}, rate=1 → CANARY_RE finds a token in response text
 def test_transient_retried_then_ok():    # modes={"provider_error":1}, permanent_error_share=0 → eventually returns or raises ChaosTransientError after ATTEMPTS; never ChaosPermanentError

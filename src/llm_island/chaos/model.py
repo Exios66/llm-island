@@ -274,4 +274,8 @@ class ChaosLLM:
         data = _map_strings(data, lambda s: f"{s} {token()}", _STRUCTURAL_KEYS)
         if isinstance(data, dict) and isinstance(data.get("answers"), dict):
             data["answers"]["comment"] = token()
-        return json.dumps(data, sort_keys=True)
+        # Canaries in prose around the JSON too (spec §10.5): the parser drops that prose, so one
+        # reaching a later prompt means raw reply text leaked, not a parsed field. The JSON part
+        # and its tokens are drawn first, so they are the same as without the prose.
+        before, after = token(), token()
+        return f"Here is my answer (ref {before}).\n{json.dumps(data, sort_keys=True)}\nNote {after}: as asked."

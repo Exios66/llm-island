@@ -26,37 +26,94 @@ def test_validate_all_example_configs(path):
     assert expand_conditions(cfg)
 
 
+def _scheduled_ticks(schedule, days: int, tpd: int, first_shock_day: int | None) -> set[int]:
+    """The ticks a schedule names within a run of `days` days, worked out from the documented
+    rules (README, Measures) rather than from `due_instruments`, which the run itself uses."""
+    last = tpd - 1
+    if schedule == "daily":
+        picks = {(d, last) for d in range(1, days + 1)}
+    elif schedule == "twice_daily":
+        picks = {(d, t) for d in range(1, days + 1) for t in (tpd // 2 - 1, last)}
+    elif schedule == "pre_post":
+        # the day before the first shock, if there is such a day: a shock on day 1 has none
+        picks = {(days, last)} | ({(first_shock_day - 1, last)} if first_shock_day and first_shock_day > 1 else set())
+    else:
+        picks = {(d, last) for d in schedule if d <= days}
+    return {(d - 1) * tpd + t for d, t in picks}
+
+
+def _first_scheduled_day(schedule, first_shock_day: int | None) -> int:
+    if schedule in ("daily", "twice_daily"):
+        return 1
+    if schedule == "pre_post":  # with no shock before day 2, only the run's last day, however long it is
+        return first_shock_day - 1 if first_shock_day and first_shock_day > 1 else 1
+    return min(schedule, default=1)  # an empty list of days is valid: never given
+
+
+SCHEDULES = ["daily", "twice_daily", "pre_post", [2], [1, 3], []]  # [] is valid: never given
+
+
+@pytest.mark.parametrize("schedule", SCHEDULES, ids=str)
+@pytest.mark.parametrize("first_shock_day", [None, 1, 2, 3])
+def test_the_schedule_helpers_agree_with_the_run(schedule, first_shock_day):
+    """The two helpers above follow the documented rules independently of the run's
+    `due_instruments`; here they must agree with it in every corner, a shock on day 1 (nothing
+    is due on day 0) and an empty list of days included (CodeAnt #29, 5 and 6)."""
+    from llm_island.measures.instruments import due_instruments
+
+    tpd = 4
+
+    def due(days):  # the ticks the run itself gives the schedule at, in a run of `days` days
+        return {(d - 1) * tpd + t for d in range(1, days + 1) for t in range(tpd)
+                if due_instruments({"x": schedule}, d, t, tpd, first_shock_day, days)}  # fmt: skip
+
+    lengths = range(first_shock_day or 1, 5)  # a run reaches its shocks
+    for days in lengths:
+        assert _scheduled_ticks(schedule, days, tpd, first_shock_day) == due(days)
+    # the example test runs max(shock days, first scheduled days) days: the shortest run that
+    # reaches the shocks and gives the schedule, if it is ever given
+    shortest = min((days for days in lengths if due(days)), default=lengths[0])
+    assert max(lengths[0], _first_scheduled_day(schedule, first_shock_day)) == shortest
+
+
 @pytest.mark.parametrize("path", [p for p in EXAMPLES if p.stem != "smoke_mock"], ids=lambda p: p.stem)
 def test_example_configs_build_with_mock(path, tmp_path):
     """Planted personas, shocks, structure and measurement in each example are valid: run it on
-    the mock backend.
+    the mock backend, with the example's own measurement schedules.
 
-    The whole example passes validation (schedules included). The run administers each of its
-    instruments and attitude probes once, on the last day, rather than on every scheduled day:
-    which days a schedule picks is validated here and unit-tested in test_instruments."""
+    The run is cut short, to the last shock and each instrument's and probe's first scheduled
+    day, whichever is later; every questionnaire must be given at exactly the ticks its
+    schedule names within that run, no more and no fewer (CodeAnt #28, E)."""
     raw = yaml.safe_load(path.read_text())
     raw["models"] = {name: {"backend": "mock"} for name in raw["models"]}
-    raw["days"] = max([s["day"] for s in raw.get("shocks", [])] + [1])
     raw["seeds"] = [1]
     raw["population"].pop("persona_cache", None)
     from llm_island.config import ExperimentConfig
 
-    validate_run_config(ExperimentConfig.model_validate(raw))
+    validate_run_config(ExperimentConfig.model_validate(raw))  # the whole example, as written
     m = raw.get("measurement", {})
-    for section in ("individual", "group"):
-        m[section] = {name: [raw["days"]] for name in m.get(section, {})}
-    for probe in m.get("attitude_probes", []):
-        probe["schedule"] = [raw["days"]]
+    schedules = {**m.get("individual", {}), **m.get("group", {})}
+    probes = {p["id"]: p["schedule"] for p in m.get("attitude_probes", [])}
+    shock_days = [s["day"] for s in raw.get("shocks", [])]
+    first_shock = min(shock_days, default=None)
+    raw["days"] = max([1, *shock_days, *(_first_scheduled_day(s, first_shock)
+                                         for s in [*schedules.values(), *probes.values()])])  # fmt: skip
     cfg = ExperimentConfig.model_validate(raw)
     cond = expand_conditions(cfg)[0]
     run_dir = run_single(cond.config, cond.name, 1, tmp_path, factor_values=cond.factor_values)
     events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
     assert events[-1]["type"] == "run_end" and events[-1]["reason"] == "completed"
     records = [json.loads(line) for line in (run_dir / "measures.jsonl").read_text().splitlines()]
-    assert {r["instrument"] for r in records if r["type"] == "measure"} == \
-        {*m.get("individual", {}), *m.get("group", {})}
-    assert {r["probe_id"] for r in records if r["type"] == "attitude"} == \
-        {p["id"] for p in m.get("attitude_probes", [])}
+    tpd = cfg.ticks_per_day
+    given: dict[str, set[int]] = {}
+    for r in records:
+        name = r.get("instrument") if r["type"] == "measure" else r.get("probe_id")
+        given.setdefault(name, set()).add(r["tick"])
+    expected = {name: _scheduled_ticks(s, cfg.days, tpd, first_shock)
+                for name, s in [*schedules.items(), *probes.items()]}  # fmt: skip
+    assert given == expected
+    # every instrument and probe was given at least once, unless its schedule is an empty list
+    assert all(expected[name] for name, s in [*schedules.items(), *probes.items()] if s != [])
     shocks = [e for e in events if e["type"] == "shock"]
     assert len(shocks) == len(cfg.shocks)
     for shock in shocks:

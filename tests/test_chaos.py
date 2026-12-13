@@ -9,16 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from llm_island.chaos import MODES
+from llm_island.chaos import FAST_N, FAST_SEED, MODES
 from llm_island.chaos.invariants import INVARIANT_IDS
 from llm_island.chaos.runner import CORPUS_DIR, escape, format_report, replay, run_batch
 
-# Fast seeds 0..42. Every chaos mode and every invariant is hit by seed 7 (seed 3 hits every
-# invariant but concurrency); locality is exercised on seeds 3, 7, 13, 17 and 21; the resources
-# cap check is reached on seeds 37 and 42 (the only fast seeds below 100 where it is); seeds 176
-# and 270 (outside the range) are avoided. Cost and headroom are recorded in scripts/ci.
-FAST_SEED = 0
-FAST_N = 43
+# The seeds and what each covers: FAST_SEED and FAST_N in llm_island/chaos/__init__.py.
+CORPUS_MIN_FILES = 4  # the corpus files committed so far; a wrong CORPUS_DIR must not pass empty
 
 pytestmark = pytest.mark.chaos_fast
 
@@ -26,6 +22,7 @@ pytestmark = pytest.mark.chaos_fast
 def test_regression_corpus(tmp_path):
     """Every promoted regression file replays without a violation (none fail; none skipped)."""
     files = sorted(Path(CORPUS_DIR).glob("*.json"))
+    assert len(files) >= CORPUS_MIN_FILES, f"{CORPUS_DIR}: {len(files)} regression file(s)"
     failed = [(p, v) for p, v in replay(files, tmp_path) if v]
     assert not failed, "\n".join(
         f"{p.name}: {escape(f'{v.invariant}: {v.detail}')}" for p, vs in failed for v in vs)  # fmt: skip

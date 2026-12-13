@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("check_pr_body", ROOT / "scripts" / "check_pr_body.py")
@@ -192,6 +193,21 @@ FIXES = [
     ("15 escaped backtick does not shield", body(Checklist="\\` <!--\n" + DEFAULTS["Checklist"] + "\n--> `"), SRC, "Checklist has no items"),
     ("15 double-escaped backtick does shield", body(Summary="a \\\\`<!--` b"), SRC, None),
     ("15 unclosed comment hides later sections", body(Evidence=BEHAVIOUR_IMG + "\n" + LOG_IMG + "\n<!--"), SRC, "Missing section: '## How it was verified'"),
+    # 16: a recording's extension ends its URL path (CodeAnt #28, C)
+    ("16 extension inside a longer name", ev("[run](https://e.com/video.mp4.exe)\n" + LOG_IMG), SRC, "behaviour screenshot"),
+    ("16 extension then more letters", ev("[run](https://e.com/video.mp4x)\n" + LOG_IMG), SRC, "behaviour screenshot"),
+    ("16 extension in a directory name", ev("[run](https://e.com/clip.gif/page.html)\n" + LOG_IMG), SRC, "behaviour screenshot"),
+    ("16 extension then a query", ev("[run](https://e.com/video.mp4?raw=1)\n" + LOG_IMG), SRC, None),
+    ("16 extension then a fragment", ev("[run](https://e.com/video.MOV#t=5)\n" + LOG_IMG), SRC, None),
+    ("16 extension then a title", ev('[run](<https://e.com/video.webm> "the run")\n' + LOG_IMG), SRC, None),
+    # 17: the test command is a whole word (CodeAnt #28, D)
+    ("17 pytest inside a word", ev("![notpytest -q: 12 passed](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, "test-log screenshot"),
+    ("17 pytest as a prefix", ev("![pytestish run: 12 passed](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, "test-log screenshot"),
+    ("17 scripts/ci inside a word", ev("![myscripts/ci fast: 12 passed](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, "test-log screenshot"),
+    ("17 unittest inside a word", ev("![python -m unittests: OK (12 tests)](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, "test-log screenshot"),
+    ("17 scripts/ci passes", ev("![scripts/ci fast: 1061 passed](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, None),
+    ("17 ./scripts/ci passes", ev("![./scripts/ci fast: 1061 passed](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, None),
+    ("17 python -m pytest passes", ev("![python -m pytest -q: 1061 passed](https://e.com/a.png)\n" + BEHAVIOUR_IMG), SRC, None),
 ]
 
 
@@ -267,6 +283,13 @@ def test_workflow_hardening():
     for line in wf.splitlines():
         if line.strip().startswith(("run:", "- run:")):
             assert "${{" not in line, line
+
+
+def test_workflow_runs_only_for_prs_into_main_or_staging():
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "pr-body.yml").read_text())
+    on = wf[True]  # YAML 1.1 reads the bare key `on` as true
+    assert set(on) == {"pull_request"}
+    assert on["pull_request"] == {"branches": ["main", "staging"], "types": ["opened", "edited", "synchronize"]}
 
 
 def test_cli_tty_without_input_exits_2(monkeypatch, capsys):
@@ -377,6 +400,11 @@ def test_media_scanners_match_documented_semantics():
     assert checker.md_images("![a [b] c](u)")[0][2:] == ("a [b] c", "u")
     assert checker.md_images("![a \\] c](u)")[0][2:] == ("a \\] c", "u")
     assert checker.media_links("[v](https://a.io/v.mp4?x=1) [w](https://a.io/w.txt)") == ["https://a.io/v.mp4"]
+    assert checker.media_links("[v](https://a.io/v.mp4#t) [w](<https://a.io/w.gif> \"t\")") == [
+        "https://a.io/v.mp4", "https://a.io/w.gif"]
+    assert checker.media_links("[v](https://a.io/v.mp4.exe) [w](https://a.io/w.gifs) [x](a.gif/b)") == []
+    assert checker.is_test_log("pytest -q: 3 passed") and checker.is_test_log("scripts/ci fast: 3 passed")
+    assert not checker.is_test_log("notpytest -q: 3 passed") and not checker.is_test_log("xscripts/ci: 3 passed")
     assert checker.code_spans("a `b` ``c ` d`` e `f") == [(2, 5), (6, 15)]
 
 
