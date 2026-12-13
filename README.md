@@ -76,6 +76,7 @@ llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `a
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |
+| `llm-island viz RUN_DIR [--out PATH]` | Writes one self-contained, offline HTML file (default `RUN_DIR/viz.html`) that replays the run on a three.js voxel island, and prints its path. A directory without `events.jsonl` gives `error:` and exit code 2. |
 | `llm-island chaos run --tier fast\|deep (--n N \| --budget-minutes M) [--seed N] [--workers N] [--scenario-timeout S] [--out chaos-out]` | Runs generated chaos scenarios `seed`, `seed + 1`, ... through the real runner and checks every invariant; failures are shrunk and written to `OUT/failures/`. With more than one worker, a scenario that takes longer than `--scenario-timeout` seconds (default 300) is stopped and reported as a harness error of its seed; when a worker process dies, the scenarios it took with it run again one at a time, and only one whose worker dies again is a harness error. The batch goes on either way. With `--workers 1` scenarios run in-process with no time limit, and `--scenario-timeout` is refused. `--budget-minutes` may be at most 10080 (one week) and `--scenario-timeout` at most 86400 (one day): a longer budget would keep a batch running practically forever, and the per-scenario watchdog overflows on longer limits. Prints a report and exits with code 1 unless the batch is ok. See [Testing](#testing). |
 | `llm-island chaos replay PATH...` | Replays failure or regression files (a directory means its `*.json`); exits with code 1 if any still fails. |
 | `llm-island chaos promote FAILURES_DIR [--corpus DIR]` | Copies fixed failure files into the regression corpus (default `tests/chaos/regressions/`); refuses, with exit code 1, while any still fails or when the corpus replay would outgrow its share of the fast tier's budget. |
@@ -300,10 +301,15 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 | `llm_calls_personas.jsonl` | Persona-generation calls (logged apart, not counted in the budget) |
 | `metrics/*.csv`, `metrics/summary.json` | After `analyze`: `network`, `blame`, `ostracism`, `contagion`, `conflict_support`, `rumour_reach`, `belief_convergence`, `resource_behaviour`, `trajectories`, and the headline summary |
 | `audit/report.md`, `audit/report.json`, `audit/llm_calls.jsonl` | After `audit` |
+| `viz.html` | After `viz`: the self-contained replay page (see Viewer below) |
 | `runs/<name>/summary.csv` | After `analyze` on the experiment directory: one row per run, headline keys as columns |
 | `runs/<name>/personas.json` | Shared persona cache (unless `persona_cache` is set) |
 
-Rerunning into the same run directory overwrites the logs and deletes the old `metrics/` and `audit/`.
+Rerunning into the same run directory overwrites the logs and deletes the old `metrics/`, `audit/` and `viz.html`.
+
+### Viewer
+
+`llm-island viz RUN_DIR` reads the run's files (only `events.jsonl` is required; a truncated last line or a run that ended in an error still builds) and writes `viz.html`: the run digest, the vendored three.js r170 and the viewer's own JS/CSS in one file, with no network access at view time. The page shows only what the run logged: missing data stays visibly missing, and text is only ever clipped (ending in `…`). The same run directory always gives byte-identical HTML. A very large run is shown with less free text (a notice on the page says which level), never with fewer agents or ticks.
 
 ## Metrics reference
 

@@ -1,0 +1,209 @@
+import base64
+import hashlib
+import json
+import re
+import shutil
+from pathlib import Path
+
+import yaml
+from click.testing import CliRunner
+
+from llm_island.chaos.scenario import HOSTILE_TEXT
+from llm_island.cli import main
+from llm_island.viz import build
+from llm_island.viz.build import (
+    APP_FILES,
+    REFERENCE_HTML_BYTES,
+    build_html,
+    embed_json,
+    fit_digest,
+    write_html,
+)
+from llm_island.viz.digest import DETAIL_LEVELS, build_digest, load_run
+
+APP_DIR = Path(build.__file__).parent / "app"
+
+
+def _copy(run: Path, tmp_path: Path, name: str = "run") -> Path:
+    dst = tmp_path / name
+    shutil.copytree(run, dst)
+    return dst
+
+
+def _digest_part(html: str) -> str:
+    return html.split('id="viz-digest">', 1)[1].split("</script>", 1)[0]
+
+
+def _rewrite_events(run: Path, fn) -> None:
+    path = run / "events.jsonl"
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    for e in events:
+        fn(e)
+    path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in events), encoding="utf-8")
+
+
+def test_deterministic_bytes(viz_town_run, tmp_path):
+    first = build_html(viz_town_run)
+    assert build_html(viz_town_run) == first
+    other = _copy(viz_town_run, tmp_path, "elsewhere")
+    assert build_html(other) == first
+
+
+def test_reference_size(viz_town_run):
+    html = build_html(viz_town_run).encode()
+    assert len(html) <= REFERENCE_HTML_BYTES and '"detail":"full"' in html.decode()
+
+
+def test_ladder_picks_first_level_that_fits(viz_town_run, tmp_path, monkeypatch, capsys):
+    run = load_run(viz_town_run)
+    full, full_text = fit_digest(run)
+    assert full["meta"]["detail"] == "full"
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", len(full_text) - 1)
+    reduced, _ = fit_digest(run)
+    assert reduced["meta"]["detail"] in DETAIL_LEVELS[1:]
+    for level in DETAIL_LEVELS[1:]:
+        if len(embed_json(build_digest(run, level))) <= len(full_text) - 1:
+            assert reduced["meta"]["detail"] == level
+            break
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 1)
+    lowest, _ = fit_digest(run)
+    assert lowest["meta"]["detail"] == "no_text"
+    for key in ("agents", "ticks", "conversations"):
+        assert len(lowest[key]) == len(full[key])
+    out = write_html(viz_town_run, tmp_path / "small.html")
+    assert out.exists()
+    # over the HTML budget the file is still written, with a warning
+    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", 1)
+    write_html(viz_town_run, tmp_path / "small2.html")
+    assert "warning:" in capsys.readouterr().err
+
+
+def test_large_run_degrades_within_budget(viz_town_run, tmp_path, monkeypatch):
+    run = _copy(viz_town_run, tmp_path)
+    big = "x" * 5000
+
+    def fat(e):
+        for u in e.get("utterances") or []:
+            u["text"] = big
+        if isinstance(e.get("intent"), dict):
+            e["intent"]["text"] = big
+        if isinstance(e.get("trace"), dict):
+            for k, v in list(e["trace"].items()):
+                if isinstance(v, str):
+                    e["trace"][k] = big
+
+    _rewrite_events(run, fat)
+    full_conversations = len(fit_digest(load_run(run))[0]["conversations"])
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 250_000)
+    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", 1_000_000)
+    html = build_html(run)
+    digest = json.loads(_digest_part(html))
+    assert digest["meta"]["detail"] != "full"
+    assert len(html.encode()) <= 1_000_000
+    assert len(digest["conversations"]) == full_conversations
+
+
+def test_template_fill_is_literal(viz_hostile_run):
+    html = build_html(viz_hostile_run)
+    digest = json.loads(_digest_part(html))
+    assert "{{APP}}" in {a["name"] for a in digest["agents"]}
+    # the placeholder inside log data was not expanded: exactly one app script element
+    assert html.count('<script type="text/plain" id="three-src">') == 1
+    assert "\\u003c" in _digest_part(html)
+    assert html.count("const VIZ = ") == 1
+
+
+def test_hostile_text_is_inert_in_html(viz_hostile_run):
+    html = build_html(viz_hostile_run)
+    part = _digest_part(html)
+    assert "<" not in part and ">" not in part and "&" not in part
+    assert html.count("<script") == 3 and "<img" not in html
+    names = {a["name"] for a in json.loads(part)["agents"]}
+    assert "{{APP}}" in names and "<img src=x onerror=alert(1)>" in names
+
+
+def test_title_escaped(viz_hostile_run, tmp_path):
+    run = _copy(viz_hostile_run, tmp_path)
+    _rewrite_events(run, lambda e: e.update(experiment="<x>") if e.get("type") == "run_start" else None)
+    title = re.search(r"<title>(.*?)</title>", build_html(run)).group(1)
+    assert "&lt;x&gt;" in title and "<x>" not in title
+
+
+def _app_sources():
+    files = sorted(APP_DIR.glob("*.js"))
+    assert files
+    return {f.name: f.read_text(encoding="utf-8") for f in files}
+
+
+def test_no_unsafe_dom_sinks():
+    for name, src in _app_sources().items():
+        for token in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
+            assert token not in src, f"{token} in {name}"
+
+
+def test_no_unsafe_attribute_names():
+    bad = {"href", "src", "srcdoc", "style", "formaction"}
+    for name, src in _app_sources().items():
+        for m in re.finditer(r"setAttribute\(\s*([\"'])([^\"']*)\1", src):
+            attr = m.group(2).lower()
+            assert attr not in bad and not attr.startswith("on"), f"setAttribute({attr}) in {name}"
+    util = (APP_DIR / "util.js").read_text(encoding="utf-8")
+    for attr in bad:
+        assert f'"{attr}"' in util
+    assert 'startsWith("on")' in util
+
+
+def test_csp_hash_matches_app(viz_town_run):
+    html = build_html(viz_town_run)
+    csp = re.search(r'http-equiv="Content-Security-Policy" content="([^"]*)"', html).group(1)
+    app = html.rsplit("<script>", 1)[1].rsplit("</script>", 1)[0]
+    expected = base64.b64encode(hashlib.sha256(app.encode("utf-8")).digest()).decode()
+    assert f"'sha256-{expected}'" in csp
+    assert "unsafe-eval" not in csp
+    assert "default-src 'none'" in csp
+
+
+def test_app_files_load_order():
+    assert APP_FILES[0] == "util.js" and APP_FILES[-1] == "main.js"
+    util = (APP_DIR / "util.js").read_text(encoding="utf-8")
+    assert "VIZ.modules" in util and "VIZ.frameHooks" in util
+    assert util.index("VIZ.modules") < util.index("VIZ.frameHooks")
+
+
+def test_cli_viz(viz_town_run, tmp_path):
+    run = _copy(viz_town_run, tmp_path)
+    target = tmp_path / "sub" / "v.html"
+    res = CliRunner().invoke(main, ["viz", str(run), "--out", str(target)])
+    assert res.exit_code == 0, res.output
+    assert target.exists() and str(target) in res.output
+    res = CliRunner().invoke(main, ["viz", str(run)])
+    assert res.exit_code == 0 and (run / "viz.html").exists() and str(run / "viz.html") in res.output
+
+
+def test_cli_viz_not_a_run(tmp_path):
+    res = CliRunner().invoke(main, ["viz", str(tmp_path)])
+    assert res.exit_code == 2
+    assert "error:" in res.output
+
+
+def test_rerun_deletes_viz(tmp_path, smoke_dict):
+    from llm_island.config import expand_conditions, load_config
+    from llm_island.sim.runner import run_single
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(smoke_dict))
+    cfg = load_config(cfg_path)
+    cond = expand_conditions(cfg)[0]
+    out = tmp_path / "runs"
+    run = run_single(cond.config, cond.name, cfg.seeds[0], out, factor_values=cond.factor_values)
+    write_html(run)
+    assert (run / "viz.html").exists()
+    run2 = run_single(cond.config, cond.name, cfg.seeds[0], out, factor_values=cond.factor_values)
+    assert run2 == run and not (run / "viz.html").exists()
+
+
+def test_hostile_run_has_visible_planted_text(viz_hostile_run):
+    events = [json.loads(line) for line in (viz_hostile_run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    last = [e["utterances"][-1]["text"] for e in events if e.get("type") == "conversation" and e.get("utterances")]
+    assert len(last) >= 2
+    assert HOSTILE_TEXT[0] in last and HOSTILE_TEXT[7] in last

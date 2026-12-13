@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>
+{{CSS}}
+</style>
+</head>
+<body>
+<header id="header">
+<h1 id="run-title" class="logtext"></h1>
+<div id="run-end" class="logtext"></div>
+<div id="detail-note"></div>
+</header>
+<main id="main">
+<div id="stage"></div>
+<div id="bubbles"></div>
+<div id="banner"></div>
+<aside id="panel"></aside>
+<button id="overlay-toggle" type="button" hidden>Relationships</button>
+<div id="fatal" role="alert" hidden></div>
+</main>
+<footer id="controls">
+<button id="play" type="button">Play</button>
+<label>Speed <select id="speed"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option><option value="4">4x</option></select></label>
+<input id="scrub" type="range" min="0" max="0" step="1" value="0">
+<span id="tick-label"></span>
+</footer>
+<script type="application/json" id="viz-digest">{{DIGEST}}</script>
+<script type="text/plain" id="three-src">{{THREE}}</script>
+<script>{{APP}}</script>
+</body>
+</html>

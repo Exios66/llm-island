@@ -39,6 +39,7 @@ def dumps(record: Any, **kw: Any) -> str:
 
 
 DERIVED_DIRS = ("metrics", "audit")  # outputs computed from a run, stale once it is rerun
+DERIVED_FILES = ("viz.html",)
 
 
 class RunLogger:
@@ -53,6 +54,8 @@ class RunLogger:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         for name in DERIVED_DIRS:
             shutil.rmtree(self.run_dir / name, ignore_errors=True)
+        for name in DERIVED_FILES:
+            (self.run_dir / name).unlink(missing_ok=True)
         self.graph_dir = self.run_dir / "graph"
         self.graph_dir.mkdir(exist_ok=True)
         for old in self.graph_dir.glob("day_*.json"):
