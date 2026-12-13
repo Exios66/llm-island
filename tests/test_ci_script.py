@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.machinery
 import importlib.util
 import os
@@ -246,6 +247,29 @@ def test_partition_balances_by_recorded_seconds(monkeypatch):
     monkeypatch.setattr(ci, "FILE_SECONDS", {"tests/test_a.py": 10.0, "tests/test_b.py": 6.0, "tests/test_c.py": 5.0})
     assert ci._partition(files, 2) == [["tests/test_a.py", "tests/test_d.py"],
                                        ["tests/test_b.py", "tests/test_c.py"]]  # fmt: skip
+
+
+def test_partition_weighs_the_whole_browser_file_with_browser_full(monkeypatch):
+    """--browser-full runs the whole browser file: the partition weighs it with
+    BROWSER_FULL_SECONDS (measured on the whole file), not the smoke subset's FILE_SECONDS."""
+    browser = ci.VIZ_BROWSER_FILE
+    assert ci.BROWSER_FULL_SECONDS > ci.FILE_SECONDS[browser]
+    files = [browser, "tests/test_a.py", "tests/test_b.py"]
+    monkeypatch.setattr(ci, "FILE_SECONDS", {browser: 7.0, "tests/test_a.py": 10.0, "tests/test_b.py": 6.0})
+    monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 20.0)
+    # smoke: 10 | 7 + 6; whole file: 20 | 10 + 6
+    assert ci._partition(files, 2) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
+    assert ci._partition(files, 2, full=True) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
+
+
+@pytest.mark.parametrize(("flag", "full"), [("--browser", False), ("--browser-full", True)])
+def test_fast_partitions_with_the_whole_file_weight_only_for_browser_full(monkeypatch, capsys, two_cores, flag, full):
+    seen = []
+    real = ci._partition
+    monkeypatch.setattr(ci, "_partition", lambda files, jobs, full=False: seen.append(full) or real(files, jobs, full=full))
+    monkeypatch.setattr(ci, "run_processes", _fake_run([DURATIONS, DURATIONS], [0, 0]))
+    assert ci.main(["fast", flag]) == 0
+    assert seen == [full]
 
 
 def test_deep_runs_at_least_two_workers_and_passes_the_scenario_timeout(monkeypatch, tmp_path, capsys):
@@ -501,7 +525,7 @@ def test_fast_skips_browser_tests_for_unrelated_changes(monkeypatch, capsys, two
     assert ci.main(["fast", "--base", "origin/staging"]) == 0
     assert len(seen) == 2 and not any(ci.VIZ_BROWSER_FILE in cmd for cmd in seen)
     assert "tests/test_viz_build.py" in [arg for cmd in seen for arg in cmd]
-    assert "browser tests: skipped (no viz path changed; use --browser to force)" in capsys.readouterr().out
+    assert "browser tests: skipped (no viz path changed; use --browser or --browser-full to force)" in capsys.readouterr().out
 
 
 def test_fast_runs_browser_tests_when_viz_changed(monkeypatch, capsys, two_cores):
@@ -512,12 +536,90 @@ def test_fast_runs_browser_tests_when_viz_changed(monkeypatch, capsys, two_cores
     assert bases == ["abc123"]
     assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1
     out = capsys.readouterr().out
-    assert "browser tests: included (" in out and "src/llm_island/viz/app/scene.js" in out
+    assert "browser tests: included, smoke subset (" in out and "src/llm_island/viz/app/scene.js" in out
     monkeypatch.setattr(ci, "_changed_files", lambda base: ["README.md"])
     seen.clear()
     assert ci.main(["fast", "--browser"]) == 0
     assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1
-    assert "browser tests: included (--browser)" in capsys.readouterr().out
+    assert "browser tests: included, smoke subset (--browser)" in capsys.readouterr().out
+
+
+def _marker_args(cmd):
+    """The `-m` expression of a pytest command, or None."""
+    rest = cmd[3:]  # after `python -m pytest`
+    return rest[rest.index("-m") + 1] if "-m" in rest else None
+
+
+def test_fast_selects_the_smoke_subset_only_for_the_browser_part(monkeypatch, capsys, two_cores):
+    seen = []
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["README.md"])
+    monkeypatch.setattr(ci, "run_processes", _capture_run(seen))
+    assert ci.main(["fast"]) == 0  # no browser tests: no marker selection at all
+    assert all(_marker_args(cmd) is None for cmd in seen)
+    for argv in (["fast", "--browser"], ["fast", "--browser-full"]):
+        seen.clear()
+        assert ci.main(argv) == 0
+        assert sum(cmd.count(ci.VIZ_BROWSER_FILE) for cmd in seen) == 1, argv  # --browser-full implies it
+    out = capsys.readouterr().out
+    assert "included, smoke subset (--browser)" in out and "included, full file (--browser-full)" in out
+    seen.clear()
+    assert ci.main(["fast", "--browser"]) == 0
+    expr = {_marker_args(cmd) for cmd in seen}
+    # every process gets the same expression, which keeps all tests that are not browser tests
+    assert expr == {ci.SMOKE_SELECT} == {f"{ci.SMOKE_MARK} or not {ci.BROWSER_MARK}"}
+    seen.clear()
+    assert ci.main(["fast", "--browser-full"]) == 0
+    assert {_marker_args(cmd) for cmd in seen} == {None}  # the whole file, unfiltered
+
+
+def test_fast_single_process_selects_smoke_subset(monkeypatch, one_core):
+    seen = []
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
+    monkeypatch.setattr(ci, "run_processes", _capture_run(seen))
+    assert ci.main(["fast", "--browser"]) == 0
+    assert _marker_args(seen[0]) == ci.SMOKE_SELECT
+    seen.clear()
+    assert ci.main(["fast", "--browser-full"]) == 0
+    assert _marker_args(seen[0]) is None
+
+
+def _browser_tests():
+    """(all test names, smoke test names, module-wide markers) of the browser file, read from its
+    source (no collection: starting a pytest to collect costs about 8 s of the fast tier)."""
+    tree = ast.parse((ci.ROOT / ci.VIZ_BROWSER_FILE).read_text())
+
+    def marks(node):
+        return {ast.unparse(d) for d in node.decorator_list}
+
+    tests = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+    smoke = {n.name for n in tests if f"pytest.mark.{ci.SMOKE_MARK}" in marks(n)}
+    module = {ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign)
+              and any(getattr(t, "id", "") == "pytestmark" for t in n.targets)}  # fmt: skip
+    return {n.name for n in tests}, smoke, module
+
+
+def test_browser_smoke_subset_is_deliberate():
+    """New browser tests are full-tier unless someone marks them browser_smoke on purpose: the
+    smoke subset must keep the availability gate and the page-load test. Only top-level `def`s
+    with a direct `@pytest.mark.browser_smoke` decorator count (no lists, aliases or classes)."""
+    every, smoke, module = _browser_tests()
+    assert smoke, "the browser smoke subset is empty"
+    assert {"test_browser_available_when_required", "test_page_loads_clean"} <= smoke
+    assert smoke < every, "deep runs more than the smoke subset"
+    # the fast tier's -m expression keeps everything that is not a browser test: that needs the
+    # module-wide marker on this file, and the markers registered (strict markers)
+    assert module == {f"pytest.mark.{ci.BROWSER_MARK}"}
+    registered = (ci.ROOT / "pyproject.toml").read_text()
+    assert f'"{ci.BROWSER_MARK}:' in registered and f'"{ci.SMOKE_MARK}:' in registered
+
+
+def test_deep_does_not_filter_the_browser_tests(monkeypatch, tmp_path):
+    calls = []
+    _fake_deep(monkeypatch, 0, 0, calls)
+    assert ci.main(["deep", "--out", str(tmp_path / "o")]) == 0
+    browser_cmd = calls[1][0]
+    assert browser_cmd == [sys.executable, "-m", "pytest", "-q", ci.VIZ_BROWSER_FILE]
+    assert _marker_args(browser_cmd) is None and "--browser-full" not in browser_cmd
 
 
 @pytest.fixture

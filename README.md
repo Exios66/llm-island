@@ -447,8 +447,9 @@ API keys.
 
 ```bash
 scripts/ci fast                          # unit tests + chaos fast tier; fails past 60 s
-scripts/ci fast --base origin/staging    # ... with the browser tests if viz paths changed since the ref
-scripts/ci fast --browser                # ... with the browser tests whatever changed
+scripts/ci fast --base origin/staging    # ... with the browser smoke subset if viz paths changed since the ref
+scripts/ci fast --browser                # ... with the browser smoke subset whatever changed
+scripts/ci fast --browser-full           # ... with the whole browser file; usually over 60 s on 2 cores, use deep
 scripts/ci deep --budget-minutes 30      # chaos deep tier from a random (printed) seed; --seed N repeats one
 scripts/ci changed --base origin/main    # prints yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change
 scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or scripts/ci changed in 7 days
@@ -483,13 +484,19 @@ scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or 
 e.g. through `NODE_PATH`). Without Node or Playwright these tests skip with a reason, unless
 `VIZ_REQUIRE_BROWSER=1` is set, which makes the skip a failure.
 
-- **Deep** always runs them, after the chaos run and whatever its result, with
+- **Deep** always runs the whole file, after the chaos run and whatever its result, with
   `VIZ_REQUIRE_BROWSER=1`: a missing Node, Playwright or Chromium fails the deep tier.
-- **Fast** runs them only when a changed path starts with `src/llm_island/viz/`,
+- **Fast** runs only the smoke subset of the file (the tests marked `browser_smoke`: the
+  availability gate, the page load under the CSP, and the agent playback checks, two Chromium
+  launches), and only when a changed path starts with `src/llm_island/viz/`,
   `tests/test_viz_`, `tests/viz_` or `tests/fixtures/viz_`, or is `tests/conftest.py` (it defines
-  their fixtures); when the changed files cannot be listed; or with `--browser`. Changes are
+  their fixtures); when the changed files cannot be listed; or with `--browser`. `--browser-full`
+  runs the whole file in fast (every browser test) and implies including it; it keeps the 60 s
+  budget and usually goes over it on 2 cores, so use `scripts/ci deep` for full browser coverage. Changes are
   compared with `--base REF`, or without it with `HEAD` (uncommitted changes). It prints
-  `browser tests: included (<why>)` or `browser tests: skipped (...)`. All other tests always run.
+  `browser tests: included, smoke subset (<why>)`, `browser tests: included, full file (<why>)` or
+  `browser tests: skipped (...)`. All other tests always run. A new browser test is full-tier only
+  until it is marked `@pytest.mark.browser_smoke` on purpose.
 
 **When to run them.** The repository ships no hosted-CI configuration and does not use GitHub
 Actions: run `scripts/ci` yourself, from a git hook, or from any CI service you choose, following
@@ -497,7 +504,7 @@ this guidance:
 
 - Fast tier on pull requests and on pushes to the default branch only. Skip it when
   `scripts/ci changed --base <merge base>` prints `no` (docs-only changes); otherwise run
-  `scripts/ci fast --base <merge base>`, so the browser tests run when viz paths changed. Cancel
+  `scripts/ci fast --base <merge base>`, so the browser smoke subset runs when viz paths changed. Cancel
   superseded runs of the same branch.
 - Pushes to feature branches trigger nothing; run `scripts/ci fast` yourself before pushing.
 - Deep tier weekly and on demand. A scheduled run first calls `scripts/ci should-deep --since 7d`

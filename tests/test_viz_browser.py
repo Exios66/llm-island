@@ -22,6 +22,10 @@ from viz_support import (
 
 from llm_island.viz.build import embed_json, write_html
 
+# Every test here is a viz_browser test. The ones also marked browser_smoke are all the fast tier
+# runs (scripts/ci fast); deep, and fast --browser-full, run the whole file.
+pytestmark = pytest.mark.viz_browser
+
 KINDS = {"home", "workplace", "civic", "commercial", "group_venue"}
 WEBGL_MESSAGE = "WebGL is not available in this browser; the replay needs WebGL."
 NO_WEBGL = """
@@ -165,6 +169,7 @@ def _expected_slot(k: int, n: int) -> tuple[float, float]:
     return r * math.cos(a), c + r * math.sin(a)
 
 
+@pytest.mark.browser_smoke
 def test_browser_available_when_required():
     if os.environ.get("VIZ_REQUIRE_BROWSER") != "1":
         pytest.skip("VIZ_REQUIRE_BROWSER is not 1")
@@ -172,6 +177,7 @@ def test_browser_available_when_required():
 
 
 @needs_browser
+@pytest.mark.browser_smoke
 def test_page_loads_clean(viz_town_run, tmp_path):
     """Under the enforced CSP: the app script's hash is accepted (else vizTest never exists and
     wait_ready fails), three.js loads from its blob: URL (revision), and a frame is rendered."""
@@ -422,11 +428,18 @@ BEHIND_CHECK = """
 })()
 """
 
+# Per agent: its point on screen, and whether its sprite is drawn (after the frames before this
+# step): visible with every ancestor, an opaque material with a texture, a non-zero scale, and
+# placed at agentWorld. Checked against the pixels the sprites cover, not only the positions.
 SCREEN_CHECK = """
 (() => {
   const c = document.querySelector("#stage canvas").getBoundingClientRect();
+  const drawn = (s) => { let o = s; while (o) { if (!o.visible) return false; o = o.parent; }
+    const m = s.material; return m.visible && m.opacity > 0 && Boolean(m.map) && s.scale.x > 0 && s.scale.y > 0; };
   return JSON.stringify({ rect: [c.left, c.top, c.right, c.bottom],
-    pts: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentScreen(a)) });
+    pts: Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentScreen(a)),
+    sprites: VIZ.digest.agents.map((g, a) => { const s = VIZ.world.scene.getObjectByName("agent:" + g.id);
+      return s ? [drawn(s), [s.position.x, s.position.y, s.position.z], vizTest.agentWorld(a)] : null; }) });
 })()
 """
 
@@ -524,6 +537,7 @@ def agents_page(viz_town_run, tmp_path_factory):
 
 
 @needs_browser
+@pytest.mark.browser_smoke
 def test_agent_count(agents_page):
     assert_clean(agents_page["out"])
     r = agents_page["r"]
@@ -539,6 +553,7 @@ def test_sprite_width_fits_slot_spacing(agents_page):
 
 
 @needs_browser
+@pytest.mark.browser_smoke
 def test_play_pause_scrub(agents_page):
     assert_clean(agents_page["out"])
     r, digest, t_move = agents_page["r"], agents_page["digest"], agents_page["t_move"]
@@ -561,6 +576,13 @@ def test_play_pause_scrub(agents_page):
         assert (pt is None) == (row["loc"][a] is None)
         if pt is not None:
             assert left <= pt[0] <= right and top <= pt[1] <= bottom, (a, pt, screen["rect"])
+    # and each located agent's sprite is drawn there (a regression hiding the sprites fails here)
+    for a, sprite in enumerate(screen["sprites"]):
+        assert sprite is not None, a
+        drawn, at, world = sprite
+        assert drawn is (row["loc"][a] is not None), (a, sprite)
+        if drawn:
+            assert at == pytest.approx(world), (a, at, world)
     # agentScreen is null behind the camera and past the far plane, not a mirrored point
     behind = json.loads(r["behind"])
     assert row["loc"][0] is not None

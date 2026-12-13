@@ -36,8 +36,11 @@ include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "--strict-markers"
 markers = [
     "chaos_fast: the fast chaos tier (regression corpus replay and fixed-seed sample)",
+    "viz_browser: every test in tests/test_viz_browser.py (set once, module-wide)",
+    "browser_smoke: the browser tests the fast tier runs (scripts/ci fast); deep runs them all",
 ]
 
 [tool.ruff]
