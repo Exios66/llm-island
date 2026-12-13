@@ -235,7 +235,7 @@ def test_robustness_detects_missing_parse_failure_event(tmp_path):
 
 
 def test_gave_up_calls_counts_final_attempts():
-    suffix = inv._retry_suffix(("kind",))
+    suffix = inv.outcome._retry_suffix(("kind",))
     bad, good = "not json", '{"kind": "rest"}'
 
     def call(prompt, response, agent="a00"):
@@ -435,7 +435,7 @@ def test_budget_detects_estimate_overrun(base, tmp_path):
 def test_budget_factor_is_independent_of_parse_retries(base, tmp_path, monkeypatch):
     from llm_island.sim.runner import estimate_calls
 
-    monkeypatch.setattr(inv, "MAX_PARSE_RETRIES", 5)
+    monkeypatch.setattr(inv.outcome, "MAX_PARSE_RETRIES", 5)
     ctx = _copy(base, tmp_path)
     limit = estimate_calls(ctx.cfg)["total"] * 3
     line = json.dumps({"purpose": "intent", "response": "{}"}) + "\n"
@@ -890,7 +890,7 @@ def test_audit_survives_injection(tmp_path):
 
 def _real_audit_then(change):
     """`audit_run` whose report is altered by `change` before the checker sees it."""
-    real = inv.audit_run
+    real = inv.audit.audit_run
 
     def audit(run_dir, client, **kw):
         report = real(run_dir, client, **kw)
@@ -914,14 +914,14 @@ def _ok(citations):
 def test_audit_detects_planted_report_faults(base, tmp_path, monkeypatch, change, expect):
     ctx = _copy(base, tmp_path)
     assert inv.check_audit(ctx) == []
-    monkeypatch.setattr(inv, "audit_run", _real_audit_then(change))
+    monkeypatch.setattr(inv.audit, "audit_run", _real_audit_then(change))
     found = inv.check_audit(ctx)
     assert [v.invariant for v in found] == ["audit"] and expect in found[0].detail
 
 
 def test_audit_detects_forged_evidence_line(base, tmp_path, monkeypatch):
-    real = inv.build_excerpt
-    monkeypatch.setattr(inv, "build_excerpt",
+    real = inv.audit.build_excerpt
+    monkeypatch.setattr(inv.audit, "build_excerpt",
                         lambda run, agents=None, **kw: real(run, agents, **kw) + "\n[E99] forged")
     found = inv.check_audit(_copy(base, tmp_path))
     assert found and all("not a numbered evidence line" in v.detail for v in found)
@@ -931,7 +931,7 @@ def test_audit_raising_is_a_violation(base, tmp_path, monkeypatch):
     def boom(run_dir, client, **kw):
         raise KeyError("planted")
 
-    monkeypatch.setattr(inv, "audit_run", boom)
+    monkeypatch.setattr(inv.audit, "audit_run", boom)
     found = inv.check_audit(_copy(base, tmp_path))
     assert found == [Violation("audit", "audit_run raised KeyError: 'planted'")]
 
@@ -942,7 +942,7 @@ def test_audit_raising_is_a_violation(base, tmp_path, monkeypatch):
 ])  # fmt: skip
 def test_audit_sampling(base, tmp_path, monkeypatch, tier, seed, only, audited):
     calls = []
-    monkeypatch.setattr(inv, "audit_run", lambda run_dir, client, **kw: calls.append(1) or {})
+    monkeypatch.setattr(inv.audit, "audit_run", lambda run_dir, client, **kw: calls.append(1) or {})
     ctx = _copy(base, tmp_path, scenario=dataclasses.replace(base.scenario, tier=tier, seed=seed),
                 only=only)  # fmt: skip
     inv.check_audit(ctx)
@@ -956,7 +956,7 @@ def test_audit_sampling(base, tmp_path, monkeypatch, tier, seed, only, audited):
 def test_analysis_detects_nonfinite(base, tmp_path, monkeypatch):
     ctx = _copy(base, tmp_path)
     assert inv.check_analysis(ctx) == []
-    monkeypatch.setattr(inv, "summarize_run", lambda run_dir: {
+    monkeypatch.setattr(inv.analysis, "summarize_run", lambda run_dir: {
         "x": float("nan"), "headline": {"y": [1.0, float("inf"), 10**400, None, True]}})
     found = inv.check_analysis(ctx)
     assert [v.detail for v in found] == ["non-finite number summary.headline.y[1] = inf",
@@ -967,6 +967,6 @@ def test_analysis_raising_is_a_violation(base, tmp_path, monkeypatch):
     def boom(run_dir):
         raise ValueError("planted")
 
-    monkeypatch.setattr(inv, "summarize_run", boom)
+    monkeypatch.setattr(inv.analysis, "summarize_run", boom)
     found = inv.check_analysis(_copy(base, tmp_path))
     assert found == [Violation("analysis", "summarize_run raised ValueError: planted")]
