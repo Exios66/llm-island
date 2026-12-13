@@ -951,9 +951,12 @@ def test_structured_max_tokens_used_for_tone_and_questionnaires(smoke_dict, tmp_
 
 
 def test_structured_max_tokens_must_be_positive(smoke_dict):
-    smoke_dict["models"]["mock"]["structured_max_tokens"] = 0
-    with pytest.raises(ConfigError, match="structured_max_tokens"):
-        cfg_of(smoke_dict)
+    smoke_dict["models"]["mock"]["structured_max_tokens"] = 1
+    assert cfg_of(smoke_dict).models["mock"].structured_max_tokens == 1  # a known field
+    for bad in (0, -5):
+        smoke_dict["models"]["mock"]["structured_max_tokens"] = bad
+        with pytest.raises(ConfigError, match=rf"structured_max_tokens: .*must be >= 1, got {bad}"):
+            cfg_of(smoke_dict)
 
 
 def test_finite_budget_runs_sequentially_with_warning(smoke_dict, tmp_path, caplog):

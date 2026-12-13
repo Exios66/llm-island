@@ -149,8 +149,9 @@ def test_memory_importance_clamp_ties_and_empty_query():
     assert m.retrieve("same", 1, 2) == [b]
 
 
-def test_unknown_and_nonfinite_explicit_traits():
-    p = pop(1, personas=[{"traits": {"agreeableness": 0.5, "charisma": 0.9, "openness": float("nan")}}])
+def test_unknown_explicit_traits_kept_apart():
+    # Non-finite overrides are ConfigErrors now (see test_trait_override_outside_range_is_config_error).
+    p = pop(1, personas=[{"traits": {"agreeableness": 0.5, "charisma": 0.9}}])
     ps = generate_personas(p, MockLLM("m", 1), np.random.default_rng(0))
     assert set(ps[0].traits) == set(TRAIT_AXES)
     assert ps[0].traits["agreeableness"] == 0.5
@@ -161,7 +162,12 @@ def test_unknown_and_nonfinite_explicit_traits():
 # --- review fixes ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", [5.0, -1.5, 1.0001])
+def _short(v):
+    return str(v)[:12]
+
+
+@pytest.mark.parametrize("value", [5.0, -1.5, 1.0001, float("inf"), float("-inf"), float("nan"),
+                                   10**400, -(10**400)], ids=_short)
 def test_trait_override_outside_range_is_config_error(value):
     # model_copy skips validation, so generate_personas' own check is what raises
     p = pop(1).model_copy(update={"personas": [{"traits": {"openness": value}}]})
@@ -174,6 +180,15 @@ def test_trait_override_outside_range_rejected_by_config(smoke_dict):
 
     smoke_dict["population"]["personas"] = [{}, {"traits": {"neuroticism": -3}}]
     with pytest.raises(ConfigError, match=r"population\.personas\[1\]\.traits\.neuroticism"):
+        ExperimentConfig.model_validate(smoke_dict)
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), 10**400], ids=_short)
+def test_non_finite_or_huge_trait_rejected_by_config(smoke_dict, value):
+    from llm_island.config import ExperimentConfig
+
+    smoke_dict["population"]["personas"] = [{"traits": {"openness": value}}]
+    with pytest.raises(ConfigError, match=r"population\.personas\[0\]\.traits\.openness"):
         ExperimentConfig.model_validate(smoke_dict)
 
 
@@ -292,3 +307,48 @@ def test_concurrent_cold_starts_generate_once_and_agree(tmp_path):
     assert client.calls == 4  # one generation: 2 personas x (worldview + memories)
     assert json.loads(path.read_text())["personas"] == [p.to_dict() for p in results[0]]
     assert not list(tmp_path.glob("*.tmp"))
+
+
+class NoCalls:
+    name = "nocalls"
+
+    def complete(self, *a, **k):
+        raise AssertionError("a warm cache must not call the LLM")
+
+
+def _warm_cache(tmp_path):
+    d = tmp_path / "cache"
+    path = d / "personas.json"
+    first = load_or_generate_personas(pop(2), MockLLM("m", 1), np.random.default_rng(0), path)
+    for lock in d.glob("*.lock"):
+        lock.unlink()
+    return d, path, first
+
+
+def test_warm_cache_loads_without_taking_the_lock(tmp_path, monkeypatch):
+    from llm_island.agents import persona
+
+    d, path, first = _warm_cache(tmp_path)
+
+    def no_lock(p):
+        raise PermissionError(f"read-only: {p}")
+
+    monkeypatch.setattr(persona, "_locked", no_lock)
+    again = load_or_generate_personas(pop(2), NoCalls(), np.random.default_rng(0), path)
+    assert again == first
+    assert not list(d.glob("*.lock"))
+
+
+def test_warm_cache_loads_from_a_read_only_directory(tmp_path):
+    import os
+    import stat
+
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    d, path, first = _warm_cache(tmp_path)
+    d.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        again = load_or_generate_personas(pop(2), NoCalls(), np.random.default_rng(0), path)
+    finally:
+        d.chmod(stat.S_IRWXU)
+    assert again == first

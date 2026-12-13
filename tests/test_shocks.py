@@ -69,8 +69,22 @@ def test_scarcity_above_capacity_fills_to_capacity_only():
     w.resources.set_param("fish", capacity=25)
     ev = apply_shock(w, shock("resource_scarcity", {"resource": "fish", "quantity": 1000}), 3, rng())
     assert w.resources.state("fish")["quantity"] == 25
-    assert ev["details"]["quantity"] == 1000  # what the config asked for
+    assert ev["details"]["quantity"] == 25  # what was applied
+    assert ev["details"]["requested_quantity"] == 1000  # what the config asked for
     assert any("only 25 remain" in o[1] for ag in w.agents.values() for o in ag.obs)
+
+
+def test_scarcity_within_capacity_logs_no_requested_quantity():
+    w = make_world()
+    ev = apply_shock(w, shock("resource_scarcity", {"resource": "fish", "quantity": 3}), 3, rng())
+    assert ev["details"] == {"resource": "fish", "quantity": 3.0}
+
+
+def test_custom_set_param_zero_capacity_is_config_error():
+    w = make_world()
+    with pytest.raises(ConfigError, match=r"effects\[0\]\.capacity"):
+        apply_shock(w, shock("custom", {"text": "x", "effects": [
+            {"op": "set_param", "resource": "fish", "capacity": 0}]}), 3, rng())
 
 
 def test_job_loss():

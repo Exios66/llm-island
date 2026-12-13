@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import math
 import os
 import tempfile
 import warnings
@@ -149,9 +148,7 @@ def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Per
         traits = {a: float(matrix[i, j]) for j, a in enumerate(TRAIT_AXES)}
         unknown_traits: dict[str, float] = {}
         for k, v in (spec.pop("traits", None) or {}).items():
-            v = float(v)
-            if not math.isfinite(v):
-                continue
+            v = float(v)  # finite and in range: check_planted_traits ran above
             if k in traits:
                 traits[k] = v
             else:
@@ -296,14 +293,18 @@ def load_or_generate_personas(
 ) -> list[Persona]:
     """Personas from `cache_path` if its key matches, else generated (and cached).
 
-    Check, generation and write happen under a lock on `<cache>.lock`, so concurrent cold starts
-    (threads, or processes such as one per `--condition`) generate once and share the result.
-    The cache file is replaced atomically.
+    A matching cache is read without a lock, so a warm cache loads from a read-only directory
+    (the file is only ever replaced atomically, so a reader never sees half a write). On a miss,
+    the check, generation and write happen under a lock on `<cache>.lock`, so concurrent cold
+    starts (threads, or processes such as one per `--condition`) generate once and share the result.
     """
     key = cache_key(pop, generator_model)
     if cache_path is None:
         return generate_personas(pop, client, rng)
     cache_path = Path(cache_path)
+    cached = _read_cache(cache_path, key)
+    if cached is not None:
+        return cached
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     with _locked(cache_path):
         cached = _read_cache(cache_path, key)

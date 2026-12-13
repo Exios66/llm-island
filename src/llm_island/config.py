@@ -123,9 +123,10 @@ TRAIT_RANGE = (-1.0, 1.0)
 
 
 def check_planted_traits(personas: list[dict]) -> None:
-    """Planted trait overrides must be numbers on the trait scale (-1..1); non-finite ones are ignored.
+    """Planted trait overrides must be finite numbers on the trait scale (-1..1).
 
-    In-range values are used as given (not clamped or rounded).
+    In-range values are used as given (not clamped or rounded). The range test compares
+    without converting to float, so a huge integer is an error and not an OverflowError.
     """
     lo, hi = TRAIT_RANGE
     for i, spec in enumerate(personas):
@@ -138,8 +139,9 @@ def check_planted_traits(personas: list[dict]) -> None:
             where = f"population.personas[{i}].traits.{name}"
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ConfigError(f"{where}: expected a number in {lo:g}..{hi:g}, got {value!r}")
-            if math.isfinite(value) and not lo <= value <= hi:
-                raise ConfigError(f"{where}: {value!r} is outside the trait range {lo:g}..{hi:g}")
+            if not lo <= value <= hi:  # also false for NaN and +-inf
+                shown = repr(value) if len(str(value)) <= 30 else f"{str(value)[:20]}... ({len(str(value))} digits)"
+                raise ConfigError(f"{where}: {shown} is outside the trait range {lo:g}..{hi:g}")
 
 
 class PopulationConfig(_Strict):

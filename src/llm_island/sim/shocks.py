@@ -186,12 +186,16 @@ def _resource_scarcity(world: World, shock: ShockConfig, tick: int, rng):
     if changes:
         world.resources.set_param(name, **changes)
     st = world.resources.state(name)
+    details: dict[str, Any] = {"resource": name, **changes}
+    if "quantity" in changes and st["quantity"] != changes["quantity"]:  # clamped to capacity
+        details["quantity"] = st["quantity"]
+        details["requested_quantity"] = changes["quantity"]
     pool = [a for a in sorted(world.agents) if world.resources.eligible(a, name)]
     targets = select_targets(world, shock.targets, rng, pool)
     text = (f"Word has spread that the {name} supply is running short: only "
             f"{st['quantity']:g} remain, and it refills by {st['regen_per_day']:g} per day.")
     _tell(world, targets, tick, text, IMPORTANCE["resource_scarcity"])
-    return targets, {"resource": name, **changes}, pool
+    return targets, details, pool
 
 
 def _rumour(world: World, shock: ShockConfig, tick: int, rng):
@@ -286,8 +290,8 @@ def _custom_effect(world: World, i: int, e: Any) -> tuple:
             world.resources.state(name)
         except KeyError:
             raise ConfigError(f"{where}.resource: unknown resource {name!r}") from None
-        vals = {k: _number(e[k], f"{where}.{k}") for k in ("quantity", "regen_per_day", "capacity")
-                if k in e}
+        vals = {k: _number(e[k], f"{where}.{k}", positive=k == "capacity")
+                for k in ("quantity", "regen_per_day", "capacity") if k in e}
         if not vals:
             raise ConfigError(f"{where}: set_param needs quantity, regen_per_day or capacity")
         return op, name, vals

@@ -171,6 +171,8 @@ class ResourceSystem:
         for k, v in kw.items():
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
                 raise ValueError(f"{k} must be a finite number >= 0, got {v!r}")
+            if k == "capacity" and v == 0:  # as in ResourceConfig: a capacity is > 0
+                raise ValueError(f"capacity must be a finite number > 0, got {v!r}")
         c = self._cfg[name]
         for k, v in kw.items():
             setattr(c, k, v)

@@ -205,6 +205,7 @@ def test_resource_config_rejects_bad_numbers(smoke_dict, field, value):
 @pytest.mark.parametrize("field, value", [
     ("quantity", float("nan")), ("quantity", float("inf")), ("quantity", -1.0),
     ("regen_per_day", float("nan")), ("capacity", float("nan")), ("capacity", -1.0),
+    ("capacity", 0.0), ("capacity", 0),
 ])
 def test_set_param_rejects_bad_numbers(field, value):
     r = make()

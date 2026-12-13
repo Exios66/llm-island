@@ -142,7 +142,7 @@ population:
       name: Priya Nair
       age: 34
       occupation: nurse
-      traits: {agreeableness: 0.3, neuroticism: 0.5}   # override sampled axes; values must lie in -1..1 like sampled ones (else a ConfigError) and are used as given
+      traits: {agreeableness: 0.3, neuroticism: 0.5}   # override sampled axes; values must be finite and lie in -1..1 like sampled ones (else a ConfigError) and are used as given
       worldview: "..."
       reaction_style: "..."
       formative_memories: ["...", "..."]
@@ -163,7 +163,8 @@ resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
   - {name: club_fund, scope: group, scope_id: g00, quantity: 100}   # scope: household|workplace|group|town
   # quantity and regen_per_day are finite and >= 0; capacity (optional) is finite, > 0 and >= quantity;
-  # a shock that sets the stock above capacity (or capacity below the stock) leaves the stock at capacity
+  # a shock that sets the stock above capacity (or capacity below the stock) leaves the stock at capacity;
+  # a clamped resource_scarcity shock logs the applied `quantity` and the `requested_quantity`
 
 shocks:
   - {type: resource_scarcity, day: 5, tick: 0, targets: {fraction: 0.5}, params: {resource: garden, quantity: 30}}
@@ -201,7 +202,8 @@ Notes:
 - The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the
   instrument profile that writes personas (name, backend, `base_url`, model and temperature); a mismatch
   regenerates it. Concurrent cold starts on one cache file (for example, one process per `--condition`)
-  take a lock on `<cache>.lock`, so the population is generated once and shared.
+  take a lock on `<cache>.lock`, so the population is generated once and shared. A cache that
+  already matches is read without the lock, so it also loads from a read-only directory.
 - **`runtime.concurrency`** (default 1): with N > 1, the agents' decisions of a tick, the per-location
   narrations and the questionnaires run on N threads. Results are applied and logged in the same order
   as with 1, so `events.jsonl` and `measures.jsonl` are byte-identical for mock runs. Only the order of
@@ -230,7 +232,7 @@ scope's members, otherwise everyone. A shock that tells every eligible agent has
 | `mugging` | `item` (default `phone`), `place` | Targeted agents | Item removed from their possessions; acute personal event (paper manipulation) |
 | `resource_scarcity` | `resource` (required), `quantity`, `regen_per_day` | Targets among the resource's eligible members | Stock and/or regrowth cut; scarcity becomes public knowledge |
 | `rumour` | `claim` (required), `about` (agent id), `id` | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
-| `exclusion` | `agent`, `scope: {kind, id}` (required; a group or workplace the agent belongs or belonged to), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | Agent removed from the group/workplace and remembered as a former member; the situation is announced, not the reaction. Households and agents who never belonged are a ConfigError |
+| `exclusion` | `agent`, `scope: {kind, id}` (required; a group or workplace the agent belongs or belonged to), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | If the agent is still a member, they are removed and remembered as excluded (a former member, asked the group instruments with `former_member: true`). If they had already left (for example through a custom `remove_member`), the structure does not change and they are not recorded as excluded by this shock, though it is still announced. The situation is announced, not the reaction. Households and agents who never belonged are a ConfigError |
 | `leader_change` | `agent`, `scope: {kind, id}` (required; not households) | Members of the scope (filtered by `targets`) | Agent added to the scope if absent, installed as leader; members are told |
 | `betrayal` | `agent`, `resource`, `amount` (required) | Targets among the resource's other members (use `targets.agents` for chosen observers) | The agent secretly takes from the resource (forced, secret); observers learn of it |
 | `custom` | `text` (required), `effects: [...]` | Targeted agents | Free-text event plus optional state effects: `{op: set_param, resource, quantity/regen_per_day/capacity}`, `{op: remove_member, scope, agent}` (not households), `{op: set_leader, scope, agent}` (the new leader is added to the scope if absent) |
