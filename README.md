@@ -160,6 +160,7 @@ structure:
 resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
   - {name: club_fund, scope: group, scope_id: g00, quantity: 100}   # scope: household|workplace|group|town
+  # quantity and regen_per_day are finite and >= 0; capacity (optional) is finite and > 0
 
 shocks:
   - {type: resource_scarcity, day: 5, tick: 0, targets: {fraction: 0.5}, params: {resource: garden, quantity: 30}}
@@ -224,7 +225,7 @@ the betrayer, the rumour's subject), else the targets; see `shock_cohort` in `an
 | `exclusion` | `agent`, `scope: {kind, id}` (required), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | Agent removed from the group/workplace and remembered as a former member; the situation is announced, not the reaction |
 | `leader_change` | `agent`, `scope: {kind, id}` (required; not households) | Members of the scope (filtered by `targets`) | Agent added to the scope if absent, installed as leader; members are told |
 | `betrayal` | `agent`, `resource`, `amount` (required) | Targets among the resource's other members (use `targets.agents` for chosen observers) | The agent secretly takes from the resource (forced, secret); observers learn of it |
-| `custom` | `text` (required), `effects: [...]` | Targeted agents | Free-text event plus optional state effects: `{op: set_param, resource, quantity/regen_per_day/capacity}`, `{op: remove_member, scope, agent}`, `{op: set_leader, scope, agent}` |
+| `custom` | `text` (required), `effects: [...]` | Targeted agents | Free-text event plus optional state effects: `{op: set_param, resource, quantity/regen_per_day/capacity}`, `{op: remove_member, scope, agent}`, `{op: set_leader, scope, agent}` (the new leader is added to the scope if absent) |
 
 ## Measures reference
 

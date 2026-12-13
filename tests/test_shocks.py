@@ -140,6 +140,15 @@ def test_custom_with_effects():
     assert observed(w) == {"a7"} and ev["targets"] == ["a7"]
 
 
+def test_custom_set_leader_outsider_becomes_member():
+    w = make_world()
+    scope = {"kind": "group", "id": "g00"}
+    apply_shock(w, shock("custom", {"text": "t", "effects": [
+        {"op": "set_leader", "scope": scope, "agent": "a9"}]}), 3, rng())
+    g = w.structure.groups[0]
+    assert g.leader_id == "a9" and "a9" in g.member_ids
+
+
 def test_select_targets_fraction_deterministic():
     w = make_world()
     a = select_targets(w, {"fraction": 0.4}, np.random.default_rng(3))

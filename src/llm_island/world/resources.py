@@ -145,10 +145,13 @@ class ResourceSystem:
             members = self._members(rule.resource)
             if not members or not (set(members) & set(present_ids)):
                 continue
-            if len(rule.votes) < math.ceil(len(members) / 2):
+            # Only current members' votes count, for the quorum and for the tally.
+            current = set(members)
+            votes = [v for a, v in rule.votes.items() if a in current]
+            if len(votes) < math.ceil(len(members) / 2):
                 continue
-            yes = sum(rule.votes.values())
-            no = len(rule.votes) - yes
+            yes = sum(votes)
+            no = len(votes) - yes
             rule.status = "adopted" if yes > no else "rejected"
             if rule.status == "adopted":
                 self._adopted_order.append(rule.id)
@@ -165,6 +168,9 @@ class ResourceSystem:
         bad = set(kw) - set(SETTABLE)
         if bad:
             raise ValueError(f"cannot set {sorted(bad)}; allowed: {list(SETTABLE)}")
+        for k, v in kw.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"{k} must be a finite number >= 0, got {v!r}")
         c = self._cfg[name]
         for k, v in kw.items():
             setattr(c, k, v)

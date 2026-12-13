@@ -107,9 +107,11 @@ class SocialStructure:
             s.member_ids.sort()
 
     def set_leader(self, scope_kind: str, scope_id: str, agent_id: str) -> None:
+        """Install `agent_id` as leader, adding them to the members first if absent."""
         s = self._scope(scope_kind, scope_id)
         if not hasattr(s, "leader_id"):
             raise ValueError("households have no leader")
+        self.add_member(scope_kind, scope_id, agent_id)
         s.leader_id = agent_id
 
 

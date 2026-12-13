@@ -165,3 +165,50 @@ def test_non_finite_amounts_refused():
         assert r.contribute("a0", "well", bad, 1).reason == "invalid_amount"
         assert r.propose_rule("a0", "well", bad).reason == "invalid_amount"
     assert r.state("well")["quantity"] == 10
+
+
+def test_votes_of_removed_members_do_not_count():
+    r = make()
+    r.propose_rule("a0", "well", 2)  # a0 votes yes
+    r.vote("a1", "r00", True)
+    r._structure.remove_member("group", "g00", "a0")
+    r._structure.remove_member("group", "g00", "a1")
+    # only a2 is a member now and has not voted: no quorum among current members
+    assert r.resolve_rules({"a2"}) == []
+    assert r.rules[0].status == "pending"
+
+
+def test_removed_members_no_votes_do_not_decide():
+    r = make()
+    r.propose_rule("a0", "well", 2)  # a0 yes
+    r.vote("a1", "r00", False)
+    r.vote("a2", "r00", False)
+    r._structure.remove_member("group", "g00", "a1")
+    r._structure.remove_member("group", "g00", "a2")
+    # a0 is the only member left; the two no votes of former members are ignored
+    assert [x.status for x in r.resolve_rules({"a0"})] == ["adopted"]
+
+
+@pytest.mark.parametrize("field, value", [
+    ("quantity", float("nan")), ("quantity", float("inf")), ("quantity", -1.0),
+    ("regen_per_day", float("nan")), ("regen_per_day", -1.0),
+    ("capacity", float("nan")), ("capacity", 0.0), ("capacity", -5.0),
+])
+def test_resource_config_rejects_bad_numbers(smoke_dict, field, value):
+    from llm_island.config import ConfigError, ExperimentConfig
+
+    smoke_dict["resources"][0][field] = value
+    with pytest.raises(ConfigError, match=rf"resources\.0\.{field}"):
+        ExperimentConfig.model_validate(smoke_dict)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("quantity", float("nan")), ("quantity", float("inf")), ("quantity", -1.0),
+    ("regen_per_day", float("nan")), ("capacity", float("nan")), ("capacity", -1.0),
+])
+def test_set_param_rejects_bad_numbers(field, value):
+    r = make()
+    with pytest.raises(ValueError, match=field):
+        r.set_param("well", **{field: value})
+    assert r.state("well")["quantity"] == 10
+    assert r.take("a0", "well", 5, 1).ok and r.state("well")["quantity"] == 5

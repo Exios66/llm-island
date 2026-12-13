@@ -175,6 +175,20 @@ class ResourceConfig(_Strict):
     regen_per_day: float = 0.0
     capacity: float | None = None
 
+    @field_validator("quantity", "regen_per_day")
+    @classmethod
+    def _non_negative(cls, value: float) -> float:
+        if not (math.isfinite(value) and value >= 0):
+            raise ValueError(f"must be a finite number >= 0, got {value!r}")
+        return value
+
+    @field_validator("capacity")
+    @classmethod
+    def _positive(cls, value: float | None) -> float | None:
+        if value is not None and not (math.isfinite(value) and value > 0):
+            raise ValueError(f"must be a finite number > 0, got {value!r}")
+        return value
+
 
 KNOWN_SHOCKS = ("job_loss", "mugging", "resource_scarcity", "rumour", "exclusion",
                 "leader_change", "betrayal", "custom")
