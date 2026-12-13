@@ -10,8 +10,18 @@ body { display: flex; flex-direction: column; }
 #stage canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 #stage canvas:focus-visible { outline: 2px solid #f0b429; outline-offset: -2px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-#bubbles, #banner { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
-#banner { inset: 0 0 auto 0; text-align: center; }
+#bubbles, #banner, #floaters, #pile-labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+#banner { inset: 0 0 auto 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding-top: 8px; }
+#banner[hidden] { display: none; }
+#banner .shock { max-width: min(640px, 90%); box-sizing: border-box; padding: 6px 12px; background: rgba(120, 18, 18, 0.88); border: 1px solid #ff8c8c; border-radius: 6px; color: #fff; font-size: 13px; text-align: left; }
+#banner .title { font-weight: 700; font-size: 15px; }
+.bubble, .floater, .pile-label { position: absolute; left: 0; top: 0; will-change: transform; }
+.bubble[hidden], .floater[hidden], .pile-label[hidden] { display: none; }
+.bubble { max-width: 320px; box-sizing: border-box; margin: 0; padding: 4px 8px; transform-origin: 0 0; translate: -50% -100%; background: rgba(255, 255, 255, 0.95); color: #14181d; border-radius: 8px; font-size: 12px; line-height: 1.3; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
+.floater { translate: -50% -100%; font-weight: 700; font-size: 13px; text-shadow: 0 0 3px #000, 0 0 2px #000; }
+.floater.gain { color: #7dff9a; }
+.floater.loss { color: #ffb09a; }
+.pile-label { translate: -50% -100%; padding: 1px 6px; background: rgba(16, 22, 28, 0.8); border-radius: 4px; font-size: 12px; pointer-events: none; }
 #panel { position: absolute; top: 0; right: 0; bottom: 0; width: 320px; max-width: 90%; overflow-y: auto; background: rgba(23, 32, 41, 0.94); border-left: 1px solid #2a3846; padding: 8px 12px; box-sizing: border-box; }
 #panel:empty { display: none; }
 #overlay-toggle { position: absolute; left: 8px; bottom: 8px; }

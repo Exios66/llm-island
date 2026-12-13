@@ -666,8 +666,8 @@
     fitToStage(stage);
 
     // When the shown tick changes: the sky takes that tick's logged hour (noon when it has none,
-    // as before any tick), and the text summary names the tick and, once the agents module is
-    // loaded, where the agents are.
+    // as before any tick), and the text summary names the tick and, once the agents and social
+    // modules are loaded, where the agents are and the conversations, shocks and rule signs.
     const ticks = Array.isArray(digest.ticks) ? digest.ticks : [];
     let shown = null;
     VIZ.frameHooks.push((t) => {
@@ -677,7 +677,8 @@
         const row = ticks[t];
         VIZ.setSky(row && finite(row.hour) ? row.hour : 12);
         const agents = typeof VIZ.describeAgents === "function" ? VIZ.describeAgents(t) : "";
-        summary.textContent = describe(digest, row) + (agents ? " " + agents : "");
+        const social = typeof VIZ.describeSocial === "function" ? VIZ.describeSocial(t) : "";
+        summary.textContent = [describe(digest, row), agents, social].filter((x) => x).join(" ");
       }
       VIZ.orbit.update();
     });
