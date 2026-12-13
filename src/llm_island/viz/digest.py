@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from llm_island.analysis.load import shock_cohort
+from llm_island.analysis.load import NEGATIVE_AFFECT, POSITIVE_AFFECT, shock_cohort
 from llm_island.sim.tone import LABELS
 
 DIGEST_VERSION = 1
@@ -25,6 +25,7 @@ NAME_MAX = 80
 ERROR_MAX = 400
 DETAILS_MIN = 120
 DETAILS_MAX_DEPTH = 32
+DEEP_MARKER = f"… (nested deeper than {DETAILS_MAX_DEPTH} levels)"
 
 _FREE_TEXT_KEYS = ("text", "claim", "item", "place")
 _TIME_RE = re.compile(r"(\d{1,2}):(\d{2})")
@@ -162,13 +163,15 @@ def clip_details(shock_type: str, details: object, detail: str) -> object:
 
     def walk(value: object, free: bool, depth: int) -> object:
         if isinstance(value, (dict, list)) and depth >= DETAILS_MAX_DEPTH:
-            return "…"  # too deep to show: a visible clip marker, not the value
+            return DEEP_MARKER  # too deep to show: a visible clip marker, not the value
         if isinstance(value, dict):
             return {k: walk(v, k in keys, depth + 1) for k, v in value.items()}
         if isinstance(value, list):
             return [walk(v, free, depth + 1) for v in value]
         if free and isinstance(value, str):
             return clip(value, limit)
+        if isinstance(value, float) and not math.isfinite(value):
+            return None  # NaN/Infinity (json.loads accepts them) must not reach the embedded JSON
         return value
 
     return walk(details, False, 0)
@@ -215,6 +218,77 @@ def _finite(x: object) -> object:
         return x if math.isfinite(x) else None
     except (OverflowError, TypeError, ValueError):  # an int too large for a float
         return None
+
+
+def _num(x: object) -> float | None:
+    """A finite number as a float, else `None`."""
+    v = _finite(x)
+    return None if v is None else float(v)
+
+
+def _str(x: object, limit: int = NAME_MAX) -> str | None:
+    """A clipped string; anything that is not a string counts as absent."""
+    return clip(x, limit) if isinstance(x, str) else None
+
+
+def _pct(x: object) -> int | None:
+    v = _num(x)
+    if v is None or not math.isfinite(v * 100):
+        return None
+    return round(v * 100)
+
+
+def _scrub(value: object, depth: int = 0) -> object:
+    """Non-finite floats become `None` everywhere, so `allow_nan=False` embedding cannot fail."""
+    if isinstance(value, dict):
+        if depth >= DETAILS_MAX_DEPTH:
+            return DEEP_MARKER
+        return {k: _scrub(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        if depth >= DETAILS_MAX_DEPTH:
+            return DEEP_MARKER
+        return [_scrub(v, depth + 1) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _thought(trace: object, limit: int) -> dict:
+    """The typed, clipped inner-state keys of a decision trace that are present and valid."""
+    if not isinstance(trace, dict):
+        return {}
+    out: dict = {}
+    appraisal = trace.get("appraisal")
+    if isinstance(appraisal, dict):
+        emotion = appraisal.get("emotion")
+        if isinstance(emotion, str) and emotion:
+            out["emotion"] = clip(emotion, limit)
+        valence = _num(appraisal.get("valence"))
+        if valence is not None:
+            out["valence"] = valence
+    for src, dst in (
+        ("self_perception", "self"),
+        ("situation_perception", "situation"),
+        ("assessment", "assessment"),
+    ):
+        text = trace.get(src)
+        if isinstance(text, str) and text:
+            out[dst] = clip(text, limit)
+    return out
+
+
+def _mood(scores: object) -> float | None:
+    """Positive minus negative affect on the 1-7 scale, scaled to [-1, 1]; `None` if unscorable."""
+    if not isinstance(scores, dict):
+        return None
+    means = []
+    for names in (POSITIVE_AFFECT, NEGATIVE_AFFECT):
+        vals = [v for v in (_num(scores.get(n)) for n in names) if v is not None]
+        if not vals:
+            return None
+        means.append(sum(vals) / len(vals))
+    m = (means[0] - means[1]) / 6
+    return round(m, 3) if math.isfinite(m) else None
 
 
 def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = None) -> dict:
@@ -380,6 +454,122 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         if end_event
         else None
     )
+    keep_thoughts = detail in ("full", "short_text")
+    actions: dict = {}
+    parse_failed: set = set()
+    for e in events:
+        if e.get("type") == "action":
+            k = _key(e.get("agent_id"), e.get("tick"))
+            if k is not None:
+                actions.setdefault(k, e)
+        elif e.get("type") == "parse_failure" and e.get("purpose") == "intent":
+            k = _key(e.get("agent_id"), e.get("tick"))
+            if k is not None:
+                parse_failed.add(k)
+
+    decisions = []
+    for e in events:
+        agent = e.get("agent_id")
+        if e.get("type") != "decision" or not isinstance(agent, str) or agent not in index:
+            continue
+        intent = e.get("intent") if isinstance(e.get("intent"), dict) else {}
+        k = _key(agent, e.get("tick"))
+        action = actions.get(k) if k is not None else None
+        target = intent.get("target")
+        vote = intent.get("vote")
+        ok = action.get("ok") if action else None
+        decisions.append(
+            {
+                "t": e.get("tick"),
+                "a": index[agent],
+                "kind": _str(intent.get("kind")),
+                "text": _text(intent.get("text"), limit),
+                "dest": _str(intent.get("destination")),
+                "target": index.get(target) if isinstance(target, str) else None,
+                "res": _str(intent.get("resource")),
+                "amt": _num(intent.get("amount")),
+                "cap": _num(intent.get("cap")),
+                "rule": _str(intent.get("rule_id")),
+                "vote": vote if isinstance(vote, bool) else None,
+                "pf": k is not None and k in parse_failed,
+                "ok": ok if isinstance(ok, bool) else None,
+                "reason": _str(action.get("reason")) if action else None,
+                "thought": _thought(e.get("trace"), limit) if keep_thoughts else {},
+            }
+        )
+
+    reflections = []
+    if keep_thoughts:
+        for e in events:
+            agent = e.get("agent_id")
+            if e.get("type") == "reflection" and isinstance(agent, str) and agent in index:
+                reflections.append({"t": e.get("tick"), "a": index[agent], "text": _text(e.get("text"), limit)})
+
+    mood = []
+    for r in run.measures:
+        agent, t = r.get("agent_id"), _finite(r.get("tick"))
+        if r.get("instrument") != "esm_affect" or not isinstance(agent, str) or agent not in index or t is None:
+            continue
+        m = _mood(r.get("scores"))
+        if m is not None:
+            mood.append([t, index[agent], m])
+
+    last_tick: dict[int, float] = {}
+    for e in tick_events:
+        day, t = e.get("day"), _finite(e.get("tick"))
+        if isinstance(day, int) and not isinstance(day, bool) and t is not None:
+            last_tick[day] = max(t, last_tick.get(day, t))
+    graph = []
+    for day in sorted(run.graphs):
+        if day not in last_tick:
+            continue
+        edges = []
+        for edge in _as_list(run.graphs[day].get("edges")):
+            if not isinstance(edge, dict):
+                continue
+            src, dst = edge.get("source"), edge.get("target")
+            affinity, trust = _pct(edge.get("affinity")), _pct(edge.get("trust"))
+            if isinstance(src, str) and isinstance(dst, str) and src in index and dst in index and affinity is not None and trust is not None:
+                edges.append([index[src], index[dst], affinity, trust, _finite(edge.get("familiarity"))])
+        graph.append({"day": day, "from_t": last_tick[day], "edges": edges})
+
+    resources = _resources(run, events, index)
+
+    rules = []
+    for e in events:
+        if e.get("type") != "rule" or not isinstance(e.get("event"), str) or not isinstance(e.get("rule_id"), str):
+            continue
+        proposer = e.get("proposer_id")
+        rules.append(
+            {
+                "t": e.get("tick"),
+                "event": _str(e["event"]),
+                "loc": _str(e.get("location_id")),
+                "id": _str(e["rule_id"]),
+                "resource": _str(e.get("resource")),
+                "cap": _num(e.get("max_take_per_agent_per_day")),
+                "proposer": index.get(proposer) if isinstance(proposer, str) else None,
+            }
+        )
+
+    votes = []
+    for e in events:
+        if e.get("type") != "action" or e.get("kind") != "vote" or e.get("ok") is not True:
+            continue
+        intent = e.get("intent") if isinstance(e.get("intent"), dict) else {}
+        agent = e.get("agent_id")
+        rule_id = e.get("rule_id") if isinstance(e.get("rule_id"), str) else intent.get("rule_id")
+        if isinstance(agent, str) and agent in index and isinstance(rule_id, str) and isinstance(intent.get("vote"), bool):
+            votes.append(
+                {
+                    "t": e.get("tick"),
+                    "a": index[agent],
+                    "rule": _str(rule_id),
+                    "yes": intent["vote"],
+                    "loc": _str(e.get("location_id")),
+                }
+            )
+
     digest = {
         "v": DIGEST_VERSION,
         "meta": {
@@ -399,7 +589,91 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         "ticks": ticks,
         "conversations": conversations,
         "shocks": shocks,
+        "decisions": decisions,
+        "reflections": reflections,
+        "mood": mood,
+        "graph": graph,
+        "resources": resources,
+        "rules": rules,
+        "votes": votes,
     }
     if layout is not None:
         digest["layout"] = layout
-    return digest
+    return _scrub(digest)
+
+
+def _resources(run: RunFiles, events: list[dict], index: dict[str, int]) -> list[dict]:
+    """Per-resource stock history: logged states, shock-reported stock, ledger, configured initial."""
+    out: dict[str, dict] = {}
+
+    def entry(name: str) -> dict:
+        return out.setdefault(
+            name,
+            {
+                "name": name,
+                "scope": None,
+                "scope_id": None,
+                "initial": None,
+                "init_capacity": None,
+                "states": [],
+                "shock_stock": [],
+                "ledger": [],
+            },
+        )
+
+    config = run.config.get("resources") if run.config else None
+    for r in _as_list(config):
+        if isinstance(r, dict) and isinstance(r.get("name"), str):
+            e = entry(clip(r["name"], NAME_MAX))
+            e["scope"], e["scope_id"] = _str(r.get("scope")), _str(r.get("scope_id"))
+            e["initial"], e["init_capacity"] = _num(r.get("quantity")), _num(r.get("capacity"))
+
+    for r in run.resources:
+        name, t = r.get("resource"), _finite(r.get("tick"))
+        if not isinstance(name, str) or t is None:
+            continue
+        name = clip(name, NAME_MAX)
+        if r.get("type") == "state":
+            quantity = _num(r.get("quantity"))
+            if quantity is None:
+                continue
+            e = entry(name)
+            if e["scope"] is None:
+                e["scope"], e["scope_id"] = _str(r.get("scope")), _str(r.get("scope_id"))
+            e["states"].append([t, quantity, _num(r.get("capacity")), _num(r.get("cap"))])
+        elif r.get("type") == "ledger":
+            agent, amount = r.get("agent_id"), _num(r.get("amount"))
+            if isinstance(agent, str) and agent in index and amount is not None and isinstance(r.get("op"), str):
+                entry(name)["ledger"].append([t, index[agent], _str(r["op"]), amount, r.get("secret") is True])
+
+    def latest(e: dict, t: float) -> float | None:
+        points = [(s[0], 0, s[1]) for s in e["states"] if s[0] <= t]
+        points += [(s[0], 1, s[1]) for s in e["shock_stock"] if s[0] <= t]
+        return max(points)[2] if points else None
+
+    for ev in events:
+        if ev.get("type") != "shock" or not isinstance(ev.get("details"), dict):
+            continue
+        t, details = _finite(ev.get("tick")), ev["details"]
+        if t is None:
+            continue
+        effects: list[dict] = []
+        if ev.get("shock_type") == "resource_scarcity":
+            effects = [{"resource": details.get("resource"), "quantity": details.get("quantity")}]
+        elif ev.get("shock_type") == "custom":
+            effects = [
+                x for x in _as_list(details.get("effects")) if isinstance(x, dict) and x.get("op") == "set_param"
+            ]
+        for x in effects:
+            if not isinstance(x.get("resource"), str):
+                continue
+            e = entry(clip(x["resource"], NAME_MAX))
+            quantity, capacity = _num(x.get("quantity")), _num(x.get("capacity"))
+            if quantity is not None:
+                point = quantity if capacity is None else min(quantity, capacity)
+                e["shock_stock"].append([t, point, False])
+            elif capacity is not None:
+                before = latest(e, t)
+                if before is not None and before > capacity:
+                    e["shock_stock"].append([t, capacity, True])
+    return [out[name] for name in sorted(out)]
