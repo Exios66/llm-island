@@ -25,10 +25,13 @@ STOCK_TOLERANCE = 1e-6
 _EPS = sys.float_info.epsilon
 
 
-def _rounding(magnitude: float, operations: int) -> float:
-    """A bound on the rounding error of `operations` float additions whose operands and partial
-    sums are at most `magnitude` in size (each rounds by at most half an ulp of its result)."""
-    return operations * _EPS * magnitude if math.isfinite(magnitude) else 0.0
+def _rounding(sizes: list[float], operations: int) -> float:
+    """A bound on the rounding error of `operations` float additions of operands of the given
+    sizes: no partial sum exceeds the sum of the sizes (same-sign flows stack, so it can be far
+    larger than any one operand), and each addition rounds by at most half an ulp of its result.
+    Each size is scaled by epsilon before summing, so two sizes of 1e308 do not overflow."""
+    bound = operations * sum(_EPS * size for size in sizes)
+    return bound if math.isfinite(bound) else 0.0
 
 
 def _stock_set(shock: dict) -> set:
@@ -57,11 +60,11 @@ def check_resources(ctx: RunContext) -> list[Violation]:
       capacity, then the ledger's takes (forced ones included) and contributions apply at
       their recorded, applied amounts. So
       `q_next == min(capacity, q_prev + regen) - takes + contributions`, within 1e-6 plus
-      the rounding of those float additions at the size of their largest operand (a gift of
-      1e308 to a stock of 2 rounds the 2 away; exact arithmetic is not the product's). An
-      uncapped stock whose regrowth would overflow skips it, as in the product. Days on
-      which a shock set the resource's stock or parameters (resource_scarcity, custom
-      set_param) are skipped.
+      the rounding of those float additions, bounded by the sum of their operands' sizes (a
+      gift of 1e308 to a stock of 2 rounds the 2 away; exact arithmetic is not the
+      product's). An uncapped stock whose regrowth would overflow skips it, as in the
+      product. Days on which a shock set the resource's stock or parameters
+      (resource_scarcity, custom set_param) are skipped.
 
     A run without any resource record has nothing to check and is unexercised.
     """
@@ -134,7 +137,7 @@ def check_resources(ctx: RunContext) -> list[Violation]:
                     expected = start + flows[(name, day)]
                     conservation_checks += 1
                     steps = sizes[(name, day)]
-                    slack = _rounding(max([abs(q_prev) + abs(regen), *steps]), len(steps) + 2)
+                    slack = _rounding([abs(q_prev), abs(regen), *steps], len(steps) + 2)
                     if not abs(q - expected) <= STOCK_TOLERANCE + slack:
                         found.append(f"stock not conserved: {name!r} holds {q:g} at the end of day "
                                      f"{day}, expected {expected:g} ({q_prev:g} after day {day - 1}, "

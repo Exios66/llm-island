@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import random
 import shutil
 
 import pytest
@@ -1024,7 +1025,7 @@ def _huge_flow_run(tmp_path, day2_quantity):
 @pytest.mark.parametrize("quantity, ok", [(0.0, True), (2.0, True), (1e300, False), (float("inf"), False)])
 def test_resources_conservation_allows_float_rounding_of_huge_flows(tmp_path, quantity, ok):
     # Conservation holds up to the rounding of the day's float arithmetic (relative to the
-    # largest magnitude involved), not to a fixed 1e-6: deep run seed 2820 lost 2 units this way.
+    # magnitudes involved), not to a fixed 1e-6: deep run seed 2820 lost 2 units this way.
     found = inv.check_resources(_huge_flow_run(tmp_path, quantity))
     assert (found == []) == ok, found
 
@@ -1054,3 +1055,27 @@ def test_resources_conservation_follows_regrowth_past_the_float_limit(
     found = inv.check_resources(_regrowth_run(tmp_path, capacity, quantity))
     assert (found == []) == ok, found
 
+
+def test_resources_conservation_slack_covers_many_huge_gifts_in_a_day(tmp_path):
+    # 31 gifts of about 1e300 in one day: the partial sums grow to about the sum of all the
+    # operands, so a slack scaled to the largest single operand flagged this (error/slack 1.75).
+    rng = random.Random(127695)
+    start = rng.uniform(1, 9) * 1e300
+    gifts = [rng.uniform(1, 9) * 1e300 for _ in range(31)]
+    quantity = start
+    for g in gifts:  # as ResourceSystem.contribute adds them, one at a time
+        quantity += g
+    run_dir = tmp_path / "gifts"
+    run_dir.mkdir(parents=True)
+    state = {"type": "state", "resource": "food", "scope": "town", "scope_id": None,
+             "regen_per_day": 0.0, "capacity": None, "cap": None}  # fmt: skip
+    ledger = {"type": "ledger", "day": 2, "resource": "food", "agent_id": "a00", "secret": False,
+              "forced": False, "op": "contribute"}  # fmt: skip
+    _write(run_dir / "resources.jsonl", [
+        {**state, "tick": 1, "day": 1, "quantity": start},
+        *({**ledger, "tick": 2, "amount": g} for g in gifts),
+        {**state, "tick": 3, "day": 2, "quantity": quantity},
+    ])  # fmt: skip
+    _write(run_dir / "events.jsonl", [])
+    found = inv.check_resources(RunContext(scenario=generate(BASE_SEED, "fast"), run_dir=run_dir))
+    assert found == [], found
