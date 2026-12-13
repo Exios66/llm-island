@@ -1,0 +1,30 @@
+name: smoke
+seeds: [1]
+days: 2
+models:
+  mock:
+    backend: mock
+instrument_model: mock
+population:
+  size: 6
+  mix:
+    - {fraction: 0.5, model: mock, logic: minimal}
+    - {fraction: 0.5, model: mock, logic: esa}
+structure:
+  households:
+    h1: {members: 3}
+    h2: {members: 3}
+  workplaces:
+    - {id: shop, capacity: 3}
+  groups: []
+resources:
+  - {name: food, scope: town, quantity: 100, regen_per_day: 10, capacity: 150}
+shocks:
+  - {type: scarcity, day: 2, tick: 0, targets: {resource: food}, params: {factor: 0.5}}
+measurement:
+  individual: {mood: daily}
+  group: {cohesion: twice_daily}
+  attitude_probes:
+    - {id: trust, question: "How much do you trust your neighbours?", scale: [1, 7], schedule: pre_post}
+conversation: {}
+budget: {}
