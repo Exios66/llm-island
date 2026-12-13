@@ -170,9 +170,7 @@ def clip_details(shock_type: str, details: object, detail: str) -> object:
             return [walk(v, free, depth + 1) for v in value]
         if free and isinstance(value, str):
             return clip(value, limit)
-        if isinstance(value, float) and not math.isfinite(value):
-            return None  # NaN/Infinity (json.loads accepts them) must not reach the embedded JSON
-        return value
+        return _safe_number(value)  # NaN/Infinity and overflowing ints must not reach the embedded JSON
 
     return walk(details, False, 0)
 
@@ -220,6 +218,18 @@ def _finite(x: object) -> object:
         return None
 
 
+def _safe_number(x: object) -> object:
+    """Numbers as the browser's `JSON.parse` will read them: NaN, infinities and ints too large
+    for a float (JS gives Infinity) become `None`. Large finite ints stay: they only lose
+    precision beyond 2**53, and clipping them would invent a value."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return x
+    try:
+        return x if math.isfinite(x) else None
+    except OverflowError:
+        return None
+
+
 def _num(x: object) -> float | None:
     """A finite number as a float, else `None`."""
     v = _finite(x)
@@ -250,14 +260,14 @@ def _scrub(root: object) -> object:
                 child = fresh(v)
                 stack.append((v, child))
             else:
-                child = None if isinstance(v, float) and not math.isfinite(v) else v
+                child = _safe_number(v)
             if isinstance(dst, dict):
                 dst[k] = child
             else:
                 dst.append(child)
     if isinstance(root, (dict, list)):
         return result[0]
-    return None if isinstance(root, float) and not math.isfinite(root) else root
+    return _safe_number(root)
 
 
 def _thought(trace: object, limit: int) -> dict:
@@ -634,14 +644,18 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
 
 
 def _resources(run: RunFiles, events: list[dict], index: dict[str, int]) -> list[dict]:
-    """Per-resource stock history: logged states, shock-reported stock, ledger, configured initial."""
+    """Per-resource stock history: logged states, shock-reported stock, ledger, configured initial.
+
+    Resources are keyed by their full name (`id`); `name` is the clipped display label.
+    """
     out: dict[str, dict] = {}
 
     def entry(name: str) -> dict:
         return out.setdefault(
             name,
             {
-                "name": name,
+                "id": name,
+                "name": clip(name, NAME_MAX),
                 "scope": None,
                 "scope_id": None,
                 "initial": None,
@@ -652,10 +666,9 @@ def _resources(run: RunFiles, events: list[dict], index: dict[str, int]) -> list
             },
         )
 
-    config = run.config.get("resources") if run.config else None
-    for r in _as_list(config):
+    for r in _as_list(run.config.get("resources") if run.config else None):
         if isinstance(r, dict) and isinstance(r.get("name"), str):
-            e = entry(clip(r["name"], NAME_MAX))
+            e = entry(r["name"])
             e["scope"], e["scope_id"] = _str(r.get("scope")), _str(r.get("scope_id"))
             e["initial"], e["init_capacity"] = _num(r.get("quantity")), _num(r.get("capacity"))
 
@@ -663,7 +676,6 @@ def _resources(run: RunFiles, events: list[dict], index: dict[str, int]) -> list
         name, t = r.get("resource"), _tick(r.get("tick"))
         if not isinstance(name, str) or t is None:
             continue
-        name = clip(name, NAME_MAX)
         if r.get("type") == "state":
             quantity = _num(r.get("quantity"))
             if quantity is None:
@@ -677,34 +689,56 @@ def _resources(run: RunFiles, events: list[dict], index: dict[str, int]) -> list
             if isinstance(agent, str) and agent in index and amount is not None and isinstance(r.get("op"), str):
                 entry(name)["ledger"].append([t, index[agent], _str(r["op"]), amount, r.get("secret") is True])
 
-    def latest(e: dict, t: float) -> float | None:
-        points = [(s[0], 0, s[1]) for s in e["states"] if s[0] <= t]
-        points += [(s[0], 1, s[1]) for s in e["shock_stock"] if s[0] <= t]
-        return max(points)[2] if points else None
+    # Timeline per resource, ordered (tick, phase, n): a tick's shocks run at its start
+    # (sim/game_master.py:146-148), in event then effect order (sim/shocks.py:363-366); the
+    # day-end state rows are written at its end (game_master.py:660-663).
+    stock_pts: dict[str, list[tuple]] = {}
+    cap_pts: dict[str, list[tuple]] = {}
+    for name, e in out.items():
+        stock_pts[name] = [((s[0], 1, 0), s[1]) for s in e["states"]]
+        cap_pts[name] = [((s[0], 1, 0), s[2]) for s in e["states"]]
+        if e["init_capacity"] is not None:
+            cap_pts[name].append(((-1, 0, 0), e["init_capacity"]))
 
+    def before(points: list[tuple], key: tuple) -> object:
+        earlier = [p for p in points if p[0] < key]
+        return max(earlier, key=lambda p: p[0])[1] if earlier else None
+
+    n = 0
     for ev in events:
         if ev.get("type") != "shock" or not isinstance(ev.get("details"), dict):
             continue
         t, details = _tick(ev.get("tick")), ev["details"]
         if t is None:
             continue
-        effects: list[dict] = []
-        if ev.get("shock_type") == "resource_scarcity":
-            effects = [{"resource": details.get("resource"), "quantity": details.get("quantity")}]
-        elif ev.get("shock_type") == "custom":
-            effects = [
-                x for x in _as_list(details.get("effects")) if isinstance(x, dict) and x.get("op") == "set_param"
-            ]
+        logged = ev.get("shock_type") == "resource_scarcity"  # its quantity is already the clamped stock
+        effects = [{"resource": details.get("resource"), "quantity": details.get("quantity")}] if logged else []
+        if ev.get("shock_type") == "custom":
+            effects = [x for x in _as_list(details.get("effects")) if isinstance(x, dict) and x.get("op") == "set_param"]
         for x in effects:
             if not isinstance(x.get("resource"), str):
                 continue
-            e = entry(clip(x["resource"], NAME_MAX))
+            n += 1
+            key = (t, 0, n)
+            name = x["resource"]
+            e = entry(name)
+            stock_pts.setdefault(name, [])
+            cap_pts.setdefault(name, [])
             quantity, capacity = _num(x.get("quantity")), _num(x.get("capacity"))
+            if capacity is not None:
+                effective = capacity
+            else:
+                known = before(cap_pts[name], key)
+                effective = known if isinstance(known, float) else None
             if quantity is not None:
-                point = quantity if capacity is None else min(quantity, capacity)
-                e["shock_stock"].append([t, point, False])
+                point = quantity if effective is None else min(quantity, effective)
+                e["shock_stock"].append([t, point, point != quantity and not logged])
+                stock_pts[name].append((key, point))
             elif capacity is not None:
-                before = latest(e, t)
-                if before is not None and before > capacity:
+                latest = before(stock_pts[name], key)
+                if isinstance(latest, float) and latest > capacity:
                     e["shock_stock"].append([t, capacity, True])
+                    stock_pts[name].append((key, capacity))
+            if capacity is not None:
+                cap_pts[name].append((key, capacity))
     return [out[name] for name in sorted(out)]

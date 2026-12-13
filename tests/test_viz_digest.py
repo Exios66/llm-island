@@ -818,7 +818,7 @@ def test_shock_stock_clamp_derived(viz_town_run, tmp_path):
     assert food_of(d)["shock_stock"] == [[8, 30.0, False]]
     # quantity + capacity: a logged point clamped by the capacity
     d = _with_custom_shock(viz_town_run, tmp_path / "e", [{"op": "set_param", "resource": "food", "quantity": 5, "capacity": 3}])
-    assert food_of(d)["shock_stock"][-1] == [20, 3.0, False]
+    assert food_of(d)["shock_stock"][-1] == [20, 3.0, True]   # requested 5, the sim clamps to 3
     d = _with_custom_shock(viz_town_run, tmp_path / "f", [{"op": "other", "resource": "food", "quantity": 5},
                                                           {"op": "set_param", "resource": 7, "quantity": 5}, "junk"])
     assert food_of(d)["shock_stock"] == [[8, 30.0, False]]
@@ -1114,3 +1114,96 @@ def test_nonfinite_ticks_in_memory_skip_records_across_keys(tmp_path):
     assert [len(d[k]) for k in ("decisions", "reflections", "rules", "conversations", "shocks", "mood")] == [0] * 6
     assert len(d["ticks"]) == 1
     json.dumps(d, allow_nan=False)
+
+
+# ---- CodeAnt #32 ------------------------------------------------------------------------
+
+
+def mem_run(tmp_path, shock_effects=(), states=(), config=None, extra_events=(), resources=()):
+    """A tiny in-memory run: one agent, ticks 0..30, state rows, custom shock effects at tick 20."""
+    events = [{"type": "tick", "tick": i, "day": 1 + i // 8, "locations": {"a00": "x"}} for i in range(31)]
+    if shock_effects:
+        events.append({"type": "shock", "shock_type": "custom", "tick": 20, "day": 3, "targets": [],
+                       "details": {"text": "x", "effects": list(shock_effects)}})
+    events += list(extra_events)
+    rows = [{"type": "state", "tick": t, "resource": "food", "quantity": q, "capacity": c, "cap": None}
+            for t, q, c in states]
+    return RunFiles(run_dir=tmp_path, events=events, resources=rows + list(resources), config=config)
+
+
+def stock(d, name="food"):
+    return next(r for r in d["resources"] if r["id"] == name)["shock_stock"]
+
+
+def test_resources_keyed_by_full_name_not_clipped_label(tmp_path):
+    a, b = "R" * 80 + "-alpha", "R" * 80 + "-beta"
+    rows = [
+        {"type": "state", "tick": 7, "resource": a, "quantity": 1, "capacity": None, "cap": None, "scope": "town"},
+        {"type": "state", "tick": 7, "resource": b, "quantity": 2, "capacity": None, "cap": None, "scope": "group",
+         "scope_id": "g1"},
+        {"type": "ledger", "tick": 3, "resource": b, "agent_id": "a00", "op": "take", "amount": 4},
+    ]
+    config = {"resources": [{"name": a, "quantity": 10}, {"name": b, "quantity": 20}]}
+    d = build_digest(mem_run(tmp_path, resources=rows, config=config))
+    by_id = {r["id"]: r for r in d["resources"]}
+    assert set(by_id) == {a, b} and len(d["resources"]) == 2
+    assert by_id[a]["states"] == [[7, 1.0, None, None]] and by_id[a]["ledger"] == [] and by_id[a]["initial"] == 10
+    assert by_id[b]["states"] == [[7, 2.0, None, None]] and len(by_id[b]["ledger"]) == 1
+    assert by_id[b]["scope"] == "group" and by_id[b]["initial"] == 20
+    assert by_id[a]["name"] == by_id[b]["name"] == "R" * 80 + "…"   # the display label is clipped
+    # control: short names are unchanged
+    d = build_digest(mem_run(tmp_path, states=[(7, 1, None)]))
+    assert d["resources"][0]["id"] == d["resources"][0]["name"] == "food"
+
+
+def test_same_tick_effects_apply_in_order(tmp_path):
+    # sim/shocks.py:363-366 applies effects in list order; world/resources.py:184-185 clamps after each
+    eff = [{"op": "set_param", "resource": "food", "quantity": 80},
+           {"op": "set_param", "resource": "food", "quantity": 20},
+           {"op": "set_param", "resource": "food", "capacity": 50}]
+    d = build_digest(mem_run(tmp_path, eff, states=[(7, 100, 150)]))
+    assert stock(d) == [[20, 80.0, False], [20, 20.0, False]]       # 20 <= 50: no clamp
+    # control: stock 80 then capacity 50 does clamp
+    d = build_digest(mem_run(tmp_path, [eff[0], eff[2]], states=[(7, 100, 150)]))
+    assert stock(d) == [[20, 80.0, False], [20, 50.0, True]]
+
+
+def test_state_row_at_the_shock_tick_is_after_the_shock(tmp_path):
+    # shocks run at the start of the tick (sim/game_master.py:146-148), states at its end (:660-663)
+    eff = [{"op": "set_param", "resource": "food", "capacity": 10}]
+    d = build_digest(mem_run(tmp_path, eff, states=[(7, 100, 150), (20, 5, 10)]))
+    assert stock(d) == [[20, 10.0, True]]                            # the clamp uses the tick-7 stock
+    d = build_digest(mem_run(tmp_path, eff, states=[(20, 100, 10)]))
+    assert stock(d) == []                                            # only a later state: nothing to clamp
+
+
+def test_custom_quantity_is_clamped_to_effective_capacity(tmp_path):
+    # world/resources.py:184-185: after setting, quantity is clamped to the capacity in force
+    def q(**kw):
+        return [{"op": "set_param", "resource": "food", **kw}]
+
+    run = lambda eff, **kw: stock(build_digest(mem_run(tmp_path, eff, **kw)))
+    assert run(q(quantity=500), states=[(7, 100, 150)]) == [[20, 150.0, True]]    # existing capacity
+    assert run(q(quantity=100), states=[(7, 100, 150)]) == [[20, 100.0, False]]   # control: fits
+    assert run(q(quantity=100, capacity=40), states=[(7, 100, 150)]) == [[20, 40.0, True]]   # own capacity
+    assert run(q(quantity=500), states=[(7, 100, None)]) == [[20, 500.0, False]]  # unbounded
+    assert run(q(quantity=500), config={"resources": [{"name": "food", "capacity": 200}]}) == [[20, 200.0, True]]
+    assert run(q(quantity=500)) == [[20, 500.0, False]]                           # no capacity known: as logged
+    # an earlier capacity effect is the capacity in force for a later one
+    eff = q(capacity=60) + q(quantity=90)
+    assert run(eff, states=[(7, 100, 150)]) == [[20, 60.0, True], [20, 60.0, True]]
+
+
+def test_huge_ints_become_none_but_large_finite_ones_stay(tmp_path):
+    big, ok = 10**400, 10**300
+    events = [{"type": "run_start", "seed": big, "factor_values": {"a": [big, ok]}},
+              {"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}},
+              {"type": "shock", "shock_type": "custom", "tick": 0, "day": 1, "targets": [],
+               "details": {"n": big, "m": ok, "l": [big]}}]
+    run = RunFiles(run_dir=tmp_path, events=events, personas=[{"id": "a00", "name": "A", "age": big}])
+    d = build_digest(run)
+    assert d["agents"][0]["age"] is None and d["meta"]["seed"] is None
+    assert d["meta"]["factor_values"] == {"a": [None, ok]}
+    assert d["shocks"][0]["details"] == {"n": None, "m": ok, "l": [None]}
+    assert clip_details("custom", {"n": big, "m": ok}, "full") == {"n": None, "m": ok}
+    assert float(json.loads(json.dumps(d))["agents"][0]["age"] or 0) == 0   # JSON.parse would give Infinity
