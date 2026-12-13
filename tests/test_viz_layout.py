@@ -9,8 +9,8 @@ from llm_island.viz.digest import build_digest, load_run
 from llm_island.viz.layout import build_layout
 
 RESOURCES = [
-    {"name": "food", "scope": "town", "scope_id": None},
-    {"name": "club_fund", "scope": "group", "scope_id": "g00"},
+    {"id": "food", "name": "food", "scope": "town", "scope_id": None},
+    {"id": "club_fund", "name": "club_fund", "scope": "group", "scope_id": "g00"},
 ]
 
 
@@ -227,18 +227,26 @@ def test_anchors(viz_town_run):
     s = {"households": [{"id": "h1", "home_id": "home_h1"}], "workplaces": [{"id": "w1", "location_id": "work_w1"}],
          "groups": [{"id": "g1", "venue_id": "clinic"}]}
     res = [
-        {"name": "a", "scope": "household", "scope_id": "h1"},
-        {"name": "b", "scope": "workplace", "scope_id": "w1"},
-        {"name": "c", "scope": "group", "scope_id": "g1"},
-        {"name": "d", "scope": "group", "scope_id": "nope"},
-        {"name": "e", "scope": "household", "scope_id": ["h1"]},
-        {"name": "f", "scope": None, "scope_id": None},
-        {"name": ["unhashable"], "scope": "town"},
+        {"id": "a", "name": "a", "scope": "household", "scope_id": "h1"},
+        {"id": "b", "name": "b", "scope": "workplace", "scope_id": "w1"},
+        {"id": "c", "name": "c", "scope": "group", "scope_id": "g1"},
+        {"id": "d", "name": "d", "scope": "group", "scope_id": "nope"},
+        {"id": "e", "name": "e", "scope": "household", "scope_id": ["h1"]},
+        {"id": "f", "name": "f", "scope": None, "scope_id": None},
+        {"id": ["unhashable"], "name": ["unhashable"], "scope": "town"},
     ]
     assert build_layout(s, res, [])["anchors"] == {
         "a": "home_h1", "b": "work_w1", "c": "clinic", "d": "town_square", "e": "town_square", "f": "town_square",
     }
-    no_market = build_layout(s, [{"name": "z", "scope": "town"}], [])
+    # two resources whose names share their first 80 characters keep two anchors, keyed by full id
+    long_a, long_b = "x" * 80 + "A", "x" * 80 + "B"
+    pair = [
+        {"id": long_a, "name": "x" * 80, "scope": "household", "scope_id": "h1"},
+        {"id": long_b, "name": "x" * 80, "scope": "group", "scope_id": "g1"},
+    ]
+    assert build_layout(s, pair, [])["anchors"] == {long_a: "home_h1", long_b: "clinic"}
+    assert build_layout(s, [{"name": "only_label", "scope": "town"}], [])["anchors"] == {}
+    no_market = build_layout(s, [{"id": "z", "name": "z", "scope": "town"}], [])
     assert no_market["anchors"] == {"z": "market"}
 
 
@@ -302,3 +310,14 @@ def test_numbers_finite_and_rounded():
     assert layout["locations"]["extra_1"]["kind"] == "home"
     # extras follow the households on the home ring
     assert layout["locations"]["extra_1"]["angle"] > layout["locations"]["home_h12"]["angle"]
+
+
+def test_layout_finite_with_hostile_numbers(viz_town_run):
+    s = structure_of(viz_town_run)
+    s["households"][0]["extra"] = float("nan")
+    s["groups"][0]["meeting_tick"] = 10**400
+    s["workplaces"][0]["workdays"] = [float("inf")]
+    layout = build_layout(s, RESOURCES, [])
+    json.dumps(layout, allow_nan=False)
+    assert build_layout(structure_of(viz_town_run), RESOURCES, [])["locations"].keys() == layout["locations"].keys()
+    assert json.dumps(build_digest(load_run(viz_town_run))["layout"], allow_nan=False)

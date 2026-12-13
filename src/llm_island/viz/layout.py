@@ -194,7 +194,7 @@ def _trees(structure: dict, locations: dict, paths: list, radius: int) -> list:
 
 
 def _anchors(structure: dict, resources: list[dict], locations: dict) -> dict:
-    """Resource name -> the location its stock is drawn at (`town_square` when unresolvable)."""
+    """Resource id -> the location its stock is drawn at (`town_square` when unresolvable)."""
     homes = {h["id"]: h["home_id"] for h in _dicts(structure.get("households"))
              if isinstance(h.get("id"), str) and isinstance(h.get("home_id"), str)}
     works = {w["id"]: w["location_id"] for w in _dicts(structure.get("workplaces"))
@@ -204,7 +204,7 @@ def _anchors(structure: dict, resources: list[dict], locations: dict) -> dict:
     table = {"household": homes, "workplace": works, "group": venue}
     out = {}
     for r in _dicts(resources):
-        name = r.get("name")
+        name = r.get("id")  # the full resource name; `name` is the clipped display label
         if not isinstance(name, str):
             continue
         scope, sid = r.get("scope"), r.get("scope_id")
