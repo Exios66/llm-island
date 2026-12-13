@@ -313,6 +313,8 @@ Rerunning into the same run directory overwrites the logs and deletes the old `m
 
 Each agent is a blocky figure in its household's colour (grey without one) with its name above it. At each logged tick it stands in front of the door of its logged location; between ticks it walks there via the square. An agent without a logged location at a tick is hidden. Its latest `esm_affect` mood tints it warm (positive) or blue (negative); before its first record it has no tint. Play/Pause, a speed of 0.5x to 8x (1x = 3 s per tick) and the tick scrubber control playback, and the sky follows each tick's logged hour.
 
+The **Quality** control in the toolbar sets how much the scene draws: *Low* has no shadows, *Medium* adds soft sun shadows (a 1024 shadow map) and *High* sharper ones (2048). It changes only the look, never what the page shows about the run. The page starts at High on a hardware WebGL renderer and at Medium on a software one (SwiftShader, llvmpipe) or when the browser does not report its renderer. Opening the page as `viz.html#quality=low` (or `medium`, `high`) overrides that once at load; nothing is remembered between openings.
+
 What else the page draws, each from one logged record (at a tick it shows only records logged at ticks up to it):
 
 - **Speech bubbles and tone arcs.** Each conversation of the shown tick plays its utterances one after another once the agents have walked. From the speaker to each other participant runs a voxel arc in the utterance's logged tone: green (warm, supportive), grey-blue (neutral), orange (dismissive), red (hostile). A **grey dashed** arc means *unrated*: there is no tone record, or the sim logged only its neutral fallback for that turn (named in a `parse_failure`). It is never shown as neutral.

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 from viz_support import (
+    ACES_FILMIC,
     assert_clean,
     browser_available,
     drive,
@@ -131,6 +132,16 @@ A11Y_CHECK = """
 """.replace("__SCRUB__", _SCRUB)
 
 
+# The quality control: a <select> labelled "Quality" in the footer controls, showing the level.
+QUALITY_CONTROL = """
+(() => {
+  const s = document.getElementById("quality-select");
+  if (!s) return null;
+  const label = s.labels.length === 1 ? s.labels[0].firstChild.textContent.trim() : null;
+  return { label, value: s.value, options: [...s.options].map((o) => o.value), inControls: Boolean(s.closest("footer#controls")) };
+})()
+"""
+
 def _digest(html: Path) -> dict:
     text = html.read_text(encoding="utf-8")
     return json.loads(text.split('id="viz-digest">', 1)[1].split("</script>", 1)[0])
@@ -140,9 +151,9 @@ def _layout(html: Path) -> dict:
     return _digest(html)["layout"]
 
 
-def _run_steps(html: Path, named: list[tuple[str, dict]]) -> tuple[dict, dict]:
+def _run_steps(html: Path, named: list[tuple[str, dict]], quality: str = "low") -> tuple[dict, dict]:
     """`drive` with named steps: (the driver's report, {name: result})."""
-    out = drive(html, [step for _, step in named])
+    out = drive(html, [step for _, step in named], quality)
     return out, dict(zip((name for name, _ in named), out["results"], strict=True))
 
 
@@ -197,9 +208,14 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": SKY_CHECK},
                        {"do": "eval", "js": KEY_CHECK},
                        {"do": "eval", "js": A11Y_CHECK},
-                       {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden, typeof VIZ.openPanel]"}])  # fmt: skip
+                       {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden, typeof VIZ.openPanel]"},
+                       {"do": "eval", "js": "vizTest.look()"},
+                       {"do": "eval", "js": QUALITY_CONTROL}])  # fmt: skip
     assert_clean(out)
     r = out["results"]
+    # opened at #quality=low (the driver's default): no shadows, no scatter
+    assert r[15] == {"quality": "low", "shadows": False, "textured": False, "scatterCount": 0}
+    assert r[16] == {"label": "Quality", "value": "low", "options": ["low", "medium", "high"], "inControls": True}
     assert r[0] is True
     assert r[1] == "170" and r[2] > 1000 and "completed" in r[3]
     assert r[4] < r[5]  # night is darker than noon (the sky follows setSky)
@@ -252,6 +268,76 @@ def test_page_loads_clean(viz_town_run, tmp_path):
             assert f"At {layout['locations'][loc_id]['name']}: {here}." in a11y[key], (loc_id, a11y[key])
         assert "more." not in a11y[key]
 
+
+# One quality switch while playing, then two frames drawn at the new level: what it reports.
+_SWITCH = """
+(async () => {
+  const ok = VIZ.setQuality(__LEVEL__);
+  __FRAMES__
+  const sun = VIZ.world.lights.sun;
+  return [ok, vizTest.look().shadows, VIZ.world.renderer.shadowMap.enabled, sun.shadow.mapSize.x,
+          VIZ.quality(), document.getElementById("quality-select").value];
+})()
+""".replace("__FRAMES__", _FRAMES)
+
+
+@needs_browser
+def test_quality_switch(viz_town_run, tmp_path):
+    """VIZ.setQuality switches shadows and the sun's shadow map in place, while playing, and keeps
+    the control in step; an unknown level changes nothing; the control switches it too."""
+    html = write_html(viz_town_run, tmp_path / "town.html")
+    switches = [(f"to_{level}", _eval(_SWITCH.replace("__LEVEL__", json.dumps(level))))
+                for level in ("high", "medium", "low", "ultra")]  # fmt: skip
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        ("play", _eval("vizTest.play(); VIZ.state.playing")),
+        *switches,
+        ("pause", _eval("vizTest.pause(); VIZ.state.playing")),
+        ("select", {"do": "select", "selector": "#quality-select", "value": "high"}),
+        ("chosen", _eval(f"(async () => {{ {_FRAMES} return [VIZ.quality(), vizTest.look().shadows, VIZ.world.renderer.shadowMap.enabled]; }})()")),
+    ])  # fmt: skip
+    assert_clean(out)
+    assert r["play"] is True and r["pause"] is False
+    assert r["to_high"] == [True, True, True, 2048, "high", "high"]
+    assert r["to_medium"] == [True, True, True, 1024, "medium", "medium"]
+    assert r["to_low"][:3] == [True, False, False] and r["to_low"][4:] == ["low", "low"]
+    assert r["to_ultra"][:3] == [False, False, False] and r["to_ultra"][4:] == ["low", "low"]  # refused: still low
+    assert r["select"] == ["high"]
+    assert r["chosen"] == ["high", True, True]
+
+
+# At the last tick (rings, piles and signs present where the run has them): the renderer's tone
+# mapping, and the toneMapped flag of every sprite and of every ring and pile mesh.
+TONE_CHECK = """
+(async () => {
+  vizTest.setTick(vizTest.nTicks() - 1);
+  __FRAMES__
+  const sprites = [], marks = [];
+  VIZ.world.scene.traverse((o) => {
+    if (o.isSprite) sprites.push([o.name, o.material.toneMapped]);
+    if (o.isMesh && /^(target-ring|about-ring|pile):/.test(o.name)) marks.push([o.name, o.material.toneMapped]);
+  });
+  return { look: vizTest.look(), toneMapping: VIZ.world.renderer.toneMapping, sprites, marks };
+})()
+""".replace("__FRAMES__", _FRAMES)
+
+
+@needs_browser
+def test_quality_hash_and_sprites_not_tone_mapped(viz_town_run, tmp_path):
+    """Opened at #quality=high: High is used, with shadows. The scene is tone mapped (ACES
+    filmic), but agent sprites, sign boards, glyphs, rings and piles are not, so their colours
+    are exactly as logged."""
+    html = write_html(viz_town_run, tmp_path / "town.html")
+    out, r = _run_steps(html, [("ready", {"do": "wait_ready"}), ("tone", _eval(TONE_CHECK))], quality="high")
+    assert_clean(out)
+    tone = r["tone"]
+    assert tone["look"]["quality"] == "high" and tone["look"]["shadows"] is True
+    assert tone["toneMapping"] == ACES_FILMIC
+    agents = [flag for name, flag in tone["sprites"] if name.startswith("agent:")]
+    assert len(agents) == len(_digest(html)["agents"])
+    assert tone["sprites"] and all(flag is False for _, flag in tone["sprites"]), tone["sprites"]
+    assert any(name.startswith("pile:") for name, _ in tone["marks"])
+    assert all(flag is False for _, flag in tone["marks"]), tone["marks"]
 
 @needs_browser
 def test_no_webgl_fallback(viz_town_run, tmp_path):
@@ -769,8 +855,10 @@ def test_zero_tick_run_page(tmp_path):
         ("calls", _eval("vizTest.setTick(3); vizTest.play(); [vizTest.tick(), VIZ.state.playing, vizTest.agentWorld(0), vizTest.agentScreen(0)]")),
         ("toggle", _eval("(() => { const b = document.getElementById('overlay-toggle'); b.click();"
                          " return [b.hidden, b.disabled, b.title, b.getAttribute('aria-label'), b.getAttribute('aria-pressed')]; })()")),
+        ("look", _eval("[vizTest.look().quality, document.getElementById('quality-select').disabled]")),
     ])  # fmt: skip
     assert_clean(out)
+    assert r["look"] == ["low", False]  # the quality control works without ticks
     # no graph snapshot logged: the overlay toggle is shown but disabled, and says why
     hidden, disabled, title, label, pressed = r["toggle"]
     assert hidden is False and disabled is True and pressed == "false"

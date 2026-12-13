@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
+from viz_support import ACES_FILMIC
 
 from llm_island.chaos.scenario import HOSTILE_TEXT
 from llm_island.cli import main
@@ -431,6 +432,47 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     webgl = "WebGL is not available in this browser; the replay needs WebGL."
     for key in ("nullContext", "rendererThrows"):
         assert out[key] == [{"error": webgl}, False, webgl], key
+
+
+# quality.js in node with the real three.js: the pure level logic (no renderer).
+_QUALITY_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, scene, quality, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({}), getElementById: () => null };
+eval([util, scene, quality].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+
+import(pathToFileURL(three).href).then((THREE) => {
+  const hashes = ["#quality=high", "#Quality=LOW", "#x=1&quality=medium", "#quality=ultra", "#quality=", "", "#qualityx=high"];
+  const names = [null, "", "Google SwiftShader", "llvmpipe (LLVM 15)", "NVIDIA GeForce RTX 3060"];
+  console.log(JSON.stringify({
+    levels: VIZ.QUALITY_LEVELS,
+    parsed: hashes.map((h) => VIZ.parseQualityHash(h)),
+    defaults: names.map((n) => VIZ.defaultQuality(n)),
+    aces: THREE.ACESFilmicToneMapping,
+  }));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_quality_logic(tmp_path):
+    """quality.js in node: `#quality=` is read case-insensitively among other hash params, junk
+    is ignored; the default is High only for a named hardware renderer, Medium for a software,
+    empty or missing (masked) one."""
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "quality_check.js"
+    script.write_text(_QUALITY_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "scene.js", "quality.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["levels"] == ["low", "medium", "high"]
+    assert out["parsed"] == ["high", "low", "medium", None, None, None, None]
+    assert out["defaults"] == ["medium", "medium", "medium", "medium", "high"]
+    assert out["aces"] == ACES_FILMIC  # the value the browser test reads off the renderer
 
 
 # agents.js in node with the real three.js (no browser, no WebGL): a fake 2D canvas, a scene

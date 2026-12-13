@@ -18,6 +18,8 @@ import pytest
 DRIVER = Path(__file__).resolve().parent / "viz_drive.js"
 ROOT = DRIVER.parent.parent
 DRIVE_TIMEOUT_S = 120
+# THREE.ACESFilmicToneMapping in the vendored three r170 (test_quality_logic checks it with the real three).
+ACES_FILMIC = 4
 
 
 @functools.lru_cache(maxsize=1)
@@ -39,13 +41,14 @@ needs_browser = pytest.mark.skipif(
 )
 
 
-def drive(html: Path, steps: list[dict]) -> dict:
-    """Open `html` in headless Chromium, run `steps` in order and return the driver's report:
-    `{results, consoleErrors, pageErrors, dialogs, blockedRequests}` (one result per step)."""
+def drive(html: Path, steps: list[dict], quality: str = "low") -> dict:
+    """Open `html#quality=<quality>` in headless Chromium, run `steps` in order and return the
+    driver's report: `{results, consoleErrors, pageErrors, dialogs, blockedRequests}` (one result
+    per step). Browser tests open at Low unless a scenario asks for another level."""
     node = shutil.which("node") or "node"
     steps_file = Path(html).with_name(Path(html).name + ".steps.json")
     steps_file.write_text(json.dumps(steps), encoding="utf-8")
-    proc = subprocess.run([node, str(DRIVER), str(html), str(steps_file)], cwd=ROOT, capture_output=True,
+    proc = subprocess.run([node, str(DRIVER), str(html), str(steps_file), quality], cwd=ROOT, capture_output=True,
                           text=True, timeout=DRIVE_TIMEOUT_S, check=False)  # fmt: skip
     assert proc.returncode == 0, f"viz_drive.js exited {proc.returncode}\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
     return json.loads(proc.stdout)

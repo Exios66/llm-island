@@ -11,9 +11,12 @@
   const SKY_NIGHT = 0x0b1230;
   const SKY_DAY = 0x8fd0f0;
   const SKY_TWILIGHT = 0xf2a65a;
+  const SUN_REACH = 110; // the sun light is placed at most this far from the origin (see setSky)
+  const EXPOSURE_NIGHT = 0.85;
+  const EXPOSURE_DAY = 1.1;
 
   let THREE = null;
-  let world = null; // {scene, camera, renderer, root, layout, built, lights, dirty, drawn, sky}
+  let world = null; // {scene, camera, renderer, root, layout, built, lights, dirty, drawn, sky, optional}
   VIZ.world = null;
 
   // --- helpers -----------------------------------------------------------------------------
@@ -186,6 +189,7 @@
       group.userData = { locationId: id, kind };
       for (const [colour, sx, sy, sz, cx, cy, cz] of builder(w, d, palette)) {
         const mesh = new THREE.Mesh(cube, material(colour));
+        mesh.castShadow = mesh.receiveShadow = true;
         mesh.scale.set(sx, sy, sz);
         mesh.position.set(cx, cy, cz);
         group.add(mesh);
@@ -343,14 +347,14 @@
     // Trees: a trunk and two stacked leaf blocks each.
     const trees = (Array.isArray(layout.trees) ? layout.trees : []).filter(point);
     const trunk = new THREE.MeshLambertMaterial({ color: 0x7a5232 });
-    named("trunks", instanced(cube, trunk, trees, ([x, z], m) => m.makeScale(0.5, 1.6, 0.5).setPosition(x, 0.8, z)));
+    named("trunks", instanced(cube, trunk, trees, ([x, z], m) => m.makeScale(0.5, 1.6, 0.5).setPosition(x, 0.8, z))).castShadow = true;
     const leaves = [];
     for (const [x, z] of trees) {
       const v = cellHash(x + 101, z - 57);
       const colour = v < 0.5 ? 0x2f7d3a : 0x3b8f45;
       leaves.push({ x, z, y: 2.1, s: 1.9, colour }, { x, z, y: 3.2, s: 1.1, colour });
     }
-    named("leaves", instanced(cube, lambert, leaves, (c, m) => m.makeScale(c.s, c.s * 0.6 + 0.4, c.s).setPosition(c.x, c.y, c.z)));
+    named("leaves", instanced(cube, lambert, leaves, (c, m) => m.makeScale(c.s, c.s * 0.6 + 0.4, c.s).setPosition(c.x, c.y, c.z))).castShadow = true;
 
     // Water: a wide flat sheet below the beach.
     const water = new THREE.Mesh(
@@ -361,9 +365,14 @@
     water.position.y = -0.6;
     named("water", water);
 
+    // Every ground object receives shadows; trees and buildings also cast them.
     function named(name, object) {
       object.name = name;
+      object.traverse((o) => {
+        if (o.isMesh) o.receiveShadow = true;
+      });
       root.add(object);
+      return object;
     }
   }
 
@@ -416,6 +425,7 @@
     lights.sun.intensity = 0.35 + 1.75 * f;
     lights.sun.color.setHex(twilight > 0.3 ? 0xffc48a : f > 0 ? 0xfff4e0 : 0x9fb4ff);
     lights.hemi.intensity = 0.35 + 0.9 * f;
+    world.renderer.toneMappingExposure = EXPOSURE_NIGHT + (EXPOSURE_DAY - EXPOSURE_NIGHT) * f;
     world.sky.hour = h;
     world.dirty = true;
   };
@@ -567,6 +577,8 @@
       throw new Error(WEBGL_MESSAGE);
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap; // enabled by VIZ.setQuality (quality.js)
     const scene = new THREE.Scene();
     scene.fog = new THREE.Fog(SKY_DAY, 160, 420);
     const camera = new THREE.PerspectiveCamera(45, 1, 0.5, 1200);
@@ -575,7 +587,17 @@
 
     const hemi = new THREE.HemisphereLight(0xdff1ff, 0x5a6b3a, 1);
     const sun = new THREE.DirectionalLight(0xffffff, 1);
-    scene.add(hemi, sun);
+    // The sun's shadow camera covers the island (x 1.3) from wherever setSky puts the sun: within
+    // SUN_REACH of the origin, aimed at the origin. Its near plane is behind the light, so a big
+    // island's far side still casts. The map size is set by the quality level.
+    const extent = radius * 1.3;
+    sun.castShadow = true;
+    Object.assign(sun.shadow.camera, { left: -extent, right: extent, top: extent, bottom: -extent, near: -extent, far: SUN_REACH + extent });
+    sun.shadow.camera.updateProjectionMatrix();
+    sun.shadow.bias = -0.0005;
+    sun.shadow.normalBias = 0.05;
+    sun.target.position.set(0, 0, 0);
+    scene.add(hemi, sun, sun.target);
 
     world = {
       scene,
@@ -594,6 +616,7 @@
         night: new THREE.Color(SKY_NIGHT),
         twilight: new THREE.Color(SKY_TWILIGHT),
       },
+      optional: new Map(), // name -> {object, minLevel}: scenery VIZ.setQuality shows or hides
     };
     VIZ.world = world;
     VIZ.orbit = makeOrbit(camera, renderer.domElement, radius);

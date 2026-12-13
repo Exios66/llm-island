@@ -336,7 +336,8 @@
     group.name = "agents";
     const sprites = agents.map((raw, a) => {
       const agent = raw && typeof raw === "object" ? raw : {};
-      const material = new THREE.SpriteMaterial({ map: agentTexture(agent, a), alphaTest: 0.5 });
+      // not tone mapped: the figure and its mood tint keep their exact colours
+      const material = new THREE.SpriteMaterial({ map: agentTexture(agent, a), alphaTest: 0.5, toneMapped: false });
       const sprite = new THREE.Sprite(material);
       sprite.name = "agent:" + (typeof agent.id === "string" ? agent.id : a);
       sprite.userData = { agent: a };
