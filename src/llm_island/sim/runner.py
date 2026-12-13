@@ -23,6 +23,7 @@ from llm_island.agents.logics import make_logic
 from llm_island.agents.memory import AssociativeMemory
 from llm_island.agents.persona import Persona, cache_key, load_or_generate_personas
 from llm_island.config import (
+    ChaosSettings,
     ConfigError,
     ExperimentConfig,
     PopulationSlice,
@@ -177,11 +178,12 @@ def persona_generator(cfg: ExperimentConfig) -> str:
 
     Canonical JSON of the profile name and the settings that change what it writes:
     backend, base_url, model, temperature, max_tokens (the output limit of persona calls, which
-    can truncate them) and the chaos settings (what a chaos backend returns). Not api_key_env,
-    nor structured_max_tokens, which persona generation does not use.
+    can truncate them) and, for a chaos backend, the chaos settings in effect (the defaults when
+    the block is absent; other backends ignore the block). Not api_key_env, nor
+    structured_max_tokens, which persona generation does not use.
     """
     p = cfg.models[cfg.instrument_model]
-    chaos = None if p.chaos is None else p.chaos.model_dump(mode="json")
+    chaos = (p.chaos or ChaosSettings()).model_dump(mode="json") if p.backend == "chaos" else None
     return json.dumps({"profile": cfg.instrument_model, "backend": p.backend, "base_url": p.base_url,
                        "model": p.model, "temperature": p.temperature, "max_tokens": p.max_tokens,
                        "chaos": chaos},

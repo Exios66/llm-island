@@ -245,14 +245,31 @@ def test_cache_key_changes_with_generator_sampling_settings(smoke_dict):
 
     base = ExperimentConfig.model_validate(smoke_dict)
     keys = {persona_generator(base)}
-    changes = (("temperature", 0.0), ("base_url", "http://x/v1"), ("backend", "chaos"),
-               ("max_tokens", 50), ("chaos", {"rate": 0.5}), ("chaos", {"rate": 0.9}),
-               ("chaos", {"rate": 0.5, "modes": {"malformed": 1}}))
-    for field, value in changes:
+    changes = ({"temperature": 0.0}, {"base_url": "http://x/v1"}, {"backend": "chaos"},
+               {"max_tokens": 50}, {"backend": "chaos", "chaos": {"rate": 0.5}},
+               {"backend": "chaos", "chaos": {"rate": 0.9}},
+               {"backend": "chaos", "chaos": {"rate": 0.5, "modes": {"malformed": 1}}})
+    for change in changes:
         d = json.loads(json.dumps(smoke_dict))
-        d["models"]["mock"][field] = value
+        d["models"]["mock"].update(change)
         keys.add(persona_generator(ExperimentConfig.model_validate(d)))
     assert len(keys) == 1 + len(changes)
+
+
+def test_cache_key_uses_the_chaos_settings_in_effect(smoke_dict):
+    from llm_island.config import ExperimentConfig
+    from llm_island.sim.runner import persona_generator
+
+    def key(profile):
+        d = json.loads(json.dumps(smoke_dict))
+        d["models"]["mock"] = profile
+        return persona_generator(ExperimentConfig.model_validate(d))
+
+    # A non-chaos backend ignores a chaos block, so it does not change the key.
+    assert key({"backend": "mock", "chaos": {"rate": 0.5}}) == key({"backend": "mock"})
+    # A chaos backend without a block runs the defaults, as if they were written out.
+    assert key({"backend": "chaos"}) == key({"backend": "chaos", "chaos": {}})
+    assert key({"backend": "chaos"}) == key({"backend": "chaos", "chaos": {"rate": 0.3}})
 
 
 @pytest.mark.parametrize("field, value", [("api_key_env", "SOME_KEY"), ("structured_max_tokens", 99)])

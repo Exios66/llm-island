@@ -201,9 +201,10 @@ Notes:
   An explicit persona with `worldview` and `formative_memories` costs no persona LLM calls.
 - The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the
   instrument profile that writes personas (name, backend, `base_url`, model, temperature, `max_tokens`
-  and its `chaos` settings); a mismatch regenerates it. Concurrent cold starts on one cache file (for example, one process per `--condition`)
-  take a lock on `<cache>.lock`, so the population is generated once and shared. A cache that
-  already matches is read without the lock, so it also loads from a read-only directory.
+  and, for the `chaos` backend, the chaos settings in effect); a mismatch regenerates it. Concurrent
+  cold starts on one cache file (for example, one process per `--condition`) take a lock on
+  `<cache>.lock`, so the population is generated once and shared. A cache that already matches is
+  read without the lock, so it also loads from a read-only directory.
 - **`runtime.concurrency`** (default 1): with N > 1, the agents' decisions of a tick, the per-location
   narrations and the questionnaires run on N threads. Results are applied and logged in the same order
   as with 1, so `events.jsonl` and `measures.jsonl` are byte-identical for mock runs. Only the order of
