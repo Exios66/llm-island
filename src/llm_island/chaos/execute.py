@@ -30,6 +30,7 @@ class ScenarioResult:
     modes_seen: dict[str, int] = field(default_factory=dict)
     invariants_run: list[str] = field(default_factory=list)
     seconds: float = 0.0
+    checks: dict[str, int] = field(default_factory=dict)  # comparisons made, see RunContext.checks
 
 
 def selected(only: set[str] | None) -> list[str]:
@@ -70,7 +71,7 @@ def build_context(sc: Scenario, workdir: Path, only: set[str] | None = None) -> 
     """
     names = selected(only)
     workdir = Path(workdir)
-    ctx = RunContext(scenario=sc)
+    ctx = RunContext(scenario=sc, only=None if only is None else frozenset(only))
     try:
         ctx.cfg = ExperimentConfig.model_validate(copy.deepcopy(sc.config))
         validate_run_config(ctx.cfg)
@@ -155,7 +156,11 @@ def check(ctx: RunContext, names: list[str]) -> list[Violation]:
 
 
 def run_scenario(sc: Scenario, workdir: Path, only: set[str] | None = None) -> ScenarioResult:
-    """Run `sc` under `workdir` and apply every invariant, or those in `only`."""
+    """Run `sc` under `workdir` and apply every invariant, or those in `only`.
+
+    `invariants_run` lists the applied invariants that had something to check (a checker
+    marks itself unexercised otherwise, e.g. no canary to follow).
+    """
     t0 = time.perf_counter()
     names = selected(only)
     ctx = build_context(sc, workdir, only)
@@ -163,5 +168,7 @@ def run_scenario(sc: Scenario, workdir: Path, only: set[str] | None = None) -> S
     modes, problems = _modes_and_problems(ctx.run_dir)
     if "log_schema" not in names:  # log_schema reports these lines itself
         violations += [Violation("log_schema", f"modes_seen: {p}") for p in problems]
+    run = [name for name in names if name not in ctx.unexercised]
     return ScenarioResult(scenario_id=sc.id, violations=violations, modes_seen=modes,
-                          invariants_run=names, seconds=time.perf_counter() - t0)  # fmt: skip
+                          invariants_run=run, seconds=time.perf_counter() - t0,
+                          checks=dict(sorted(ctx.checks.items())))  # fmt: skip
