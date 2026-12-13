@@ -1,4 +1,5 @@
 import json
+import os
 
 import networkx as nx
 import numpy as np
@@ -432,6 +433,24 @@ def test_agents_told_by_a_focal_shock_are_not_controls_of_a_later_shock(tmp_path
     assert summarize_run(tmp_path)["control_cohort"] == ["a03", "a05"]
 
 
+def test_control_cohort_emptied_by_the_target_subtraction(tmp_path):
+    # a01 is told by the leader_change and later logged as the mugging's only control; removing
+    # exposed agents leaves no control at all, which must degrade to None, not raise.
+    _write_bare_run(tmp_path, {"shock_type": "leader_change", "targets": ["a01"], "controls": [],
+                               "details": {"agent": "a00", "scope": {"kind": "group", "id": "g"}}},
+                    {"a00": 2.0, "a01": 4.0})  # fmt: skip
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(ev.read_text() + json.dumps({"type": "shock", "day": 2, "tick": 1, "shock_type": "mugging",
+                                               "targets": ["a00"], "controls": ["a01"], "details": {}}) + "\n")
+    run = load_run(tmp_path)
+    assert run.shocked_cohort == {"a00"} and run.control_cohort == set()
+    s = summarize_run(tmp_path)
+    assert s["control_cohort"] == []
+    assert s["headline"]["swls_control_pre"] is None and s["headline"]["swls_control_post"] is None
+    assert s["headline"]["swls_shocked_pre"] == 2.0
+    assert summarize_experiment(tmp_path)["seed"].tolist() == [1]
+
+
 def test_without_shocks_everyone_is_a_control(tmp_path):
     (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start"}) + "\n")
     (tmp_path / "assignment.json").write_text(json.dumps({"a": {}, "b": {}}))
@@ -554,3 +573,19 @@ def test_summary_lists_each_shock_and_counts_failed_ones(tmp_path):
         {"shock_type": "betrayal", "day": 5, "tick": 32, "n_targets": 0, "ok": False, "taken": 0.0},
         {"shock_type": "mugging", "day": 6, "tick": 40, "n_targets": 1, "ok": True}]
     assert s["headline"]["shocks_failed"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+@pytest.mark.parametrize("umask", [0o022, 0o027])
+def test_summary_json_gets_the_umask_default_mode(tmp_path, umask):
+    import os
+    import stat
+
+    (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    old = os.umask(umask)
+    try:
+        summarize_run(tmp_path)
+    finally:
+        os.umask(old)
+    mode = stat.S_IMODE((tmp_path / "metrics" / "summary.json").stat().st_mode)
+    assert mode == 0o666 & ~umask  # as a plain write gives, not mkstemp's 0600

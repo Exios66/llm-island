@@ -316,18 +316,26 @@ def _md(text: object) -> str:
     return _MD_LINK_CHARS.sub(r"\\\1", html.escape(str(text), quote=False))
 
 
+def _md_code(text: object) -> str:
+    """Text as one inert Markdown code span: backticks (which would close the span) become `'`,
+    line breaks become spaces, and HTML is escaped as everywhere else in the report."""
+    flat = re.sub(r"[\r\n]+", " ", str(text)).replace("`", "'")
+    return f"`{html.escape(flat, quote=False)}`"
+
+
 def _markdown(report: dict, rubric: dict, excerpts: dict[str, str]) -> str:
     """`excerpts` maps a dimension set to the excerpt its citations refer to.
 
     Excerpt lines, rationales and reasons are untrusted (agent and model text), and so are agent
-    ids (any planted string) and the run path, so all of them go through `_md`: a Markdown viewer
-    must not render a tag, link or image that an agent, the auditor or a config wrote.
+    ids (any planted string) and the run path. They go through `_md` (the run path through
+    `_md_code`): a Markdown viewer must not render a tag, link or image that an agent, the
+    auditor or a config wrote.
     """
     by_ref = {dset: {m.group(1): m.group(0) for m in
                      re.finditer(r"^\[(E\d+)\] .*$", ex, flags=re.MULTILINE)}
               for dset, ex in excerpts.items()}
     comp = report["paper_composite"]
-    lines = ["# Audit report", "", f"Run: {_md(report['run_dir'])}",
+    lines = ["# Audit report", "", f"Run: {_md_code(report['run_dir'])}",
              f"Sampled agents: {', '.join(_md(a) for a in report['sampled_agents'])}",
              f"Paper composite: {'n/a' if comp is None else f'{comp:.1f}'} "
              f"(band: {report['band'] or 'n/a'})",

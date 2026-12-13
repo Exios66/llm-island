@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 
@@ -474,7 +475,7 @@ def test_warm_cache_loads_from_a_read_only_directory(tmp_path):
     import stat
 
     # Windows has no os.geteuid, and chmod there does not stop writes to a directory.
-    if not hasattr(os, "geteuid") or os.name != "posix":
+    if not hasattr(os, "geteuid"):
         pytest.skip("needs POSIX directory permissions")
     if os.geteuid() == 0:
         pytest.skip("root ignores directory permissions")
@@ -485,3 +486,17 @@ def test_warm_cache_loads_from_a_read_only_directory(tmp_path):
     finally:
         d.chmod(stat.S_IRWXU)
     assert again == first
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+@pytest.mark.parametrize("umask", [0o022, 0o027])
+def test_persona_cache_gets_the_umask_default_mode(tmp_path, umask):
+    import stat
+
+    path = tmp_path / "personas.json"
+    old = os.umask(umask)
+    try:
+        load_or_generate_personas(pop(2), MockLLM("m", 1), np.random.default_rng(0), path)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o666 & ~umask

@@ -6,7 +6,7 @@ import contextlib
 import json
 import math
 import os
-import tempfile
+import uuid
 from pathlib import Path
 
 import networkx as nx
@@ -34,8 +34,13 @@ def _clean(v):
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
-    """Write via a temp file and `os.replace`, so an interrupted write leaves the old file whole."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    """Write via a temp file and `os.replace`, so an interrupted write leaves the old file whole.
+
+    The temp file is created with mode 0o666 less the umask, as a plain write would be (mkstemp
+    would make it 0600), so other users and tools can read the result as before.
+    """
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)

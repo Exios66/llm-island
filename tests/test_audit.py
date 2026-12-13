@@ -402,5 +402,9 @@ def test_report_md_escapes_sampled_agent_ids_and_run_path(tmp_path):
     md = (run.run_dir / "audit" / "report.md").read_text()
     assert r"\!\[x\]\(http://e.invalid/x.png\)&lt;img src=x&gt;" in md
     assert "&lt;img src=y&gt;" in md
+    run_line = next(ln for ln in md.splitlines() if ln.startswith("Run: "))
+    # The run path is one code span again: no backtick inside it can close the span early.
+    assert run_line.startswith("Run: `") and run_line.endswith("`") and run_line.count("`") == 2
+    assert run_line.endswith("/long_run`") and "runs'&lt;img src=y&gt;" in run_line
     assert "<img" not in md
     assert "](" not in md.replace(r"\](", "")
