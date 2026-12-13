@@ -38,7 +38,8 @@ def main() -> None:
 @click.option("--out", default="runs", show_default=True, help="Output directory.")
 @click.option("--seed", "seeds", type=int, multiple=True, help="Run only these seeds (repeatable).")
 @click.option("--condition", "conditions", multiple=True, help="Run only these conditions (repeatable).")
-@click.option("--dry-run", is_flag=True, help="Print the LLM-call estimate per condition; write nothing.")
+@click.option("--dry-run", is_flag=True,
+              help="Print the LLM-call estimate per condition and for the experiment; write nothing.")
 def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool) -> None:
     """Run every (condition, seed) of an experiment CONFIG."""
     from llm_island.sim.runner import estimate_calls, run_experiment, validate_run_config
@@ -55,12 +56,16 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         for c in conds:
             validate_run_config(c.config)
         if dry_run:
+            # Each condition on its own, plus the whole run (key "experiment"), where conditions
+            # that share a persona cache file share or contend for its population.
             estimates = {}
             for c in conds:
                 one = c.config.model_copy(update={"factors": {}})
                 if seeds:
                     one = one.model_copy(update={"seeds": list(seeds)})
-                estimates[c.name] = estimate_calls(one)
+                estimates[c.name] = estimate_calls(one, out_dir=out)
+            estimates["experiment"] = estimate_calls(cfg, out_dir=out, seeds=list(seeds) or None,
+                                                     conditions=list(conditions) or None)  # fmt: skip
             click.echo(json.dumps(estimates, indent=2, sort_keys=True))
             return
         dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,

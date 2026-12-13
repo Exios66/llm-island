@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from llm_island.agents.memory import AssociativeMemory
 from llm_island.agents.persona import Persona, cache_key, load_or_generate_personas
 from llm_island.config import (
     ChaosSettings,
+    Condition,
     ConfigError,
     ExperimentConfig,
     PopulationSlice,
@@ -294,8 +294,7 @@ def run_single_checked(
         # logged apart and not budgeted, so a cold or warm cache leaves the simulation unchanged.
         persona_client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed,
                                       persona_log)  # fmt: skip
-        cache = (Path(cfg.population.persona_cache) if cfg.population.persona_cache
-                 else exp_dir / "personas.json")  # fmt: skip
+        cache = persona_cache_path(cfg, out_dir)
         world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,
                                                   persona_cache=cache)  # fmt: skip
         (run_dir / "config.resolved.yaml").write_text(
@@ -343,13 +342,7 @@ def run_experiment(
     A run that fails is logged as such and the experiment goes on; failures are listed in
     the result's `failed`.
     """
-    conds = expand_conditions(cfg)
-    if conditions is not None:
-        known = [c.name for c in conds]
-        unknown = [n for n in conditions if n not in known]
-        if unknown:
-            raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
-        conds = [c for c in conds if c.name in conditions]
+    conds = _select(cfg, conditions)
     for c in conds:
         validate_run_config(c.config)
     runs = ExperimentRuns()
@@ -401,48 +394,64 @@ def _persona_calls(cfg: ExperimentConfig) -> int:
     return calls
 
 
-def _persona_cache_file(cfg: ExperimentConfig) -> str:
-    """Which persona cache file a run of `cfg` uses (as run_single resolves it).
+def persona_cache_path(cfg: ExperimentConfig, out_dir: str | Path) -> Path:
+    """The persona cache file of a run of `cfg` written under `out_dir`.
 
-    An explicit `population.persona_cache`, normalised; else the default `personas.json` of the
-    experiment directory, which is named after `cfg.name` under the output directory.
+    An explicit `population.persona_cache` (relative to the working directory), else
+    `personas.json` in the experiment directory `<out_dir>/<name>`.
     """
     if cfg.population.persona_cache:
-        return "file:" + os.path.normpath(cfg.population.persona_cache)
-    return "default:" + cfg.name
+        return Path(cfg.population.persona_cache)
+    return Path(out_dir) / cfg.name / "personas.json"
+
+
+def _select(cfg: ExperimentConfig, conditions: list[str] | None) -> list[Condition]:
+    """The conditions of `cfg`, or those named in `conditions` (an unknown name is a ConfigError)."""
+    conds = expand_conditions(cfg)
+    if conditions is not None:
+        known = [c.name for c in conds]
+        unknown = [n for n in conditions if n not in known]
+        if unknown:
+            raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
+        conds = [c for c in conds if c.name in conditions]
+    return conds
 
 
 def _persona_key(cfg: ExperimentConfig) -> str:
     return json.dumps(cache_key(cfg.population, persona_generator(cfg)), sort_keys=True)
 
 
-def estimate_calls(cfg: ExperimentConfig) -> dict[str, int]:
+def estimate_calls(cfg: ExperimentConfig, *, out_dir: str | Path = "runs",
+                   seeds: list[int] | None = None,
+                   conditions: list[str] | None = None) -> dict[str, int]:  # fmt: skip
     """Rough upper bound of LLM calls for the whole experiment, by category.
 
-    Counts first attempts only (parse-failure retries can add up to two calls each).
-    Personas are cached in a file and shared by the runs that use that file for the same
-    population (persona cache key), so they are counted once per (cache file, population). A file
-    used by more than one population is overwritten as they take turns, so any run may regenerate:
-    those conditions count persona calls for every run.
+    `out_dir`, `seeds` and `conditions` are as for `run_experiment` (`out_dir` defaults to the
+    CLI's `--out`). Counts first attempts only (parse-failure retries can add up to two calls
+    each). Personas are cached in a file and shared by the runs that use that file for the same
+    population (persona cache key), so they are counted once per (cache file, population); files
+    are compared by resolved path. A file used by more than one population is overwritten as
+    they take turns, so any run may regenerate: those conditions count persona calls for every run.
     """
-    conditions = expand_conditions(cfg)
+    selected = [c.config if seeds is None else c.config.model_copy(update={"seeds": list(seeds)})
+                for c in _select(cfg, conditions)]  # fmt: skip
+    caches = [(c, str(persona_cache_path(c, out_dir).resolve()), _persona_key(c)) for c in selected]
     keys_by_file: dict[str, set[str]] = {}
-    for c in conditions:
-        keys_by_file.setdefault(_persona_cache_file(c.config), set()).add(_persona_key(c.config))
+    for _, file, key in caches:
+        keys_by_file.setdefault(file, set()).add(key)
     counted: set[tuple[str, str]] = set()
     personas = 0
-    for c in conditions:
-        file, key = _persona_cache_file(c.config), _persona_key(c.config)
+    for c, file, key in caches:
         if len(keys_by_file[file]) > 1:
-            personas += _persona_calls(c.config) * len(c.config.seeds)
+            personas += _persona_calls(c) * len(c.seeds)
         elif (file, key) not in counted:
             counted.add((file, key))
-            personas += _persona_calls(c.config)
+            personas += _persona_calls(c)
     totals: dict[str, int] = {"personas": personas}
     runs = 0
-    for c in conditions:
-        per_run = _estimate_run(c.config)
-        n_seeds = len(c.config.seeds)
+    for c in selected:
+        per_run = _estimate_run(c)
+        n_seeds = len(c.seeds)
         runs += n_seeds
         for k, v in per_run.items():
             totals[k] = totals.get(k, 0) + v * n_seeds

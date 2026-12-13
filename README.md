@@ -72,7 +72,7 @@ llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `a
 
 | Command | What it does |
 |---|---|
-| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition as JSON and writes nothing. Prints each run directory. A run that fails (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
+| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. A run that fails (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |
@@ -358,16 +358,17 @@ too long, it is thinned and the other days still get up to half the space); deci
 LLM calls scale roughly as **agents x ticks x calls per decision** (minimal 1, rational 3, esa 4), plus
 a daily reflection per ESA agent, one narration call per occupied location per tick, one call per
 conversation turn plus one tone call per conversation, and one questionnaire call per agent per due
-instrument. `llm-island run CONFIG --dry-run` prints an upper-bound estimate per condition
-(first attempts only; retries after parse failures add more). A 20-agent, 12-day, all-ESA town with
+instrument. `llm-island run CONFIG --dry-run` prints an upper-bound estimate per condition and for
+the whole run (`experiment`; first attempts only; retries after parse failures add more). A 20-agent, 12-day, all-ESA town with
 the example measurement schedule (`paper_job_loss.yaml`, `logic=esa`) is up to about 18,000 calls per
 run. At one to a few seconds per call that is many hours per run when calls go one at a time, so
 start with `--seed 1 --condition ...`, fewer agents or days, sparser schedules, a cheaper agent model,
 or set `budget.max_llm_calls`, and use `runtime.concurrency` to run the independent calls of each step
 in parallel (bounded by your provider's rate limits; conversations stay sequential; a run with a budget
-is sequential). Persona calls are counted once per population and cache file, and for every run
-when populations share a cache file (each overwrites the other's). Nothing has been
-tuned for, or tested at, a particular town size beyond the mock tests.
+is sequential). In the `experiment` estimate, persona calls are counted once per population and
+cache file (paths compared as resolved under `--out`), and for every run when populations share a
+cache file (each overwrites the other's); a per-condition estimate counts its population once.
+Nothing has been tuned for, or tested at, a particular town size beyond the mock tests.
 
 Provider calls are retried on transient errors only (rate limits, timeouts, connection errors, 5xx):
 up to 5 attempts, waiting 2 s doubling to a cap of 60 s, with jitter. The SDKs' own retries are off.

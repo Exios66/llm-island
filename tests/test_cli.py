@@ -91,9 +91,28 @@ def test_dry_run_prints_estimate_no_files(tmp_path):
     r = CliRunner().invoke(main, ["run", str(CONFIGS / "paper_job_loss.yaml"), "--out", str(out), "--dry-run"])
     assert r.exit_code == 0, r.output
     est = json.loads(r.output)
-    assert set(est) == {"logic=minimal", "logic=rational", "logic=esa"}
+    conds = {"logic=minimal", "logic=rational", "logic=esa"}
+    assert set(est) == conds | {"experiment"}
     assert est["logic=esa"]["total"] > est["logic=minimal"]["total"] > 0
+    # The experiment estimate generates the shared population once, not once per condition.
+    personas = est["logic=esa"]["personas"]
+    assert est["experiment"]["personas"] == personas > 0
+    assert est["experiment"]["total"] == sum(est[c]["total"] for c in conds) - 2 * personas
     assert not out.exists()
+
+
+def test_dry_run_experiment_estimate_counts_a_shared_cache_file_per_run(tmp_path, smoke_dict):
+    smoke_dict["seeds"] = [1, 2]
+    smoke_dict["factors"] = {"population.size": [4, 8]}  # two populations, one default file
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    args = ["run", str(path), "--out", str(tmp_path / "runs"), "--dry-run"]
+    est = json.loads(CliRunner().invoke(main, args).output)
+    assert est["size=4"]["personas"] == 2 * 4 and est["size=8"]["personas"] == 2 * 8
+    assert est["experiment"]["personas"] == 2 * 2 * (4 + 8) and est["experiment"]["runs"] == 4
+    sel = json.loads(CliRunner().invoke(main, args + ["--condition", "size=8", "--seed", "3"]).output)
+    assert set(sel) == {"size=8", "experiment"} and sel["experiment"]["runs"] == 1
+    assert sel["experiment"]["personas"] == 2 * 8
 
 
 def test_run_unknown_condition_exit_2(tmp_path):

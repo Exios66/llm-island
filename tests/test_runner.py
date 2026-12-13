@@ -924,6 +924,27 @@ def test_estimate_counts_personas_per_cache_file(smoke_dict, tmp_path):
     assert estimate_calls(cfg_of(smoke_dict))["personas"] == 2 * (2 * 6)
 
 
+def test_estimate_sees_an_explicit_path_to_the_default_cache_file(smoke_dict, tmp_path, monkeypatch):
+    # One condition names the default file (<out>/<name>/personas.json) explicitly, the other
+    # uses it by default: the same file and population, so one generation in all.
+    monkeypatch.chdir(tmp_path)
+    smoke_dict["seeds"] = [1, 2, 3]
+    smoke_dict["factors"] = {"population.persona_cache": ["out/./smoke/personas.json", None]}
+    assert estimate_calls(cfg_of(smoke_dict), out_dir="out")["personas"] == 2 * 6
+    assert estimate_calls(cfg_of(smoke_dict), out_dir=tmp_path / "out")["personas"] == 2 * 6
+    assert estimate_calls(cfg_of(smoke_dict), out_dir="elsewhere")["personas"] == 2 * (2 * 6)
+
+
+def test_estimate_selects_conditions_and_replaces_seeds_like_run_experiment(smoke_dict):
+    smoke_dict["factors"] = {"population.size": [4, 8]}
+    cfg = cfg_of(smoke_dict)
+    one = estimate_calls(cfg, conditions=["size=4"], seeds=[1, 2])
+    assert one["runs"] == 2 and one["personas"] == 2 * 4  # one population in the file: once
+    assert estimate_calls(cfg, seeds=[1, 2])["personas"] == 2 * 2 * (4 + 8)
+    with pytest.raises(ConfigError, match="conditions"):
+        estimate_calls(cfg, conditions=["size=5"])
+
+
 @pytest.mark.parametrize("cache", [None, "shared.json"])
 def test_estimate_counts_personas_per_run_when_populations_share_a_cache_file(smoke_dict, cache):
     # Two populations take turns overwriting one file (the default exp_dir/personas.json, or an
