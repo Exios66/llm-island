@@ -96,6 +96,20 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
   The binding limit is still FAST_BUDGET_S = 60 s, which every smoke run stayed under.
   `--browser-full` keeps that 60 s budget and usually goes over it on 2 cores: use
   `scripts/ci deep` for full browser coverage.
+- Task H3 (headroom after the voxel visualizer), measured 2026-12-13 with `taskset -c 0,1`, no
+  other pytest running, on the same 4-core box (quieter than in H2): FILE_SECONDS re-measured as a
+  whole, the PARALLEL_FILES spread, a --basetemp per process, and test_chaos_scenario.py, the
+  smoke_dict fixture and the digest tests made their scenarios, parse and town digest once.
+  `fast` 42.2, 40.6, 38.4 s wall (mean 40.4); `fast --browser` 45.3, 43.4, 40.9 s (mean 43.2).
+  Three more runs of each, alternating with the tree before H3 in the same hour: `fast` 38.0,
+  39.6, 41.6 s against 41.3, 41.2, 43.5 s before; `fast --browser` 44.0, 42.2, 43.6 s against
+  48.3, 47.1, 48.4 s before. The goals, fast <= 45 s and fast --browser <= 50 s, were met by
+  every run. The wall-clock line leaves out the removal of the processes' tmp root after they
+  exit (about 2.5 s for 8 500 entries; before H3 pytest removed old tmp directories inside its
+  processes): with it the whole command took 39.0-43.4 s for `fast` and 42.3-47.1 s for
+  `fast --browser` (41.2-43.5 s and 47.2-48.4 s for the tree before). Earlier the same day, before
+  any H3 change, the tree before gave `fast` 45.4, 44.0, 43.2 s and `fast --browser` 50.0, 49.2,
+  48.9 s: the box drifts by several seconds within the hour, so compare runs taken together.
 """
 
 from __future__ import annotations
@@ -144,8 +158,8 @@ DEFAULT_FILE_SECONDS = 0.3
 # Test files that start worker processes of their own, so that while they run the other fast-tier
 # process gets less than its core. Measured (Task H3) as the CPU time busy on the two pinned cores
 # over the wall-clock, the file alone: test_chaos.py 1.5-1.6 (its 2-worker fast sample),
-# test_viz_browser.py 1.2 (Chromium's processes); test_chaos_runner.py 1.0 over the file, but it
-# starts a spawned 2-worker pool in many of its tests. `_partition` spreads them over the processes.
+# test_viz_browser.py 1.2 (Chromium's processes); test_chaos_runner.py 1.0 over the file, but its
+# tests call run_batch with workers=2 (a spawned pool) many times. `_partition` spreads them.
 PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py", "tests/test_viz_browser.py"})
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
 # that they agree), with why each cap exists.
@@ -199,8 +213,8 @@ def _partition(files: list[str], jobs: int) -> list[list[str]]:
     fixtures are built once. Every file lands in exactly one part; each part is sorted.
 
     The PARALLEL_FILES among them go first, each to the process holding the fewest of them
-    (then the least loaded): two in one process would load the other process's cores twice as
-    long, and a split by seconds alone can pair them."""
+    (then the least loaded): each crowds the other process's core while it runs, two in one
+    process crowd it for the length of both, and a split by seconds alone can pair them."""
     parts: list[list[str]] = [[] for _ in range(jobs)]
     load = [0.0] * jobs
     heavy = [0] * jobs
