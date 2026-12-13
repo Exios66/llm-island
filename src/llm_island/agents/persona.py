@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import tempfile
 import threading
+import time
 import warnings
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -254,6 +256,11 @@ def _thread_lock(path: Path) -> threading.Lock:
         return _THREAD_LOCKS.setdefault(os.path.abspath(path), threading.Lock())
 
 
+# What msvcrt.locking raises while another process holds the lock.
+_LOCK_CONTENDED = (errno.EACCES, errno.EDEADLK)
+_LOCK_RETRY_S = 0.05
+
+
 def _lock_file(fh) -> Callable[[], None]:
     """Lock `fh` exclusively between processes; returns the unlock function.
 
@@ -271,12 +278,14 @@ def _lock_file(fh) -> Callable[[], None]:
     except ImportError:  # pragma: no cover - neither POSIX nor Windows
         return lambda: None
     fh.seek(0)
-    while True:
-        try:  # LK_LOCK gives up after about 10 seconds; a cold start can take longer
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+    while True:  # wait as long as another process generates; a cold start can take minutes
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
             break
-        except OSError:
-            continue
+        except OSError as e:
+            if e.errno not in _LOCK_CONTENDED:
+                raise  # e.g. a file system without byte-range locks: fail, do not spin
+            time.sleep(_LOCK_RETRY_S)
 
     def unlock() -> None:
         fh.seek(0)

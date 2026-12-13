@@ -356,12 +356,50 @@ def test_cold_start_locks_the_file_with_msvcrt_without_fcntl(tmp_path, monkeypat
     from types import SimpleNamespace
 
     calls = []
-    fake = SimpleNamespace(LK_LOCK=1, LK_UNLCK=0,
+    fake = SimpleNamespace(LK_UNLCK=0, LK_LOCK=1, LK_NBLCK=2,
                            locking=lambda fd, mode, n: calls.append((mode, n)))
     monkeypatch.setitem(sys.modules, "fcntl", None)
     monkeypatch.setitem(sys.modules, "msvcrt", fake)
     _cold_start_twice(tmp_path)
-    assert calls == [(1, 1), (0, 1), (1, 1), (0, 1)]  # each cold start: lock, then unlock
+    assert calls == [(2, 1), (0, 1), (2, 1), (0, 1)]  # each cold start: lock, then unlock
+
+
+def _fake_msvcrt(errors):
+    """A msvcrt whose non-blocking lock raises the given OSErrors first, then succeeds."""
+    from types import SimpleNamespace
+
+    calls = []
+
+    def locking(fd, mode, n):
+        calls.append(mode)
+        if mode == 2 and errors:
+            raise errors.pop(0)
+
+    return SimpleNamespace(LK_UNLCK=0, LK_LOCK=1, LK_NBLCK=2, locking=locking), calls
+
+
+def test_msvcrt_lock_retries_while_another_process_holds_it(tmp_path, monkeypatch):
+    import errno
+    import sys
+
+    fake, calls = _fake_msvcrt([OSError(errno.EACCES, "locked"), OSError(errno.EDEADLK, "locked")])
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    got = load_or_generate_personas(pop(2), MockLLM("m", 1), np.random.default_rng(0),
+                                    tmp_path / "personas.json")  # fmt: skip
+    assert len(got) == 2 and calls == [2, 2, 2, 0]  # two contended tries, the lock, the unlock
+
+
+def test_msvcrt_lock_raises_errors_other_than_contention(tmp_path, monkeypatch):
+    import errno
+    import sys
+
+    fake, calls = _fake_msvcrt([OSError(errno.EINVAL, "byte-range locks not supported")])
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    with pytest.raises(OSError, match="not supported"):
+        load_or_generate_personas(pop(2), NoCalls(), np.random.default_rng(0), tmp_path / "personas.json")
+    assert calls == [2]  # no retry, no unlock of a lock never taken
 
 
 class NoCalls:
