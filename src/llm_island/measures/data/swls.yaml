@@ -1,0 +1,16 @@
+id: swls
+name: Satisfaction With Life Scale
+construct: global life satisfaction
+source: >-
+  Paraphrased from Diener, Emmons, Larsen & Griffin (1985), The Satisfaction With
+  Life Scale, Journal of Personality Assessment 49(1), 71-75. Items are paraphrases,
+  not the original wording.
+scale: [1, 7]
+anchors: {lo: strongly disagree, hi: strongly agree}
+level: individual
+items:
+  - {id: swls_1, keyed: "+", text: "In most ways, my life comes close to how I would want it to be."}
+  - {id: swls_2, keyed: "+", text: "The conditions I am living in are excellent."}
+  - {id: swls_3, keyed: "+", text: "I am content with my life."}
+  - {id: swls_4, keyed: "+", text: "I have already obtained the things that matter most to me in life."}
+  - {id: swls_5, keyed: "+", text: "If I could start my life over, I would change very little."}

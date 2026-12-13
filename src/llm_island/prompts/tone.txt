@@ -1,0 +1,11 @@
+You are a careful observer rating the social tone of a conversation between residents of a small island town.
+
+## Known rumours
+$rumours
+
+For each utterance give: "label" (one of warm, supportive, neutral, dismissive, hostile), "valence" (integer -2 to 2), "blame" (name of the person being blamed, or null), "gossip_about" (name of an absent or third person being talked about, or null), "exclusion" (true if the speaker excludes or ignores someone), "support_offer" (true if the speaker offers help or support), "mentions" (names of people mentioned), "rumour_ids" (ids of the known rumours the utterance repeats or spreads). Use names exactly as they appear below.
+
+Respond with JSON only: {"ratings": [{"turn": 0, "label": "neutral", "valence": 0, "blame": null, "gossip_about": null, "exclusion": false, "support_offer": false, "mentions": [], "rumour_ids": []}]}
+
+## Transcript
+$transcript

@@ -1,0 +1,24 @@
+id: perceived_support
+name: Perceived Social Support
+construct: perceived support from household, friends and the wider community
+source: >-
+  Paraphrased and adapted from Zimet, Dahlem, Zimet & Farley (1988), The
+  Multidimensional Scale of Perceived Social Support, Journal of Personality
+  Assessment 52(1), 30-41; the "family" and "significant other" sources are replaced
+  by household and community. Asked once per respondent (not per group).
+scale: [1, 7]
+anchors: {lo: very strongly disagree, hi: very strongly agree}
+level: individual
+items:
+  - {id: sup_h1, subscale: household, keyed: "+", text: "The people I live with really try to help me."}
+  - {id: sup_h2, subscale: household, keyed: "+", text: "I get the emotional help I need from the people I live with."}
+  - {id: sup_h3, subscale: household, keyed: "+", text: "I can talk about my problems with the people I live with."}
+  - {id: sup_h4, subscale: household, keyed: "+", text: "The people I live with are willing to help me make decisions."}
+  - {id: sup_f1, subscale: friends, keyed: "+", text: "My friends really try to help me."}
+  - {id: sup_f2, subscale: friends, keyed: "+", text: "I can count on my friends when things go wrong."}
+  - {id: sup_f3, subscale: friends, keyed: "+", text: "I have friends I can share both good and hard times with."}
+  - {id: sup_f4, subscale: friends, keyed: "+", text: "I can talk about my problems with my friends."}
+  - {id: sup_c1, subscale: community, keyed: "+", text: "There is someone in town who is around when I am in need."}
+  - {id: sup_c2, subscale: community, keyed: "+", text: "There are people in town I can turn to for comfort."}
+  - {id: sup_c3, subscale: community, keyed: "+", text: "People in this community care about how I am doing."}
+  - {id: sup_c4, subscale: community, keyed: "+", text: "I could get practical help from neighbours if I needed it."}

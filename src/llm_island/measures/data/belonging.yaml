@@ -1,0 +1,20 @@
+id: belonging
+name: Belonging and Need Satisfaction
+construct: sense of belonging, self-esteem, control and meaningful existence within a group
+source: >-
+  Items in the style of the need-threat measures from Williams' ostracism research
+  (e.g. Williams, 2009, Advances in Experimental Social Psychology 41, 275-314; van
+  Beest & Williams, 2006). Items are our own wording; exclusion items are keyed "-"
+  so the total is a sense-of-belonging score.
+scale: [1, 7]
+anchors: {lo: not at all, hi: extremely}
+level: group
+items:
+  - {id: bel_1, subscale: belonging, keyed: "+", text: "I feel that I belong in $group."}
+  - {id: bel_2, subscale: belonging, keyed: "-", text: "I feel rejected by $group."}
+  - {id: bel_3, subscale: self_esteem, keyed: "+", text: "Being part of $group makes me feel good about myself."}
+  - {id: bel_4, subscale: self_esteem, keyed: "-", text: "I feel worthless around $group."}
+  - {id: bel_5, subscale: control, keyed: "+", text: "I have a real say in what happens in $group."}
+  - {id: bel_6, subscale: control, keyed: "-", text: "My views are ignored in $group."}
+  - {id: bel_7, subscale: meaningful_existence, keyed: "+", text: "My presence in $group matters."}
+  - {id: bel_8, subscale: meaningful_existence, keyed: "-", text: "I feel excluded by $group, as if I were invisible."}

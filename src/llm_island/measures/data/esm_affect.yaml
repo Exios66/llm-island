@@ -1,0 +1,30 @@
+id: esm_affect
+name: Momentary Affect (experience sampling)
+construct: momentary discrete emotions
+source: >-
+  Emotion lexicon in the style of the Discrete Emotions Questionnaire (Harmon-Jones,
+  Bastian & Harmon-Jones, 2016, PLoS ONE 11(8): e0159915), extended with loneliness for
+  experience sampling. Items are our own wording. Every item is keyed "+" so each
+  subscale is that emotion's intensity; the total is overall emotional intensity.
+scale: [1, 7]
+anchors: {lo: not at all, hi: extremely}
+level: individual
+items:
+  - {id: anger_1, subscale: anger, keyed: "+", text: "Right now I feel angry."}
+  - {id: anger_2, subscale: anger, keyed: "+", text: "Right now I feel irritated, full of anger."}
+  - {id: disgust_1, subscale: disgust, keyed: "+", text: "Right now I feel disgusted."}
+  - {id: disgust_2, subscale: disgust, keyed: "+", text: "Right now I feel sickened, filled with disgust."}
+  - {id: fear_1, subscale: fear, keyed: "+", text: "Right now I feel afraid."}
+  - {id: fear_2, subscale: fear, keyed: "+", text: "Right now I feel scared, gripped by fear."}
+  - {id: anxiety_1, subscale: anxiety, keyed: "+", text: "Right now I feel anxious."}
+  - {id: anxiety_2, subscale: anxiety, keyed: "+", text: "Right now I feel nervous and worried."}
+  - {id: sadness_1, subscale: sadness, keyed: "+", text: "Right now I feel sad."}
+  - {id: sadness_2, subscale: sadness, keyed: "+", text: "Right now I feel unhappy and down."}
+  - {id: desire_1, subscale: desire, keyed: "+", text: "Right now I feel a strong wish for something."}
+  - {id: desire_2, subscale: desire, keyed: "+", text: "Right now I feel a longing or craving for something I want."}
+  - {id: relaxation_1, subscale: relaxation, keyed: "+", text: "Right now I feel relaxed."}
+  - {id: relaxation_2, subscale: relaxation, keyed: "+", text: "Right now I feel calm and at ease."}
+  - {id: happiness_1, subscale: happiness, keyed: "+", text: "Right now I feel happy."}
+  - {id: happiness_2, subscale: happiness, keyed: "+", text: "Right now I feel cheerful and content."}
+  - {id: loneliness_1, subscale: loneliness, keyed: "+", text: "Right now I feel lonely."}
+  - {id: loneliness_2, subscale: loneliness, keyed: "+", text: "Right now I feel cut off from other people, lonely."}

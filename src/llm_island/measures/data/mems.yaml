@@ -1,0 +1,27 @@
+id: mems
+name: Multidimensional Existential Meaning Scale
+construct: meaning in life (comprehension, purpose, mattering)
+source: >-
+  Paraphrased from George & Park (2017), The Multidimensional Existential Meaning
+  Scale: A tripartite approach to measuring meaning in life, Journal of Positive
+  Psychology 12(6), 613-627. Items are paraphrases, not the original wording; one
+  "-" item per subscale.
+scale: [1, 7]
+anchors: {lo: very strongly disagree, hi: very strongly agree}
+level: individual
+items:
+  - {id: mems_c1, subscale: comprehension, keyed: "+", text: "My life makes sense to me."}
+  - {id: mems_c2, subscale: comprehension, keyed: "+", text: "I can make sense of the things that happen to me."}
+  - {id: mems_c3, subscale: comprehension, keyed: "+", text: "I understand what my life is about."}
+  - {id: mems_c4, subscale: comprehension, keyed: "+", text: "I see how the parts of my life fit together."}
+  - {id: mems_c5, subscale: comprehension, keyed: "-", text: "My life often feels confusing, and I am lost in it."}
+  - {id: mems_p1, subscale: purpose, keyed: "+", text: "I have aims in life that are worth working toward."}
+  - {id: mems_p2, subscale: purpose, keyed: "+", text: "My goals in life keep me going."}
+  - {id: mems_p3, subscale: purpose, keyed: "+", text: "I have a clear sense of what I want to accomplish."}
+  - {id: mems_p4, subscale: purpose, keyed: "+", text: "The direction my life is taking motivates me."}
+  - {id: mems_p5, subscale: purpose, keyed: "-", text: "I feel lost, without any goals worth pursuing."}
+  - {id: mems_m1, subscale: mattering, keyed: "+", text: "My life matters, even in the larger scheme of things."}
+  - {id: mems_m2, subscale: mattering, keyed: "+", text: "I am sure that my existence is of importance."}
+  - {id: mems_m3, subscale: mattering, keyed: "+", text: "I feel that I am valued and appreciated."}
+  - {id: mems_m4, subscale: mattering, keyed: "+", text: "The world is a little different because I exist."}
+  - {id: mems_m5, subscale: mattering, keyed: "-", text: "My existence feels worthless in the bigger picture."}
