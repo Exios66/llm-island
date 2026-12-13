@@ -449,7 +449,7 @@ API keys.
 scripts/ci fast                          # unit tests + chaos fast tier; fails past 60 s
 scripts/ci fast --base origin/staging    # ... with the browser smoke subset if viz paths changed since the ref
 scripts/ci fast --browser                # ... with the browser smoke subset whatever changed
-scripts/ci fast --browser-full           # ... with the whole browser file whatever changed
+scripts/ci fast --browser-full           # ... with the whole browser file; usually over 60 s on 2 cores, use deep
 scripts/ci deep --budget-minutes 30      # chaos deep tier from a random (printed) seed; --seed N repeats one
 scripts/ci changed --base origin/main    # prints yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change
 scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or scripts/ci changed in 7 days
@@ -491,7 +491,8 @@ e.g. through `NODE_PATH`). Without Node or Playwright these tests skip with a re
   launches), and only when a changed path starts with `src/llm_island/viz/`,
   `tests/test_viz_`, `tests/viz_` or `tests/fixtures/viz_`, or is `tests/conftest.py` (it defines
   their fixtures); when the changed files cannot be listed; or with `--browser`. `--browser-full`
-  runs the whole file in fast (every browser test) and implies including it. Changes are
+  runs the whole file in fast (every browser test) and implies including it; it keeps the 60 s
+  budget and usually goes over it on 2 cores, so use `scripts/ci deep` for full browser coverage. Changes are
   compared with `--base REF`, or without it with `HEAD` (uncommitted changes). It prints
   `browser tests: included, smoke subset (<why>)`, `browser tests: included, full file (<why>)` or
   `browser tests: skipped (...)`. All other tests always run. A new browser test is full-tier only

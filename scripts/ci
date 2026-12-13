@@ -5,6 +5,8 @@
                                         unit tests + chaos fast tier; fails past FAST_BUDGET_S;
                                         the browser SMOKE subset only when viz paths changed since
                                         REF (or with --browser); --browser-full runs the whole file
+                                        (usually over the 60 s budget on 2 cores: for full
+                                        browser coverage use `scripts/ci deep`)
     scripts/ci deep [--budget-minutes 30] [--workers auto] [--out chaos-out] [--seed N]
                     [--scenario-timeout S]
                                         chaos deep tier from a random (printed) seed until
@@ -83,12 +85,14 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
   `taskset -c 0,1`, no other pytest running, three runs each, on a noisy 4-core box (it ran about
   20% slower than when the figures above were taken, and swings by several seconds run to run):
   `fast` 46.4, 45.5, 49.0 s wall (mean 47.0); `fast --browser` (smoke subset) 50.1, 47.7, 55.3 s
-  (mean 51.0); `fast --browser-full` (the whole file) 61.0, 60.0, 58.5 s (mean 59.8, one run over
-  the budget). The subset therefore saves about 9 s of wall-clock against the whole file (59.8 to
+  (mean 51.0); `fast --browser-full` (the whole file) 61.0, 60.0, 58.5 s (mean 59.8; two of the
+  three runs failed the 60 s budget, at 61.0 s and 60.0 s, and only the 58.5 s run passed). The subset therefore saves about 9 s of wall-clock against the whole file (59.8 to
   51.0 s) and costs about 4 s over `fast` without browser tests (47.0 to 51.0 s). The goals set
   for H2, fast <= 45 s and fast --browser <= 47 s, were NOT met on this box: no run of
   `fast --browser` reached 47 s (best 47.7 s), and none of `fast` reached 45 s (best 45.5 s).
   The binding limit is still FAST_BUDGET_S = 60 s, which every smoke run stayed under.
+  `--browser-full` keeps that 60 s budget and usually goes over it on 2 cores: use
+  `scripts/ci deep` for full browser coverage.
 """
 
 from __future__ import annotations
@@ -449,7 +453,9 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--browser", action="store_true",
                    help="run the browser smoke subset whatever changed")
     f.add_argument("--browser-full", action="store_true",
-                   help="run the whole browser file (every browser test) in fast, whatever changed")
+                   help="run the whole browser file (every browser test) in fast, whatever changed; "
+                        "keeps the 60 s budget and usually goes over it on 2 cores: "
+                        "use `scripts/ci deep` for full browser coverage")
     d = sub.add_parser("deep", help="the chaos deep tier until the time budget is spent")
     d.add_argument("--budget-minutes", type=float, default=30.0,
                    help=f"start no scenario after this many minutes (at most {MAX_BUDGET_MINUTES:g})")
