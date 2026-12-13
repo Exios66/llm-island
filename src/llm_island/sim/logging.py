@@ -46,7 +46,7 @@ class RunLogger:
     """Writes events, measures, tone and resource records.
 
     Starting a logger truncates the files of an earlier run in the same directory and
-    deletes its derived `metrics/` and `audit/` outputs.
+    deletes its derived `metrics/` and `audit/` outputs and a stale `viz.html`.
     """
 
     def __init__(self, run_dir: Path):

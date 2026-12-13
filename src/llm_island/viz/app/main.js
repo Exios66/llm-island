@@ -4,7 +4,7 @@
 
   const test = (window.vizTest = { ready: false, revision: null });
   const state = (VIZ.state = { tick: 0, phase: 1, playing: false, speed: 1, count: 0 });
-  VIZ.render = null; // set by the scene module: () => void
+  if (VIZ.render === undefined) VIZ.render = null; // the scene module sets it: () => void
 
   function byId(id) {
     return document.getElementById(id);
@@ -17,7 +17,7 @@
   function endText(meta) {
     const end = meta.end;
     if (!end) return "no run_end logged";
-    let text = String(end.reason);
+    let text = end.reason === null || end.reason === undefined ? "run_end without a reason" : String(end.reason);
     if (end.error) text += ": " + end.error;
     if (end.ticks_completed !== null && end.ticks_completed !== undefined && end.ticks_completed !== meta.n_ticks) {
       text += " — " + meta.n_ticks + " ticks logged (run_end ticks_completed " + end.ticks_completed + ")";
@@ -27,7 +27,9 @@
 
   function fillHeader(digest) {
     const meta = digest.meta;
-    byId("run-title").textContent = [meta.experiment, meta.condition, "seed " + meta.seed].join(" / ");
+    const parts = [meta.experiment, meta.condition].filter((x) => x !== null && x !== undefined);
+    if (meta.seed !== null && meta.seed !== undefined) parts.push("seed " + meta.seed);
+    byId("run-title").textContent = parts.length ? parts.join(" / ") : "no run_start logged";
     byId("run-end").textContent = endText(meta);
     if (meta.detail !== "full") {
       byId("detail-note").textContent =
@@ -111,8 +113,13 @@
           }
         }
       }
-      for (const hook of VIZ.frameHooks) hook(state.tick, state.phase, now);
-      if (typeof VIZ.render === "function") VIZ.render();
+      try {
+        for (const hook of VIZ.frameHooks) hook(state.tick, state.phase, now);
+        if (typeof VIZ.render === "function") VIZ.render();
+      } catch (err) {
+        VIZ.fatal("The viewer stopped: " + (err && err.message ? err.message : err));
+        return; // no further frames
+      }
       test.ready = true;
       requestAnimationFrame(frame);
     }

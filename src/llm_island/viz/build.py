@@ -29,7 +29,9 @@ _JSON_ESCAPES = {"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"}
 def embed_json(obj: object) -> str:
     """Compact, ASCII-only JSON in which `<`, `>` and `&` are escaped, so `</script>` cannot occur."""
     text = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    return "".join(_JSON_ESCAPES.get(c, c) for c in text)
+    for char, escape in _JSON_ESCAPES.items():
+        text = text.replace(char, escape)
+    return text
 
 
 def fit_digest(run: RunFiles) -> tuple[dict, str]:
@@ -44,6 +46,8 @@ def fit_digest(run: RunFiles) -> tuple[dict, str]:
         text = embed_json(digest)
         if len(text) <= DIGEST_BUDGET_BYTES:
             break
+    else:
+        click.echo(f"warning: viz digest is {len(text)} bytes at no_text (budget {DIGEST_BUDGET_BYTES})", err=True)
     return digest, text
 
 
@@ -61,7 +65,10 @@ def build_html(run_dir: Path) -> str:
         if _FORBIDDEN_IN_SCRIPT.search(text):
             raise RuntimeError(f"{what} contains a sequence that would end its script element")
     meta = digest["meta"]
-    title = html.escape(f"LLM Island — {meta.get('experiment')}/{meta.get('condition')}/seed {meta.get('seed')}")
+    parts = [str(x) for x in (meta.get("experiment"), meta.get("condition")) if x is not None]
+    if meta.get("seed") is not None:
+        parts.append(f"seed {meta['seed']}")
+    title = html.escape("LLM Island — " + ("/".join(parts) if parts else "no run_start logged"))
     app_hash = base64.b64encode(hashlib.sha256(app.encode("utf-8")).digest()).decode("ascii")
     csp = (
         f"default-src 'none'; script-src 'sha256-{app_hash}' blob:; "

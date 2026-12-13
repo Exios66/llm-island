@@ -6,7 +6,7 @@ VIZ.modules = VIZ.modules || [];
 // Per-frame functions `(t, phase, now) => void`, run in registration order before each render.
 VIZ.frameHooks = VIZ.frameHooks || [];
 
-VIZ.FORBIDDEN_ATTRS = ["href", "src", "srcdoc", "style", "formaction"];
+VIZ.FORBIDDEN_ATTRS = Object.freeze(["href", "src", "srcdoc", "style", "formaction"]);
 
 // Create an element. Text goes in through textContent only; attributes that can run code
 // or load a URL are refused (and so is any `on*` attribute).
