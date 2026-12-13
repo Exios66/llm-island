@@ -411,6 +411,27 @@ def test_control_cohort_excludes_agents_shocked_by_another_shock(tmp_path):
     assert run.shocked_cohort == {"a", "c"} and run.control_cohort == {"b"}
 
 
+@pytest.mark.parametrize("kind, details", [
+    ("leader_change", {"agent": "a00", "scope": {"kind": "group", "id": "g00"}, "left": []}),
+    ("exclusion", {"agent": "a00"}),
+    ("betrayal", {"agent": "a00"}),
+    ("rumour", {"about": "a00", "id": "r"}),
+])
+def test_agents_told_by_a_focal_shock_are_not_controls_of_a_later_shock(tmp_path, kind, details):
+    # a00 is the focal agent; a01 and a02 were targeted and told, so they were exposed.
+    events = [{"type": "run_start", "condition": "c", "seed": 1},
+              {"type": "shock", "shock_type": kind, "day": 2, "tick": 8, "targets": ["a01", "a02"],
+               "controls": ["a03"], "details": details},
+              {"type": "shock", "shock_type": "mugging", "day": 3, "tick": 16, "targets": ["a04"],
+               "controls": ["a00", "a01", "a02", "a03", "a05"], "details": {"item": "phone", "place": None}}]
+    (tmp_path / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    (tmp_path / "assignment.json").write_text(json.dumps({f"a0{i}": {} for i in range(6)}))
+    run = load_run(tmp_path)
+    assert run.shocked_cohort == {"a00", "a04"}
+    assert run.control_cohort == {"a03", "a05"}
+    assert summarize_run(tmp_path)["control_cohort"] == ["a03", "a05"]
+
+
 def test_without_shocks_everyone_is_a_control(tmp_path):
     (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start"}) + "\n")
     (tmp_path / "assignment.json").write_text(json.dumps({"a": {}, "b": {}}))
