@@ -652,3 +652,20 @@ def test_summary_empty_directory_has_new_header(tmp_path):
     df = summarize_experiment(tmp_path)
     assert list(df.columns) == ["experiment", "run", "condition", "seed"]
     assert (tmp_path / "summary.csv").read_text().strip() == "experiment,run,condition,seed"
+
+
+def test_summary_empty_logged_experiment_uses_directory_name(tmp_path):
+    _bare_run(tmp_path / "town" / "default" / "seed_1", experiment="", condition="default", seed=1)
+    assert summarize_experiment(tmp_path)["experiment"].tolist() == ["town"]
+
+
+def test_summary_depth_two_boundary_and_single_run(tmp_path, monkeypatch):
+    _bare_run(tmp_path / "default" / "seed_1", condition="default", seed=1)
+    df = summarize_experiment(tmp_path)  # exactly two levels below: grand-parent is the analysed dir
+    assert df["experiment"].tolist() == [tmp_path.name] and df["run"].tolist() == ["default/seed_1"]
+    monkeypatch.chdir(tmp_path / "default")
+    df = summarize_experiment(".")  # `.` is resolved; one level below: no experiment name
+    assert df["run"].tolist() == ["seed_1"] and df["experiment"].tolist() == [""]
+    monkeypatch.chdir(tmp_path / "default" / "seed_1")
+    df = summarize_experiment(".")  # a run directory analysed directly
+    assert df["run"].tolist() == ["."] and df["experiment"].tolist() == [""]

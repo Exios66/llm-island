@@ -189,7 +189,7 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     run's `events.jsonl`, written by another `ANALYZER_VERSION`, or `force` is set; then the
     run is summarised again.
     """
-    exp_dir = Path(exp_dir)
+    exp_dir = Path(exp_dir).resolve()  # so `.` and `..` still give real directory names
     rows = []
     for ev in sorted(exp_dir.rglob("events.jsonl")):
         run_dir = ev.parent
@@ -210,7 +210,7 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
             seed = int(tail) if tail.isdigit() else None
         rel = run_dir.relative_to(exp_dir)
         experiment = start.get("experiment")
-        if not isinstance(experiment, str):
+        if not isinstance(experiment, str) or not experiment:
             # Runner layout `<out>/<experiment>/<condition>/seed_<n>`; no name when the run sits
             # too shallow for a grand-parent inside the analysed directory.
             experiment = run_dir.parent.parent.name if len(rel.parts) >= 2 else ""
