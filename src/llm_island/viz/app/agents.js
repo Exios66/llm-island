@@ -7,12 +7,19 @@
 (function () {
   const SPRITE_W = 0.9; // world units: less than the 1.1 between slots, so sprites never overlap
   const SPRITE_H = 1.8;
-  const TEX_W = 128; // texture pixels; the same 1:2 aspect as the sprite
+  const TEX_W = 128; // texture drawing units (CSS px of the 2D context); the same 1:2 aspect as the sprite
   const TEX_H = 256;
+  // Each agent's texture (figure and name plate) is a canvas of its own, kept for the GPU upload:
+  // at full resolution 128 x 256 x 4 = 128 KiB of canvas plus about 171 KiB on the GPU (with
+  // mipmaps). Beyond FULL_RES_AGENTS agents it is drawn at half resolution (64 x 128: 32 KiB
+  // plus about 43 KiB), so a large population costs a quarter of the memory.
+  const FULL_RES_AGENTS = 100;
   const FIGURE_MID = 0.55; // height of the figure's middle above the feet (world units)
   const FEET_Y = 0.05; // just above the ground, the square and the paths
   const WALK_END = 0.4; // the walk takes the first 40% of a tick
   const NAME_MAX = 24; // code points, the clip included
+  const SUMMARY_NAMES = 40; // agents named in the scene's text alternative; the rest are counted
+  const SLOT_CACHE_TICKS = 8; // ticks whose slots are kept (the shown one, the one before, a scrub's neighbours)
   const SLOT_SPACING = 1.1; // distance between ring radii, and the chord between slots of a ring
   const SLOT_RADIUS0 = 1.2;
   const SLOT_FRONT = 0.6; // the nearest slot is this far in front of the facade
@@ -55,6 +62,12 @@
     const centre = ringOf(n - 1).r + SLOT_FRONT;
     const a = (2 * Math.PI * j) / m + (Math.PI / m) * (i % 2);
     return [r * Math.cos(a), centre + r * Math.sin(a)];
+  };
+
+  // The texture resolution for a population of n agents, as a scale of TEX_W x TEX_H: 1, or 0.5
+  // beyond FULL_RES_AGENTS agents.
+  VIZ.labelScale = function (n) {
+    return n > FULL_RES_AGENTS ? 0.5 : 1;
   };
 
   VIZ.modules.push(function initAgents(three, digest) {
@@ -145,15 +158,18 @@
       }
     }
 
-    // Each agent's slot at tick i ([x, z] or null), computed once per tick.
-    const slotCache = new Array(ticks.length);
+    // Each agent's slot at tick i ([x, z] or null). Kept for the last SLOT_CACHE_TICKS ticks
+    // asked for (the oldest goes first), so a long scrub does not keep population x ticks of slots.
+    const slotCache = new Map();
     function slotsAt(i) {
-      if (slotCache[i]) return slotCache[i];
+      const hit = slotCache.get(i);
+      if (hit) return hit;
       const out = slotIndex[i].map((k, a) => {
         const id = locAt(i, a);
         return k === null ? null : slotIn(frames.get(id), k, slotCount.get(id));
       });
-      slotCache[i] = out;
+      slotCache.set(i, out);
+      if (slotCache.size > SLOT_CACHE_TICKS) slotCache.delete(slotCache.keys().next().value);
       return out;
     }
 
@@ -264,11 +280,13 @@
       return { lines, px };
     }
 
+    const texScale = VIZ.labelScale(n);
     function agentTexture(agent, a) {
       const canvas = document.createElement("canvas");
-      canvas.width = TEX_W;
-      canvas.height = TEX_H;
+      canvas.width = Math.round(TEX_W * texScale);
+      canvas.height = Math.round(TEX_H * texScale);
       const ctx = canvas.getContext("2d");
+      ctx.scale(texScale, texScale); // drawn in TEX_W x TEX_H units at any resolution
       const hh = Number.isInteger(agent.household) && agent.household >= 0 ? HOUSEHOLD_COLOURS[agent.household % HOUSEHOLD_COLOURS.length] : NO_HOUSEHOLD;
       const body = "#" + hh.toString(16).padStart(6, "0");
       const box = (colour, x, y, w, h) => {
@@ -354,7 +372,10 @@
       return c ? "#" + c.getHexString() : null;
     };
 
-    // A sentence for the scene's text alternative: where the agents are at tick index i.
+    // A sentence for the scene's text alternative: where the agents are at tick index i, then,
+    // place by place, who is there (display names and location names clipped as on screen), at
+    // most SUMMARY_NAMES names in all, the rest counted ("and k more"). Plain text: the caller
+    // sets it as textContent.
     VIZ.describeAgents = function (i) {
       if (!ticks[i]) return "";
       const counts = new Map();
@@ -377,13 +398,53 @@
       }
       if (missing) parts.push(plural(missing, "agent") + " without a logged location.");
       if (unplaced) parts.push(plural(unplaced, "agent") + " at a logged location the layout does not have (not shown).");
+      parts.push(...whoIsWhere(i));
       return parts.join(" ");
     };
+
+    // "At <place>: <name>, <name>." per location (by name, agents in index order), then the
+    // agents at a location the layout lacks and those without one; SUMMARY_NAMES names at most.
+    function whoIsWhere(i) {
+      const byPlace = new Map(); // location id -> agent indices (two places may share a name)
+      const unplaced = [];
+      const missing = [];
+      for (let a = 0; a < n; a++) {
+        const logged = Array.isArray(ticks[i].loc) ? ticks[i].loc[a] : null;
+        const id = locAt(i, a);
+        if (id !== null) {
+          if (!byPlace.has(id)) byPlace.set(id, []);
+          byPlace.get(id).push(a);
+        } else if (typeof logged === "string") unplaced.push(a);
+        else missing.push(a);
+      }
+      const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+      const places = [...byPlace.keys()].sort((x, y) => cmp(frames.get(x).name, frames.get(y).name) || cmp(x, y));
+      const groups = places.map((id) => ["At " + clipName(frames.get(id).name), byPlace.get(id)]);
+      if (unplaced.length) groups.push(["At a location the layout does not have", unplaced]);
+      if (missing.length) groups.push(["No logged location", missing]);
+      const out = [];
+      let named = 0;
+      for (const [heading, list] of groups) {
+        if (named >= SUMMARY_NAMES) break;
+        const shown = list.slice(0, SUMMARY_NAMES - named);
+        named += shown.length;
+        out.push(heading + ": " + shown.map((a) => displayName(a)).join(", ") + ".");
+      }
+      if (named < n) out.push("And " + (n - named) + " more.");
+      return out;
+    }
+
+    function displayName(a) {
+      const raw = agents[a];
+      return clipName(label(raw && typeof raw === "object" ? raw : {}, a));
+    }
 
     test.agentCount = () => sprites.length;
     test.spriteWidth = () => sprites.reduce((w, s) => Math.max(w, s.scale.x), 0);
     test.agentWorld = (a) => VIZ.agentWorld(a);
     test.agentScreen = (a) => VIZ.agentScreen(a);
+    test.labelTextureSize = () => (sprites.length ? [sprites[0].material.map.image.width, sprites[0].material.map.image.height] : null);
+    test.slotCacheSize = () => slotCache.size;
 
     // Each frame: place every sprite; on a tick change, re-tint. Ask for a render when anything moved.
     let tinted = null;

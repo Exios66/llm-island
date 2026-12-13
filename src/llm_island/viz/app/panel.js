@@ -14,6 +14,8 @@
   const NO_TEXT = "(no text logged)";
   const NOT_LOGGED = "not logged";
   const FOLLOW_RATE = 4; // per second: the follow closes 1 - e^(-4 dt) of the gap each frame
+  // With prefers-reduced-motion: reduce the follow does not ease: the camera snaps to the agent.
+  const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
   const OVERLAY_MIN = 20; // affinity x 100: a pair is drawn when either logged direction reaches it
   const LINE_Y = 1.0; // the overlay's ties run at this height above the agents' feet
   const STROKE_PX = 3; // CSS px: the coloured stroke of a tie
@@ -383,6 +385,7 @@
     // --- picking ---------------------------------------------------------------------------------
 
     const agentGroup = world.scene.getObjectByName("agents");
+    const island = world.scene.getObjectByName("island"); // buildings, trees, ground: they hide what is behind them
     const raycaster = new THREE.Raycaster();
     const ndc = new THREE.Vector2();
     const alphas = new Map(); // agent -> {data, w, h} of its sprite texture, read on first use
@@ -407,7 +410,13 @@
       return entry.data[(py * entry.w + px) * 4 + 3] >= ALPHA_MIN;
     }
 
-    // The agent drawn at a viewport point, or null.
+    function shownInScene(object) {
+      for (let o = object; o; o = o.parent) if (!o.visible) return false;
+      return true;
+    }
+
+    // The agent drawn at a viewport point, or null: the nearest opaque sprite pixel under the
+    // point, unless a part of the island (a building, a tree, the ground) is nearer, hiding it.
     function pick(clientX, clientY) {
       if (!agentGroup) return null;
       const r = canvas.getBoundingClientRect();
@@ -416,7 +425,10 @@
       world.camera.updateMatrixWorld();
       raycaster.setFromCamera(ndc, world.camera);
       const visible = agentGroup.children.filter((s) => s.visible);
+      const blocker = island ? raycaster.intersectObject(island, true).find((hit) => shownInScene(hit.object)) : undefined;
+      const wall = blocker ? blocker.distance : Infinity;
       for (const hit of raycaster.intersectObjects(visible, false)) {
+        if (hit.distance > wall) break; // hits come nearest first: the rest are hidden too
         if (isAgent(hit.object.userData.agent) && opaqueAt(hit.object, hit.uv)) return hit.object.userData.agent;
       }
       return null;
@@ -441,6 +453,12 @@
     toggle.hidden = false;
     toggle.setAttribute("aria-pressed", "false");
     toggle.title = "Relationship lines from the latest graph snapshot (red: negative affinity, green: positive)";
+    if (!snapshots.length) {
+      // Nothing to draw at any tick: say so instead of offering a toggle that does nothing.
+      toggle.disabled = true;
+      toggle.title = "No relationship data in this run (no graph snapshot was logged)";
+      toggle.setAttribute("aria-label", "Relationships: no relationship data in this run");
+    }
     let overlayOn = false;
     toggle.addEventListener("click", () => {
       overlayOn = !overlayOn;
@@ -574,6 +592,7 @@
     // The follow runs first, before the scene's hook places the camera, so this frame's camera,
     // sprites and overlays all use the moved target.
     let lastNow = null;
+    const reducedMotion = typeof window.matchMedia === "function" ? window.matchMedia(REDUCED_MOTION) : null;
     VIZ.frameHooks.unshift((t, phase, nowMs) => {
       const dt = lastNow === null || !finite(nowMs) ? 0 : Math.min(Math.max((nowMs - lastNow) / 1000, 0), 0.25);
       lastNow = finite(nowMs) ? nowMs : null;
@@ -583,7 +602,7 @@
       const target = orbit.target;
       const gap = Math.hypot(p[0] - target.x, p[1] - target.y, p[2] - target.z);
       if (gap < 1e-4) return;
-      const f = 1 - Math.exp(-FOLLOW_RATE * dt);
+      const f = reducedMotion && reducedMotion.matches ? 1 : 1 - Math.exp(-FOLLOW_RATE * dt);
       target.set(target.x + (p[0] - target.x) * f, target.y + (p[1] - target.y) * f, target.z + (p[2] - target.z) * f);
       orbit.update();
       VIZ.requestRender();
@@ -615,5 +634,15 @@
       return JSON.parse(JSON.stringify(drawn));
     };
     test.cameraTarget = () => [orbit.target.x, orbit.target.y, orbit.target.z];
+    // The island's nearest shown hit along a ray: {distance, building: the building group's name or null}, or null.
+    test.raycastIsland = (from, dir) => {
+      if (!island) return null;
+      const ray = new THREE.Raycaster(new THREE.Vector3(...from), new THREE.Vector3(...dir).normalize());
+      const hit = ray.intersectObject(island, true).find((h) => shownInScene(h.object));
+      if (!hit) return null;
+      let o = hit.object;
+      while (o && !(typeof o.name === "string" && o.name.startsWith("building:"))) o = o.parent;
+      return { distance: hit.distance, building: o ? o.name : null };
+    };
   });
 })();
