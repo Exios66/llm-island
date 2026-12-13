@@ -1,0 +1,95 @@
+# Optional adapter. Everything runs through scripts/ci; replace this file for any other CI service.
+#
+# Trigger rules (README, Testing): the fast tier on pull requests into main or staging and on
+# pushes to main only, skipped when `scripts/ci changed` finds no code change; feature-branch
+# pushes run nothing. The deep tier weekly and on demand; the weekly run is skipped by
+# `scripts/ci should-deep` when nothing relevant changed in the last 7 days.
+name: ci
+
+on:
+  pull_request:
+    branches: [main, staging]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1"  # Monday 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Did code change?
+        id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            base=$(git merge-base "origin/$BASE_REF" HEAD)
+          elif [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base=$BEFORE
+          else
+            base=HEAD~1
+          fi
+          echo "run=$(python3 scripts/ci changed --base "$base")" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.changed.outputs.run == 'yes'
+        with:
+          python-version: "3.11"
+      - name: Install
+        if: steps.changed.outputs.run == 'yes'
+        run: pip install -e '.[dev]'
+      - name: scripts/ci fast
+        if: steps.changed.outputs.run == 'yes'
+        run: scripts/ci fast
+
+  deep:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    concurrency:
+      group: ci-deep-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Anything to test?
+        id: should
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ] || python3 scripts/ci should-deep --since 7d; then
+            echo "run=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=no" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.should.outputs.run == 'yes'
+        with:
+          python-version: "3.11"
+      - name: Install
+        if: steps.should.outputs.run == 'yes'
+        run: pip install -e '.[dev]'
+      - name: scripts/ci deep
+        if: steps.should.outputs.run == 'yes'
+        run: scripts/ci deep --budget-minutes 30
+      - uses: actions/upload-artifact@v4
+        if: failure() && steps.should.outputs.run == 'yes'
+        with:
+          name: chaos-failures
+          path: chaos-out/failures
+          if-no-files-found: ignore

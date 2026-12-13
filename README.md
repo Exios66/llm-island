@@ -125,7 +125,7 @@ models:                          # named profiles
   agents:      {backend: anthropic, model: claude-sonnet-5-5, temperature: 0.8, max_tokens: 600}
   local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
   instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
-  # backend: anthropic | openai_compatible | mock;  api_key_env optional
+  # backend: anthropic | openai_compatible | mock | chaos (see Testing);  api_key_env optional
   # structured_max_tokens (optional): output limit for tone ratings, questionnaires and the audit;
   # default max(max_tokens, 1500) in a run and 4096 for the audit. Set it if your server's limit is lower.
 instrument_model: instruments    # profile for personas, tone rating, narration, questionnaires
@@ -414,3 +414,74 @@ up to 5 attempts, waiting 2 s doubling to a cap of 60 s, with jitter. The SDKs' 
 pip install -e '.[dev]'
 pytest -q
 ```
+
+## Testing
+
+Everything runs through `scripts/ci` (Python standard library only), the same way on a laptop, a
+git hook or any CI service. It needs `pip install -e '.[dev]'` and git, never network access or
+API keys.
+
+```bash
+scripts/ci fast                          # unit tests + chaos fast tier; fails past 60 s
+scripts/ci deep --budget-minutes 30      # chaos deep tier from a random (printed) seed; --seed N repeats one
+scripts/ci changed --base origin/main    # prints yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change
+scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or scripts/ci changed in 7 days
+```
+
+**Two tiers.**
+
+- **Fast**: every pytest test, including `tests/test_chaos.py`, which replays the whole regression
+  corpus (`tests/chaos/regressions/`) and runs a fixed-seed sample of chaos scenarios (every chaos
+  mode and every invariant must be exercised) plus the fast statistical checks. The budget is 60 s
+  of wall-clock for all of `scripts/ci fast` on a 2-core machine, with the target under 45 s; over
+  60 s it fails and lists the slowest tests. It runs one pytest process per core (at most 2); the
+  measured costs are recorded at the top of `scripts/ci`.
+- **Deep**: `llm-island chaos run --tier deep` on random seeds until the time budget is spent (a
+  running scenario finishes), then the deep statistical checks. Failures are shrunk and written to
+  `chaos-out/failures/`, and the command to promote them is printed; it exits nonzero.
+
+**When to run them** (guidance for any CI service; `.github/workflows/ci.yml` is one optional
+adapter that follows it and only calls `scripts/ci`):
+
+- Fast tier on pull requests and on pushes to the default branch only. Skip it when
+  `scripts/ci changed --base <merge base>` prints `no` (docs-only changes). Cancel superseded runs
+  of the same branch.
+- Pushes to feature branches trigger nothing; run `scripts/ci fast` yourself before pushing.
+- Deep tier weekly and on demand. A scheduled run first calls `scripts/ci should-deep --since 7d`
+  and does nothing when it exits nonzero (an idle repository).
+- CI never commits or pushes.
+
+Optional pre-push hook (not installed automatically): save as `.git/hooks/pre-push` and make it
+executable.
+
+```sh
+#!/bin/sh
+# Run the fast tier before every push that changes code.
+base=$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD~1)
+[ "$(scripts/ci changed --base "$base")" = no ] || exec scripts/ci fast
+```
+
+**Regression flow.** A deep run finds a failure, shrinks it and writes
+`chaos-out/failures/<invariant>-<sha8>.json`. Then:
+
+1. Run: `llm-island chaos replay chaos-out/failures` reproduces it.
+2. Fix the bug; the replay passes.
+3. Promote: `llm-island chaos promote chaos-out/failures` copies the fixed files into
+   `tests/chaos/regressions/`. It refuses while any still fails, and when the corpus replay would
+   outgrow its share of the fast tier's budget.
+4. Commit the new regression files with the fix. Every fast run replays them from then on. A file
+   from another harness version, or one that no longer loads, fails loudly; migrate or delete it.
+
+**Stress your own config.** Set a model profile's `backend: chaos` and the run uses a seeded model
+that misbehaves on purpose (malformed and off-protocol replies, wrong types, oversized and Unicode
+text, prompt injection, canary tokens, provider errors) on top of the mock:
+
+```yaml
+models:
+  agents: {backend: chaos, chaos: {rate: 0.3, modes: {malformed: 1, provider_error: 1}, permanent_error_share: 0.0}}
+```
+
+`rate` is the share of calls that misbehave (default 0.3), `modes` weights the chaos modes (default:
+all equally) and `permanent_error_share` the share of injected provider errors that are not retried
+(default 0). The run must still complete, or end with `run_end.reason` = `error` only when permanent
+errors were injected; `llm_calls.jsonl` records the mode of each call as `model` = `chaos:<mode>`.

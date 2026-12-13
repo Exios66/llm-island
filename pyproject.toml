@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "coverage"]
 anthropic = ["anthropic"]
 openai = ["openai"]
 
@@ -32,3 +32,6 @@ include = ["src/llm_island/**/*.py", "src/llm_island/**/*.txt", "src/llm_island/
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "chaos_fast: the fast chaos tier (regression corpus replay and fixed-seed sample)",
+]
