@@ -7,7 +7,7 @@ from click.testing import CliRunner
 
 from llm_island.cli import main
 from llm_island.config import expand_conditions, load_config
-from llm_island.sim.runner import run_single
+from llm_island.sim.runner import run_single, validate_run_config
 
 CONFIGS = Path(__file__).parent.parent / "configs"
 EXAMPLES = sorted(CONFIGS.glob("*.yaml"))
@@ -28,7 +28,11 @@ def test_validate_all_example_configs(path):
 
 @pytest.mark.parametrize("path", [p for p in EXAMPLES if p.stem != "smoke_mock"], ids=lambda p: p.stem)
 def test_example_configs_build_with_mock(path, tmp_path):
-    """Planted personas, shocks and structure in each example are valid: run it on the mock backend."""
+    """Planted personas, shocks and structure in each example are valid: run it on the mock backend.
+
+    The whole example passes validation (instruments and schedules included); the run itself
+    leaves measurement out, since the chaos `measures` invariant checks administration on every
+    generated run (and the generator draws every shipped instrument)."""
     raw = yaml.safe_load(path.read_text())
     raw["models"] = {name: {"backend": "mock"} for name in raw["models"]}
     raw["days"] = max([s["day"] for s in raw.get("shocks", [])] + [1])
@@ -36,6 +40,8 @@ def test_example_configs_build_with_mock(path, tmp_path):
     raw["population"].pop("persona_cache", None)
     from llm_island.config import ExperimentConfig
 
+    validate_run_config(ExperimentConfig.model_validate(raw))
+    raw["measurement"] = {}
     cfg = ExperimentConfig.model_validate(raw)
     cond = expand_conditions(cfg)[0]
     run_dir = run_single(cond.config, cond.name, 1, tmp_path, factor_values=cond.factor_values)

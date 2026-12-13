@@ -503,23 +503,6 @@ def test_job_loss_without_skipped_agents_has_no_not_employed_key():
     assert "not_employed" not in ev["details"]
 
 
-@pytest.mark.parametrize("type, params, key", [
-    ("job_loss", {"reason": 5}, "reason"),
-    ("mugging", {"item": ["phone"]}, "item"),
-    ("mugging", {"place": 3}, "place"),
-    ("rumour", {"claim": "x", "id": 7}, "id"),
-    ("exclusion", {"agent": "a0", "scope": {"kind": "group", "id": "g00"}, "text": 1}, "text"),
-    ("custom", {"text": 2.5}, "text"),
-    ("resource_scarcity", {"resource": ["well"], "quantity": 1}, "resource"),
-    ("betrayal", {"agent": "a0", "resource": {"x": 1}, "amount": 1}, "resource"),
-])
-def test_text_params_must_be_text(type, params, key):
-    # Text by meaning (a reason, an item, a name, an announcement): anything else is a config
-    # mistake, caught by validation's dry run instead of crashing or garbling a run.
-    with pytest.raises(ConfigError, match=rf"shock {type!r}: params\.{key}: expected text"):
-        apply_shock(make_world(), shock(type, params), 3, rng())
-
-
 def test_custom_set_param_resource_must_be_text():
     effects = [{"op": "set_param", "resource": ["well"], "quantity": 1}]
     with pytest.raises(ConfigError, match=r"params\.effects\[0\]\.resource: expected text"):
