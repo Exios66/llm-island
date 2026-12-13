@@ -7,10 +7,12 @@ instrument never writes to the agent's memory or observations.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from importlib import resources
 from string import Template
+from types import MappingProxyType
 
 import yaml
 
@@ -56,12 +58,15 @@ class Item:
 
 @dataclass(frozen=True)
 class Instrument:
+    """One questionnaire. Immutable all the way down (tuples, frozen items, a read-only
+    `anchors` mapping): `load` caches it, so every caller shares the same object."""
+
     id: str
     name: str
     construct: str
     source: str
     scale: tuple[int, int]
-    anchors: dict[str, str]  # {"lo": ..., "hi": ...}
+    anchors: Mapping[str, str]  # read-only {"lo": ..., "hi": ...}
     level: str  # "individual" | "group" | "dyadic"
     items: tuple[Item, ...]
     # False for instruments whose subscales are distinct constructs (no meaningful overall mean)
@@ -100,7 +105,7 @@ class Instrument:
         if not isinstance(has_total, bool):
             raise TypeError(f"{iid}: total must be true or false, got {has_total!r}")
         return cls(str(d["id"]), str(d["name"]), str(d["construct"]), str(d["source"]),
-                   (lo, hi), anchors, level, items, has_total)  # fmt: skip
+                   (lo, hi), MappingProxyType(anchors), level, items, has_total)  # fmt: skip
 
     @classmethod
     def load(cls, name: str) -> Instrument:
