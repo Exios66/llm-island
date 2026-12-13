@@ -481,6 +481,8 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
                                   "commercial": ["main:plaster"], "group_venue": ["main:plank"]}, out["mainTexture"]
     parts = out["partTextures"]
     assert {"roof", "plank", "door"} <= set(parts["home"]) and {"roof", "plank", "door"} <= set(parts["commercial"])
+    assert "plaster" in parts["commercial"]  # the awning (not the main part) takes the plaster texture
+    assert not any("window" in names for names in parts.values())  # no building part uses the window texture yet
     assert out["ground"] == {"square": "stone", "paths": "path", "trunks": "bark", "leaves": "leaves", "water": None}
     assert 2 <= out["homeMainMaterials"] <= 5, out["homeMainMaterials"]  # 41 homes share at most 5 jitter steps
     assert all(w <= 1024 and h <= 1024 for w, h in out["bigMap"]), out["bigMap"]  # fixed size, whatever the radius
@@ -606,8 +608,13 @@ import(pathToFileURL(three).href).then((THREE) => {
   const terrain = VIZ.look.terrainPixels([0x6aa84f, 0x5d9b45], 4);
   const gs = VIZ.look.pixels("grass_side").data;
   const rowLum = (y) => { let t = 0; for (let x = 2; x < 14; x++) t += gs[(y * 16 + x) * 4 + 2]; return t / 12; };
-  out.grassSide = [rowLum(14), rowLum(2)]; // top of the face is the last row (flipY is false)
-  out.terrainCached = VIZ.look.terrainTexture([0x6aa84f], 4, "grass") === VIZ.look.terrainTexture([0x6aa84f], 4, "grass");
+  // top of the face is the last row (flipY is false): the band's interior rows (the outermost
+  // rows are in the darkened edge ring) against the interior rows at the bottom of the face
+  const mean = (rows) => rows.reduce((t, y) => t + rowLum(y), 0) / rows.length;
+  out.grassSide = [mean([12, 13]), mean([2, 3, 4, 5, 6, 7, 8, 9])];
+  const tt = VIZ.look.terrainTexture([0x6aa84f], 4, "grass");
+  out.terrainCached = tt === VIZ.look.terrainTexture([0x6aa84f], 4, "grass");
+  out.terrainDistinct = [tt !== VIZ.look.terrainTexture([0x6aa84f, 0x5d9b45], 4, "grass"), tt !== VIZ.look.terrainTexture([0x6aa84f], 8, "grass")];
   out.terrain = { size: terrain.size, bytes: terrain.data.length };
   const g = VIZ.look.texture("grass");
   out.texture = {
@@ -649,8 +656,9 @@ def test_look_textures(tmp_path):
     assert out["terrain"] == {"size": 64, "bytes": 64 * 64 * 4}
     assert all(out["texture"].values()), out["texture"]
     top, bottom = out["grassSide"]
-    assert top > bottom + 10, out["grassSide"]  # the pale grass band is at the top of the face
+    assert top > bottom + 20, out["grassSide"]  # the pale grass band is at the top of the face
     assert out["terrainCached"] is True
+    assert out["terrainDistinct"] == [True, True]  # other shades, or another tile, are another texture
 
 
 # quality.js in node with the real three.js: the pure level logic (no renderer).
