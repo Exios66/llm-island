@@ -39,13 +39,14 @@ def dumps(record: Any, **kw: Any) -> str:
 
 
 DERIVED_DIRS = ("metrics", "audit")  # outputs computed from a run, stale once it is rerun
+DERIVED_FILES = ("viz.html",)
 
 
 class RunLogger:
     """Writes events, measures, tone and resource records.
 
     Starting a logger truncates the files of an earlier run in the same directory and
-    deletes its derived `metrics/` and `audit/` outputs.
+    deletes its derived `metrics/` and `audit/` outputs and a stale `viz.html`.
     """
 
     def __init__(self, run_dir: Path):
@@ -53,6 +54,8 @@ class RunLogger:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         for name in DERIVED_DIRS:
             shutil.rmtree(self.run_dir / name, ignore_errors=True)
+        for name in DERIVED_FILES:
+            (self.run_dir / name).unlink(missing_ok=True)
         self.graph_dir = self.run_dir / "graph"
         self.graph_dir.mkdir(exist_ok=True)
         for old in self.graph_dir.glob("day_*.json"):

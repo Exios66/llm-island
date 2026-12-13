@@ -136,6 +136,22 @@ def personas(config: str, out: str) -> None:
 
 
 @main.command()
+@click.argument("run_dir", type=click.Path(exists=True, file_okay=False))
+@click.option("--out", type=click.Path(dir_okay=False), default=None, help="Output file (default RUN_DIR/viz.html).")
+def viz(run_dir: str, out: str | None) -> None:
+    """Write one self-contained HTML file that replays a run on a 3D voxel island."""
+    from llm_island.viz import write_html
+    from llm_island.viz.build import OutputRefusedError
+    from llm_island.viz.digest import NotARunError
+
+    try:
+        path = write_html(Path(run_dir), Path(out) if out else None)
+    except (NotARunError, OutputRefusedError) as e:
+        _fail(str(e))
+    click.echo(str(path))
+
+
+@main.command()
 @click.argument("path", type=click.Path(exists=True))
 def analyze(path: str) -> None:
     """Compute metrics for a run directory, or summarise every run of an experiment directory."""
