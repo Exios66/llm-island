@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -174,7 +175,6 @@ def test_job_loss_with_named_agents_is_generated():
     assert named >= 5 and shared >= 1
 
 
-
 def test_instrument_lists_come_from_the_instruments_module():
     # The generator draws the product's instruments, by measurement section, so they cannot drift.
     from llm_island.chaos import scenario
@@ -182,7 +182,10 @@ def test_instrument_lists_come_from_the_instruments_module():
 
     assert scenario.INDIVIDUAL_INSTRUMENTS is instruments.INDIVIDUAL_INSTRUMENTS
     assert scenario.GROUP_INSTRUMENTS is instruments.GROUP_INSTRUMENTS
-    assert set(instruments.INSTRUMENT_NAMES) == set(scenario.INDIVIDUAL_INSTRUMENTS + scenario.GROUP_INSTRUMENTS)
+    # Every instrument the product ships (a data file each) is drawn by the generator, once.
+    shipped = sorted(p.stem for p in Path(instruments.__file__).parent.joinpath("data").glob("*.yaml"))
+    drawn = scenario.INDIVIDUAL_INSTRUMENTS + scenario.GROUP_INSTRUMENTS
+    assert sorted(drawn) == shipped and len(set(drawn)) == len(drawn)
     assert {instruments.Instrument.load(n).level for n in scenario.INDIVIDUAL_INSTRUMENTS} == {"individual"}
 
 

@@ -203,7 +203,6 @@ def test_huge_integer_valence_keeps_previous_affect():
     assert a.affect == {"emotion": "calm", "valence": 0.4, "arousal": 0.2}
 
 
-
 @pytest.mark.parametrize(("bad", "nulled"), [
     ('{"text": "t", "emotion": "rage", "valence": NaN, "arousal": 0.5, "kind": "rest"}',
      {"text": "t", "emotion": "rage", "valence": None, "arousal": 0.5, "kind": "rest"}),
