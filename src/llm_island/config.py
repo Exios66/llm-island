@@ -83,6 +83,10 @@ class ResourceConfig(BaseModel):
     capacity: float | None = None
 
 
+KNOWN_SHOCKS = ("job_loss", "mugging", "resource_scarcity", "rumour", "exclusion",
+                "leader_change", "betrayal", "custom")
+
+
 class ShockConfig(BaseModel):
     type: str
     day: int
@@ -174,6 +178,9 @@ class ExperimentConfig(BaseModel):
             if s.model not in self.models:
                 raise ValueError(f"population.mix[{i}].model: unknown model profile {s.model!r}")
         for i, sh in enumerate(self.shocks):
+            if sh.type not in KNOWN_SHOCKS:
+                raise ValueError(
+                    f"shocks[{i}].type: unknown shock {sh.type!r}; known: {list(KNOWN_SHOCKS)}")
             if not 1 <= sh.day <= self.days:
                 raise ValueError(f"shocks[{i}].day: {sh.day} is outside 1..{self.days}")
             if not 0 <= sh.tick < self.ticks_per_day:
