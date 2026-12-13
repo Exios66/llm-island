@@ -511,12 +511,27 @@ ANIMATED_SKY_CHECK = """
 (async () => {
   const frames = async () => { __FRAMES__ __FRAMES__ };
   const out = {};
-  vizTest.setTick(__NIGHT__); await frames(); out.night = vizTest.sky();
-  vizTest.setTick(__NOON__); await frames(); out.noon = vizTest.sky();
-  await frames(); out.noonAgain = vizTest.sky().cloudX;
   out.quality = [VIZ.quality()];
   out.lowClouds = vizTest.sky().cloudsVisible;
   VIZ.setQuality("medium"); await frames(); out.quality.push(VIZ.quality()); out.mediumClouds = vizTest.sky().cloudsVisible;
+  // how much of the sky shows with the orbit camera tilted all the way to the horizon (polar 1.45;
+  // at the default polar 0.9 the view's top edge is 16 degrees below the horizon: no sky at all)
+  const view = () => {
+    const cam = VIZ.world.camera, V = cam.position.constructor, o = VIZ.world.sky.objects, v = new V();
+    VIZ.orbit.update(); cam.updateMatrixWorld();
+    const inside = (p) => { v.copy(p).project(cam); return Math.abs(v.x) < 1 && Math.abs(v.y) < 1 && v.z < 1; };
+    const pos = o.stars.geometry.attributes.position, p = new V();
+    let stars = 0;
+    for (let i = 0; i < pos.count; i++) if (inside(p.fromBufferAttribute(pos, i))) stars += 1;
+    return { stars, sun: o.sun.visible && inside(o.sun.position), moon: o.moon.visible && inside(o.moon.position) };
+  };
+  const polar = VIZ.orbit.polar;
+  out.defaultPolar = [polar, VIZ.world.camera.fov];
+  vizTest.setTick(__NIGHT__); await frames(); out.night = vizTest.sky();
+  VIZ.orbit.polar = 1.45; out.nightView = view();
+  vizTest.setTick(__NOON__); await frames(); out.noon = vizTest.sky(); out.noonView = view();
+  VIZ.orbit.polar = polar; VIZ.orbit.update();
+  await frames(); out.noonAgain = vizTest.sky().cloudX;
   VIZ.setQuality("low"); await frames(); out.backLow = vizTest.sky().cloudsVisible;
   return JSON.stringify(out);
 })()
@@ -840,7 +855,6 @@ def test_sky_follows_tick_clock(agents_page):
 
 
 @needs_browser
-@needs_browser
 @pytest.mark.browser_smoke
 def test_animated_sky(agents_page):
     assert_clean(agents_page["out"])
@@ -851,8 +865,11 @@ def test_animated_sky(agents_page):
     assert noon["starsOpacity"] == 0 and noon["sunVisible"] is True and noon["moonVisible"] is False
     assert noon["cloudX"] == sky["noonAgain"]  # paused: nothing drifts
     assert night["cloudX"] != noon["cloudX"]  # a different tick is a different playback time
-    assert sky["quality"][0] == "low" and sky["lowClouds"] is False and noon["cloudsVisible"] is False
+    assert sky["quality"] == ["low", "medium"] and sky["lowClouds"] is False and noon["cloudsVisible"] is True
     assert sky["mediumClouds"] is True and sky["backLow"] is False  # the optional group follows the level
+    # a tilted-to-the-horizon camera (the most sky any orbit shows) sees stars and the moon by night, the sun by day
+    assert sky["nightView"]["stars"] >= 10 and sky["nightView"]["moon"] is True, sky["nightView"]
+    assert sky["noonView"]["sun"] is True and sky["noonView"]["moon"] is False, sky["noonView"]
     assert 10 <= noon["cloudCount"]
     assert noon["raycast"] is True  # sky scenery is excluded from picking
 

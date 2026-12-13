@@ -449,7 +449,7 @@
     lights.sun.color.setHex(twilight > 0.3 ? 0xffc48a : f > 0 ? 0xfff4e0 : 0x9fb4ff);
     lights.hemi.intensity = 0.35 + 0.9 * f;
     world.renderer.toneMappingExposure = colours.exposure;
-    if (world.sky.objects) VIZ.paintSky(THREE, world.sky.objects, colours, lights, f);
+    if (world.sky.objects) VIZ.paintSky(THREE, world.sky.objects, colours, lights, f, h);
     world.sky.hour = h;
     world.dirty = true;
   };

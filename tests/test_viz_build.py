@@ -530,6 +530,36 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.noRaycast = a.mesh.raycast !== THREE.InstancedMesh.prototype.raycast;
   const big = VIZ.makeClouds(THREE, 2000);
   out.bigSpan = big.span;
+  // clouds keep clear of the island and its camera orbit, whatever the radius and the time
+  out.zone = [3, 12, 2000].map((r) => {
+    const c = VIZ.makeClouds(THREE, r);
+    let least = Infinity;
+    for (let t = 0; t < 3000; t += 37) for (const p of c.centres(t)) least = Math.min(least, Math.hypot(p[0], p[2]));
+    return [least, c.zone, c.span];
+  });
+  // golden hour: warmer horizon (red over blue) and cloud tint at 07:00 and 19:00 than at noon
+  const rb = (hex) => ((hex >> 16) & 255) / Math.max(hex & 255, 1);
+  out.warm = [7, 19].map((h) => [rb(VIZ.skyColours(h).horizon) / rb(noon.horizon), rb(VIZ.skyColours(h).cloud) / rb(noon.cloud)]);
+  out.daylightFlat = [VIZ.daylight(7), VIZ.daylight(12), VIZ.daylight(19), VIZ.skyColours(19).exposure === VIZ.skyColours(12).exposure];
+  // stars: a good share 5-35 degrees up, none under the horizon, drawn at least 2 css px
+  const sky = VIZ.buildSky(THREE, 12);
+  const sp = sky.stars.geometry.attributes.position, deg = [];
+  for (let i = 0; i < sp.count; i++) deg.push((Math.asin(sp.getY(i) / Math.hypot(sp.getX(i), sp.getY(i), sp.getZ(i))) * 180) / Math.PI);
+  out.starField = { count: sp.count, low: deg.filter((d) => d >= 5 && d <= 35).length, min: Math.min(...deg), size: sky.stars.material.size, attenuation: sky.stars.material.sizeAttenuation };
+  // the discs: low enough for a camera tilted to the horizon, the sun sweeping across the view
+  const el = (v) => (Math.asin(v[1] / Math.hypot(...v)) * 180) / Math.PI;
+  const discs = [6, 8, 10, 13, 16, 20].map((h) => VIZ.skyDiscs(h));
+  out.discs = { sun: discs.map((d) => el(d.sun)), moon: discs.map((d) => el(d.moon)), distinctSun: new Set(discs.map((d) => d.sun.map((x) => x.toFixed(3)).join())).size };
+  // hidden clouds skip their updates and catch up when drawn again
+  const hid = VIZ.makeClouds(THREE, 12), m = new THREE.Matrix4();
+  const x0 = (c) => (c.mesh.getMatrixAt(0, m), m.elements[12]);
+  const before = x0(hid);
+  hid.mesh.visible = false;
+  hid.update(20);
+  out.hidden = [x0(hid) === before];
+  hid.mesh.visible = true;
+  hid.mesh.onBeforeRender();
+  out.hidden.push(x0(hid) !== before, x0(hid) === x0((() => { const r = VIZ.makeClouds(THREE, 12); r.update(20); return r; })()));
   // animate registry: runs only when time changed
   let calls = 0;
   VIZ.onAnimate(() => (calls += 1));
@@ -565,6 +595,16 @@ def test_sky(tmp_path):
     assert all(s == pytest.approx(6.0) for s in out["shift"]), out["shift"]
     assert out["bigSpan"] <= 1000  # a huge island does not spread the clouds thin
     assert out["calls"] == 2
+    for least, zone, span in out["zone"]:
+        assert least >= zone >= 150, (least, zone)  # no cluster ever drifts through the camera's orbit
+        assert span <= 1000
+    assert all(h > 1.15 and c > 1.1 for h, c in out["warm"]), out["warm"]  # golden hour is warmer than noon
+    assert out["daylightFlat"] == [1, 1, 1, True]  # daylight() and exposure are untouched
+    st = out["starField"]
+    assert st["count"] == 600 and st["low"] >= 200 and st["min"] >= 2 and st["size"] >= 2 and st["attenuation"] is False, st
+    assert all(2 <= e <= 12 for e in out["discs"]["sun"]) and all(8 <= e <= 12 for e in out["discs"]["moon"]), out["discs"]
+    assert out["discs"]["distinctSun"] == 6
+    assert out["hidden"] == [True, True, True]
 
 
 # look.js in node with the real three.js: the pure pixel-art generator.
