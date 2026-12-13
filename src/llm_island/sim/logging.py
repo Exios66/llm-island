@@ -55,7 +55,11 @@ class RunLogger:
         for name in DERIVED_DIRS:
             shutil.rmtree(self.run_dir / name, ignore_errors=True)
         for name in DERIVED_FILES:
-            (self.run_dir / name).unlink(missing_ok=True)
+            path = self.run_dir / name
+            # Like rmtree(ignore_errors=True) on a file above: a directory of that name is not
+            # ours to delete, so it is left alone (a symlink is removed, never its target).
+            if path.is_symlink() or not path.is_dir():
+                path.unlink(missing_ok=True)
         self.graph_dir = self.run_dir / "graph"
         self.graph_dir.mkdir(exist_ok=True)
         for old in self.graph_dir.glob("day_*.json"):

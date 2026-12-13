@@ -30,6 +30,7 @@
   const ABOUT_RING = 0xff8c1a;
   const PILE_COLOURS = [0xc98b3c, 0x8a6bd1, 0x3f9fc4, 0x6fae3f, 0xc4508a, 0xb7a33a];
   const STATUS = { proposed: "pending", adopted: "adopted", rejected: "rejected" };
+  const PENDING_SIGNS = 3; // pending rule signs drawn per location, the most recent; the rest share one "+k more pending" board
 
   function finite(v) {
     return typeof v === "number" && Number.isFinite(v);
@@ -43,6 +44,40 @@
   function display(v) {
     if (typeof v === "string") return v;
     return v === undefined ? "(not logged)" : JSON.stringify(v);
+  }
+
+  // Shock details as readable text, never JSON. Agents and scopes are named from the digest
+  // with the logged id kept ("Ann Lee (a00)", "group Garden Club (g00)"; the id alone when the
+  // digest has no name for it), lists are joined by commas, any other object is shown as
+  // "key: value" pairs (in parentheses when nested). `role` says what a string holds: an agent
+  // id, a workplace id, or plain text; job_loss `workplaces` maps agent ids to workplace ids, and
+  // each leader_change `left` entry is a workplace id with its leader.
+  const AGENT_KEYS = new Set(["agent", "about", "leader", "not_employed"]);
+  function isScope(v) {
+    return v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 2 &&
+      typeof v.kind === "string" && typeof v.id === "string";
+  }
+  function roleOf(key, parent) {
+    if (AGENT_KEYS.has(key)) return "agent";
+    if (key === "workplaces" || key === "left") return key;
+    if (key === "id" && parent === "left") return "workplace";
+    return null;
+  }
+  function detailText(v, role, names) {
+    if (typeof v === "string") return role === "agent" ? names.agent(v) : role === "workplace" ? names.scope("workplace", v) : v;
+    if (v === null || v === undefined) return "none";
+    if (typeof v !== "object") return String(v);
+    if (Array.isArray(v)) return v.length ? v.map((x) => nestedText(x, role, names)).join(", ") : "none";
+    if (isScope(v)) return names.scope(v.kind, v.id);
+    const keys = Object.keys(v);
+    if (!keys.length) return "none";
+    if (role === "workplaces") return keys.map((k) => names.agent(k) + ": " + nestedText(v[k], "workplace", names)).join(", ");
+    return keys.map((k) => k + ": " + nestedText(v[k], roleOf(k, role), names)).join(", ");
+  }
+  function nestedText(v, role, names) {
+    const text = detailText(v, role, names);
+    const pairs = v !== null && typeof v === "object" && !Array.isArray(v) && !isScope(v) && Object.keys(v).length > 0;
+    return pairs ? "(" + text + ")" : text;
   }
 
   // What a text field shows: omitted at no_text, a marker when the log has none, else the text.
@@ -82,6 +117,25 @@
       }
     }
     const lastT = ticks.length && ticks[ticks.length - 1] && finite(ticks[ticks.length - 1].t) ? ticks[ticks.length - 1].t : null;
+
+    // Names for the shock details: agents by id, groups and workplaces by scope id.
+    const agentNames = new Map();
+    for (const g of Array.isArray(digest.agents) ? digest.agents : []) {
+      if (obj(g) && typeof g.id === "string" && typeof g.name === "string" && g.name !== "" && !agentNames.has(g.id)) agentNames.set(g.id, g.name);
+    }
+    const scopeNames = { group: new Map(), workplace: new Map() };
+    for (const kind of Object.keys(scopeNames)) {
+      for (const x of Array.isArray(digest[kind + "s"]) ? digest[kind + "s"] : []) {
+        if (obj(x) && typeof x.id === "string" && typeof x.name === "string" && x.name !== "" && !scopeNames[kind].has(x.id)) {
+          scopeNames[kind].set(x.id, x.name);
+        }
+      }
+    }
+    const named = (name, id) => (name !== undefined && name !== id ? name + " (" + id + ")" : id);
+    const names = {
+      agent: (id) => named(agentNames.get(id), id),
+      scope: (kind, id) => kind + " " + named(Object.prototype.hasOwnProperty.call(scopeNames, kind) ? scopeNames[kind].get(id) : undefined, id),
+    };
 
     // Rule signs: one per rule id that has a `proposed` record, at that record's location, from
     // its tick through the tick of the first closing record after it (else the last tick).
@@ -141,6 +195,7 @@
       n,
       ticks,
       detail: digest.meta && typeof digest.meta.detail === "string" ? digest.meta.detail : "full",
+      names,
       conversations: byT(conversations, (c) => c.t),
       shocks,
       shocksAt: byT(shocks, (s) => s.t),
@@ -192,20 +247,68 @@
     return Math.min(count - 1, Math.floor(((p - UTTER_START) / (1 - UTTER_START)) * count));
   }
 
+  // The sign boards per location, in order of first appearance: every decided sign (shown at its
+  // closing tick, as before), then the PENDING_SIGNS most recent pending ones (latest proposal
+  // first; a later record first on a tie); the other pending rules are not drawn but counted, by
+  // id, on one "+k more pending" board after them (and named in the scene summary).
+  function signBoards(signs) {
+    const byLoc = new Map();
+    signs.forEach((s, k) => {
+      if (!byLoc.has(s.loc)) byLoc.set(s.loc, []);
+      byLoc.get(s.loc).push([k, s]);
+    });
+    const boards = [];
+    for (const [loc, list] of byLoc) {
+      const pending = list.filter(([, s]) => s.status === "pending").sort((x, y) => y[1].from - x[1].from || y[0] - x[0]);
+      const decided = list.filter(([, s]) => s.status !== "pending");
+      boards.push({
+        loc,
+        shown: decided.concat(pending.slice(0, PENDING_SIGNS)).map(([, s]) => s),
+        hidden: pending.slice(PENDING_SIGNS).map(([, s]) => s.id),
+      });
+    }
+    return boards;
+  }
+
+  // The lines of a "+k more pending" board: the count, then the hidden rules' ids (latest first,
+  // each clipped to MORE_ID code points) joined by commas, at most MORE_CHARS code points a line
+  // on MORE_LINES lines; when they do not all fit, the last line ends in "…".
+  const MORE_LINES = 3;
+  const MORE_CHARS = 20;
+  const MORE_ID = 12;
+  function moreLines(ids) {
+    const cps = (x) => [...x].length;
+    const clipId = (id) => (cps(id) > MORE_ID ? [...id].slice(0, MORE_ID).join("") + "…" : id);
+    const tokens = ids.map((id) => clipId(String(id)));
+    const lines = [];
+    let k = 0;
+    while (k < tokens.length && lines.length < MORE_LINES) {
+      let line = tokens[k++];
+      while (k < tokens.length && cps(line + ", " + tokens[k]) <= MORE_CHARS) line += ", " + tokens[k++];
+      lines.push(line);
+    }
+    if (k < tokens.length) {
+      const last = lines.pop().split(", ");
+      while (last.length && cps(last.join(", ") + ", …") > MORE_CHARS) last.pop();
+      lines.push(last.length ? last.join(", ") + ", …" : "…");
+    }
+    return ["+" + ids.length + " more pending"].concat(lines);
+  }
+
   // Everything shown at tick index i that does not depend on the phase.
   function tickView(ix, i) {
     const row = ix.ticks[i];
     const T = row && finite(row.t) ? row.t : null;
     const view = { T, time: row && typeof row.time === "string" ? row.time : null, banner: [], targets: new Set(), about: new Set(),
-                   piles: [], floaters: [], votes: [], signs: [] };
+                   piles: [], floaters: [], votes: [], signs: [], boards: [] };
     const inRange = (list) => (Array.isArray(list) ? list.filter((a) => agentIndex(a, ix.n)) : []);
     if (T !== null) {
       for (const [k, s] of ix.shocksAt.get(T) || []) {
         const lines = [display(s.type) + (view.time ? " · " + view.time : "")];
         if (s.details !== null && typeof s.details === "object" && !Array.isArray(s.details)) {
-          for (const key of Object.keys(s.details)) lines.push(key + ": " + display(s.details[key]));
+          for (const key of Object.keys(s.details)) lines.push(key + ": " + detailText(s.details[key], roleOf(key, null), ix.names));
         } else if (s.details !== null && s.details !== undefined) {
-          lines.push("details: " + display(s.details));
+          lines.push("details: " + detailText(s.details, null, ix.names));
         }
         view.banner.push({ key: "s" + k, lines });
       }
@@ -234,9 +337,10 @@
         for (const v of sign.votes) if (v.t <= T) map.set(v.a, v.yes);
         let yes = 0;
         for (const value of map.values()) if (value) yes++;
-        view.signs.push({ id: sign.id, loc: sign.loc, status, yes, no: map.size - yes, resource: sign.resource, cap: sign.cap });
+        view.signs.push({ id: sign.id, loc: sign.loc, from: sign.from, status, yes, no: map.size - yes, resource: sign.resource, cap: sign.cap });
       }
     }
+    view.boards = signBoards(view.signs);
     // A pile shows its configured initial stock at any tick, even when no tick is logged.
     for (const pile of ix.piles) {
       const shown = pileAt(pile, T === null ? -Infinity : T);
@@ -266,14 +370,15 @@
     };
     layers.banner.hidden = true;
     const main = document.getElementById("main");
-    main.insertBefore(layers.piles, layers.bubbles);
+    // Over the bubbles, so a bubble never hides a pile's stock label (both are click-through).
+    main.insertBefore(layers.piles, layers.banner);
     main.insertBefore(layers.floaters, layers.banner);
 
     // One scrubber mark per shock (a datalist the range input draws as tick marks).
     const marks = VIZ.el("datalist", { attrs: { id: "shock-ticks" } });
     ix.shocks.forEach((s) => {
       const i = ix.ticks.findIndex((row) => row && row.t === s.t);
-      if (i >= 0) marks.appendChild(VIZ.el("option", { attrs: { value: i, label: display(s.type) } }));
+      if (i >= 0) marks.appendChild(VIZ.el("option", { cls: "logtext", attrs: { value: i, label: display(s.type) } }));
     });
     const scrub = document.getElementById("scrub");
     scrub.parentNode.insertBefore(marks, scrub.nextSibling);
@@ -486,9 +591,10 @@
     // geometry and material); removeSign disposes them, so scrubbing across signs leaks nothing.
     const postMaterial = new THREE.MeshLambertMaterial({ color: 0x6b4a2b });
     const signs = new Map(); // rule id -> {group, board, canvas, texture, text, info}
-    function makeSign(id) {
+    const moreSigns = new Map(); // location id -> the same, for its "+k more pending" board
+    function makeSign(name) {
       const g = new THREE.Group();
-      g.name = "sign:" + id;
+      g.name = name;
       const post = new THREE.Mesh(cube, postMaterial);
       post.scale.set(0.16, 1.9, 0.16);
       post.position.y = 0.95;
@@ -657,37 +763,51 @@
           }
           sprite.userData = { a: v.a, yes: v.yes };
         }
-        // Rule signs, beside the door of the proposal's location (one after another there).
-        const perLoc = new Map();
+        // Rule signs, beside the door of the proposal's location (one after another there), and
+        // after them the location's "+k more pending" board when it has one.
         const shownSigns = new Set();
-        for (const s of view.signs) {
-          const k = perLoc.get(s.loc) || 0;
-          const base = besideDoor(s.loc, -(3.6 + 1.6 * k), 1.0);
-          if (!base) continue;
-          perLoc.set(s.loc, k + 1);
-          shownSigns.add(s.id);
-          let sign = signs.get(s.id);
+        const shownMore = new Set();
+        const place = (map, key, name, base) => {
+          let sign = map.get(key);
           if (!sign) {
-            sign = makeSign(s.id);
-            signs.set(s.id, sign);
+            sign = makeSign(name);
+            map.set(key, sign);
           }
           if (sign.group.position.x !== base[0] || sign.group.position.z !== base[1]) {
             sign.group.position.set(base[0], 0.05, base[1]);
             dirty = true;
           }
-          const cap = finite(s.cap) ? String(s.cap) : "?";
-          const lines = [s.id, display(s.resource === null || s.resource === undefined ? "?" : s.resource) + " ≤ " + cap,
-                         s.status === null ? "" : s.status, "yes " + s.yes + " · no " + s.no];
-          if (drawSign(sign, lines)) dirty = true;
-          sign.info = { loc: s.loc, status: s.status, yes: s.yes, no: s.no };
+          return sign;
+        };
+        for (const board of view.boards) {
+          const at = (k) => besideDoor(board.loc, -(3.6 + 1.6 * k), 1.0);
+          if (!at(0)) continue;
+          board.shown.forEach((s, k) => {
+            shownSigns.add(s.id);
+            const sign = place(signs, s.id, "sign:" + s.id, at(k));
+            const cap = finite(s.cap) ? String(s.cap) : "?";
+            const lines = [s.id, display(s.resource === null || s.resource === undefined ? "?" : s.resource) + " ≤ " + cap,
+                           s.status === null ? "" : s.status, "yes " + s.yes + " · no " + s.no];
+            if (drawSign(sign, lines)) dirty = true;
+            sign.info = { loc: s.loc, status: s.status, yes: s.yes, no: s.no };
+          });
+          if (board.hidden.length) {
+            shownMore.add(board.loc);
+            const sign = place(moreSigns, board.loc, "signs-more:" + board.loc, at(board.shown.length));
+            const lines = moreLines(board.hidden);
+            if (drawSign(sign, lines)) dirty = true;
+            sign.info = { loc: board.loc, more: board.hidden.length, ids: board.hidden.slice(), lines };
+          }
         }
-        for (const [id, sign] of signs) {
-          if (!shownSigns.has(id)) {
-            group.remove(sign.group);
-            sign.board.material.dispose();
-            sign.texture.dispose();
-            signs.delete(id);
-            dirty = true;
+        for (const [map, keep] of [[signs, shownSigns], [moreSigns, shownMore]]) {
+          for (const [key, sign] of map) {
+            if (!keep.has(key)) {
+              group.remove(sign.group);
+              sign.board.material.dispose();
+              sign.texture.dispose();
+              map.delete(key);
+              dirty = true;
+            }
           }
         }
         tickKey = t;
@@ -724,6 +844,13 @@
       const shocks = (ix.shocksAt.get(view.T) || []).map(([, s]) => display(s.type));
       if (shocks.length) parts.push("Shock: " + shocks.join(", ") + ".");
       if (view.signs.length) parts.push(view.signs.length + " rule sign" + (view.signs.length === 1 ? "" : "s") + ".");
+      for (const board of view.boards) {
+        if (!board.hidden.length) continue;
+        const locations = layout.locations && typeof layout.locations === "object" ? layout.locations : {};
+        const loc = Object.prototype.hasOwnProperty.call(locations, board.loc) ? locations[board.loc] : null;
+        const where = loc && typeof loc.name === "string" ? loc.name : board.loc;
+        parts.push("Pending rules on the “+" + board.hidden.length + " more pending” board at " + where + ": " + board.hidden.join(", ") + ".");
+      }
       return parts.join(" ");
     };
 
@@ -789,6 +916,12 @@
       sync();
       const sign = signs.get(id);
       return sign ? Object.assign({}, sign.info) : null;
+    };
+    test.moreLines = (ids) => moreLines(ids);
+    // The "+k more pending" boards: {location id: {loc, more, ids, lines}}.
+    test.moreSigns = () => {
+      sync();
+      return Object.fromEntries([...moreSigns].map(([loc, sign]) => [loc, Object.assign({}, sign.info)]));
     };
     test.floaterTexts = () => {
       sync();

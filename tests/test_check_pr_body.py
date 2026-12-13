@@ -1,5 +1,7 @@
 import importlib.util
 import math
+import os
+import shutil
 import subprocess
 import sys
 import time
@@ -268,11 +270,98 @@ def test_template_checklist_matches_required_items():
     assert items == checker.REQUIRED_CHECKLIST
 
 
+HOST_NEEDLES = ("claude." + "ai/code/" + "session", "claude." + "ai/", "//claude." + "ai")  # built from parts
+# Every tracked file that decodes as UTF-8 text is scanned, whatever its name (no suffix list:
+# .gitignore, LICENSE files, .svg, .ts ...); binaries (a NUL byte, or not UTF-8) are skipped.
+# Nothing is excluded: the vendored three.js and three.LICENSE hold no such URL.
+
+
+def _text_of(path: Path) -> str | None:
+    data = path.read_bytes()
+    if b"\0" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _ignored(rel: str, patterns: list[str]) -> bool:
+    """Whether a path (relative, posix) is excluded by simple .gitignore patterns: `name/` for a
+    directory anywhere, else a glob matched against the path or any of its parts."""
+    import fnmatch
+
+    parts = rel.split("/")
+    for pat in patterns:
+        if pat.endswith("/"):
+            if any(fnmatch.fnmatch(d, pat.rstrip("/")) for d in parts[:-1]):
+                return True
+        elif fnmatch.fnmatch(rel, pat.lstrip("/")) or any(fnmatch.fnmatch(x, pat) for x in parts):
+            return True
+    return False
+
+
+def repo_files(root: Path, git: str | None) -> list[Path]:
+    """The repository's tracked files (`git ls-files`); without git, or outside a git checkout,
+    every file under root minus .git/ and what .gitignore excludes. Local notes, evidence and
+    other untracked files are never part of the repository's text."""
+    if git is not None:
+        r = subprocess.run([git, "ls-files", "-z"], cwd=root, capture_output=True, check=False)
+        if r.returncode == 0:
+            return [root / f for f in r.stdout.decode("utf-8", "surrogateescape").split("\0") if f]
+    ignore = root / ".gitignore"
+    patterns = [x.strip() for x in ignore.read_text().splitlines()] if ignore.is_file() else []
+    patterns = [x for x in patterns if x and not x.startswith(("#", "!"))]
+    out = []
+    for path in root.rglob("*"):
+        rel = path.relative_to(root).as_posix()
+        if path.is_file() and ".git" not in path.parts and not _ignored(rel, patterns):
+            out.append(path)
+    return out
+
+
+def files_with_host_url(root: Path, git: str | None) -> list[str]:
+    found = []
+    for path in repo_files(root, git):
+        rel = path.relative_to(root).as_posix()
+        text = _text_of(path) if path.is_file() else None
+        if text is not None and any(n in text.lower() for n in HOST_NEEDLES):
+            found.append(rel)
+    return found
+
+
 def test_no_session_url_literal_in_repo():
-    needle = "claude." + "ai/code/" + "session"
-    for path in ROOT.rglob("*"):
-        if path.is_file() and ".git" not in path.parts and "__pycache__" not in path.parts and path.suffix in {".md", ".py", ".yml", ".yaml", ".txt"}:
-            assert needle not in path.read_text(errors="ignore").lower(), path
+    """No session link, and no URL on the Claude web app's host of any kind, in any tracked text
+    file of the repository (untracked local notes are not the repository)."""
+    assert files_with_host_url(ROOT, shutil.which("git")) == []
+
+
+def test_host_url_scan_covers_tracked_files_only(tmp_path):
+    """Both ways of listing the repository: git's tracked files, and the .gitignore-aware walk."""
+    url = "see https://claude." + "ai/code here\n"
+    (tmp_path / ".gitignore").write_text("notes/\n*.log\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "ok.py").write_text("x = 1\n")
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "local.md").write_text(url)  # ignored: never scanned
+    (tmp_path / "run.log").write_text(url)
+    (tmp_path / "src" / "bad.js").write_text(url)
+    for suffix in (".json", ".jsonl", ".cfg"):  # data and config files are text too
+        (tmp_path / "src" / f"data{suffix}").write_text(url)
+    (tmp_path / "src" / "NOTICE").write_text(url)  # no suffix
+    (tmp_path / "src" / "pic.svg").write_text(url)  # a suffix nobody listed
+    (tmp_path / "src" / "blob.bin").write_bytes(b"\x00\xff" + url.encode())  # binary: sniffed and skipped
+    assert sorted(files_with_host_url(tmp_path, None)) == [
+        "src/NOTICE", "src/bad.js", "src/data.cfg", "src/data.json", "src/data.jsonl", "src/pic.svg"]
+    git = shutil.which("git")
+    if git is None:
+        return
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    subprocess.run([git, "init", "-q"], cwd=tmp_path, check=True, env=env)
+    subprocess.run([git, "add", ".gitignore", "src/ok.py"], cwd=tmp_path, check=True, env=env)
+    assert files_with_host_url(tmp_path, git) == []  # bad.js is untracked
+    subprocess.run([git, "add", "src/bad.js", "src/data.json"], cwd=tmp_path, check=True, env=env)
+    assert sorted(files_with_host_url(tmp_path, git)) == ["src/bad.js", "src/data.json"]  # tracked (staged) files are scanned
 
 
 def test_cli_tty_without_input_exits_2(monkeypatch, capsys):
@@ -399,7 +488,7 @@ def test_blank_tags_matches_html_tag_semantics():
 
 # The CodeAnt review bot rewrites a description after it is opened.
 BOT_TAIL = (
-    "\n---\n_Generated by [Claude Code](https://claude.ai/code)_\n\n\n___\n\n"
+    "\n---\n_Generated by [Claude Code](https://example.invalid/code)_\n\n\n___\n\n"
     "## **CodeAnt-AI Description**\n**Summary line**\n\n### What Changed\n- a change\n\n### Impact\n"
     "<!-- note -->\n- an impact\n\n### Talking to CodeAnt AI\n<pre>\n<code>@codeant-ai: review</code>\n</pre>\n"
 )
@@ -455,7 +544,7 @@ def test_session_link_inside_bot_block_still_fails():
     assert any("session" in p for p in checker.check(wrapped(body(), tail=BOT_TAIL + link), SRC))
 
 
-FOOTER = "\n---\n_Generated by [Claude Code](https://claude.ai/code)_\n"
+FOOTER = "\n---\n_Generated by [Claude Code](https://example.invalid/code)_\n"
 
 
 def test_footer_may_sit_before_or_after_the_bot_block():

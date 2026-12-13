@@ -125,27 +125,59 @@
       approach.set(id, path ? path.map((q) => [q[0], q[1]]) : [square, [dx, dz]]);
     }
 
-    // Each agent's slot at tick i ([x, z] or null). Agents at one place take the slots in order
-    // of their agent index. Kept for the last SLOT_CACHE_TICKS ticks asked for (the oldest goes
-    // first), so a long scrub does not keep population x ticks of slots.
+    // Slots. An agent who stays at a place keeps its slot; at each tick the agents who arrive
+    // there (in agent index order) take the lowest free slots, and those who left free theirs.
+    // A place's rings are laid out for the most slots it uses at any tick of the run, so nobody
+    // standing there moves when others come or go. All of it from the digest alone, once.
+    const slotIndex = []; // per tick: each agent's slot index at its location, or null
+    const slotCount = new Map(); // location id -> the slots its rings are laid out for
+    let slotProbes = 0; // free-slot checks made by the pass (for the tests)
+    {
+      let before = new Array(n).fill(null);
+      let beforeLoc = new Array(n).fill(null);
+      for (let i = 0; i < ticks.length; i++) {
+        const locs = Array.from({ length: n }, (_, a) => locAt(i, a));
+        const index = new Array(n).fill(null);
+        const used = new Map();
+        const take = (a, k) => {
+          index[a] = k;
+          if (!used.has(locs[a])) used.set(locs[a], new Set());
+          used.get(locs[a]).add(k);
+          slotCount.set(locs[a], Math.max(slotCount.get(locs[a]) || 0, k + 1));
+        };
+        for (let a = 0; a < n; a++) if (locs[a] !== null && locs[a] === beforeLoc[a]) take(a, before[a]);
+        // Arrivals in index order: each takes the lowest free slot. Every slot below the last one
+        // given out at a place is taken by then, so the search there resumes from the slot after
+        // it (a per-place cursor): linear in the crowd per tick, not quadratic.
+        const cursor = new Map(); // location id -> the lowest slot not yet known to be taken
+        for (let a = 0; a < n; a++) {
+          if (locs[a] === null || index[a] !== null) continue;
+          const taken = used.get(locs[a]) || new Set();
+          let k = cursor.get(locs[a]) || 0;
+          slotProbes++;
+          while (taken.has(k)) {
+            k++;
+            slotProbes++;
+          }
+          take(a, k);
+          cursor.set(locs[a], k + 1);
+        }
+        slotIndex.push(index);
+        before = index;
+        beforeLoc = locs;
+      }
+    }
+
+    // Each agent's slot at tick i ([x, z] or null). Kept for the last SLOT_CACHE_TICKS ticks
+    // asked for (the oldest goes first), so a long scrub does not keep population x ticks of slots.
     const slotCache = new Map();
     function slotsAt(i) {
       const hit = slotCache.get(i);
       if (hit) return hit;
-      const locs = ticks[i] && Array.isArray(ticks[i].loc) ? ticks[i].loc : [];
-      const present = new Map();
-      for (let a = 0; a < n; a++) {
-        const id = locs[a];
-        if (typeof id !== "string" || !frames.has(id)) continue;
-        if (!present.has(id)) present.set(id, []);
-        present.get(id).push(a);
-      }
-      const out = new Array(n).fill(null);
-      for (const [id, list] of present) {
-        list.forEach((a, k) => {
-          out[a] = slotIn(frames.get(id), k, list.length);
-        });
-      }
+      const out = slotIndex[i].map((k, a) => {
+        const id = locAt(i, a);
+        return k === null ? null : slotIn(frames.get(id), k, slotCount.get(id));
+      });
       slotCache.set(i, out);
       if (slotCache.size > SLOT_CACHE_TICKS) slotCache.delete(slotCache.keys().next().value);
       return out;
@@ -372,7 +404,7 @@
         let busiest = null;
         for (const id of [...counts.keys()].sort()) if (busiest === null || counts.get(id) > counts.get(busiest)) busiest = id;
         const placed = n - missing - unplaced;
-        parts.push(plural(placed, "agent") + " at " + plural(counts.size, "location") + ", most at " + frames.get(busiest).name + " (" + counts.get(busiest) + ").");
+        parts.push(plural(placed, "agent") + " at " + plural(counts.size, "location") + ", most at " + clipName(frames.get(busiest).name) + " (" + counts.get(busiest) + ").");
       }
       if (missing) parts.push(plural(missing, "agent") + " without a logged location.");
       if (unplaced) parts.push(plural(unplaced, "agent") + " at a logged location the layout does not have (not shown).");
@@ -384,7 +416,7 @@
     // agents at a location the layout lacks and those without one; SUMMARY_NAMES names at most.
     function whoIsWhere(i) {
       const byPlace = new Map(); // location id -> agent indices (two places may share a name)
-      const unplaced = [];
+      const unplaced = []; // agent indices, each listed with its logged location id
       const missing = [];
       for (let a = 0; a < n; a++) {
         const logged = Array.isArray(ticks[i].loc) ? ticks[i].loc[a] : null;
@@ -406,7 +438,8 @@
         if (named >= SUMMARY_NAMES) break;
         const shown = list.slice(0, SUMMARY_NAMES - named);
         named += shown.length;
-        out.push(heading + ": " + shown.map((a) => displayName(a)).join(", ") + ".");
+        const withId = heading.startsWith("At a location the layout");
+        out.push(heading + ": " + shown.map((a) => displayName(a) + (withId ? " (" + clipName(ticks[i].loc[a]) + ")" : "")).join(", ") + ".");
       }
       if (named < n) out.push("And " + (n - named) + " more.");
       return out;
@@ -423,6 +456,7 @@
     test.agentScreen = (a) => VIZ.agentScreen(a);
     test.labelTextureSize = () => (sprites.length ? [sprites[0].material.map.image.width, sprites[0].material.map.image.height] : null);
     test.slotCacheSize = () => slotCache.size;
+    test.slotProbes = () => slotProbes;
 
     // Each frame: place every sprite; on a tick change, re-tint. Ask for a render when anything moved.
     let tinted = null;

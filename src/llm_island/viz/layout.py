@@ -23,7 +23,7 @@ FOOTPRINT = {  # (w along the facade, d along the radial)
     "group_venue": (6, 6),
 }
 SQUARE_SIZE = 8
-NAME_MAX = 80  # the one name cap; digest.py imports it
+NAME_MAX = 80  # the one cap for names and ids, in code points before the `…`; digest.py imports it
 TREE_CLEARANCE_BUILDING = 4.0
 TREE_CLEARANCE_PATH = 2.0
 GAP_DEPTH = 5  # how far past the inner ring a home path runs along the gap line
@@ -35,10 +35,26 @@ def _r(v: float) -> int | float:
     return int(v) if v == int(v) else v
 
 
+def clip(text: object, limit: int) -> str:
+    """Clip to `limit` code points, ending in an ellipsis. `limit == 0` omits (returns "").
+
+    The one clip of the viewer (digest.py imports it): names and ids at NAME_MAX, free text at
+    its detail level's limit."""
+    if text is None or limit <= 0:
+        return ""
+    s = text if isinstance(text, str) else str(text)
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def _id(x: str) -> str:
+    """A location id as the digest holds it: clipped like a name, so long ids still match."""
+    return clip(x, NAME_MAX)
+
+
 def _name(x: object, fallback: str) -> str:
     if not isinstance(x, str) or x == "":
         x = fallback
-    return x if len(x) <= NAME_MAX else x[: NAME_MAX - 1] + "…"
+    return clip(x, NAME_MAX)
 
 
 def _dicts(x: object) -> list[dict]:
@@ -88,7 +104,7 @@ def _place(entries: list[tuple[str, str, str]], ring_radius: float, step_offset:
         w, d = FOOTPRINT[kind]
         a = math.radians(angle)
         door_x, door_z = x - math.cos(a) * d / 2, z - math.sin(a) * d / 2
-        out[lid] = {
+        out[_id(lid)] = {
             "name": name,
             "kind": kind,
             "x": _r(x),
@@ -136,7 +152,8 @@ def build_layout(structure: dict | None, resources: list[dict], extra_location_i
         ((lid, name, kind) for lid, (name, kind) in base.items()),
         key=lambda e: (KIND_ORDER.index(e[2]), e[0]),
     )
-    extras = sorted({x for x in extra_location_ids if isinstance(x, str)} - set(base) - set(homes))
+    known = {_id(x) for x in (*base, *homes)}
+    extras = sorted({_id(x) for x in extra_location_ids if isinstance(x, str)} - known)
     ring = [(hid, name, "home") for hid, name in homes.items()] + [(x, _name(x, x), "home") for x in extras]
 
     n_inner = len(inner)
@@ -195,11 +212,12 @@ def _trees(structure: dict, locations: dict, paths: list, radius: int) -> list:
 
 def _anchors(structure: dict, resources: list[dict], locations: dict) -> dict:
     """Resource id -> the location its stock is drawn at (`town_square` when unresolvable)."""
-    homes = {h["id"]: h["home_id"] for h in _dicts(structure.get("households"))
+    # Scope ids and location ids clipped as the digest clips them (resource scope ids, locations).
+    homes = {_id(h["id"]): _id(h["home_id"]) for h in _dicts(structure.get("households"))
              if isinstance(h.get("id"), str) and isinstance(h.get("home_id"), str)}
-    works = {w["id"]: w["location_id"] for w in _dicts(structure.get("workplaces"))
+    works = {_id(w["id"]): _id(w["location_id"]) for w in _dicts(structure.get("workplaces"))
              if isinstance(w.get("id"), str) and isinstance(w.get("location_id"), str)}
-    venue = {g["id"]: g["venue_id"] for g in _dicts(structure.get("groups"))
+    venue = {_id(g["id"]): _id(g["venue_id"]) for g in _dicts(structure.get("groups"))
              if isinstance(g.get("id"), str) and isinstance(g.get("venue_id"), str)}
     table = {"household": homes, "workplace": works, "group": venue}
     out = {}
@@ -211,7 +229,7 @@ def _anchors(structure: dict, resources: list[dict], locations: dict) -> dict:
         if scope == "town":
             target = "market" if "market" in locations else "town_square"
         elif isinstance(scope, str) and isinstance(sid, str):
-            target = table.get(scope, {}).get(sid)
+            target = table.get(scope, {}).get(_id(sid))
         else:
             target = None
         out[name] = target if target in locations else "town_square"

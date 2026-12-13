@@ -313,6 +313,16 @@ Rerunning into the same run directory overwrites the logs and deletes the old `m
 
 Each agent is a blocky figure in its household's colour (grey without one) with its name above it. At each logged tick it stands in front of the door of its logged location; between ticks it walks there via the square. An agent without a logged location at a tick is hidden. Its latest `esm_affect` mood tints it warm (positive) or blue (negative); before its first record it has no tint. Play/Pause, a speed of 0.5x to 8x (1x = 3 s per tick) and the tick scrubber control playback, and the sky follows each tick's logged hour.
 
+What else the page draws, each from one logged record (at a tick it shows only records logged at ticks up to it):
+
+- **Speech bubbles and tone arcs.** Each conversation of the shown tick plays its utterances one after another once the agents have walked. From the speaker to each other participant runs a voxel arc in the utterance's logged tone: green (warm, supportive), grey-blue (neutral), orange (dismissive), red (hostile). A **grey dashed** arc means *unrated*: there is no tone record, or the sim logged only its neutral fallback for that turn (named in a `parse_failure`). It is never shown as neutral.
+- **Shocks.** At a shock's tick a red banner gives its type, the time and its details as `key: value` lines, with agents and scopes named from the run (`scope: group Garden Club (g00)`; the id alone when the run names nothing). The scrubber has a mark at each shock. From the shock's tick to the last tick of that day a **red ring** lies under each agent it targeted, and an **orange ring** floats over each agent it is *about* (the excluded agent, the new leader, the betrayer, a rumour's subject; for job loss, mugging, scarcity and custom shocks, the targets).
+- **Resource piles.** A stack beside the door of the place a resource belongs to (a household's home, a workplace, a group's venue; town resources at the market; else the square), scaled to the largest stock or capacity the run logged or configured. Its label gives the stock and where it comes from: `tick N` (the stock row logged at tick N), `shock, tick N` (set by a shock), `derived, tick N` (a shock's capacity clamped the stock: the value is computed from that shock, not logged) or `config` (the configured initial stock, before any logged point). A resource with neither gets no pile. Labels sit above the bubbles.
+- **Ledger floaters.** Each take (`−`, red) or contribution (`+`, green) of the tick rises over the agent; a lock (🔒) marks a secret take.
+- **Rule signs and votes.** A proposed rule gets a sign beside the door where it was proposed, from its proposal to the tick it was adopted or rejected (else to the end): its id, `resource ≤ cap`, its status and the yes/no count, replayed as the sim counts votes (the proposer counts yes until they vote again). A place shows at most its 3 most recent pending rules; the others share one `+k more pending` board there, which lists their ids as far as they fit (then `…`); the screen-reader summary of the scene names them all. A ✓ or ✗ floats over each agent who voted at that tick.
+- **Agent panel.** Click an agent, or pick one in the *Inspect agent…* list: persona, household, workplace and groups (as at run start, from `structure.json`), the latest decision and its outcome (`no outcome logged` when there is no action record), its thought and latest reflection, its outgoing ties in the latest relationship snapshot and an `esm_affect` mood sparkline. Escape, or a click on empty ground, closes it. **Follow** keeps the camera on that agent until you orbit or zoom.
+- **Relationships overlay.** The *Relationships* button draws a line between two agents when either direction's affinity reaches ±0.20 in the latest snapshot: green for a positive mean affinity, red for a negative one, more opaque the larger |mean|. A day's snapshot (`graph/day_DD.json`) appears from that day's last logged tick, since it is written at the end of the day.
+
 ## Metrics reference
 
 `metrics/summary.json` holds `headline` (below) plus `analyzer_version`, `n_agents`, `shocks` (per
@@ -452,7 +462,7 @@ scripts/ci fast --browser                # ... with the browser smoke subset wha
 scripts/ci fast --browser-full           # ... with the whole browser file; usually over 60 s on 2 cores, use deep
 scripts/ci deep --budget-minutes 30      # chaos deep tier from a random (printed) seed; --seed N repeats one
 scripts/ci changed --base origin/main    # prints yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change
-scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or scripts/ci changed in 7 days
+scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/, scripts/ci or viz tests changed in 7 days
 ```
 
 **Two tiers.**

@@ -123,7 +123,7 @@ A11Y_CHECK = """
   const summary = document.getElementById(c.getAttribute("aria-describedby"));
   out.cls = summary && summary.className;
   const cs = summary && getComputedStyle(summary);
-  out.hidden = cs ? [cs.position, cs.width, cs.height, cs.overflow] : null;
+  out.hidden = cs ? [cs.position, cs.width, cs.height, cs.overflow, cs.whiteSpace] : null;
   await scrub(0); out.at0 = summary.textContent;
   await scrub(9); out.at9 = summary.textContent;
   return JSON.stringify(out);
@@ -229,7 +229,8 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert r[14] == ["function", True, "function"]
     a11y = json.loads(r[13])
     assert a11y["role"] == "img" and "island" in a11y["label"]
-    assert a11y["cls"] == "sr-only" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden"]
+    # visually hidden: one clipped 1px box, kept on one line (.logtext must not make it wrap)
+    assert a11y["cls"] == "sr-only logtext" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden", "nowrap"]
     layout = _layout(html)
     for kind in {loc["kind"] for loc in layout["locations"].values()}:
         n = sum(1 for loc in layout["locations"].values() if loc["kind"] == kind)
@@ -533,6 +534,8 @@ def agents_page(viz_town_run, tmp_path_factory):
         ("walk", _eval(WALK_CHECK.replace("__T__", str(t_move)))),
         *_extra_evidence(ev, busy),
         ("slots", _eval(SLOT_CHECK)),
+        ("stable", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => Array.from({ length: vizTest.agentCount() },"
+                         " (_, a) => VIZ.agentPositionAt(a, i, 1))))")),
         ("toward", _eval(TOWARD_CHECK)),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
     ])  # fmt: skip
@@ -641,6 +644,58 @@ def test_slots_distinct_for_crowds(agents_page):
     for n, offsets in slots["offsets"].items():
         expected = [_expected_slot(k, int(n)) for k in range(int(n))]
         assert offsets == [pytest.approx(list(e)) for e in expected], n
+
+
+def _stable_slots(ticks: list[dict], locations: dict) -> tuple[list[list], dict]:
+    """The slot rule restated: per tick each agent's slot index (None when not placed). A stayer
+    keeps its slot; arrivals, in agent index order, take the lowest free one; leavers free theirs.
+    Also the slots each place's rings are laid out for: the most it uses at any tick."""
+    out, count, before, before_loc = [], {}, [], []
+    for row in ticks:
+        locs = [x if x in locations else None for x in row["loc"]]
+        index = [None] * len(locs)
+        used: dict[str, set] = {}
+        for a, loc in enumerate(locs):
+            if loc is not None and a < len(before_loc) and before_loc[a] == loc:
+                index[a] = before[a]
+                used.setdefault(loc, set()).add(before[a])
+        for a, loc in enumerate(locs):
+            if loc is not None and index[a] is None:
+                index[a] = min(set(range(len(locs) + 1)) - used.get(loc, set()))
+                used.setdefault(loc, set()).add(index[a])
+        for a, loc in enumerate(locs):
+            if loc is not None:
+                count[loc] = max(count.get(loc, 0), index[a] + 1)
+        out.append(index)
+        before, before_loc = index, locs
+    return out, count
+
+
+@needs_browser
+def test_stayers_keep_their_slots(agents_page):
+    """An agent who stays at a place stands still while others arrive or leave (it keeps its slot,
+    the place's rings are laid out for its largest crowd); every position is the restated rule."""
+    assert_clean(agents_page["out"])
+    digest = agents_page["digest"]
+    ticks, locations = digest["ticks"], digest["layout"]["locations"]
+    seen = json.loads(agents_page["r"]["stable"])
+    index, count = _stable_slots(ticks, locations)
+    crowd_changed = 0
+    for i, row in enumerate(ticks):
+        for a, loc in enumerate(row["loc"]):
+            if loc not in locations:
+                assert seen[i][a] is None
+                continue
+            door, phi = locations[loc]["door"], math.radians(locations[loc]["angle"] + 180)
+            nx, nz = math.cos(phi), math.sin(phi)
+            dx, dz = _expected_slot(index[i][a], count[loc])
+            assert seen[i][a] == pytest.approx([door[0] + dx * -nz + dz * nx, 0.05, door[1] + dx * nx + dz * nz]), (i, a)
+            if i and ticks[i - 1]["loc"][a] == loc:
+                assert seen[i][a] == seen[i - 1][a], (i, a)  # a stayer never jumps
+                crowd_changed += Counter(ticks[i - 1]["loc"])[loc] != Counter(row["loc"])[loc]
+        placed = [tuple(p) for p in seen[i] if p is not None]
+        assert len(placed) == len(set(placed)), i  # distinct slots
+    assert crowd_changed  # the reference run has stayers whose crowd changed around them
 
 
 @needs_browser
@@ -873,6 +928,54 @@ def _signs(digest: dict, i: int) -> dict[str, dict]:
     return out
 
 
+PENDING_SIGNS = 3
+# Hidden-rule id lists for the "+k more pending" board text: one id, a few that fit, many that do
+# not, and ids longer than the per-id clip.
+MORE_CASES = [["r07"], ["r1", "r2", "r3", "r4"], [f"r{k:02d}" for k in range(40)], ["x" * 30, "y" * 30, "z" * 30, "w" * 30]]
+
+
+def _more_lines(ids: list[str]) -> list[str]:
+    """The board's lines restated: the count, then the ids (clipped to 12 code points) joined by
+    commas, at most 20 code points a line on 3 lines, the last ending in "…" when not all fit."""
+    tokens = [i if len(i) <= 12 else i[:12] + "…" for i in ids]
+    lines, k = [], 0
+    while k < len(tokens) and len(lines) < 3:
+        line = tokens[k]
+        k += 1
+        while k < len(tokens) and len(line + ", " + tokens[k]) <= 20:
+            line += ", " + tokens[k]
+            k += 1
+        lines.append(line)
+    if k < len(tokens):
+        last = lines.pop().split(", ")
+        while last and len(", ".join(last) + ", …") > 20:
+            last.pop()
+        lines.append(", ".join(last) + ", …" if last else "…")
+    return [f"+{len(ids)} more pending", *lines]
+
+
+def _boards(digest: dict, i: int) -> tuple[dict[str, dict], dict[str, list[str]]]:
+    """The signs drawn at tick index i ({id: info}) and the pending rules counted on each
+    location's "+k more pending" board ({loc: [ids]}): per location every decided sign, and the
+    PENDING_SIGNS most recent pending ones (latest proposal first, later record first on a tie)."""
+    signs = _signs(digest, i)
+    first = {}
+    for k, r in enumerate(digest["rules"]):
+        if r["event"] == "proposed":
+            first.setdefault(r["id"], (r["t"], k))
+    by_loc: dict[str, list[str]] = {}
+    for rid, info in signs.items():
+        by_loc.setdefault(info["loc"], []).append(rid)
+    drawn, hidden = {}, {}
+    for loc, ids in by_loc.items():
+        pending = sorted((x for x in ids if signs[x]["status"] == "pending"), key=lambda x: first[x], reverse=True)
+        for rid in [x for x in ids if signs[x]["status"] != "pending"] + pending[:PENDING_SIGNS]:
+            drawn[rid] = signs[rid]
+        if pending[PENDING_SIGNS:]:
+            hidden[loc] = pending[PENDING_SIGNS:]
+    return drawn, hidden
+
+
 def _floaters(digest: dict, i: int) -> list[str]:
     t_value = digest["ticks"][i]["t"]
     out = []
@@ -899,6 +1002,30 @@ def _insert_at_tick(events: list[dict], tick: int, new: dict) -> None:
     events.insert(k + 1, new)
 
 
+# Where a pile label and a speech bubble overlap (the first tick where they do, default camera):
+# which one is on top there. Both are click-through, so for the probe only the two nodes'
+# pointer-events are switched on, and restored after.
+STACK_CHECK = """(async () => {
+  const visible = (sel) => [...document.querySelectorAll(sel)].filter((n) => !n.hidden);
+  for (let i = 0; i < vizTest.nTicks(); i++) {
+    vizTest.setTick(i); __FRAMES__
+    for (const label of visible('#pile-labels .pile-label')) for (const bubble of visible('#bubbles .bubble')) {
+      const p = label.getBoundingClientRect(), q = bubble.getBoundingClientRect();
+      const left = Math.max(p.left, q.left), right = Math.min(p.right, q.right), top = Math.max(p.top, q.top), bottom = Math.min(p.bottom, q.bottom);
+      if (left >= right || top >= bottom) continue;
+      const nodes = [label, bubble];  // their layers stay click-through
+      nodes.forEach((n) => { n.style.pointerEvents = 'auto'; });
+      const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+      nodes.forEach((n) => { n.style.pointerEvents = ''; });
+      return JSON.stringify({ tick: i, label: label.textContent, top: hit === label ? 'label' : hit === bubble ? 'bubble' : String(hit && hit.id),
+        after: !!(document.getElementById('bubbles').compareDocumentPosition(document.getElementById('pile-labels')) & Node.DOCUMENT_POSITION_FOLLOWING),
+        pe: getComputedStyle(label).pointerEvents });
+    }
+  }
+  return JSON.stringify(null);
+})()""".replace("__FRAMES__", _FRAMES)
+
+
 def _evidence_shot(ev: Path, digest: dict, i: int) -> list[tuple[str, dict]]:
     """viz-social.png: the exclusion tick, the camera close over the shock's targets."""
     targets = _shocks(digest, "exclusion")[0]["targets"]
@@ -907,6 +1034,16 @@ def _evidence_shot(ev: Path, digest: dict, i: int) -> list[tuple[str, dict]]:
       VIZ.orbit.target.set(pts.reduce((s, p) => s + p[0], 0) / pts.length, 0, pts.reduce((s, p) => s + p[2], 0) / pts.length);
       VIZ.orbit.distance = 34; VIZ.orbit.update(); {_FRAMES} return document.getElementById('scene-summary').textContent; }})()"""
     return [("shot_frames", _eval(js)), ("shot", {"do": "screenshot", "path": str(ev / "viz-social.png")})]
+
+
+def _signs_shot(ev: Path, digest: dict) -> list[tuple[str, dict]]:
+    """viz-signs-capped.png: close on the place with the most pending rules not drawn, at that tick."""
+    i, loc = max(((i, loc) for i in range(len(digest["ticks"])) for loc in _boards(digest, i)[1]),
+                 key=lambda x: (len(_boards(digest, x[0])[1][x[1]]), -x[0]))
+    js = f"""(async () => {{ vizTest.setTick({i}); const f = VIZ.doorFrame({json.dumps(loc)});
+      VIZ.orbit.target.set(f.door[0] - 4 * f.tx + 2 * f.nx, 1, f.door[1] - 4 * f.tz + 2 * f.nz); VIZ.orbit.distance = 16;
+      VIZ.orbit.update(); {_FRAMES} return true; }})()"""
+    return [("signs_frames", _eval(js)), ("signs_shot", {"do": "screenshot", "path": str(ev / "viz-signs-capped.png")})]
 
 
 @pytest.fixture(scope="module")
@@ -940,11 +1077,15 @@ def social_page(viz_town_run, tmp_path_factory):
         ("ledger", _eval(_at(i_ledger))),
         ("vote", _eval(_at(i_vote))),
         ("signs", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => (vizTest.setTick(i), [vizTest.signCount(),"
-                        " Object.fromEntries(VIZ.digest.rules.map((r) => [r.id, vizTest.signInfo(r.id)]))])))")),
+                        " Object.fromEntries(VIZ.digest.rules.map((r) => [r.id, vizTest.signInfo(r.id)])), vizTest.moreSigns(),"
+                        " VIZ.describeSocial(i)])))")),
         ("marks", _eval("JSON.stringify([...document.querySelectorAll('#shock-ticks option')].map((o) => [o.value, o.label]))"
                         " + '|' + document.getElementById('scrub').getAttribute('list')")),
         ("summary", _eval(f"(async () => {{ vizTest.setTick({i_excl}); {_FRAMES}"
                           " return document.getElementById('scene-summary').textContent; })()")),
+        ("logtext", _eval("JSON.stringify(['#tick-label', '#scene-summary', '#shock-ticks option'].map((s) =>"
+                          " [s, document.querySelector(s).classList.contains('logtext'),"
+                          " getComputedStyle(document.querySelector(s)).unicodeBidi]))")),
         ("layers", _eval("""(async () => { vizTest.setTick(__I__); __FRAMES__
             const b = [...document.querySelectorAll('#bubbles .bubble')].find((n) => !n.hidden).getBoundingClientRect();
             const canvas = document.querySelector('#stage canvas'), view = canvas.getBoundingClientRect();
@@ -958,6 +1099,9 @@ def social_page(viz_town_run, tmp_path_factory):
               hit: hit === canvas, labels }); })()""".replace("__I__", str(i_excl))
                          .replace("__FRAMES__", _FRAMES))),
         ("edges", _eval(EDGE_BUBBLES.replace("__I__", str(busy)))),
+        ("more_lines", _eval("JSON.stringify(" + json.dumps(MORE_CASES) + ".map((ids) => vizTest.moreLines(ids)))")),
+        ("stack", _eval(STACK_CHECK)),  # leaves the page at that tick: the evidence of the stacking
+        ("stack_shot", {"do": "screenshot", "path": str(evidence_dir(tmp) / "viz-labels-over-bubbles.png")}),
         ("textures", _eval(f"""(async () => {{ const count = () => VIZ.world.renderer.info.memory.textures, out = [];
             for (const i of [0, {i_excl}, 0, {i_excl}, 0]) {{ vizTest.setTick(i); {_FRAMES} out.push([vizTest.signCount(), count()]); }}
             return out; }})()""")),
@@ -967,6 +1111,7 @@ def social_page(viz_town_run, tmp_path_factory):
         ("paused", _eval("vizTest.pause(); vizTest.tick()")),
         ("scrub0_again", _eval(_at(0))),
         *_evidence_shot(evidence_dir(tmp), digest, i_excl),
+        *_signs_shot(evidence_dir(tmp), digest),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "busy": busy, "long_conv": long_conv, "excl": excl, "rumour": rumour,
             "i_excl": i_excl, "i_rumour": i_rumour, "i_next_day": i_next_day, "food": food, "pile_ticks": pile_ticks,
@@ -1018,7 +1163,10 @@ def test_shock_banner_and_marks(social_page):
     a00, a03 = (next(k for k, g in enumerate(digest["agents"]) if g["id"] == x) for x in ("a00", "a03"))
     at = json.loads(r["excl"])
     assert at["banner"].startswith("exclusion · " + digest["ticks"][social_page["i_excl"]]["time"])
-    assert "agent: a00" in at["banner"] and 'scope: {"id":"g00","kind":"group"}' in at["banner"]
+    # nested details read as names from the digest with the logged ids, never as JSON
+    g00 = next(g["name"] for g in digest["groups"] if g["id"] == "g00")
+    assert f"\nagent: {digest['agents'][a00]['name']} (a00)\n" in at["banner"] + "\n"
+    assert f"\nscope: group {g00} (g00)" in at["banner"] and "{" not in at["banner"]
     assert at["marked"] == sorted(excl["targets"]) and at["about"] == excl["about"] == [a00]
     after = json.loads(r["excl_next"])
     assert after["banner"] is None and after["dom"][1] == 0  # the banner shows only at the shock's tick
@@ -1038,6 +1186,16 @@ def test_shock_banner_and_marks(social_page):
     # the text alternative names the shock and the conversations of the shown tick
     n_conv = sum(c["t"] == excl["t"] for c in digest["conversations"])
     assert f"{n_conv} conversations." in r["summary"] and "Shock: exclusion." in r["summary"]
+
+
+@needs_browser
+def test_log_text_surfaces_are_isolated(social_page):
+    """The tick label (logged time), the scene summary (location names) and the shock marks
+    (shock types) show log text, so they carry the logtext class."""
+    assert_clean(social_page["out"])
+    seen = json.loads(social_page["r"]["logtext"])
+    assert [cls for _, cls, _ in seen] == [True, True, True], seen
+    assert seen[0][2] == "isolate"
 
 
 @needs_browser
@@ -1076,10 +1234,22 @@ def test_rule_signs(social_page, viz_town_run):
     digest = social_page["digest"]
     seen = json.loads(social_page["r"]["signs"])
     first = min(r["t"] for r in digest["rules"])
-    for i, (count, info) in enumerate(seen):
+    capped = 0
+    for i, (count, info, more, summary) in enumerate(seen):
         expected = _signs(digest, i)
-        assert count == len(expected), i
-        assert {k: v for k, v in info.items() if v is not None} == expected, i
+        drawn, hidden = _boards(digest, i)
+        assert count == len(drawn), i
+        assert {k: v for k, v in info.items() if v is not None} == drawn, i
+        # at most PENDING_SIGNS pending boards per place; the rest are counted on its "+k more" board
+        assert {loc: m["ids"] for loc, m in more.items()} == hidden, i
+        assert all(m["more"] == len(m["ids"]) and m["loc"] == loc for loc, m in more.items()), i
+        assert all(m["lines"] == _more_lines(m["ids"]) for m in more.values()), i  # the board names them
+        assert len(drawn) + sum(map(len, hidden.values())) == len(expected), i  # every rule counted once
+        if expected:
+            assert f"{len(expected)} rule sign" in summary, i  # the summary counts every rule
+        for ids in hidden.values():
+            assert f"“+{len(ids)} more pending” board" in summary and ", ".join(ids) in summary, i  # and names the hidden
+        capped += bool(hidden)
         if digest["ticks"][i]["t"] < first:
             assert count == 0
     i_first = _index(digest, first)
@@ -1087,7 +1257,9 @@ def test_rule_signs(social_page, viz_town_run):
     assert seen[i_first][1][proposed["id"]]["loc"] == proposed["loc"]
     closing = {r["id"]: r for r in digest["rules"] if r["event"] in ("adopted", "rejected")}
     open_rules = {r["id"] for r in digest["rules"] if r["event"] == "proposed"} - set(closing)
-    assert open_rules and all(seen[-1][1][rid] is not None for rid in open_rules)  # unclosed: shown at the last tick
+    hidden_last = {rid for m in seen[-1][2].values() for rid in m["ids"]}
+    assert open_rules and all(seen[-1][1][rid] is not None or rid in hidden_last for rid in open_rules)  # unclosed: shown at the last tick
+    assert capped  # the reference run has a place with more pending rules than it draws
     for rid, close in closing.items():
         i = _index(digest, close["t"])
         assert seen[i][1][rid]["status"] == STATUS[close["event"]]
@@ -1099,6 +1271,18 @@ def test_rule_signs(social_page, viz_town_run):
             info = seen[_index(digest, e["tick"])][1][e["rule_id"]]
             yes = sum(e["votes"].values())
             assert [info["yes"], info["no"]] == [yes, len(e["votes"]) - yes], e["rule_id"]
+
+
+@needs_browser
+def test_more_pending_board_names_the_rules(social_page):
+    """The "+k more pending" board lists the hidden rules' ids, clipped, as far as they fit, then "…"."""
+    assert_clean(social_page["out"])
+    seen = json.loads(social_page["r"]["more_lines"])
+    assert seen == [_more_lines(ids) for ids in MORE_CASES]
+    assert seen[0] == ["+1 more pending", "r07"] and seen[1] == ["+4 more pending", "r1, r2, r3, r4"]
+    assert seen[2][0] == "+40 more pending" and len(seen[2]) == 4 and seen[2][-1].endswith(", …")
+    assert seen[3] == ["+4 more pending", "x" * 12 + "…", "y" * 12 + "…", "z" * 12 + "…, …"]  # w… did not fit
+    assert all(len(line) <= 20 for lines in seen for line in lines[1:])
 
 
 @needs_browser
@@ -1128,11 +1312,26 @@ def test_overlay_layers_do_not_eat_clicks(social_page):
     assert all(hit for _, inside, hit in layers["labels"] if inside)
 
 
+@needs_browser
+def test_pile_labels_stay_above_bubbles(social_page):
+    """A speech bubble never hides a pile's stock label: where they overlap the label is on top."""
+    assert_clean(social_page["out"])
+    stack = json.loads(social_page["r"]["stack"])
+    assert stack is not None  # the reference run has a tick where a bubble meets a pile label
+    assert stack["top"] == "label" and stack["after"] is True, stack
+    assert stack["pe"] == "none"  # restored after the probe: still click-through
+
+
 # Edits to a copy of the reference run, all checked in one launch: a failed betrayal (tick 4), no
 # conversation at tick 11, pile cases (club_fund with nothing logged or configured, two configured
 # resources without capacity, capacity-only and quantity+capacity set_param shocks) and a proposer
 # who re-votes against their own rule.
 FAILED_BETRAYAL = {"agent": "a00", "ok": False, "reason": "insufficient", "taken": 0.0, "requested": 1.0, "resource": "food"}
+# Nested custom details: a scope with no name in the digest, a named one, an unknown agent, and
+# plain nesting.
+NESTED_DETAILS = {"text": "edit", "effects": [{"op": "remove_member", "scope": {"kind": "group", "id": "g99"}, "agent": "a01"},
+                                              {"op": "set_leader", "scope": {"kind": "workplace", "id": "w01"}, "agent": "nobody"}],
+                  "nested": {"deep": {"x": [1, None, True]}}}  # fmt: skip
 
 
 def _edited_run(viz_town_run: Path, tmp: Path) -> tuple[Path, dict]:
@@ -1147,6 +1346,7 @@ def _edited_run(viz_town_run: Path, tmp: Path) -> tuple[Path, dict]:
                                (21, 3, [{"op": "set_param", "resource": "food", "capacity": 10}]),
                                (24, 4, [{"op": "set_param", "resource": "extra40", "quantity": 5, "capacity": 3}])):
         _insert_at_tick(events, tick, dict(custom, tick=tick, day=day, details={"text": "edit", "effects": effects}))
+    _insert_at_tick(events, 11, dict(custom, tick=11, day=2, details=NESTED_DETAILS))
     # the proposer of a rule that closes later votes against it before the close
     rules = [e for e in events if e.get("type") == "rule"]
     closes = {e["rule_id"]: e for e in rules if e["event"] in ("adopted", "rejected")}
@@ -1231,6 +1431,22 @@ def test_failed_betrayal_banner_has_no_marks(edited_page):
 
 
 @needs_browser
+def test_nested_shock_details_readable(edited_page):
+    """Nested shock details read as text: scopes and agents by their digest names with the id
+    (the id alone when the digest names nothing), other objects as key: value pairs, never JSON."""
+    assert_clean(edited_page["out"])
+    digest = edited_page["digest"]
+    a01 = next(g["name"] for g in digest["agents"] if g["id"] == "a01")
+    w01 = next(w["name"] for w in digest["workplaces"] if w["id"] == "w01")
+    banner = json.loads(edited_page["r"]["quiet"])["banner"]
+    assert banner.split("\n")[1:] == [  # the log writes keys sorted
+        f"effects: (agent: {a01} (a01), op: remove_member, scope: group g99), (agent: nobody, op: set_leader, scope: workplace {w01} (w01))",
+        "nested: deep: (x: 1, none, true)",
+        "text: edit",
+    ]  # fmt: skip
+
+
+@needs_browser
 def test_piles_edge_cases(edited_page):
     """Missing stock stays missing, a configured initial stock scales an unbounded pile, a zero
     scale gives 0 layers, and capacity-only shocks clamp (derived) only a larger logged stock."""
@@ -1309,7 +1525,8 @@ def test_no_text_detail_shows_omitted(viz_town_run, tmp_path, monkeypatch):
         rec = json.loads(r[key])
         assert rec["bubbles"] and all(text == OMITTED for text in rec["bubbles"])
     banner = json.loads(r["excl"])["banner"]
-    assert "agent: a00" in banner and '"id":"g00"' in banner  # non-text details stay
+    a00 = next(g["name"] for g in digest["agents"] if g["id"] == "a00")
+    assert f"agent: {a00} (a00)" in banner and "scope: group Garden Club (g00)" in banner  # non-text details stay
     assert "resource" not in banner and "claim: a03 took the food" in json.loads(r["rumour"])["banner"]
     assert "no_text" in r["note"][0] and r["note"][1] != "none"
 

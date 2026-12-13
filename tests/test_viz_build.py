@@ -202,6 +202,30 @@ def test_cli_viz_not_a_run(tmp_path):
     assert "error:" in res.stderr
 
 
+def test_cli_viz_unwritable_out(viz_town_run, tmp_path):
+    """An --out that cannot be written is a usage error (exit 2, `error:`), not a traceback."""
+    run = _copy(viz_town_run, tmp_path)
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    res = CliRunner().invoke(main, ["viz", str(run), "--out", str(blocker / "sub" / "v.html")])  # a parent is a file
+    assert res.exit_code == 2, res.output
+    assert res.stderr.startswith("error: ") and "Traceback" not in res.output, res.output
+    assert isinstance(res.exception, SystemExit)
+
+
+def test_logger_leaves_a_viz_html_directory_alone(tmp_path):
+    """The stale-viz.html cleanup ignores a directory of that name, as rmtree(ignore_errors=True)
+    ignores a file named like a derived directory: nothing is raised and nothing is deleted."""
+    from llm_island.sim.logging import RunLogger
+
+    run = tmp_path / "run"
+    (run / "viz.html").mkdir(parents=True)
+    (run / "viz.html" / "keep.txt").write_text("x")
+    (run / "metrics").write_text("a file, not the derived directory")
+    RunLogger(run).close()
+    assert (run / "viz.html" / "keep.txt").read_text() == "x" and (run / "metrics").is_file()
+
+
 def test_rerun_deletes_viz(tmp_path, smoke_dict):
     from llm_island.config import expand_conditions, load_config
     from llm_island.sim.runner import run_single
@@ -454,6 +478,9 @@ import(pathToFileURL(three).href).then((THREE) => {
   start({ agents: small, ticks: [{ t: 0, loc: ["p", "q", null, "nowhere", "p"] }], layout });
   out.small = VIZ.describeAgents(0);
   out.smallTexture = window.vizTest.labelTextureSize();
+  const longId = "nowhere_" + "x".repeat(60);
+  start({ agents: agentsOf(3), ticks: [{ t: 0, loc: ["q", "q", longId] }], layout });
+  out.clipped = VIZ.describeAgents(0);
   out.scales = [VIZ.labelScale(100), VIZ.labelScale(101)];
 
   // The slot cache stays bounded over a scrub across many ticks, and gives the same positions.
@@ -498,7 +525,11 @@ def test_agents_summary_names_textures_and_slot_cache(tmp_path):
     assert small.startswith("3 agents at 2 locations, most at Plaza (2).")
     assert "At Plaza: Agent 0, Agent 4." in small
     assert "At Quay of the very long h…: Agent 1." in small  # the place clipped as a name is
-    assert "At a location the layout does not have: Agent 3." in small
+    assert "At a location the layout does not have: Agent 3 (nowhere)." in small  # with its logged id
+    clipped = out["clipped"]  # the busiest place and a long logged id are clipped as names are
+    assert clipped.startswith("2 agents at 1 location, most at Quay of the very long h… (2).")
+    assert "At a location the layout does not have: Agent 2 (nowhere_" + "x" * 15 + "…)." in clipped
+    assert "x" * 30 not in clipped
     assert "No logged location: Agent 2." in small and "more" not in small
     big = out["big"]
     named = [f"Agent {a}" for a in range(500) if f"Agent {a}," in big or f"Agent {a}." in big]
@@ -533,3 +564,39 @@ def test_pressed_buttons_text_contrast():
             for k, v in re.findall(r"(?<![-\w])([\w-]+):\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3})\b", rule.group(1))}  # fmt: skip
     assert _contrast(decl["color"], decl["background"]) >= 4.5, decl
     assert _contrast("#ffffff", "#2e9e4a") < 4.5  # the colour it replaced did not
+
+
+# 2,000 agents nowhere at tick 0, all arriving at one place at tick 1, then staying at tick 2.
+_ARRIVAL_CHECK = _AGENTS_CHECK.split("import(pathToFileURL")[0] + r"""
+import(pathToFileURL(three).href).then((THREE) => {
+  const n = 2000;
+  const ticks = [{ t: 0, loc: new Array(n).fill(null) }, { t: 1, loc: new Array(n).fill("p") }, { t: 2, loc: new Array(n).fill("p") }];
+  VIZ.world = { scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(45, 1, 0.5, 1200),
+                renderer: { domElement: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) } } };
+  VIZ.state = { tick: 0, phase: 1 };
+  VIZ.frameHooks = [];
+  VIZ.requestRender = () => {};
+  VIZ.modules[0](THREE, { agents: agentsOf(n), ticks, layout });
+  const key = (p) => p[0].toFixed(6) + "," + p[2].toFixed(6);
+  const slots = new Set(Array.from({ length: n }, (_, k) => key(VIZ.slotWorld("p", k, n))));
+  const at = (i) => Array.from({ length: n }, (_, a) => VIZ.agentPositionAt(a, i, 1));
+  const one = at(1), two = at(2);
+  console.log(JSON.stringify({
+    probes: window.vizTest.slotProbes(),
+    dense: one.every((p) => p && slots.has(key(p))) && new Set(one.map(key)).size === n,
+    kept: one.every((p, a) => key(p) === key(two[a])),
+    order: [0, 1, n - 1].map((a) => key(one[a]) === key(VIZ.slotWorld("p", a, n))),
+  }));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_big_simultaneous_arrival_takes_dense_slots_in_linear_time(tmp_path):
+    """2,000 agents arriving at one place in one tick take slots 0..1999 (agent a slot a, no gap)
+    in one pass: the free-slot search resumes where the last arrival stopped, so the probes are
+    linear in the crowd (from slot 0 each time they would be about n^2 / 2 = 2,000,000)."""
+    out = _run_agents_check(tmp_path, _ARRIVAL_CHECK)
+    assert out["dense"] is True and out["order"] == [True, True, True]
+    assert out["kept"] is True  # staying at tick 2: the same slots
+    assert out["probes"] <= 2 * 2000, out["probes"]

@@ -9,8 +9,12 @@ import pytest
 from llm_island.config import ExperimentConfig
 from llm_island.sim.runner import run_single
 from llm_island.viz.digest import (
+    DEEP_FACTOR_MARKER,
     DEEP_MARKER,
     DETAIL_LEVELS,
+    FACTOR_DEPTH_MAX,
+    FACTOR_ITEMS_MAX,
+    NAME_MAX,
     NotARunError,
     RunFiles,
     build_digest,
@@ -259,7 +263,10 @@ def test_clip():
     assert clip(12345, 3) == "123…"
 
 
-def test_clip_details_recursive_free_text_only():
+def test_clip_details_clips_free_text_at_level_and_ids_keys_at_name_cap():
+    """Free text is clipped at its level's limit (never blanked); other strings (ids, reason
+    codes) and dict keys (a job_loss `workplaces` dict is keyed by agent id) only at the name
+    cap, so a hostile long id cannot pass through whole."""
     jl = clip_details(
         "job_loss",
         {"reason": "R" * 500, "workplaces": {"a01": "w00"}, "not_employed": ["a09"]},
@@ -268,7 +275,12 @@ def test_clip_details_recursive_free_text_only():
     assert jl["reason"] == "R" * 400 + "…"
     assert jl["workplaces"] == {"a01": "w00"} and jl["not_employed"] == ["a09"]
     bt = clip_details("betrayal", {"reason": "insufficient" * 100, "ok": False}, "full")
-    assert bt["reason"] == "insufficient" * 100
+    assert bt["reason"] == ("insufficient" * 100)[:80] + "…"
+    assert clip_details("betrayal", {"reason": "insufficient"}, "no_text") == {"reason": "insufficient"}
+    long_id = clip_details("exclusion", {"agent": "a" * 500, "scope": {"kind": "group", "id": "g" * 500}}, "full")
+    assert long_id == {"agent": "a" * 80 + "…", "scope": {"kind": "group", "id": "g" * 80 + "…"}}
+    keyed = clip_details("job_loss", {"workplaces": {"k" * 81: "w00", "a01": "w" * 200}}, "no_text")
+    assert keyed["workplaces"] == {"k" * 80 + "…": "w00", "a01": "w" * 80 + "…"}
     cu = clip_details(
         "custom",
         {"text": "T" * 500, "effects": [{"op": "set_param", "resource": "food", "text": "U" * 500}]},
@@ -293,6 +305,103 @@ def test_persona_strings_clipped(viz_town_run, tmp_path):
     b = build_digest(run, "no_text")
     assert b["agents"][0]["worldview"] == "" and b["agents"][0]["name"] == "N" * 80 + "…"
     assert b["meta"]["detail"] == "no_text"
+
+
+def _strings(x: object, path: str = "") -> list[tuple[str, str]]:
+    """Every string in a JSON value, dict keys included, with its path."""
+    if isinstance(x, dict):
+        return [p for k, v in x.items() for p in [(f"{path}/{{key}}", k), *_strings(v, f"{path}/{k[:20]}")]]
+    if isinstance(x, list):
+        return [p for v in x for p in _strings(v, path + "[]")]
+    return [(path, x)] if isinstance(x, str) else []
+
+
+def test_nested_factor_values_clipped(tmp_path):
+    """Structured factor values (dicts and lists of config choices) are clipped like flat ones,
+    at any depth and at every detail level: strings and keys at the name cap, long containers cut
+    with a marker naming how many more, deep nesting replaced by a marker."""
+    deep: object = "x"
+    for _ in range(10):
+        deep = [deep]
+    values = {"model": {"choice": {"prompt": "P" * 10_000, "K" * 10_000: ["Q" * 10_000, 2]}},
+              "list": list(range(100)), "map": {f"k{i}": i for i in range(100)}, "deep": deep}  # fmt: skip
+    run_dir = write_events(tmp_path / "run", [{"type": "run_start", "experiment": "x", "condition": "c", "seed": 1,
+                                               "factor_values": values}])  # fmt: skip
+    for detail in ("full", "no_text"):
+        fv = build_digest(load_run(run_dir), detail)["meta"]["factor_values"]
+        choice = fv["model"]["choice"]
+        assert choice["prompt"] == "P" * NAME_MAX + "…"
+        assert choice["K" * NAME_MAX + "…"] == ["Q" * NAME_MAX + "…", 2]
+        assert fv["list"] == [*range(FACTOR_ITEMS_MAX), f"… ({100 - FACTOR_ITEMS_MAX} more)"]
+        assert len(fv["map"]) == FACTOR_ITEMS_MAX + 1 and fv["map"]["…"] == f"{100 - FACTOR_ITEMS_MAX} more"
+        level = fv["deep"]
+        for _ in range(FACTOR_DEPTH_MAX - 1):
+            level = level[0]
+        assert level == DEEP_FACTOR_MARKER
+        assert max(len(s) for _, s in _strings(fv)) <= NAME_MAX + 1
+
+
+def test_top_level_factors_all_kept_and_overflow_marker_never_overwrites(tmp_path):
+    """The container cap is for nested containers: every top-level factor is kept. A nested
+    dict's overflow marker takes a key that is not a real one."""
+    values = {f"f{i}": i for i in range(40)}
+    values["nest"] = {f"k{i}": i for i in range(40)}
+    values["real"] = {"…": "mine", **{f"k{i}": i for i in range(40)}}
+    run_dir = write_events(tmp_path / "run", [{"type": "run_start", "experiment": "x", "condition": "c", "seed": 1,
+                                               "factor_values": values}])  # fmt: skip
+    fv = build_digest(load_run(run_dir), "full")["meta"]["factor_values"]
+    assert all(fv[f"f{i}"] == i for i in range(40)) and len(fv) == 42
+    assert len(fv["nest"]) == FACTOR_ITEMS_MAX + 1 and fv["nest"]["…"] == f"{40 - FACTOR_ITEMS_MAX} more"
+    assert fv["real"]["…"] == "mine"  # the real key survives
+    assert fv["real"]["…2"] == f"{41 - FACTOR_ITEMS_MAX} more"
+
+
+def test_raw_labels_and_ids_clipped(tmp_path):
+    """Hostile long values of logged labels and ids are clipped at the name cap (80 code points
+    and `…`): time, experiment, condition, factor values, ids, model, logic, shock type. A clipped location id
+    still names the same building in the layout, so the agent there is still placed."""
+    letters = {"time": "T", "exp": "E", "cond": "C", "agent": "A", "loc": "L", "conv": "V", "shock": "S", "model": "M",
+               "logic": "G", "house": "U", "home": "H"}  # fmt: skip
+    long = {k: c * 3000 for k, c in letters.items()}
+    clipped = {k: v[:80] + "…" for k, v in long.items()}
+    run_dir = write_events(tmp_path / "run", [
+        {"type": "run_start", "experiment": long["exp"], "condition": long["cond"], "seed": 1,
+         "factor_values": {"F" * 3000: "V" * 3000, "n": 3, "l": ["W" * 3000, 1.5]}},
+        {"type": "tick", "tick": 0, "day": 1, "time": "07:00 " + long["time"], "locations": {long["agent"]: long["loc"], "a1": long["home"]}},
+        {"type": "conversation", "tick": 0, "id": long["conv"], "location_id": long["loc"], "participant_ids": [long["agent"]],
+         "ended_by": long["agent"], "utterances": []},
+        {"type": "shock", "shock_type": long["shock"], "tick": 0, "day": 1, "targets": [], "controls": [], "details": {}},
+    ])  # fmt: skip
+    (run_dir / "assignment.json").write_text(json.dumps({long["agent"]: {"model": long["model"], "logic": long["logic"]}}))
+    (run_dir / "structure.json").write_text(json.dumps({
+        "households": [{"id": long["house"], "home_id": long["home"], "member_ids": ["a1"]}], "workplaces": [], "groups": []}))
+    d = build_digest(load_run(run_dir))
+    a = next(g for g in d["agents"] if g["id"] != "a1")
+    assert a["id"] == a["name"] == clipped["agent"] and a["model"] == clipped["model"] and a["logic"] == clipped["logic"]
+    assert d["meta"]["experiment"] == clipped["exp"] and d["meta"]["condition"] == clipped["cond"]
+    assert d["meta"]["factor_values"] == {"F" * 80 + "…": "V" * 80 + "…", "n": 3, "l": ["W" * 80 + "…", 1.5]}
+    assert d["ticks"][0]["time"] == ("07:00 " + long["time"])[:80] + "…" and d["ticks"][0]["hour"] == 7.0
+    assert sorted(d["ticks"][0]["loc"]) == sorted([clipped["loc"], clipped["home"]])
+    c = d["conversations"][0]
+    assert (c["id"], c["loc"], c["ended_by"]) == (clipped["conv"], clipped["loc"], clipped["agent"])
+    assert d["shocks"][0]["type"] == clipped["shock"]
+    assert d["households"] == [{"id": clipped["house"], "home": clipped["home"]}]
+    # the layout keys its locations by the same clipped ids: one building each, nothing doubled
+    locations = d["layout"]["locations"]
+    assert clipped["loc"] in locations and clipped["home"] in locations
+    assert not any(len(k) > 81 for k in locations)
+    assert sum(k.startswith("H" * 80) for k in locations) == 1
+    # every string of the digest, keys included, is at most the name cap: one unclipped field fails
+    long_strings = [(path, len(x)) for path, x in _strings(d) if len(x) > NAME_MAX + 1]
+    assert long_strings == []
+
+
+def test_scope_names_from_structure(town):
+    """Group and workplace names by id (for the shock banner's scopes), as structure.json logs them."""
+    run, d = town
+    for key in ("groups", "workplaces"):
+        assert d[key] == [{"id": x["id"], "name": x["name"]} for x in run.structure[key]]
+    assert {"id": "g00", "name": "Garden Club"} in d["groups"]
 
 
 def test_membership_from_structure(town):

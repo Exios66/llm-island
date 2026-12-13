@@ -148,6 +148,8 @@ def viz(run_dir: str, out: str | None) -> None:
         path = write_html(Path(run_dir), Path(out) if out else None)
     except (NotARunError, OutputRefusedError) as e:
         _fail(str(e))
+    except OSError as e:  # e.g. an --out that cannot be created or written
+        _fail(str(e))
     click.echo(str(path))
 
 
