@@ -240,6 +240,12 @@ def test_page_loads_clean(viz_town_run, tmp_path):
         name = layout["locations"][busiest]["name"]
         expected = f"{sum(counts.values())} agents at {len(counts)} locations, most at {name} ({most})."
         assert expected in a11y[key], (expected, a11y[key])
+        # and, place by place, who is there (12 agents: all named)
+        agents = _digest(html)["agents"]
+        for loc_id in counts:
+            here = ", ".join(agents[a]["name"] for a, x in enumerate(row["loc"]) if x == loc_id)
+            assert f"At {layout['locations'][loc_id]['name']}: {here}." in a11y[key], (loc_id, a11y[key])
+        assert "more." not in a11y[key]
 
 
 @needs_browser
