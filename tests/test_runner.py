@@ -1014,3 +1014,43 @@ def test_budgeted_game_master_has_no_pool(smoke_dict, tmp_path):
     gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
     assert gm._pool is None
     logger.close()
+
+
+def _job_loss_then_workplace_leader(smoke_dict, leader, job_loss_targets):
+    smoke_dict["population"]["size"] = 10
+    smoke_dict["days"] = 1
+    smoke_dict["measurement"] = {}
+    smoke_dict["structure"]["workplaces"] = [{"name": "A", "size": 3}, {"name": "B", "size": 3}]
+    smoke_dict["shocks"] = [
+        {"type": "job_loss", "day": 1, "tick": 0, "targets": job_loss_targets},
+        {"type": "leader_change", "day": 1, "tick": 1,
+         "params": {"agent": leader, "scope": {"kind": "workplace", "id": "w00"}}}]
+    return cfg_of(smoke_dict)
+
+
+@pytest.mark.parametrize("leader", ["a09", "a00"])  # w00 = a04 a05 a07; w01 = a00 a08 a09
+def test_workplace_leader_change_after_random_layoffs_runs_for_every_seed(smoke_dict, tmp_path, leader):
+    # Who is still employed elsewhere depends on the seed (fraction-targeted job_loss), so the
+    # outcome must not: the dry run and every seed agree, and every run completes.
+    from llm_island.sim.runner import validate_run_config
+
+    cfg = _job_loss_then_workplace_leader(smoke_dict, leader, {"fraction": 0.5})
+    cfg = cfg.model_copy(update={"seeds": [1, 2, 3, 4, 5, 6]})
+    validate_run_config(cfg)
+    runs = run_experiment(cfg, tmp_path)
+    assert not runs.failed and len(runs) == 6
+    for run_dir in runs:
+        ev = next(e for e in events_of(run_dir, "shock") if e["shock_type"] == "leader_change")
+        assert ev["details"]["agent"] == leader
+
+
+def test_laid_off_agent_made_workplace_leader_works_there_again(smoke_dict, tmp_path):
+    cfg = _job_loss_then_workplace_leader(smoke_dict, "a09", {"agents": ["a09"]})
+    gm, logger = make_gm(cfg, tmp_path)
+    assert [w.id for w in gm.world.structure.workplaces if "a09" in w.member_ids] == ["w01"]
+    for tick in range(3):
+        gm.step(tick)
+    logger.close()
+    assert gm.world.agents["a09"].employed
+    assert gm._workplace("a09").id == "w00" and gm.world.structure.workplaces[0].leader_id == "a09"
+    assert [w.id for w in gm.world.structure.workplaces if "a09" in w.member_ids] == ["w00"]

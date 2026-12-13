@@ -106,19 +106,20 @@ def test_remove_member_and_set_leader():
     assert s.groups[0].leader_id is None
 
 
-def test_set_leader_refuses_agent_employed_at_another_workplace():
+def test_set_leader_transfers_an_agent_between_workplaces():
     s, _ = build(StructureConfig(workplaces=[{"name": "A", "size": 3}, {"name": "B", "size": 3}]))
     a, b = s.workplaces
-    outsider = b.member_ids[0]
-    before = (list(a.member_ids), a.leader_id)
-    with pytest.raises(ValueError, match=rf"workplace 'w00': {outsider!r} already works at another workplace 'w01'"):
-        s.set_leader("workplace", "w00", outsider)
-    assert (a.member_ids, a.leader_id) == before and outsider in b.member_ids
-    s.set_leader("workplace", "w01", outsider)  # their own workplace: fine
-    assert b.leader_id == outsider
+    mover = b.leader_id  # leads B, so B's leadership falls back as in remove_member
+    assert s.set_leader("workplace", "w00", mover) == ["w01"]
+    assert [w.id for w in s.workplaces if mover in w.member_ids] == ["w00"]
+    assert a.leader_id == mover and b.leader_id == b.member_ids[0] and mover not in b.member_ids
+    assert s.set_leader("workplace", "w00", mover) == []  # already there: nothing to leave
     free = min(set(AGENTS) - set(a.member_ids) - set(b.member_ids))
-    s.set_leader("workplace", "w00", free)  # works nowhere: joins and leads
-    assert a.leader_id == free and free in a.member_ids
+    assert s.set_leader("workplace", "w01", free) == []  # works nowhere: joins and leads
+    assert b.leader_id == free and free in b.member_ids
+    g = s.groups[0]
+    s.set_leader("group", g.id, mover)  # groups overlap: no transfer
+    assert mover in a.member_ids and g.leader_id == mover
 
 
 def test_configured_leader_added_to_members_when_not_drawn():

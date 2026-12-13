@@ -122,27 +122,25 @@ class SocialStructure:
             s.member_ids.sort()
         self._ever.setdefault((scope_kind, scope_id), set()).add(agent_id)
 
-    def other_workplace(self, agent_id: str, workplace_id: str) -> str | None:
-        """The id of a workplace other than `workplace_id` that employs `agent_id`, if any."""
-        return next((w.id for w in self.workplaces
-                     if w.id != workplace_id and agent_id in w.member_ids), None)
-
-    def set_leader(self, scope_kind: str, scope_id: str, agent_id: str) -> None:
+    def set_leader(self, scope_kind: str, scope_id: str, agent_id: str) -> list[str]:
         """Install `agent_id` as leader, adding them to the members first if absent.
 
-        Workplace membership is exclusive, so someone employed at another workplace cannot
-        lead (and so join) this one: a ValueError, and nothing is changed.
+        Workplace membership is exclusive, so leading a workplace transfers the agent: they
+        first leave any other workplace (whose leadership falls back as in `remove_member`).
+        Returns the ids of the workplaces they left.
         """
         s = self._scope(scope_kind, scope_id)
         if not hasattr(s, "leader_id"):
             raise ValueError("households have no leader")
+        left: list[str] = []
         if scope_kind == "workplace":
-            other = self.other_workplace(agent_id, scope_id)
-            if other is not None:
-                raise ValueError(f"workplace {scope_id!r}: {agent_id!r} already works at another "
-                                 f"workplace {other!r}")
+            for w in self.workplaces:
+                if w.id != scope_id and agent_id in w.member_ids:
+                    self.remove_member("workplace", w.id, agent_id)
+                    left.append(w.id)
         self.add_member(scope_kind, scope_id, agent_id)
         s.leader_id = agent_id
+        return left
 
 
 def _household_sizes(n: int, lo: int, hi: int, rng: np.random.Generator) -> list[int]:

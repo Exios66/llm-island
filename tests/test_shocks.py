@@ -203,53 +203,47 @@ def _employers(w, aid):
     return [x.id for x in w.structure.workplaces if aid in x.member_ids]
 
 
-def test_leader_change_refuses_agent_employed_at_another_workplace():
+def test_leader_change_transfers_an_agent_from_another_workplace():
     w = make_world()  # w00 = a4 a5 a7 a9 (leader a4), w01 = a0 a2 a8 (leader a0)
-    who = w.structure.workplaces[1].member_ids[-1]
-    with pytest.raises(ConfigError, match=r"leader_change.*params\.agent.*already works at another workplace"):
-        apply_shock(w, shock("leader_change", {"agent": who, "scope": {"kind": "workplace", "id": "w00"}}),
-                    3, rng())  # fmt: skip
-    assert _employers(w, who) == ["w01"]  # nothing was changed
-    assert w.structure.workplaces[0].leader_id == "a4"
-    assert not observed(w)
+    ev = apply_shock(w, shock("leader_change", {"agent": "a0", "scope": {"kind": "workplace", "id": "w00"}}),
+                     3, rng())  # fmt: skip
+    assert _employers(w, "a0") == ["w00"]  # in exactly one workplace
+    assert w.structure.workplaces[0].leader_id == "a0"
+    assert w.structure.workplaces[1].leader_id == "a2"  # w01's leadership fell back
+    assert ev["details"]["left"] == ["w01"]
+    assert observed(w) == {"a0", "a4", "a5", "a7", "a9"}
 
 
 def test_leader_change_installs_a_colleague_or_an_unemployed_agent_at_a_workplace():
     w = make_world()
     scope = {"kind": "workplace", "id": "w00"}
-    apply_shock(w, shock("leader_change", {"agent": "a9", "scope": scope}), 3, rng())
-    assert w.structure.workplaces[0].leader_id == "a9"
-    w.structure.remove_member("workplace", "w01", "a8")  # a8 now works nowhere
-    apply_shock(w, shock("leader_change", {"agent": "a8", "scope": scope}), 4, rng())
-    assert w.structure.workplaces[0].leader_id == "a8" and _employers(w, "a8") == ["w00"]
+    ev = apply_shock(w, shock("leader_change", {"agent": "a9", "scope": scope}), 3, rng())
+    assert w.structure.workplaces[0].leader_id == "a9" and ev["details"]["left"] == []
+    apply_shock(w, shock("leader_change", {"agent": "a1", "scope": scope}), 4, rng())  # works nowhere
+    assert w.structure.workplaces[0].leader_id == "a1" and _employers(w, "a1") == ["w00"]
 
 
-def test_custom_set_leader_refuses_agent_employed_elsewhere_and_applies_nothing():
+def test_laid_off_agent_made_workplace_leader_is_employed_again():
     w = make_world()
-    who = w.structure.workplaces[1].member_ids[-1]
-    with pytest.raises(ConfigError, match=r"effects\[1\]\.agent: .*already works at another workplace"):
-        apply_shock(w, shock("custom", {"text": "t", "effects": [
-            {"op": "set_param", "resource": "fish", "quantity": 3},
-            {"op": "set_leader", "scope": {"kind": "workplace", "id": "w00"}, "agent": who}]}),
-            3, rng())
-    assert w.resources.state("fish")["quantity"] == 20  # validated before anything was applied
-    assert _employers(w, who) == ["w01"] and w.structure.workplaces[0].leader_id == "a4"
+    apply_shock(w, shock("job_loss", targets={"agents": ["a8"]}), 2, rng())
+    assert not w.agents["a8"].employed and _employers(w, "a8") == []
+    apply_shock(w, shock("leader_change", {"agent": "a8", "scope": {"kind": "workplace", "id": "w00"}}),
+                3, rng())  # fmt: skip
+    assert w.agents["a8"].employed and _employers(w, "a8") == ["w00"]
+    w.agents["a1"].employed = False  # a group leader is not hired by it
+    apply_shock(w, shock("leader_change", {"agent": "a1", "scope": {"kind": "group", "id": "g00"}}),
+                4, rng())  # fmt: skip
+    assert not w.agents["a1"].employed
 
 
-def test_custom_set_leader_sees_earlier_effects_of_the_same_shock():
+def test_custom_set_leader_transfers_an_agent_from_another_workplace():
     w = make_world()
-    who = w.structure.workplaces[1].member_ids[-1]
     apply_shock(w, shock("custom", {"text": "t", "effects": [
-        {"op": "remove_member", "scope": {"kind": "workplace", "id": "w01"}, "agent": who},
-        {"op": "set_leader", "scope": {"kind": "workplace", "id": "w00"}, "agent": who}]}), 3, rng())
-    assert _employers(w, who) == ["w00"] and w.structure.workplaces[0].leader_id == who
-    w = make_world()
-    with pytest.raises(ConfigError, match=r"effects\[1\]\.agent: 'a1' already works at another workplace"):
-        apply_shock(w, shock("custom", {"text": "t", "effects": [
-            {"op": "set_leader", "scope": {"kind": "workplace", "id": "w00"}, "agent": "a1"},
-            {"op": "set_leader", "scope": {"kind": "workplace", "id": "w01"}, "agent": "a1"}]}),
-            3, rng())
-    assert _employers(w, "a1") == []
+        {"op": "set_leader", "scope": {"kind": "workplace", "id": "w00"}, "agent": "a8"},
+        {"op": "set_leader", "scope": {"kind": "workplace", "id": "w01"}, "agent": "a5"}]}), 3, rng())
+    assert _employers(w, "a8") == ["w00"] and _employers(w, "a5") == ["w01"]
+    assert w.structure.workplaces[0].leader_id == "a8" and w.structure.workplaces[1].leader_id == "a5"
+    assert all(len(_employers(w, a)) <= 1 for a in IDS)
 
 
 def test_select_targets_fraction_deterministic():

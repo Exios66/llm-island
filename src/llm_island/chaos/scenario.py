@@ -280,8 +280,7 @@ def _shock(rng: np.random.Generator, kind: str, n: int, n_groups: int, resources
     elif kind == "rumour":
         params = {"claim": _pick(rng, HOSTILE_TEXT), "about": agent, "id": f"rum{_int(rng, 0, 2)}"}
     elif kind in ("exclusion", "leader_change"):
-        # Not households (no leader; cannot exclude); `_valid_scoped_shocks` fixes
-        # an exclusion's agent and a workplace leader_change's scope.
+        # Not households (no leader; cannot exclude); `_valid_exclusions` fixes an exclusion's agent.
         params = {"agent": agent, "scope": _pick(rng, (group_scope, {"kind": "workplace", "id": "w00"}))}
     elif kind == "betrayal":
         params = {"agent": agent, "resource": resource(), "amount": float(_pick(rng, (1, 5, 1000)))}
@@ -320,16 +319,14 @@ def _shocks(rng: np.random.Generator, n: int, days: int, tpd: int, n_groups: int
     return out
 
 
-def _valid_scoped_shocks(cfg: dict) -> None:
-    """Point every exclusion at someone who belongs (or belonged) to its scope, and every
-    workplace leader_change at a workplace its agent may lead.
+def _valid_exclusions(cfg: dict) -> None:
+    """Point every exclusion at someone who belongs (or belonged) to its scope.
 
     Membership is only known once the structure is built from `persona_seed`, so this builds
     the run's dry world and dry-applies the shocks in firing order, as validation does. An
     exclusion whose agent never belonged to the scope gets the first such member instead; if
     the scope never had anyone, the first scope that did; with none at all it becomes a mugging.
-    A leader_change whose agent works at another workplace (membership is exclusive) moves to
-    that workplace. No random draw is used, so the rest of the scenario is unchanged.
+    No random draw is used, so the rest of the scenario is unchanged.
     """
     from llm_island.config import ConfigError, ExperimentConfig, ShockConfig
     from llm_island.sim.runner import _dry_world, agent_ids
@@ -353,11 +350,6 @@ def _valid_scoped_shocks(cfg: dict) -> None:
                     spec.update(type="mugging", params={})
                 else:
                     p["scope"], p["agent"] = dict(found[0]), found[1][0]
-        elif spec["type"] == "leader_change" and spec["params"]["scope"]["kind"] == "workplace":
-            p = spec["params"]
-            other = st.other_workplace(p["agent"], p["scope"]["id"])
-            if other is not None:
-                p["scope"] = {"kind": "workplace", "id": other}
         try:
             apply_shock(world, ShockConfig(**spec), world.clock.tick_for(spec["day"], spec["tick"]), world.rng)
         except ConfigError:
@@ -479,7 +471,7 @@ def generate(seed: int, tier: str) -> Scenario:
         "budget": {"max_llm_calls": _int(rng, 5, 80)} if budget else {},
         "runtime": {"concurrency": 1},
     }
-    _valid_scoped_shocks(cfg)
+    _valid_exclusions(cfg)
     notes = [f"agents={n}", f"days={days}", f"ticks={tpd}", f"profiles={len(models)}",
              f"shocks={','.join(s['type'] for s in shocks) or 'none'}"]  # fmt: skip
     if budget:
