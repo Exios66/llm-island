@@ -37,7 +37,7 @@ The body can also come from `--file PATH` or stdin; changed files from `--change
 
 ## CI (optional)
 
-The checker is plain Python 3.11+ with no dependencies, so any CI service can run it: provide the body in `PR_BODY` and the changed paths in a file. `.github/workflows/pr-body.yml` is a thin optional GitHub Actions adapter that does exactly that.
+The checker is plain Python 3.11+ with no dependencies, so any CI service can run it: provide the body in `PR_BODY` and the changed paths in a file. `.github/workflows/pr-body.yml` is a thin optional GitHub Actions adapter that does exactly that. It runs only on PRs into `main` or `staging`, when one is opened, edited or pushed to.
 
 ### The check is advisory
 

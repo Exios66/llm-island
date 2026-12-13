@@ -1,9 +1,16 @@
 # Optional adapter; the checker runs anywhere: see docs/pull-requests.md.
 name: pr-body
 
+# Only PRs into main or staging, like ci.yml (stacked PRs into feature branches run nothing),
+# and only when the checked input can change: opened, edited (the body or the base branch,
+# hence the changed-file list) and synchronize (new commits change the changed-file list).
+# Reopening changes neither, so the earlier result still stands. A title-only edit is not
+# filtered out with a job-level `if`: a skipped run would replace a failed check with a
+# passing one.
 on:
   pull_request:
-    types: [opened, edited, reopened, synchronize]
+    branches: [main, staging]
+    types: [opened, edited, synchronize]
 
 concurrency:
   group: pr-body-${{ github.event.pull_request.number }}
