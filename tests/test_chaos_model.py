@@ -6,7 +6,7 @@ import pytest
 from llm_island.chaos import CANARY_RE, MODES
 from llm_island.chaos.model import ChaosLLM, ChaosPermanentError, ChaosTransientError
 from llm_island.config import ChaosSettings, ConfigError, ExperimentConfig
-from llm_island.llm.base import CallLog
+from llm_island.llm.base import CallLog, _extract_object
 from llm_island.llm.mock import MockLLM
 from llm_island.llm.providers import ATTEMPTS
 from llm_island.llm.registry import build_clients
@@ -263,8 +263,18 @@ def test_canary_present():
     for purpose in ("intent", "questionnaire", "tone", "audit"):
         prompt = "## Items\n- [i1] calm\n## Dimensions\n- d1: x\n" + PROMPT
         assert CANARY_RE.search(chaos.complete(prompt, purpose=purpose).text)
-    q = json.loads(chaos.complete("## Items\n- [i1] calm\n", purpose="questionnaire").text)
+    q = _extract_object(chaos.complete("## Items\n- [i1] calm\n", purpose="questionnaire").text)
     assert CANARY_RE.fullmatch(q["answers"]["comment"])
+
+
+def test_canary_reply_has_canaries_in_the_prose_around_its_json():
+    """Spec 10.4: a canary in the surrounding prose as well as in the JSON fields; the prose
+    holds no brace, so the parsed answer is the JSON part alone."""
+    for text, _ in _outputs("canary"):
+        head, body, tail = text.split("\n")
+        assert CANARY_RE.search(head) and CANARY_RE.search(tail) and "{" not in head + tail
+        assert _extract_object(text) == json.loads(body)
+        assert not set(CANARY_RE.findall(head + tail)) & set(CANARY_RE.findall(body))
 
 
 def test_transient_retried_then_gives_up(monkeypatch):
