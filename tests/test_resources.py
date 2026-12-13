@@ -251,6 +251,7 @@ def test_contribution_that_would_overflow_the_stock_is_refused():
 
 def test_regrowth_that_would_overflow_the_stock_is_skipped():
     s = build_structure(StructureConfig(), AGENTS, default_island_map(), np.random.default_rng(0))
-    r = ResourceSystem([ResourceConfig(name="f", scope="town", quantity=1.5e308, regen_per_day=1e308)], s, AGENTS)
+    huge = ResourceConfig(name="f", scope="town", quantity=1.5e308, regen_per_day=1e308)
+    r = ResourceSystem([huge], s, AGENTS)
     r.regenerate()
     assert r.state("f")["quantity"] == 1.5e308

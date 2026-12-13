@@ -1009,7 +1009,8 @@ def _huge_flow_run(tmp_path, day2_quantity):
     run_dir.mkdir(parents=True)
     state = {"type": "state", "resource": "food", "scope": "town", "scope_id": None,
              "regen_per_day": 0.0, "capacity": None, "cap": None}  # fmt: skip
-    ledger = {"type": "ledger", "day": 2, "resource": "food", "agent_id": "a00", "secret": False, "forced": False}
+    ledger = {"type": "ledger", "day": 2, "resource": "food", "agent_id": "a00", "secret": False,
+              "forced": False}  # fmt: skip
     _write(run_dir / "resources.jsonl", [
         {**state, "tick": 1, "day": 1, "quantity": 2.0},
         {**ledger, "tick": 2, "op": "contribute", "amount": 1e308},

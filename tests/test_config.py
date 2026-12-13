@@ -292,8 +292,10 @@ def test_whole_numbers_still_accepted_for_float_fields(smoke_dict):
     ("shocks[0].params.effects[0].quantity",
      lambda d, v: d.update(shocks=[{"type": "custom", "day": 1, "params": {
          "text": "x", "effects": [{"op": "set_param", "resource": "r", "quantity": v}]}}])),
-    ("models.m.temperature", lambda d, v: d["models"].setdefault("m", {"backend": "mock"}).update(temperature=v)),
-    ("rumours[0].extra", lambda d, v: d.setdefault("rumours", []).append({"id": "r", "claim": "c", "extra": v})),
+    ("models.m.temperature",
+     lambda d, v: d["models"].update(m={"backend": "mock", "temperature": v})),
+    ("rumours[0].extra",
+     lambda d, v: d.update(rumours=[{"id": "r", "claim": "c", "extra": v}])),
     ("factors.x[1]", lambda d, v: d.setdefault("factors", {}).update(x=[1, v])),
 ])
 def test_non_finite_number_anywhere_is_config_error_naming_the_path(smoke_dict, path, put, bad):
