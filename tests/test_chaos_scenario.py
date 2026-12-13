@@ -1,0 +1,125 @@
+import json
+
+import pytest
+
+from llm_island.chaos import HARNESS_VERSION, MODES
+from llm_island.chaos.scenario import MUTATION_KINDS, Scenario, ScenarioVersionError, generate
+from llm_island.config import KNOWN_SHOCKS, ConfigError, ExperimentConfig
+from llm_island.sim.runner import validate_run_config
+
+TIERS = ("fast", "deep")
+
+
+def _gate(sc):
+    cfg = ExperimentConfig.model_validate(sc.config)
+    validate_run_config(cfg)
+
+
+def test_generate_is_deterministic():
+    for tier in TIERS:
+        for s in range(50):
+            assert generate(s, tier).to_json() == generate(s, tier).to_json()
+
+
+def test_roundtrip_bytes():
+    for tier in TIERS:
+        for s in range(50):
+            sc = generate(s, tier)
+            again = Scenario.from_json(sc.to_json())
+            assert again == sc
+            assert again.to_json() == sc.to_json()
+            assert again.id == sc.id and len(sc.id) == 8
+
+
+def test_runs_scenarios_validate():
+    seen = 0
+    for tier in TIERS:
+        for s in range(200):
+            sc = generate(s, tier)
+            if sc.expect == "runs":
+                _gate(sc)
+                seen += 1
+    assert seen > 200
+
+
+def test_error_scenarios_rejected():
+    seen = 0
+    for tier in TIERS:
+        for s in range(200):
+            sc = generate(s, tier)
+            if sc.expect == "config_error":
+                with pytest.raises(ConfigError):
+                    _gate(sc)
+                seen += 1
+    assert seen > 40
+
+
+def test_fast_tier_sizes():
+    for s in range(200):
+        sc = generate(s, "fast")
+        if sc.expect == "runs":  # mutations may remove or break these fields
+            assert sc.config["population"]["size"] <= 6
+            assert sc.config["days"] <= 2
+        assert sc.check_determinism
+
+
+def test_never_raises_concurrency_above_one():
+    for tier in TIERS:
+        for s in range(100):
+            assert generate(s, tier).config["runtime"]["concurrency"] == 1
+
+
+def test_concurrency_flag_eligibility():
+    for s in range(200):
+        sc = generate(s, "fast")
+        budget = sc.config["budget"].get("max_llm_calls") is not None
+        share = max((m.get("chaos", {}).get("permanent_error_share", 0.0)
+                     for m in sc.config["models"].values()), default=0.0)
+        assert sc.check_concurrency == (not budget and share == 0.0)
+    deep = [generate(s, "deep") for s in range(300)]
+    flagged = [sc for sc in deep if sc.check_concurrency]
+    assert flagged
+    for sc in flagged:
+        assert sc.config["budget"].get("max_llm_calls") is None
+
+
+def test_fast_canary_coverage():
+    for s in range(200):
+        sc = generate(s, "fast")
+        for m in sc.config["models"].values():
+            if m["backend"] == "chaos":
+                assert m["chaos"]["modes"].get("canary", 0) > 0
+        m = sc.config["measurement"]
+        assert m["individual"] or m["group"] or m["attitude_probes"]
+
+
+def test_space_coverage():
+    shocks, logics, modes, kinds = set(), set(), set(), set()
+    budget = hostile = storm = False
+    for s in range(300):
+        sc = generate(s, "deep")
+        cfg = sc.config
+        shocks |= {x["type"] for x in cfg["shocks"]}
+        logics |= {x["logic"] for x in cfg["population"]["mix"]}
+        for m in cfg["models"].values():
+            if m["backend"] == "chaos":
+                modes |= {k for k, w in m["chaos"]["modes"].items() if w > 0}
+                storm |= len(m["chaos"]["modes"]) == 1 and m["chaos"]["rate"] >= 0.6
+        budget |= cfg["budget"].get("max_llm_calls") is not None
+        hostile |= bool(cfg["population"].get("personas"))
+        for part in sc.note.split("; "):
+            if part.startswith("mutation="):
+                kinds.add(part.removeprefix("mutation="))
+    assert shocks == set(KNOWN_SHOCKS)
+    assert logics == {"minimal", "rational", "esa"}
+    assert modes == set(MODES) - {"ok"}
+    assert budget and hostile and storm
+    assert kinds == set(MUTATION_KINDS)
+
+
+def test_future_version_rejected():
+    data = json.loads(generate(1, "fast").to_json())
+    data["harness_version"] = HARNESS_VERSION + 1
+    with pytest.raises(ScenarioVersionError) as e:
+        Scenario.from_json(json.dumps(data))
+    assert str(HARNESS_VERSION + 1) in str(e.value) and str(HARNESS_VERSION) in str(e.value)
