@@ -28,9 +28,16 @@ def test_regression_corpus(tmp_path):
         f"{p.name}: {escape(f'{v.invariant}: {v.detail}')}" for p, vs in failed for v in vs)  # fmt: skip
 
 
-def test_fast_sample(tmp_path):
+@pytest.fixture(scope="module")
+def fast_sample(tmp_path_factory):
+    """The fast tier's fixed-seed batch, run once for this module. Read-only: tests only look."""
+    out = tmp_path_factory.mktemp("fast_sample")
+    return run_batch("fast", n=FAST_N, budget_minutes=None, seed=FAST_SEED, workers=2, out=out)
+
+
+def test_fast_sample(fast_sample):
     """A fixed-seed fast batch is ok: no violation, every mode and invariant seen, stats pass."""
-    report = run_batch("fast", n=FAST_N, budget_minutes=None, seed=FAST_SEED, workers=2, out=tmp_path)
+    report = fast_sample
     shown = format_report(report)
     assert report.ok, shown
     assert len(report.results) == FAST_N, shown
@@ -41,8 +48,11 @@ def test_fast_sample(tmp_path):
 
 
 @pytest.mark.parametrize("seed", [37, 42])
-def test_documented_seeds_reach_the_resources_cap_check(tmp_path, seed):
-    """Seeds 37 and 42 are the fast seeds that hit the cap check; losing a hit must fail."""
+def test_documented_seeds_reach_the_resources_cap_check(fast_sample, seed):
+    """Seeds 37 and 42 are the fast seeds that hit the cap check; losing a hit must fail.
+
+    Read from the fast sample's own result for the seed (a seed's outcome does not depend on
+    the seeds that ran beside it, `run_batch`), rather than from a batch of its own."""
     assert FAST_SEED <= seed < FAST_SEED + FAST_N
-    report = run_batch("fast", n=1, budget_minutes=None, seed=seed, workers=1, out=tmp_path)
-    assert report.checks.get("resources.cap_checks"), format_report(report)
+    result = fast_sample.results[fast_sample.seeds.index(seed)]
+    assert result.checks.get("resources.cap_checks"), (result.scenario_id, result.checks)
