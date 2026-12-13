@@ -827,6 +827,31 @@ def _signs(digest: dict, i: int) -> dict[str, dict]:
     return out
 
 
+PENDING_SIGNS = 3
+
+
+def _boards(digest: dict, i: int) -> tuple[dict[str, dict], dict[str, list[str]]]:
+    """The signs drawn at tick index i ({id: info}) and the pending rules counted on each
+    location's "+k more pending" board ({loc: [ids]}): per location every decided sign, and the
+    PENDING_SIGNS most recent pending ones (latest proposal first, later record first on a tie)."""
+    signs = _signs(digest, i)
+    first = {}
+    for k, r in enumerate(digest["rules"]):
+        if r["event"] == "proposed":
+            first.setdefault(r["id"], (r["t"], k))
+    by_loc: dict[str, list[str]] = {}
+    for rid, info in signs.items():
+        by_loc.setdefault(info["loc"], []).append(rid)
+    drawn, hidden = {}, {}
+    for loc, ids in by_loc.items():
+        pending = sorted((x for x in ids if signs[x]["status"] == "pending"), key=lambda x: first[x], reverse=True)
+        for rid in [x for x in ids if signs[x]["status"] != "pending"] + pending[:PENDING_SIGNS]:
+            drawn[rid] = signs[rid]
+        if pending[PENDING_SIGNS:]:
+            hidden[loc] = pending[PENDING_SIGNS:]
+    return drawn, hidden
+
+
 def _floaters(digest: dict, i: int) -> list[str]:
     t_value = digest["ticks"][i]["t"]
     out = []
@@ -853,6 +878,30 @@ def _insert_at_tick(events: list[dict], tick: int, new: dict) -> None:
     events.insert(k + 1, new)
 
 
+# Where a pile label and a speech bubble overlap (the first tick where they do, default camera):
+# which one is on top there. Both are click-through, so for the probe only the two nodes'
+# pointer-events are switched on, and restored after.
+STACK_CHECK = """(async () => {
+  const visible = (sel) => [...document.querySelectorAll(sel)].filter((n) => !n.hidden);
+  for (let i = 0; i < vizTest.nTicks(); i++) {
+    vizTest.setTick(i); __FRAMES__
+    for (const label of visible('#pile-labels .pile-label')) for (const bubble of visible('#bubbles .bubble')) {
+      const p = label.getBoundingClientRect(), q = bubble.getBoundingClientRect();
+      const left = Math.max(p.left, q.left), right = Math.min(p.right, q.right), top = Math.max(p.top, q.top), bottom = Math.min(p.bottom, q.bottom);
+      if (left >= right || top >= bottom) continue;
+      const nodes = [label, bubble];  // their layers stay click-through
+      nodes.forEach((n) => { n.style.pointerEvents = 'auto'; });
+      const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+      nodes.forEach((n) => { n.style.pointerEvents = ''; });
+      return JSON.stringify({ tick: i, label: label.textContent, top: hit === label ? 'label' : hit === bubble ? 'bubble' : String(hit && hit.id),
+        after: !!(document.getElementById('bubbles').compareDocumentPosition(document.getElementById('pile-labels')) & Node.DOCUMENT_POSITION_FOLLOWING),
+        pe: getComputedStyle(label).pointerEvents });
+    }
+  }
+  return JSON.stringify(null);
+})()""".replace("__FRAMES__", _FRAMES)
+
+
 def _evidence_shot(ev: Path, digest: dict, i: int) -> list[tuple[str, dict]]:
     """viz-social.png: the exclusion tick, the camera close over the shock's targets."""
     targets = _shocks(digest, "exclusion")[0]["targets"]
@@ -861,6 +910,16 @@ def _evidence_shot(ev: Path, digest: dict, i: int) -> list[tuple[str, dict]]:
       VIZ.orbit.target.set(pts.reduce((s, p) => s + p[0], 0) / pts.length, 0, pts.reduce((s, p) => s + p[2], 0) / pts.length);
       VIZ.orbit.distance = 34; VIZ.orbit.update(); {_FRAMES} return document.getElementById('scene-summary').textContent; }})()"""
     return [("shot_frames", _eval(js)), ("shot", {"do": "screenshot", "path": str(ev / "viz-social.png")})]
+
+
+def _signs_shot(ev: Path, digest: dict) -> list[tuple[str, dict]]:
+    """viz-signs-capped.png: close on the place with the most pending rules not drawn, at that tick."""
+    i, loc = max(((i, loc) for i in range(len(digest["ticks"])) for loc in _boards(digest, i)[1]),
+                 key=lambda x: (len(_boards(digest, x[0])[1][x[1]]), -x[0]))
+    js = f"""(async () => {{ vizTest.setTick({i}); const f = VIZ.doorFrame({json.dumps(loc)});
+      VIZ.orbit.target.set(f.door[0] - 4 * f.tx + 2 * f.nx, 1, f.door[1] - 4 * f.tz + 2 * f.nz); VIZ.orbit.distance = 16;
+      VIZ.orbit.update(); {_FRAMES} return true; }})()"""
+    return [("signs_frames", _eval(js)), ("signs_shot", {"do": "screenshot", "path": str(ev / "viz-signs-capped.png")})]
 
 
 @pytest.fixture(scope="module")
@@ -894,7 +953,8 @@ def social_page(viz_town_run, tmp_path_factory):
         ("ledger", _eval(_at(i_ledger))),
         ("vote", _eval(_at(i_vote))),
         ("signs", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => (vizTest.setTick(i), [vizTest.signCount(),"
-                        " Object.fromEntries(VIZ.digest.rules.map((r) => [r.id, vizTest.signInfo(r.id)]))])))")),
+                        " Object.fromEntries(VIZ.digest.rules.map((r) => [r.id, vizTest.signInfo(r.id)])), vizTest.moreSigns(),"
+                        " VIZ.describeSocial(i)])))")),
         ("marks", _eval("JSON.stringify([...document.querySelectorAll('#shock-ticks option')].map((o) => [o.value, o.label]))"
                         " + '|' + document.getElementById('scrub').getAttribute('list')")),
         ("summary", _eval(f"(async () => {{ vizTest.setTick({i_excl}); {_FRAMES}"
@@ -914,6 +974,8 @@ def social_page(viz_town_run, tmp_path_factory):
               bubblePe: getComputedStyle(document.querySelector('#bubbles .bubble')).pointerEvents,
               hit: hit === canvas, labels }); })()""".replace("__I__", str(i_excl))
                          .replace("__FRAMES__", _FRAMES))),
+        ("stack", _eval(STACK_CHECK)),  # leaves the page at that tick: the evidence of the stacking
+        ("stack_shot", {"do": "screenshot", "path": str(evidence_dir(tmp) / "viz-labels-over-bubbles.png")}),
         ("textures", _eval(f"""(async () => {{ const count = () => VIZ.world.renderer.info.memory.textures, out = [];
             for (const i of [0, {i_excl}, 0, {i_excl}, 0]) {{ vizTest.setTick(i); {_FRAMES} out.push([vizTest.signCount(), count()]); }}
             return out; }})()""")),
@@ -923,6 +985,7 @@ def social_page(viz_town_run, tmp_path_factory):
         ("paused", _eval("vizTest.pause(); vizTest.tick()")),
         ("scrub0_again", _eval(_at(0))),
         *_evidence_shot(evidence_dir(tmp), digest, i_excl),
+        *_signs_shot(evidence_dir(tmp), digest),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "busy": busy, "long_conv": long_conv, "excl": excl, "rumour": rumour,
             "i_excl": i_excl, "i_rumour": i_rumour, "i_next_day": i_next_day, "food": food, "pile_ticks": pile_ticks,
@@ -1026,10 +1089,21 @@ def test_rule_signs(social_page, viz_town_run):
     digest = social_page["digest"]
     seen = json.loads(social_page["r"]["signs"])
     first = min(r["t"] for r in digest["rules"])
-    for i, (count, info) in enumerate(seen):
+    capped = 0
+    for i, (count, info, more, summary) in enumerate(seen):
         expected = _signs(digest, i)
-        assert count == len(expected), i
-        assert {k: v for k, v in info.items() if v is not None} == expected, i
+        drawn, hidden = _boards(digest, i)
+        assert count == len(drawn), i
+        assert {k: v for k, v in info.items() if v is not None} == drawn, i
+        # at most PENDING_SIGNS pending boards per place; the rest are counted on its "+k more" board
+        assert {loc: m["ids"] for loc, m in more.items()} == hidden, i
+        assert all(m["more"] == len(m["ids"]) and m["loc"] == loc for loc, m in more.items()), i
+        assert len(drawn) + sum(map(len, hidden.values())) == len(expected), i  # every rule counted once
+        if expected:
+            assert f"{len(expected)} rule sign" in summary, i  # the summary counts every rule
+        for ids in hidden.values():
+            assert f"“+{len(ids)} more pending” board" in summary and ", ".join(ids) in summary, i  # and names the hidden
+        capped += bool(hidden)
         if digest["ticks"][i]["t"] < first:
             assert count == 0
     i_first = _index(digest, first)
@@ -1037,7 +1111,9 @@ def test_rule_signs(social_page, viz_town_run):
     assert seen[i_first][1][proposed["id"]]["loc"] == proposed["loc"]
     closing = {r["id"]: r for r in digest["rules"] if r["event"] in ("adopted", "rejected")}
     open_rules = {r["id"] for r in digest["rules"] if r["event"] == "proposed"} - set(closing)
-    assert open_rules and all(seen[-1][1][rid] is not None for rid in open_rules)  # unclosed: shown at the last tick
+    hidden_last = {rid for m in seen[-1][2].values() for rid in m["ids"]}
+    assert open_rules and all(seen[-1][1][rid] is not None or rid in hidden_last for rid in open_rules)  # unclosed: shown at the last tick
+    assert capped  # the reference run has a place with more pending rules than it draws
     for rid, close in closing.items():
         i = _index(digest, close["t"])
         assert seen[i][1][rid]["status"] == STATUS[close["event"]]
@@ -1076,6 +1152,16 @@ def test_overlay_layers_do_not_eat_clicks(social_page):
     assert layers["labels"] and all(pe == "none" for pe, _, _ in layers["labels"])
     assert any(inside for _, inside, _ in layers["labels"])
     assert all(hit for _, inside, hit in layers["labels"] if inside)
+
+
+@needs_browser
+def test_pile_labels_stay_above_bubbles(social_page):
+    """A speech bubble never hides a pile's stock label: where they overlap the label is on top."""
+    assert_clean(social_page["out"])
+    stack = json.loads(social_page["r"]["stack"])
+    assert stack is not None  # the reference run has a tick where a bubble meets a pile label
+    assert stack["top"] == "label" and stack["after"] is True, stack
+    assert stack["pe"] == "none"  # restored after the probe: still click-through
 
 
 # Edits to a copy of the reference run, all checked in one launch: a failed betrayal (tick 4), no
