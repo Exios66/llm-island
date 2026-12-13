@@ -302,7 +302,7 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 | `metrics/*.csv`, `metrics/summary.json` | After `analyze`: `network`, `blame`, `ostracism`, `contagion`, `conflict_support`, `rumour_reach`, `belief_convergence`, `resource_behaviour`, `trajectories`, and the headline summary |
 | `audit/report.md`, `audit/report.json`, `audit/llm_calls.jsonl` | After `audit` |
 | `viz.html` | After `viz`: the self-contained replay page (see Viewer below) |
-| `runs/<name>/summary.csv` | After `analyze` on the experiment directory: one row per run, headline keys as columns |
+| `<analysed dir>/summary.csv` | After `analyze` on a directory that is not a run: written in that analysed directory itself, which is `runs/<name>/` for a single experiment, or the parent directory when it holds several experiments; one row per run. Columns: `experiment` (the experiment name logged in `run_start`; else the run directory's grand-parent name; empty if neither exists), `run` (the run directory relative to the analysed directory, `/`-separated), `condition`, `seed`, then the headline keys. Rows are sorted by experiment, condition, seed, run |
 | `runs/<name>/personas.json` | Shared persona cache (unless `persona_cache` is set) |
 
 Rerunning into the same run directory overwrites the logs and deletes the old `metrics/`, `audit/` and `viz.html`.

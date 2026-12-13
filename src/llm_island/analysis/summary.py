@@ -181,11 +181,15 @@ def summarize_run(run_dir: str | Path) -> dict:
 def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.DataFrame:
     """One row per run below `exp_dir`, written to `summary.csv`.
 
+    Rows lead with `experiment` (logged in `run_start`, else the run directory's grand-parent
+    name, else empty) and `run` (the run directory relative to `exp_dir`, POSIX), then
+    `condition`, `seed` and the headline keys; they are sorted by experiment, condition, seed, run.
+
     A run's `metrics/summary.json` is reused unless it is missing, unreadable, older than the
     run's `events.jsonl`, written by another `ANALYZER_VERSION`, or `force` is set; then the
     run is summarised again.
     """
-    exp_dir = Path(exp_dir)
+    exp_dir = Path(exp_dir).resolve()  # so `.` and `..` still give real directory names
     rows = []
     for ev in sorted(exp_dir.rglob("events.jsonl")):
         run_dir = ev.parent
@@ -204,7 +208,17 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
         if seed is None:
             tail = run_dir.name.replace("seed_", "")
             seed = int(tail) if tail.isdigit() else None
-        rows.append({"condition": condition, "seed": seed, **summary["headline"]})
-    df = pd.DataFrame(rows, columns=["condition", "seed"] if not rows else None)
+        rel = run_dir.relative_to(exp_dir)
+        experiment = start.get("experiment")
+        if not isinstance(experiment, str) or not experiment:
+            # Runner layout `<out>/<experiment>/<condition>/seed_<n>`; no name when the run sits
+            # too shallow for a grand-parent inside the analysed directory.
+            experiment = run_dir.parent.parent.name if len(rel.parts) >= 2 else ""
+        rows.append({"experiment": experiment, "run": rel.as_posix(), "condition": condition,
+                     "seed": seed, **summary["headline"]})
+    rows.sort(key=lambda r: (r["experiment"], str(r["condition"]),
+                             (r["seed"] is None, r["seed"] if isinstance(r["seed"], int) else 0),
+                             r["run"]))
+    df = pd.DataFrame(rows, columns=["experiment", "run", "condition", "seed"] if not rows else None)
     df.to_csv(exp_dir / "summary.csv", index=False)
     return df

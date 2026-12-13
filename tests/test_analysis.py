@@ -615,3 +615,57 @@ def test_summary_json_refuses_non_finite_numbers(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="JSON compliant"):
         summary_mod.summarize_run(tmp_path)
     assert not (tmp_path / "metrics" / "summary.json").exists()  # where summarize_run writes it
+
+
+def _bare_run(path, **start):
+    path.mkdir(parents=True)
+    (path / "events.jsonl").write_text(json.dumps({"type": "run_start", **start}) + "\n")
+
+
+def test_summary_rows_name_experiment_and_run(tmp_path):
+    for exp in ("rumour", "exclusion"):
+        _bare_run(tmp_path / exp / "default" / "seed_1", experiment=exp, condition="default", seed=1)
+    df = summarize_experiment(tmp_path)
+    assert list(df.columns[:4]) == ["experiment", "run", "condition", "seed"]
+    assert df["experiment"].tolist() == ["exclusion", "rumour"]
+    assert df["run"].tolist() == ["exclusion/default/seed_1", "rumour/default/seed_1"]
+    assert df["condition"].tolist() == ["default", "default"] and df["seed"].tolist() == [1, 1]
+    assert pd.read_csv(tmp_path / "summary.csv").columns[:4].tolist() == ["experiment", "run", "condition", "seed"]
+
+
+def test_summary_experiment_falls_back_to_directory_name(tmp_path):
+    _bare_run(tmp_path / "town" / "default" / "seed_3", condition="default", seed=3)
+    _bare_run(tmp_path / "flat", seed=4)  # one level deep: no grand-parent inside the analysed dir
+    df = summarize_experiment(tmp_path).fillna({"experiment": ""})
+    assert dict(zip(df["run"], df["experiment"])) == {"town/default/seed_3": "town", "flat": ""}
+
+
+def test_summary_rows_sorted_deterministically(tmp_path):
+    for exp, cond, seed in (("b", "x", 2), ("a", "y", 1), ("a", "x", 10), ("a", "x", 2)):
+        _bare_run(tmp_path / exp / cond / f"seed_{seed}", experiment=exp, condition=cond, seed=seed)
+    df = summarize_experiment(tmp_path)
+    assert list(zip(df["experiment"], df["condition"], df["seed"])) == [
+        ("a", "x", 2), ("a", "x", 10), ("a", "y", 1), ("b", "x", 2)]
+
+
+def test_summary_empty_directory_has_new_header(tmp_path):
+    df = summarize_experiment(tmp_path)
+    assert list(df.columns) == ["experiment", "run", "condition", "seed"]
+    assert (tmp_path / "summary.csv").read_text().strip() == "experiment,run,condition,seed"
+
+
+def test_summary_empty_logged_experiment_uses_directory_name(tmp_path):
+    _bare_run(tmp_path / "town" / "default" / "seed_1", experiment="", condition="default", seed=1)
+    assert summarize_experiment(tmp_path)["experiment"].tolist() == ["town"]
+
+
+def test_summary_depth_two_boundary_and_single_run(tmp_path, monkeypatch):
+    _bare_run(tmp_path / "default" / "seed_1", condition="default", seed=1)
+    df = summarize_experiment(tmp_path)  # exactly two levels below: grand-parent is the analysed dir
+    assert df["experiment"].tolist() == [tmp_path.name] and df["run"].tolist() == ["default/seed_1"]
+    monkeypatch.chdir(tmp_path / "default")
+    df = summarize_experiment(".")  # `.` is resolved; one level below: no experiment name
+    assert df["run"].tolist() == ["seed_1"] and df["experiment"].tolist() == [""]
+    monkeypatch.chdir(tmp_path / "default" / "seed_1")
+    df = summarize_experiment(".")  # a run directory analysed directly
+    assert df["run"].tolist() == ["."] and df["experiment"].tolist() == [""]
