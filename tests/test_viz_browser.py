@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+from viz_constants import ACES_FILMIC
 from viz_support import (
-    ACES_FILMIC,
     assert_clean,
     browser_available,
     drive,
@@ -141,6 +141,7 @@ QUALITY_CONTROL = """
   return { label, value: s.value, options: [...s.options].map((o) => o.value), inControls: Boolean(s.closest("footer#controls")) };
 })()
 """
+
 
 def _digest(html: Path) -> dict:
     text = html.read_text(encoding="utf-8")
@@ -306,16 +307,22 @@ def test_quality_switch(viz_town_run, tmp_path):
     assert r["chosen"] == ["high", True, True]
 
 
-# At the last tick (rings, piles and signs present where the run has them): the renderer's tone
-# mapping, and the toneMapped flag of every sprite and of every ring and pile mesh.
+# At tick index __TICK__ (one with a rule sign, a vote and a conversation): the renderer's tone
+# mapping, and the toneMapped flag of every sprite (by kind: agent, vote glyph, sign board) and of
+# every ring, pile and tone-arc mesh drawn.
 TONE_CHECK = """
 (async () => {
-  vizTest.setTick(vizTest.nTicks() - 1);
+  vizTest.setTick(__TICK__);
   __FRAMES__
   const sprites = [], marks = [];
   VIZ.world.scene.traverse((o) => {
-    if (o.isSprite) sprites.push([o.name, o.material.toneMapped]);
-    if (o.isMesh && /^(target-ring|about-ring|pile):/.test(o.name)) marks.push([o.name, o.material.toneMapped]);
+    if (o.isSprite) {
+      const kind = /^(agent|vote):/.test(o.name) ? o.name.split(":")[0] : /^signs?(-more)?:/.test(o.parent.name) ? "board" : o.name;
+      sprites.push([kind, o.material.toneMapped]);
+    }
+    if (o.isMesh && (/^(target-ring|about-ring|pile):/.test(o.name) || (o.name === "arcs" && o.count > 0))) {
+      marks.push([o.name.split(":")[0], o.material.toneMapped]);
+    }
   });
   return { look: vizTest.look(), toneMapping: VIZ.world.renderer.toneMapping, sprites, marks };
 })()
@@ -325,19 +332,28 @@ TONE_CHECK = """
 @needs_browser
 def test_quality_hash_and_sprites_not_tone_mapped(viz_town_run, tmp_path):
     """Opened at #quality=high: High is used, with shadows. The scene is tone mapped (ACES
-    filmic), but agent sprites, sign boards, glyphs, rings and piles are not, so their colours
-    are exactly as logged."""
+    filmic), but agent sprites, sign boards, vote glyphs, rings, piles and tone arcs are not, so
+    their colours are exactly as logged."""
     html = write_html(viz_town_run, tmp_path / "town.html")
-    out, r = _run_steps(html, [("ready", {"do": "wait_ready"}), ("tone", _eval(TONE_CHECK))], quality="high")
+    digest = _digest(html)
+    # a tick that shows every kind checked: a rule sign, a vote glyph and a conversation's arcs
+    i = next(i for i, row in enumerate(digest["ticks"])
+             if _signs(digest, i) and any(v["t"] == row["t"] for v in digest["votes"])
+             and any(c["t"] == row["t"] for c in digest["conversations"]))  # fmt: skip
+    check = TONE_CHECK.replace("__TICK__", str(i))
+    out, r = _run_steps(html, [("ready", {"do": "wait_ready"}), ("tone", _eval(check))], quality="high")
     assert_clean(out)
     tone = r["tone"]
     assert tone["look"]["quality"] == "high" and tone["look"]["shadows"] is True
     assert tone["toneMapping"] == ACES_FILMIC
-    agents = [flag for name, flag in tone["sprites"] if name.startswith("agent:")]
-    assert len(agents) == len(_digest(html)["agents"])
-    assert tone["sprites"] and all(flag is False for _, flag in tone["sprites"]), tone["sprites"]
-    assert any(name.startswith("pile:") for name, _ in tone["marks"])
+    kinds = Counter(kind for kind, _ in tone["sprites"])
+    assert kinds["agent"] == len(digest["agents"]) and kinds["vote"] >= 1 and kinds["board"] >= 1, kinds
+    assert set(kinds) == {"agent", "vote", "board"}, kinds  # no sprite of another, unchecked kind
+    assert all(flag is False for _, flag in tone["sprites"]), tone["sprites"]
+    meshes = Counter(kind for kind, _ in tone["marks"])
+    assert meshes["pile"] >= 1 and meshes["arcs"] == 1, meshes
     assert all(flag is False for _, flag in tone["marks"]), tone["marks"]
+
 
 @needs_browser
 def test_no_webgl_fallback(viz_town_run, tmp_path):

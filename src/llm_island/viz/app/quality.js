@@ -7,6 +7,8 @@
   const LEVELS = ["low", "medium", "high"];
   const SHADOW_MAP = { medium: 1024, high: 2048 };
   const SOFTWARE = /swiftshader|llvmpipe|softpipe|software|microsoft basic render/i;
+  // Generic strings browsers report in place of the real renderer when they mask it.
+  const MASKED = ["webkit webgl", "webkit", "mozilla", "google inc.", "apple gpu"];
 
   VIZ.QUALITY_LEVELS = LEVELS;
 
@@ -22,9 +24,11 @@
     return null;
   };
 
-  // High only for a named renderer that is not a software one.
+  // High only for a named renderer that is neither masked (empty or generic) nor a software one.
   VIZ.defaultQuality = function (rendererName) {
-    return typeof rendererName === "string" && rendererName !== "" && !SOFTWARE.test(rendererName) ? "high" : "medium";
+    if (typeof rendererName !== "string" || rendererName === "") return "medium";
+    if (MASKED.includes(rendererName.toLowerCase()) || SOFTWARE.test(rendererName)) return "medium";
+    return "high";
   };
 
   // The unmasked WebGL renderer string, or null when the browser does not offer it.
@@ -78,8 +82,9 @@
 
   VIZ.modules.push(function initQuality() {
     const world = VIZ.world;
+    if (!world || !world.renderer) return; // no scene to apply a level to (it reported why)
     const select = document.getElementById("quality-select");
-    select.addEventListener("change", () => VIZ.setQuality(select.value));
+    if (select) select.addEventListener("change", () => VIZ.setQuality(select.value));
     VIZ.setQuality(VIZ.parseQualityHash(location.hash) ?? VIZ.defaultQuality(rendererName(world.renderer)));
 
     window.vizTest.look = () => ({

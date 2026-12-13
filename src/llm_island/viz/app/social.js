@@ -358,7 +358,8 @@
     group.name = "social";
     world.scene.add(group);
     const cube = new THREE.BoxGeometry(1, 1, 1);
-    const white = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    // Tone arcs keep their exact tone colours: their material is not tone mapped.
+    const arcMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff, toneMapped: false });
     const matrix = new THREE.Matrix4();
     const colour = new THREE.Color();
 
@@ -495,7 +496,7 @@
           group.remove(arcMesh);
           arcMesh.dispose();
         }
-        arcMesh = new THREE.InstancedMesh(cube, white, Math.max(64, voxels.length * 2));
+        arcMesh = new THREE.InstancedMesh(cube, arcMaterial, Math.max(64, voxels.length * 2));
         arcMesh.name = "arcs";
         group.add(arcMesh);
       }

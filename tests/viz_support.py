@@ -18,8 +18,6 @@ import pytest
 DRIVER = Path(__file__).resolve().parent / "viz_drive.js"
 ROOT = DRIVER.parent.parent
 DRIVE_TIMEOUT_S = 120
-# THREE.ACESFilmicToneMapping in the vendored three r170 (test_quality_logic checks it with the real three).
-ACES_FILMIC = 4
 
 
 @functools.lru_cache(maxsize=1)

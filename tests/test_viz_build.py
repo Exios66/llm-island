@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
-from viz_support import ACES_FILMIC
+from viz_constants import ACES_FILMIC
 
 from llm_island.chaos.scenario import HOSTILE_TEXT
 from llm_island.cli import main
@@ -445,12 +445,15 @@ eval([util, scene, quality].map((f) => fs.readFileSync(f, "utf8")).join("\n") + 
 
 import(pathToFileURL(three).href).then((THREE) => {
   const hashes = ["#quality=high", "#Quality=LOW", "#x=1&quality=medium", "#quality=ultra", "#quality=", "", "#qualityx=high"];
-  const names = [null, "", "Google SwiftShader", "llvmpipe (LLVM 15)", "NVIDIA GeForce RTX 3060"];
+  const names = [null, "", "Google SwiftShader", "llvmpipe (LLVM 15)", "NVIDIA GeForce RTX 3060",
+    "WebKit WebGL", "webkit", "Mozilla", "GOOGLE INC.", "Apple GPU", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"];
   console.log(JSON.stringify({
     levels: VIZ.QUALITY_LEVELS,
     parsed: hashes.map((h) => VIZ.parseQualityHash(h)),
     defaults: names.map((n) => VIZ.defaultQuality(n)),
     aces: THREE.ACESFilmicToneMapping,
+    // with no world (no WebGL: scene init reported it) the quality module's init does nothing
+    noWorld: (() => { try { VIZ.modules[VIZ.modules.length - 1](THREE, {}); return VIZ.quality(); } catch (err) { return String(err); } })(),
   }));
 });
 """
@@ -460,7 +463,7 @@ import(pathToFileURL(three).href).then((THREE) => {
 def test_quality_logic(tmp_path):
     """quality.js in node: `#quality=` is read case-insensitively among other hash params, junk
     is ignored; the default is High only for a named hardware renderer, Medium for a software,
-    empty or missing (masked) one."""
+    empty or missing one, or for a generic string a browser reports when it masks the real one."""
     three = tmp_path / "three.mjs"
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "quality_check.js"
@@ -471,8 +474,9 @@ def test_quality_logic(tmp_path):
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     assert out["levels"] == ["low", "medium", "high"]
     assert out["parsed"] == ["high", "low", "medium", None, None, None, None]
-    assert out["defaults"] == ["medium", "medium", "medium", "medium", "high"]
+    assert out["defaults"] == ["medium"] * 4 + ["high"] + ["medium"] * 5 + ["high"]
     assert out["aces"] == ACES_FILMIC  # the value the browser test reads off the renderer
+    assert out["noWorld"] is None  # no throw, no level applied
 
 
 # agents.js in node with the real three.js (no browser, no WebGL): a fake 2D canvas, a scene
