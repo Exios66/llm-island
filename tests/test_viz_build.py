@@ -625,6 +625,10 @@ def test_sky(tmp_path):
     assert out["hidden"] == [True, True, True]
 
 
+def lum_hex(c):
+    return 0.2126 * (c >> 16 & 255) + 0.7152 * (c >> 8 & 255) + 0.0722 * (c & 255)
+
+
 _WATER_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
@@ -721,7 +725,8 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.bigAround = Array.from({ length: 8 }, (_, q) => bigSpots.filter((p) => quarter(p) === q).length);
   // colour follows the sky
   const t = (h) => VIZ.waterTint(VIZ.skyColours(h));
-  out.tint = { noon: t(12), nightDark: lum(t(2)) < lum(t(12)), dusk: rb(t(19)) > rb(t(12)), duskWarm: rb(t(19)) >= 1, nightLum: lum(t(2)), dawn: rb(t(7)) > rb(t(12)), nullHour: t(null) === t(12) };
+  out.tint = { noon: t(12), nightDark: lum(t(2)) < lum(t(12)), dusk: rb(t(19)) > rb(t(12)), dusk19: t(19), dusk19Blue: (t(19) & 255) - ((t(19) >> 16) & 255), night: t(2),
+    spec: [12, 19, 2].map((h) => VIZ.waterSpecular(VIZ.skyColours(h))), dawn: rb(t(7)) > rb(t(12)), nullHour: t(null) === t(12) };
   a.water.tint(VIZ.skyColours(2));
   out.painted = w.material.color.getHex() === t(2);
   // a huge island stays cheap and capped
@@ -766,7 +771,14 @@ def test_water_and_foam(tmp_path):
     assert out["moved"] == [True, True] and out["follows"] and out["foamY"] < 0.1 and out["lowStill"]
     tint = out["tint"]
     assert tint["noon"] == 0x2B7BB9 and tint["nightDark"] and tint["dusk"] and tint["dawn"] and tint["nullHour"]
-    assert tint["duskWarm"]  # red at least as strong as blue at 19:00: visibly warm
+    # dusk: still clearly blue water (not sand-coloured), a dusky blue-violet; the warmth is in the specular light
+    assert tint["dusk19Blue"] >= 40 and tint["dusk19"] == 0x3A5080, tint
+    assert tint["night"] & 255 > (tint["night"] >> 16) & 255 and lum_hex(tint["night"]) < lum_hex(tint["dusk19"]) < lum_hex(0x2B7BB9)
+    noon_spec, dusk_spec, night_spec = tint["spec"]
+    rb = lambda c: ((c >> 16) & 255) / (c & 255)
+    assert noon_spec == 0x9FD4FF and rb(dusk_spec) > 2 * rb(noon_spec) and rb(night_spec) == rb(noon_spec), tint["spec"]
+    sand = 0xDCC88D  # the beach (scene.js SAND_SHADES): red well above blue
+    assert (sand >> 16) - (sand & 255) > 40 > -tint["dusk19Blue"]
     assert out["lowNoWork"] and out["movesAgain"]
     look = out["foamLook"]
     assert look["toneMapped"] is False and all(0.85 <= o <= 1.0 for o in look["opacity"]), look

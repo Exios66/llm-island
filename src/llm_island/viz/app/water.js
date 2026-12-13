@@ -30,17 +30,33 @@
     return h;
   };
 
-  // The water's colour (a hex) for the sky colours of an hour: exactly the noon blue while the
-  // sky is at its noon colour, then mixed towards the horizon colour as the sky departs from it
-  // (dark at night, warm at the golden hours).
+  // The water's colour (a hex) for the sky colours of an hour: exactly the noon blue while the sky is
+  // at its noon colour, then mixed, as the sky departs from it, toward a dusky blue-violet while the
+  // horizon is still bright (dusk and dawn) and a dark blue once it is dark. The water stays blue: the
+  // warmth of the golden hours comes from the light, in the specular colour (VIZ.waterSpecular).
+  const WATER_DUSK = 0x3a5080;
+  const WATER_NIGHT = 0x0f1b3d;
+  const SPECULAR_NOON = 0x9fd4ff;
+  const SPECULAR_GOLD = 0xffb070;
   const ch = (hex, shift) => (hex >> shift) & 255;
+  const mixHex = (a, b, t) => {
+    const c = (shift) => Math.round(ch(a, shift) * (1 - t) + ch(b, shift) * t);
+    return (c(16) << 16) | (c(8) << 8) | c(0);
+  };
+  const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
   VIZ.waterTint = function (colours) {
     const noon = VIZ.skyColours(12).horizon;
     const h = colours && finite(colours.horizon) ? colours.horizon : noon;
     const d = Math.hypot(ch(h, 16) - ch(noon, 16), ch(h, 8) - ch(noon, 8), ch(h, 0) - ch(noon, 0));
-    const w = 0.8 * Math.min(d / 120, 1);
-    const mix = (shift) => Math.round(ch(WATER_NOON, shift) * (1 - w) + ch(h, shift) * w);
-    return (mix(16) << 16) | (mix(8) << 8) | mix(0);
+    const bright = (ch(h, 16) + ch(h, 8) + ch(h, 0)) / (ch(noon, 16) + ch(noon, 8) + ch(noon, 0));
+    const target = mixHex(WATER_NIGHT, WATER_DUSK, clamp01((bright - 0.2) / 0.4));
+    return mixHex(WATER_NOON, target, clamp01(d / 100));
+  };
+
+  // The specular colour: the noon sky's light, turning warm gold while the horizon is red (the golden hours).
+  VIZ.waterSpecular = function (colours) {
+    const h = colours && finite(colours.horizon) ? colours.horizon : 0;
+    return mixHex(SPECULAR_NOON, SPECULAR_GOLD, clamp01((ch(h, 16) - ch(h, 0)) / 100));
   };
 
   // Ring radii: fine out to radius + 8 (the shallow band and the shore), then widening out to
@@ -212,7 +228,10 @@
         const t = still() ? 0 : time;
         if (t !== at) pose(t);
       },
-      tint: (colours) => mesh.material.color.setHex(VIZ.waterTint(colours)),
+      tint: (colours) => {
+        mesh.material.color.setHex(VIZ.waterTint(colours));
+        mesh.material.specular.setHex(VIZ.waterSpecular(colours));
+      },
     };
   };
 
@@ -228,7 +247,7 @@
       return {
         heights, foam, count: w.foam.count, colour: w.mesh.material.color.getHex(), opacity: w.foam.material.opacity,
         raycast: [w.mesh, w.foam].every((o) => o.raycast.length === 0 && o.raycast() === undefined),
-        poses: w.poses, names: [w.mesh.name, w.foam.name], visible: [w.mesh.visible, w.foam.visible],
+        specular: w.mesh.material.specular.getHex(), poses: w.poses, names: [w.mesh.name, w.foam.name], visible: [w.mesh.visible, w.foam.visible],
       };
     };
   });
