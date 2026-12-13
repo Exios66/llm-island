@@ -488,12 +488,10 @@ e.g. through `NODE_PATH`). Without Node or Playwright these tests skip with a re
   their fixtures); when the changed files cannot be listed; or with `--browser`. Changes are
   compared with `--base REF`, or without it with `HEAD` (uncommitted changes). It prints
   `browser tests: included (<why>)` or `browser tests: skipped (...)`. All other tests always run.
-- The optional GitHub adapter's fast job does not install Playwright, so there the selected browser
-  tests skip; a local `scripts/ci fast` (with Node and Playwright) and the deep tier (whose job
-  installs them) run them.
 
-**When to run them** (guidance for any CI service; `.github/workflows/ci.yml` is one optional
-adapter that follows it and only calls `scripts/ci`):
+**When to run them.** The repository ships no hosted-CI configuration and does not use GitHub
+Actions: run `scripts/ci` yourself, from a git hook, or from any CI service you choose, following
+this guidance:
 
 - Fast tier on pull requests and on pushes to the default branch only. Skip it when
   `scripts/ci changed --base <merge base>` prints `no` (docs-only changes); otherwise run
@@ -504,8 +502,7 @@ adapter that follows it and only calls `scripts/ci`):
   and does nothing when it exits nonzero (an idle repository). `should-deep` only saves cost: it
   sees commits and merges made on the branch in the window (`git log --first-parent`), but not a
   fast-forward that brings in commits dated before the window, since a fresh clone has no record
-  of when the branch moved. A manual run (`scripts/ci deep`, or a manual dispatch of the
-  adapter's workflow) always runs the deep tier.
+  of when the branch moved. A manual `scripts/ci deep` always runs the deep tier.
 - CI never commits or pushes.
 
 Optional pre-push hook (not installed automatically): save as `.git/hooks/pre-push` and make it

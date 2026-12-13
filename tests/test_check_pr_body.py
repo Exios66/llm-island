@@ -6,7 +6,6 @@ import time
 from pathlib import Path
 
 import pytest
-import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("check_pr_body", ROOT / "scripts" / "check_pr_body.py")
@@ -274,22 +273,6 @@ def test_no_session_url_literal_in_repo():
     for path in ROOT.rglob("*"):
         if path.is_file() and ".git" not in path.parts and "__pycache__" not in path.parts and path.suffix in {".md", ".py", ".yml", ".yaml", ".txt"}:
             assert needle not in path.read_text(errors="ignore").lower(), path
-
-
-def test_workflow_hardening():
-    wf = (ROOT / ".github" / "workflows" / "pr-body.yml").read_text()
-    assert "timeout-minutes: 5" in wf
-    assert "BASE_REF: ${{ github.base_ref }}" in wf
-    for line in wf.splitlines():
-        if line.strip().startswith(("run:", "- run:")):
-            assert "${{" not in line, line
-
-
-def test_workflow_runs_only_for_prs_into_main_or_staging():
-    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "pr-body.yml").read_text())
-    on = wf[True]  # YAML 1.1 reads the bare key `on` as true
-    assert set(on) == {"pull_request"}
-    assert on["pull_request"] == {"branches": ["main", "staging"], "types": ["opened", "edited", "synchronize"]}
 
 
 def test_cli_tty_without_input_exits_2(monkeypatch, capsys):

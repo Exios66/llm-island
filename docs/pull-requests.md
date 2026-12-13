@@ -35,10 +35,8 @@ PR_BODY="$(cat body.md)" python scripts/check_pr_body.py --changed-files <(git d
 
 The body can also come from `--file PATH` or stdin; changed files from `--changed-files PATH` or the `CHANGED_FILES` env var. Without a changed-files list, or with an empty one, the checker assumes code changed and requires the test-log screenshot. It exits 0 on success, 1 with one `- problem` line per issue, and 2 on usage errors (for example no body given on a terminal).
 
-## CI (optional)
+## Running the checker
 
-The checker is plain Python 3.11+ with no dependencies, so any CI service can run it: provide the body in `PR_BODY` and the changed paths in a file. `.github/workflows/pr-body.yml` is a thin optional GitHub Actions adapter that does exactly that. It runs only on PRs into `main` or `staging`, when one is opened, edited or pushed to.
+The checker is plain Python 3.11+ with no dependencies: provide the body in `PR_BODY` (or `--file BODY.md`) and the changed paths in a file (`--changed-files`). Run it locally before opening or editing a PR, or from any CI service you choose. The repository does not use GitHub Actions and ships no workflow for it.
 
-### The check is advisory
-
-The workflow runs `scripts/check_pr_body.py` from the PR's own ref, so a PR can edit the checker to always pass. Treat a green check as a convenience for authors and reviewers, not as a security boundary. To make it binding, protect `scripts/` and `.github/` with a `CODEOWNERS` entry (for example `/scripts/ @owners` and `/.github/ @owners`) so changes to the checker need an owner's review. The job has `timeout-minutes: 5`, read-only `contents` permission, and receives the PR body and base branch only through environment variables, never through shell interpolation. `fetch-depth: 0` is used so the changed-file list can be computed against the base branch.
+The checker is a convenience for authors and reviewers, not a security boundary: a PR can edit it. To make changes to it need an owner's review, protect `scripts/` with a `CODEOWNERS` entry (for example `/scripts/ @owners`).

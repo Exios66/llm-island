@@ -43,8 +43,7 @@ Fast tier budget (spec §7 and §10.7)
 should-deep is a cost saver, not a guarantee. It reads `git log --first-parent --since`, so it
 sees commits and merge commits made on the current branch inside the window. A fast-forward
 that brings in commits dated before the window is invisible to it: history holds no record of
-when the branch moved, and CI clones have no reflog. A manual deep run (`scripts/ci deep`, or
-the workflow's manual dispatch, which skips should-deep) always runs.
+when the branch moved, and CI clones have no reflog. A manual `scripts/ci deep` always runs.
 - tests/test_chaos.py::test_fast_sample runs FAST_N = 43 scenarios, fast seeds 0..42
   (FAST_SEED = 0; both set in llm_island/chaos/__init__.py, and tests/test_ci_script.py checks
   that this line agrees), with 2 worker processes, then the fast statistical checks. Every chaos mode
