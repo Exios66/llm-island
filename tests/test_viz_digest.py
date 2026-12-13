@@ -259,9 +259,10 @@ def test_clip():
     assert clip(12345, 3) == "123…"
 
 
-def test_clip_details_recursive_free_text_only():
+def test_clip_details_clips_free_text_at_level_and_ids_keys_at_name_cap():
     """Free text is clipped at its level's limit (never blanked); other strings (ids, reason
-    codes) only at the name cap, so a hostile long id cannot pass through whole."""
+    codes) and dict keys (a job_loss `workplaces` dict is keyed by agent id) only at the name
+    cap, so a hostile long id cannot pass through whole."""
     jl = clip_details(
         "job_loss",
         {"reason": "R" * 500, "workplaces": {"a01": "w00"}, "not_employed": ["a09"]},
@@ -274,6 +275,8 @@ def test_clip_details_recursive_free_text_only():
     assert clip_details("betrayal", {"reason": "insufficient"}, "no_text") == {"reason": "insufficient"}
     long_id = clip_details("exclusion", {"agent": "a" * 500, "scope": {"kind": "group", "id": "g" * 500}}, "full")
     assert long_id == {"agent": "a" * 80 + "…", "scope": {"kind": "group", "id": "g" * 80 + "…"}}
+    keyed = clip_details("job_loss", {"workplaces": {"k" * 81: "w00", "a01": "w" * 200}}, "no_text")
+    assert keyed["workplaces"] == {"k" * 80 + "…": "w00", "a01": "w" * 80 + "…"}
     cu = clip_details(
         "custom",
         {"text": "T" * 500, "effects": [{"op": "set_param", "resource": "food", "text": "U" * 500}]},
@@ -302,14 +305,15 @@ def test_persona_strings_clipped(viz_town_run, tmp_path):
 
 def test_raw_labels_and_ids_clipped(tmp_path):
     """Hostile long values of logged labels and ids are clipped at the name cap (80 code points
-    and `…`): time, experiment, condition, ids, model, logic, shock type. A clipped location id
+    and `…`): time, experiment, condition, factor values, ids, model, logic, shock type. A clipped location id
     still names the same building in the layout, so the agent there is still placed."""
     letters = {"time": "T", "exp": "E", "cond": "C", "agent": "A", "loc": "L", "conv": "V", "shock": "S", "model": "M",
                "logic": "G", "house": "U", "home": "H"}  # fmt: skip
     long = {k: c * 3000 for k, c in letters.items()}
     clipped = {k: v[:80] + "…" for k, v in long.items()}
     run_dir = write_events(tmp_path / "run", [
-        {"type": "run_start", "experiment": long["exp"], "condition": long["cond"], "seed": 1, "factor_values": {}},
+        {"type": "run_start", "experiment": long["exp"], "condition": long["cond"], "seed": 1,
+         "factor_values": {"F" * 3000: "V" * 3000, "n": 3, "l": ["W" * 3000, 1.5]}},
         {"type": "tick", "tick": 0, "day": 1, "time": "07:00 " + long["time"], "locations": {long["agent"]: long["loc"], "a1": long["home"]}},
         {"type": "conversation", "tick": 0, "id": long["conv"], "location_id": long["loc"], "participant_ids": [long["agent"]],
          "ended_by": long["agent"], "utterances": []},
@@ -322,6 +326,7 @@ def test_raw_labels_and_ids_clipped(tmp_path):
     a = next(g for g in d["agents"] if g["id"] != "a1")
     assert a["id"] == a["name"] == clipped["agent"] and a["model"] == clipped["model"] and a["logic"] == clipped["logic"]
     assert d["meta"]["experiment"] == clipped["exp"] and d["meta"]["condition"] == clipped["cond"]
+    assert d["meta"]["factor_values"] == {"F" * 80 + "…": "V" * 80 + "…", "n": 3, "l": ["W" * 80 + "…", 1.5]}
     assert d["ticks"][0]["time"] == ("07:00 " + long["time"])[:80] + "…" and d["ticks"][0]["hour"] == 7.0
     assert sorted(d["ticks"][0]["loc"]) == sorted([clipped["loc"], clipped["home"]])
     c = d["conversations"][0]

@@ -150,7 +150,8 @@ def load_run(run_dir: Path) -> RunFiles:
 
 def clip_details(shock_type: str, details: object, detail: str) -> object:
     """Clip the strings of shock details recursively (free text at its limit, never blanked;
-    other strings, such as ids, at NAME_MAX)."""
+    other strings, such as ids, at NAME_MAX). Dict keys are clipped at NAME_MAX too: a job_loss
+    `workplaces` dict is keyed by agent id."""
     limit = max(MAX_TEXT[detail], DETAILS_MIN)
     keys = _FREE_TEXT_KEYS + (("reason",) if shock_type == "job_loss" else ())
 
@@ -158,7 +159,7 @@ def clip_details(shock_type: str, details: object, detail: str) -> object:
         if isinstance(value, (dict, list)) and depth >= DETAILS_MAX_DEPTH:
             return DEEP_MARKER  # too deep to show: a visible clip marker, not the value
         if isinstance(value, dict):
-            return {k: walk(v, k in keys, depth + 1) for k, v in value.items()}
+            return {_clipped(k): walk(v, k in keys, depth + 1) for k, v in value.items()}
         if isinstance(value, list):
             return [walk(v, free, depth + 1) for v in value]
         if isinstance(value, str):  # free text at its level's limit; ids and labels like names
@@ -190,6 +191,16 @@ def _text(x: object, limit: int) -> str | None:
 def _name(x: object) -> str | None:
     """A clipped name; a missing name stays `None`."""
     return None if x is None else clip(x, NAME_MAX)
+
+
+def _factor_values(x: object) -> object:
+    """run_start `factor_values` ({factor path: value}) with its keys and string values (and the
+    strings of a list value) clipped at NAME_MAX; numbers and anything else as logged."""
+    if not isinstance(x, dict):
+        return x
+    return {
+        _clipped(k): [_clipped(i) for i in v] if isinstance(v, list) else _clipped(v) for k, v in x.items()
+    }
 
 
 def _named(entries: object) -> list[dict]:
@@ -620,7 +631,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
             "experiment": _clipped(start.get("experiment")),
             "condition": _clipped(start.get("condition")),
             "seed": start.get("seed"),
-            "factor_values": start.get("factor_values"),
+            "factor_values": _factor_values(start.get("factor_values")),
             "end": end,
             "n_ticks": len(tick_events),
             "detail": detail,
