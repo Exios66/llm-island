@@ -69,7 +69,7 @@ def test_planted_detects_direction():
             planted = stats.metric_value(
                 m, stats.compute(m, stats.SYNTH[m](s, stats.PLANTED_EFFECTS[m])))
             assert null is not None and planted is not None, (m, s)
-            assert math.copysign(1, planted - null) == stats.DIRECTIONS[m], (m, s, null, planted)
+            assert stats.DIRECTIONS[m] * (planted - null) > 0, (m, s, null, planted)
 
 
 def test_tables_cover_every_metric():
@@ -97,8 +97,7 @@ def test_synth_is_deterministic(metric):
 
 def test_the_old_contagion_formula_fails_the_null_check(monkeypatch):
     monkeypatch.setattr(dyn, "emotional_contagion", _old_emotional_contagion)
-    checks = {(c.metric, c.kind): c for c in stats.run_stat_checks("fast")}
-    assert not checks[("contagion", "null")].passed
+    assert not _fast_null("contagion").passed
 
 
 def test_counting_forced_takes_fails_the_free_rider_null_check(monkeypatch):
@@ -108,8 +107,7 @@ def test_counting_forced_takes_fails_the_free_rider_null_check(monkeypatch):
         return real(resources_df.assign(forced=False), agents)
 
     monkeypatch.setattr(dyn, "resource_behaviour", counts_forced)
-    checks = {(c.metric, c.kind): c for c in stats.run_stat_checks("fast")}
-    assert not checks[("free_rider", "null")].passed
+    assert not _fast_null("free_rider").passed
 
 
 def test_non_finite_output_fails_the_check(monkeypatch):
@@ -121,9 +119,8 @@ def test_non_finite_output_fails_the_check(monkeypatch):
         return out
 
     monkeypatch.setattr(dyn, "belief_convergence", with_inf)
-    checks = {(c.metric, c.kind): c for c in stats.run_stat_checks("fast")}
-    assert not checks[("belief_convergence", "null")].passed
-    assert "non-finite" in checks[("belief_convergence", "null")].detail
+    check = _fast_null("belief_convergence")
+    assert not check.passed and "non-finite" in check.detail
 
 
 def test_deep_rule_uses_the_binomial_margin():
@@ -147,3 +144,77 @@ def test_seeds_override_runs_only_those_seeds():
     checks = stats.run_stat_checks("fast", seeds=[4])
     assert len(checks) == 2 * len(stats.METRICS)
     assert all("seed 4:" in c.detail and "seed 0:" not in c.detail for c in checks)
+
+
+def test_no_value_passes_both_the_null_and_the_planted_rule():
+    for m in stats.DESCRIPTIVE:
+        base, sign = stats.NO_EFFECT[m], stats.DIRECTIONS[m]
+        bar = 0.5 * stats.PLANTED_EFFECTS[m]
+        for move in (0.0, stats.TOLERANCES[m], bar, bar * (1 + 1e-9), 2 * bar):
+            value = base + sign * move
+            assert not (stats.passes(m, "null", value) and stats.passes(m, "planted", value)), (
+                m, value)
+        assert not stats.passes(m, "null", base + sign * stats.TOLERANCES[m])  # strict
+        assert stats.passes(m, "planted", base + sign * bar)  # inclusive
+
+
+def _checks_with(monkeypatch, name, fn):
+    monkeypatch.setattr(dyn, name, fn)
+    return {(c.metric, c.kind): c for c in stats.run_stat_checks("fast")}
+
+
+def _fast_null(metric):
+    """The fast null check of one metric alone (what `run_stat_checks("fast")` runs for it)."""
+    return stats._fast(metric, "null", stats.FAST_SEEDS[metric])
+
+
+def test_counting_neither_cohort_as_controls_fails_the_shocked_control_null_check(monkeypatch):
+    real = dyn.psychometric_trajectories
+    everyone = set(stats.synth_shocked_control(0, 0.0)[0]["agent_id"])
+
+    def neither_as_controls(measures_df, shocked, controls):
+        return real(measures_df, shocked, everyone - shocked)
+
+    monkeypatch.setattr(dyn, "psychometric_trajectories", neither_as_controls)
+    assert not _fast_null("shocked_control").passed
+
+
+def test_counting_group_rows_fails_the_shocked_control_null_check(monkeypatch):
+    real = dyn.psychometric_trajectories
+
+    def counts_group_rows(measures_df, shocked, controls):
+        return real(measures_df.assign(level="individual"), shocked, controls)
+
+    monkeypatch.setattr(dyn, "psychometric_trajectories", counts_group_rows)
+    assert not _fast_null("shocked_control").passed
+
+
+def test_a_metric_returning_none_fails_its_checks_only(monkeypatch):
+    checks = _checks_with(monkeypatch, "ostracism_index", lambda events_df, day_split: None)
+    for kind in ("null", "planted"):
+        assert not checks[("ostracism", kind)].passed
+        assert "seed 0: None FAIL" in checks[("ostracism", kind)].detail
+    assert all(c.passed for (m, _), c in checks.items() if m != "ostracism")
+    monkeypatch.setattr(dyn, "emotional_contagion", lambda *a, **k: None)
+    assert not _fast_null("contagion").passed
+
+
+def test_pick_fast_seeds_uses_inclusive_linear_percentile_bounds():
+    null = {s: float(s) for s in range(11)}  # 10th/90th percentiles are exactly 1.0 and 9.0
+    planted = dict(null)
+    assert stats.pick_fast_seeds(null, planted) == [1, 2, 3]  # 1.0 is on the bound: kept
+    planted[2] = None  # a seed without a value is never picked
+    assert stats.pick_fast_seeds(null, planted) == [1, 3, 4]
+    ties = {s: 0.001 if s < 6 else 0.5 for s in range(10)}  # p-values tied at the floor
+    assert stats.pick_fast_seeds(null, ties) == [1, 2, 3]
+    assert stats.pick_fast_seeds({}, planted) == []
+
+
+def test_select_fast_seeds_matches_fast_seeds_from_given_trials():
+    trials = {k: [stats._Trial(s, float(s % 7), True, []) for s in range(20)]
+              for k in ("null", "planted")}
+    picked = stats.select_fast_seeds("free_rider", trials["null"], trials["planted"])
+    assert picked == stats.pick_fast_seeds({s: float(s % 7) for s in range(20)},
+                                           {s: float(s % 7) for s in range(20)})
+    check = stats._fast_seed_check("free_rider", trials["null"], trials["planted"])
+    assert check.kind == "fast_seeds" and check.passed == (picked == stats.FAST_SEEDS["free_rider"])
