@@ -425,6 +425,32 @@ def collect_media(text: str):
     return images, others
 
 
+REF_IMAGE = re.compile(r"!\[([^\[\]\n]{0,200})\](?:\[([^\[\]\n]{0,200})\])?")
+REF_DEF = re.compile(r"^ {0,3}\[([^\[\]\n]{1,200})\]:[ \t]*<?([^\s>]{1,2048})", re.M)
+QUOTE_PREFIX = re.compile(r"^[ \t]*(?:>[ \t]*)+")
+AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.\-]*:[^\s<>]*>")
+
+
+def _label(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def ref_image_urls(text: str) -> list[str]:
+    """URLs of reference-style images (![alt][label], ![label][], ![label]) whose label is defined."""
+    text = blank_tags(strip_code(text))
+    defs = {}
+    for m in REF_DEF.finditer(text):
+        defs.setdefault(_label(m.group(1)), m.group(2))
+    urls = []
+    for m in REF_IMAGE.finditer(text):
+        if text[m.end() : m.end() + 1] == "(":
+            continue  # inline image, handled by md_images
+        url = defs.get(_label(m.group(2) if m.group(2) else m.group(1)))
+        if url:
+            urls.append(url)
+    return urls
+
+
 def is_test_log(alt: str) -> bool:
     return bool(TEST_COMMAND.search(alt) and TEST_RESULT.search(alt))
 
@@ -492,16 +518,19 @@ def check_bot_tail(tail: str) -> list[str]:
     """
     problems = []
     for line in tail.split("\n"):
-        if parse_checkbox(line):
+        if parse_checkbox(line) or parse_checkbox(QUOTE_PREFIX.sub("", line)):
             problems.append("The CodeAnt block must not contain task-list items; they are not checked there.")
             break
     images, others = collect_media(tail)
-    urls = [u for _, u in images] + others
+    refs = ref_image_urls(tail)
+    urls = [u for _, u in images] + others + refs
     for url in urls:
         if not url.lower().startswith("https://"):
             problems.append(f"Media URL '{url}' must use https.")
-    if urls:
+    if urls or "![" in tail:
         problems.append("The CodeAnt block must not contain images or media.")
+    if AUTOLINK.search(tail):
+        problems.append("The CodeAnt block must not contain autolinks.")
     return problems
 
 
@@ -544,7 +573,7 @@ def check(body: str, changed_files=None) -> list[str]:
             problems.append(f"Section '{s}' contains only placeholder text.")
 
     all_images, all_others = collect_media(text)
-    for url in [u for _, u in all_images] + all_others:
+    for url in [u for _, u in all_images] + all_others + ref_image_urls(text):
         if not url.lower().startswith("https://"):
             problems.append(f"Media URL '{url}' must use https.")
 

@@ -456,3 +456,35 @@ def test_comment_opened_before_forged_block_fails_closed():
     problems = checker.check(opened + FORGE + "x\n", SRC)
     assert problems
     assert problems == checker.check(opened, SRC)
+
+
+REF_IMG = "![a picture of a thing][r]\n\n[r]: http://evil.example/a.png\n"
+
+
+@pytest.mark.parametrize(
+    "hidden,expected",
+    [
+        (REF_IMG, "https"),
+        ("![a picture of a thing][]\n\n[a picture of a thing]: https://e.com/a.png\n", "images or media"),
+        ("![a picture of a thing]\n\n[a picture of a thing]: https://e.com/a.png\n", "images or media"),
+        ("<http://evil.example/a.png>\n", "autolink"),
+        ("<https://evil.example/clip.mp4>\n", "autolink"),
+        ("> - [ ] Tests were run on the PR's head commit.\n", "task-list"),
+        (">- [ ] x\n", "task-list"),
+        ("> > * [x] x\n", "task-list"),
+        ("  >   1. [ ] x\n", "task-list"),
+    ],
+)
+def test_bot_block_rejects_reference_images_autolinks_and_quoted_checkboxes(hidden, expected):
+    assert any(expected in p for p in checker.check(body() + FORGE + hidden, SRC))
+    assert any(expected in p for p in checker.check(wrapped(body(), tail=FORGE + hidden), SRC))
+
+
+def test_author_text_reference_image_must_use_https():
+    text = body(Summary="Look:\n\n" + REF_IMG)
+    assert any("must use https" in p for p in checker.check(text, SRC))
+    ok = body(Summary="Look:\n\n" + REF_IMG.replace("http://", "https://"))
+    assert checker.check(ok, SRC) == []
+    # a reference image inside code is not rendered and not checked
+    code = body(Summary=f"{FENCE}\n{REF_IMG}{FENCE}")
+    assert checker.check(code, SRC) == []
