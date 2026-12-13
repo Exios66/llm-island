@@ -150,3 +150,44 @@ The exact texture patterns and palettes, tree shapes, scatter density, the shado
 8. **Evidence screenshots.**
    - Taken with SwiftShader at High, plus Low for comparison.
    - The "before" images come from a worktree at the base commit.
+
+## Amendment, 2026-12-13: the owner's full A+B list
+
+The owner restated the look as A+B: a rich voxel diorama (A) with pixel-textured blocks (B). Where this list goes further than the sections above, it wins.
+
+**A: keep the blocks, but make each one detailed**
+- **Blocks.**
+  - Each block's colour varies slightly, seeded per block (±6% lightness), so walls, roofs and ground are not one flat colour.
+  - Corners and edges are shaded darker, with the shading baked into the textures (ambient-occlusion-style corner darkening).
+- **Light and sky.**
+  - Soft shadows.
+  - An animated sky with a visible sun disc that follows the hour.
+  - Drifting voxel clouds.
+  - Stars at night.
+  - Clouds drift with playback time (tick plus phase), like the waves, so a paused page stays still.
+- **Water.** Waves, plus foam at the shore: a broken white edge along the waterline that moves with the waves.
+- **Buildings.**
+  - Windows and detailed doors.
+  - Fences around home yards.
+  - Flower beds beside facades.
+  - Lamp posts along the paths and at the square's corners.
+  - At night, windows and lamps light up and chimneys smoke: a few grey voxel puffs rise and fade, moving with playback time.
+  - Fences, beds and lamps never cover a door, a path or any spot an agent stands on, and they are never clickable.
+- **People.**
+  - Hair style and colour, skin tone, face (eyes, mouth, some glasses or beards) and clothes vary, all seeded per agent so each person looks the same every time.
+  - The shirt's main colour stays the household colour (data), with patterns only in its own darker shade.
+  - Mood tint, size, name plate and readability stay as they are today.
+
+**B: pixel textures**
+
+Small textures on every face (grass, brick, plank, roof tile, stone and the others listed above), drawn in the browser.
+
+- **Style.** Chunky 16×16 pixel art with a warm, cozy palette, in the spirit of the voxel-sandbox and pixel-art life-sim genres.
+- **What it does not copy.** It is not a copy of any particular game: no textures, palettes, characters or signature looks are copied or traced from an existing title. The aim is the genre's feel, drawn from scratch.
+
+All earlier constraints still hold: offline single file, core `three` only, seeded determinism, render-on-demand, budgets, and tests at Low.
+
+**Quality levels**
+- Low turns off shadows, scatter, clouds and smoke.
+- Medium keeps clouds and smoke with smaller shadows.
+- High is everything.
