@@ -229,11 +229,13 @@ def emotional_contagion(measures_df: pd.DataFrame, tone_df: pd.DataFrame,
 def _dyad_sequences(tone_df: pd.DataFrame) -> list[list[float]]:
     seqs: dict[tuple[str, str], list[float]] = {}
     ordered = tone_df.sort_values(["tick", "conversation_id", "turn"], kind="stable")
-    for _, r in ordered.iterrows():
-        if r["valence"] is None or (isinstance(r["valence"], float) and math.isnan(r["valence"])):
+    # Column-wise rather than iterrows (a Series per row): the same values, many times faster.
+    for speaker, listeners, valence in zip(ordered["speaker_id"], ordered["listeners"], ordered["valence"],
+                                           strict=True):  # fmt: skip
+        if valence is None or (isinstance(valence, float) and math.isnan(valence)):
             continue
-        for l in _listeners(r["listeners"]):
-            seqs.setdefault((r["speaker_id"], l), []).append(float(r["valence"]))
+        for l in _listeners(listeners):
+            seqs.setdefault((speaker, l), []).append(float(valence))
     return list(seqs.values())
 
 
@@ -253,8 +255,8 @@ def _rates(df: pd.DataFrame) -> dict:
     n = len(df)
     hostile = int((df["label"] == "hostile").sum())
     negative = int((pd.to_numeric(df["valence"], errors="coerce") < 0).sum())
-    supportive = sum(1 for _, r in df.iterrows()
-                     if r["label"] in SUPPORT_LABELS or _truthy(r["support_offer"]))
+    supportive = sum(1 for label, offer in zip(df["label"], df["support_offer"], strict=True)
+                     if label in SUPPORT_LABELS or _truthy(offer))
     return {"n_utterances": n, "hostile_rate": hostile / n if n else None,
             "negative_rate": negative / n if n else None,
             "supportive_rate": supportive / n if n else None,
