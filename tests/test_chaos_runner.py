@@ -713,7 +713,7 @@ def test_an_interrupt_during_pool_start_kills_its_workers(monkeypatch):
         raise KeyboardInterrupt
 
     old = signal.signal(signal.SIGALRM, interrupt)
-    signal.setitimer(signal.ITIMER_REAL, 1.0)
+    signal.setitimer(signal.ITIMER_REAL, 0.3)
     try:
         t0 = time.monotonic()
         with pytest.raises(KeyboardInterrupt):
