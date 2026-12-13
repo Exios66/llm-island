@@ -14,6 +14,9 @@ from . import dynamics as dyn
 from .load import RunData, load_run, read_jsonl
 from .network import network_metrics
 
+# Bump when summary.json's content changes, so cached summaries are recomputed.
+ANALYZER_VERSION = 2
+
 
 def _clean(v):
     if isinstance(v, dict):
@@ -103,7 +106,7 @@ def summarize_run(run_dir: str | Path) -> dict:
     headline["parse_failures"] = (int((run.events["type"] == "parse_failure").sum())
                                   if not run.events.empty else 0)
 
-    summary = {"n_agents": len(run.agents), "shock_targets": sorted(run.shock_targets),
+    summary = {"analyzer_version": ANALYZER_VERSION, "n_agents": len(run.agents), "shock_targets": sorted(run.shock_targets),
                "shocked_cohort": sorted(run.shocked_cohort),
                "control_cohort": sorted(run.control_cohort),
                "excluded_agents": sorted(run.excluded_agents), "contagion": cont,
@@ -117,15 +120,21 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     """One row per run below `exp_dir`, written to `summary.csv`.
 
     A run's `metrics/summary.json` is reused unless it is missing, older than the run's
-    `events.jsonl`, or `force` is set; then the run is summarised again.
+    `events.jsonl`, written by another `ANALYZER_VERSION`, or `force` is set; then the run
+    is summarised again.
     """
     exp_dir = Path(exp_dir)
     rows = []
     for ev in sorted(exp_dir.rglob("events.jsonl")):
         run_dir = ev.parent
         sj = run_dir / "metrics" / "summary.json"
-        fresh = sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime
-        summary = json.loads(sj.read_text()) if fresh and not force else summarize_run(run_dir)
+        summary = None
+        if not force and sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime:
+            cached = json.loads(sj.read_text())
+            if cached.get("analyzer_version") == ANALYZER_VERSION:
+                summary = cached
+        if summary is None:
+            summary = summarize_run(run_dir)
         start = next((r for r in read_jsonl(ev) if r.get("type") == "run_start"), {})
         condition = start.get("condition", run_dir.parent.name)
         seed = start.get("seed")
