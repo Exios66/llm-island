@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -394,7 +395,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   // A very large island stays cheap: the terrain is not one object or instance per cell.
   const t0 = Date.now();
   const big = VIZ.buildIsland(THREE, { radius: 2000 });
-  out.big = { ms: out.bigMs, vertices: 0, instances: 0 };
+  out.big = { ms: Date.now() - t0, vertices: 0, instances: 0 };
   big.root.traverse((o) => {
     if (o.isMesh) out.big.vertices += o.geometry.attributes.position.count;
     if (o.isInstancedMesh && o.name !== "foam") out.big.instances += o.count; // the foam has its own cap (water test)
@@ -513,12 +514,14 @@ import(pathToFileURL(three).href).then((THREE) => {
     const island = VIZ.buildIsland(THREE, { radius });
     for (const mesh of island.root.getObjectByName("terrain").children) {
       const pos = mesh.geometry.attributes.position, nor = mesh.geometry.attributes.normal;
-      const cells = new Set(), zWalls = [], xWalls = [];
+      const cells = new Set(), zWalls = [], xWalls = [], spans = [], tops = new Set();
       const quads = pos.count / 4;
       for (let q = 0; q < quads; q++) {
         const v = [0, 1, 2, 3].map((k) => [pos.getX(q * 4 + k), pos.getY(q * 4 + k), pos.getZ(q * 4 + k)]);
         const n = [nor.getX(q * 4), nor.getY(q * 4), nor.getZ(q * 4)];
         const lo = (i) => Math.min(...v.map((p) => p[i])), hi = (i) => Math.max(...v.map((p) => p[i]));
+        if (n[1] !== 1) spans.push(lo(1).toFixed(3) + ":" + hi(1).toFixed(3)); // a side quad: its y extent
+        if (n[1] === 1) tops.add(lo(1).toFixed(3));
         if (n[1] === 1) for (let x = lo(0) + 0.5; x < hi(0); x++) cells.add(x + "," + (lo(2) + 0.5));
         else if (n[2] !== 0) for (let x = lo(0) + 0.5; x < hi(0); x++) zWalls.push(x + "," + (v[0][2] - 0.5 * n[2]) + "," + n[2]);
         else for (let z = lo(2) + 0.5; z < hi(2); z++) xWalls.push((v[0][0] - 0.5 * n[0]) + "," + z + "," + n[0]);
@@ -532,8 +535,8 @@ import(pathToFileURL(three).href).then((THREE) => {
         }
       }
       const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
-      out.push({ radius, name: mesh.material.map ? mesh.name : "", cells: cells.size, zWalls: zWalls.length, wantZ: want.z.length,
-                 zOk: same(zWalls, want.z), xOk: same(xWalls, want.x), triangles: mesh.geometry.index.count / 3 });
+      out.push({ radius, tops: [...tops], cells: cells.size, zWalls: zWalls.length, wantZ: want.z.length,
+                 spans: [...new Set(spans)], zOk: same(zWalls, want.z), xOk: same(xWalls, want.x), triangles: mesh.geometry.index.count / 3 });
     }
   }
   console.log(JSON.stringify(out));
@@ -559,8 +562,12 @@ def test_terrain_builds_only_the_visible_walls(tmp_path):
     assert len(meshes) == 10
     for m in meshes:
         assert m["zOk"] and m["xOk"], m  # no interior wall, no missing exposed one
+    for m in meshes:  # every wall spans its mesh's whole height: grass 0 down to -2, sand -0.35 down to -2.35
+        want = {"0.000": "-2.000:0.000", "-0.350": "-2.350:-0.350"}  # the top it has, and the span of its walls
+        assert [want[t] for t in m["tops"]] == m["spans"], m
     big = [m for m in meshes if m["radius"] == 31]
-    assert sum(m["zWalls"] for m in big) < 6 * 31 * 4, big  # about the shore's length, not one wall per row and side
+    # the z walls of both meshes come to about two shore lengths (354 measured), not one wall per row and side
+    assert sum(m["zWalls"] for m in big) < 4 * math.pi * 31 + 10, big
 
 
 _SKY_CHECK = r"""
@@ -718,6 +725,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   const R = 14;
   const t0 = Date.now();
   const big = VIZ.buildIsland(THREE, { radius: 2000 });
+  const bigMs = Date.now() - t0; // the big build only, not the foam and animation work below
   const layout = { radius: R, locations: {}, paths: [] };
   const a = VIZ.buildIsland(THREE, layout), b = VIZ.buildIsland(THREE, layout);
   const w = a.root.getObjectByName("water"), foam = a.root.getObjectByName("foam");
@@ -789,15 +797,18 @@ import(pathToFileURL(three).href).then((THREE) => {
   const bigSpots = spots(bigFoam);
   const quarter = (p) => Math.floor(((Math.atan2(p[2], p[0]) + Math.PI) / (2 * Math.PI)) * 8) % 8;
   out.bigAround = Array.from({ length: 8 }, (_, q) => bigSpots.filter((p) => quarter(p) === q).length);
+  const angles = bigSpots.map((p) => Math.atan2(p[2], p[0])).sort((u, v) => u - v);
+  const gaps = angles.map((a, i) => (i + 1 < angles.length ? angles[i + 1] - a : angles[0] + 2 * Math.PI - a)); // the last wraps round
+  out.bigSpread = { count: bigFoam.count, min: angles[0], max: angles[angles.length - 1], maxGap: Math.max(...gaps), meanGap: 2 * Math.PI / angles.length };
   // colour follows the sky
   const t = (h) => VIZ.waterTint(VIZ.skyColours(h));
+  out.sandShades = VIZ.terrainShades.sand;
   out.tint = { noon: t(12), nightDark: lum(t(2)) < lum(t(12)), dusk: rb(t(19)) > rb(t(12)), dusk19: t(19), dusk19Blue: (t(19) & 255) - ((t(19) >> 16) & 255), night: t(2),
     spec: [12, 19, 2].map((h) => VIZ.waterSpecular(VIZ.skyColours(h))), dawn: rb(t(7)) > rb(t(12)), nullHour: t(null) === t(12) };
   a.water.tint(VIZ.skyColours(2));
   out.painted = w.material.color.getHex() === t(2);
   // a huge island stays cheap and capped
-  out.bigMs = Date.now() - t0;
-  out.big = { ms: out.bigMs, vertices: big.root.getObjectByName("water").geometry.attributes.position.count, foam: big.root.getObjectByName("foam").count };
+  out.big = { ms: bigMs, vertices: big.root.getObjectByName("water").geometry.attributes.position.count, foam: big.root.getObjectByName("foam").count };
   const tiny = VIZ.buildIsland(THREE, { radius: 3 });
   out.tiny = [tiny.root.getObjectByName("foam").count > 0, Number.isFinite(tiny.root.getObjectByName("water").geometry.attributes.position.getY(5))];
   console.log(JSON.stringify(out));
@@ -843,14 +854,23 @@ def test_water_and_foam(tmp_path):
     noon_spec, dusk_spec, night_spec = tint["spec"]
     rb = lambda c: ((c >> 16) & 255) / (c & 255)
     assert noon_spec == 0x9FD4FF and rb(dusk_spec) > 2 * rb(noon_spec) and rb(night_spec) == rb(noon_spec), tint["spec"]
-    sand = 0xDCC88D  # the beach (scene.js SAND_SHADES): red well above blue
-    assert (sand >> 16) - (sand & 255) > 40 > -tint["dusk19Blue"]
+    # the 19:00 water is clearly bluer than every beach shade (scene.js SAND_SHADES): the water's blue
+    # exceeds its red by at least 40 while each sand shade's red exceeds its blue by more
+    assert out["sandShades"] and tint["dusk19Blue"] >= 40
+    water19 = tint["dusk19"]
+    for sand in out["sandShades"]:
+        assert (sand >> 16) - (sand & 255) > 40, hex(sand)  # the sand is red-dominant, the water blue-dominant
+        assert (sand >> 16) > (tint["dusk19"] >> 16) and (sand & 255) < (water19 & 255) + 40, hex(sand)  # warmer than the water
     assert out["lowNoWork"] and out["movesAgain"]
     look = out["foamLook"]
     assert look["toneMapped"] is False and all(0.85 <= o <= 1.0 for o in look["opacity"]), look
     assert all(0.85 <= v <= 1.05 for v in look["scale"]), (min(look["scale"]), max(look["scale"]))
     assert out["foamNear"][0] < 0.85 and out["foamNear"][1] < 0.95, out["foamNear"]  # the surf line hugs the sand
     assert min(out["bigAround"]) > 0.6 * 6000 / 8, out["bigAround"]  # capped foam spreads all the way round
+    spread = out["bigSpread"]
+    assert spread["count"] == 6000, spread  # the cap binds exactly
+    assert spread["min"] < -math.pi + 0.05 and spread["max"] > math.pi - 0.05, spread  # from one side of the shore to the other
+    assert spread["maxGap"] <= 2 * spread["meanGap"], spread  # no hole in the surf line
     assert out["painted"]
     assert out["big"]["vertices"] < 20000 and out["big"]["foam"] <= 6000 and out["big"]["ms"] < 5000, out["big"]
     assert out["tiny"] == [True, True]
@@ -926,6 +946,9 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.terrainCached = tt === VIZ.look.terrainTexture([0x6aa84f], 4, "grass");
   out.terrainDistinct = [tt !== VIZ.look.terrainTexture([0x6aa84f, 0x5d9b45], 4, "grass"), tt !== VIZ.look.terrainTexture([0x6aa84f], 8, "grass")];
   out.terrain = { size: terrain.size, bytes: terrain.data.length };
+  // the terrain atlases of the real shades are pinned byte for byte (the same bytes as before the one-block-per-shade refactor)
+  out.terrainHashes = Object.fromEntries(Object.entries({ grass: [0x6fb04f, 0x67a649, 0x77b957], sand: [0xe6d49c, 0xdcc88d] }).map(([n, shades]) => [n, VIZ.look.fnv(VIZ.look.terrainPixels(shades, 64, n).data)]));
+  out.emptyShades = [[], null].map((s) => { try { VIZ.look.terrainPixels(s, 4); return "no error"; } catch (err) { return String(err.message); } });
   const g = VIZ.look.texture("grass");
   out.texture = {
     cached: g === VIZ.look.texture("grass"), other: g !== VIZ.look.texture("sand"), mag: g.magFilter === THREE.NearestFilter,
@@ -972,6 +995,8 @@ def test_look_textures(tmp_path):
     assert j["min"] <= 0.96 and j["max"] >= 1.04, j  # the grid spans the range, not one value
     assert all(0.94 <= v <= 1.06 for v in out["wild"]), out["wild"]
     assert out["terrain"] == {"size": 64, "bytes": 64 * 64 * 4}
+    assert out["terrainHashes"] == {"grass": "8bc193e1", "sand": "3f0a304d"}
+    assert all("non-empty array" in m for m in out["emptyShades"]), out["emptyShades"]
     assert all(out["texture"].values()), out["texture"]
     top, bottom = out["grassSide"]
     assert top > bottom + 20, out["grassSide"]  # the pale grass band is at the top of the face

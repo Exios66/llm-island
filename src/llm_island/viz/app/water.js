@@ -152,10 +152,14 @@
     // MAX_FOAM pieces (a radius above about 1400) they are spread evenly round the whole shore
     // instead of cut off, and the 50-90% rule holds only up to that cap.
     const isLand = (x, z) => Math.abs(x) <= rowHalf(z);
-    let cells = shoreCells(radius, rowHalf).filter(([x, z]) => cellHash(x + 211, z + 433) >= 0.25);
+    const shore = shoreCells(radius, rowHalf);
+    let cells = shore.filter(([x, z]) => cellHash(x + 211, z + 433) >= 0.25);
     if (cells.length > MAX_FOAM) {
-      const total = cells.length;
-      cells = cells.filter((_, i) => Math.floor(((i + 1) * MAX_FOAM) / total) !== Math.floor((i * MAX_FOAM) / total));
+      // Taken in order round the shore (by angle), from every shore cell: the hash's holes would
+      // leave gaps, and row order would thin some stretches of the shore more than others.
+      const total = shore.length;
+      const round = shore.map((c, i) => [Math.atan2(c[1], c[0]), i, c]).sort((u, v) => u[0] - v[0] || u[1] - v[1]);
+      cells = round.filter((_, i) => Math.floor(((i + 1) * MAX_FOAM) / total) !== Math.floor((i * MAX_FOAM) / total)).map((e) => e[2]);
     }
     const foamMaterial = new three.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthWrite: false, toneMapped: false });
     const foam = new three.InstancedMesh(new three.BoxGeometry(1, 0.06, 1), foamMaterial, cells.length);

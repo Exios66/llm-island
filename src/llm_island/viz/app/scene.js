@@ -223,8 +223,11 @@
     return r < 0 || v < 0 ? -1 : Math.floor(Math.sqrt(v) + 1e-9);
   }
 
+  VIZ.terrainShades = { grass: GRASS_SHADES, sand: SAND_SHADES };
+
   // One mesh of boxes ("slabs") [x0, x1, z]: cells x0..x1 of row z, from `bottom` to `top`.
-  // The top and the four sides are drawn (the bottom is under water); texture coordinates are
+  // The top and the +x/-x ends are drawn, and the +z/-z sides only where no cell of the same mesh
+  // borders them (an interior side is never seen); the bottom is under water; texture coordinates are
   // world units / SHADE_TILE, so one cell is one 16 x 16 block.
   function slabMesh(slabs, top, bottom, shades, name) {
     const pos = [];

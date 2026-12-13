@@ -161,6 +161,7 @@
   // A texture of tile x tile cells: each cell one of `shades` (chosen by cellHash, as the flat
   // shade texture did) times the 16x16 pattern `name`. One cell is one 16x16 block.
   function terrainPixels(shades, tile, name) {
+    if (!Array.isArray(shades) || shades.length === 0) throw new Error("VIZ.look.terrainPixels: shades must be a non-empty array");
     const pat = pixels(name || "grass").data;
     const n = tile * SIZE;
     const data = new Uint8Array(n * n * 4);
@@ -271,6 +272,7 @@
     cellHash,
     pixels,
     hash,
+    fnv,
     jitter,
     terrainPixels,
     // Bind the three.js module the textures are made with (scene.js does it once it has it).
