@@ -394,7 +394,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   // A very large island stays cheap: the terrain is not one object or instance per cell.
   const t0 = Date.now();
   const big = VIZ.buildIsland(THREE, { radius: 2000 });
-  out.big = { ms: Date.now() - t0, vertices: 0, instances: 0 };
+  out.big = { ms: out.bigMs, vertices: 0, instances: 0 };
   big.root.traverse((o) => {
     if (o.isMesh) out.big.vertices += o.geometry.attributes.position.count;
     if (o.isInstancedMesh && o.name !== "foam") out.big.instances += o.count; // the foam has its own cap (water test)
@@ -646,6 +646,8 @@ import(pathToFileURL(three).href).then((THREE) => {
   }
   out.wave = { worst, same, moves, bad: [NaN, null, "x"].map((v) => VIZ.waveHeight(v, 1, 1)) };
   const R = 14;
+  const t0 = Date.now();
+  const big = VIZ.buildIsland(THREE, { radius: 2000 });
   const layout = { radius: R, locations: {}, paths: [] };
   const a = VIZ.buildIsland(THREE, layout), b = VIZ.buildIsland(THREE, layout);
   const w = a.root.getObjectByName("water"), foam = a.root.getObjectByName("foam");
@@ -693,18 +695,38 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.follows = Math.abs(pos.getY(100) - VIZ.waveHeight(pos.getX(100), pos.getZ(100), 7)) < 1e-5;
   out.foamY = Math.max(...f7.map(([x, y, z]) => Math.abs(y - (-0.6 + VIZ.waveHeight(x, z, 7)))));
   VIZ.quality = () => "low";
-  a.water.update(12);
+  a.water.update(12); // low: back to the still sea (one pose), then no more work at all
   out.lowStill = Array.from(pos.array).every((v, i) => v === y0[i]);
+  const posesLow = a.water.poses;
+  a.water.update(13); a.water.update(14);
+  out.lowNoWork = a.water.poses === posesLow;
   delete VIZ.quality;
+  a.water.update(15);
+  out.movesAgain = a.water.poses === posesLow + 1;
+  // foam: a surf line against the sand, opaque, not tone mapped, 0.85-1.05 of a cell
+  out.foamLook = { toneMapped: foam.material.toneMapped, opacity: [], scale: [] };
+  for (const time of [0, 1, 2.5, 4, 7.3, 11]) {
+    a.water.update(time);
+    out.foamLook.opacity.push(foam.material.opacity);
+    for (let i = 0; i < foam.count; i += 7) { foam.getMatrixAt(i, mat); out.foamLook.scale.push(mat.elements[0]); }
+  }
+  const landCells = [];
+  for (let z = -R; z <= R; z++) for (let x = -half(z); x <= half(z); x++) landCells.push([x, z]);
+  const near = spots(foam).map(([x, , z]) => Math.min(...landCells.map(([lx, lz]) => Math.hypot(x - lx, z - lz))));
+  out.foamNear = [mean(near), Math.max(...near)];
+  // above the cap the pieces are spread evenly round the shore, not cut off
+  const bigFoam = big.root.getObjectByName("foam");
+  const bigSpots = spots(bigFoam);
+  const quarter = (p) => Math.floor(((Math.atan2(p[2], p[0]) + Math.PI) / (2 * Math.PI)) * 8) % 8;
+  out.bigAround = Array.from({ length: 8 }, (_, q) => bigSpots.filter((p) => quarter(p) === q).length);
   // colour follows the sky
   const t = (h) => VIZ.waterTint(VIZ.skyColours(h));
-  out.tint = { noon: t(12), nightDark: lum(t(2)) < lum(t(12)), dusk: rb(t(19)) > rb(t(12)), dawn: rb(t(7)) > rb(t(12)), nullHour: t(null) === t(12) };
+  out.tint = { noon: t(12), nightDark: lum(t(2)) < lum(t(12)), dusk: rb(t(19)) > rb(t(12)), duskWarm: rb(t(19)) >= 1, nightLum: lum(t(2)), dawn: rb(t(7)) > rb(t(12)), nullHour: t(null) === t(12) };
   a.water.tint(VIZ.skyColours(2));
   out.painted = w.material.color.getHex() === t(2);
   // a huge island stays cheap and capped
-  const t0 = Date.now();
-  const big = VIZ.buildIsland(THREE, { radius: 2000 });
-  out.big = { ms: Date.now() - t0, vertices: big.root.getObjectByName("water").geometry.attributes.position.count, foam: big.root.getObjectByName("foam").count };
+  out.bigMs = Date.now() - t0;
+  out.big = { ms: out.bigMs, vertices: big.root.getObjectByName("water").geometry.attributes.position.count, foam: big.root.getObjectByName("foam").count };
   const tiny = VIZ.buildIsland(THREE, { radius: 3 });
   out.tiny = [tiny.root.getObjectByName("foam").count > 0, Number.isFinite(tiny.root.getObjectByName("water").geometry.attributes.position.getY(5))];
   console.log(JSON.stringify(out));
@@ -744,6 +766,13 @@ def test_water_and_foam(tmp_path):
     assert out["moved"] == [True, True] and out["follows"] and out["foamY"] < 0.1 and out["lowStill"]
     tint = out["tint"]
     assert tint["noon"] == 0x2B7BB9 and tint["nightDark"] and tint["dusk"] and tint["dawn"] and tint["nullHour"]
+    assert tint["duskWarm"]  # red at least as strong as blue at 19:00: visibly warm
+    assert out["lowNoWork"] and out["movesAgain"]
+    look = out["foamLook"]
+    assert look["toneMapped"] is False and all(0.85 <= o <= 1.0 for o in look["opacity"]), look
+    assert all(0.85 <= v <= 1.05 for v in look["scale"]), (min(look["scale"]), max(look["scale"]))
+    assert out["foamNear"][0] < 0.85 and out["foamNear"][1] < 0.95, out["foamNear"]  # the surf line hugs the sand
+    assert min(out["bigAround"]) > 0.6 * 6000 / 8, out["bigAround"]  # capped foam spreads all the way round
     assert out["painted"]
     assert out["big"]["vertices"] < 20000 and out["big"]["foam"] <= 6000 and out["big"]["ms"] < 5000, out["big"]
     assert out["tiny"] == [True, True]

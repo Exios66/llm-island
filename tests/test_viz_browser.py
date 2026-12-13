@@ -542,9 +542,11 @@ ANIMATED_SKY_CHECK = """
   // (the offset of cell 0 from its cluster centre is the same at every time)
   const clouds = VIZ.world.sky.objects.clouds;
   const offset = () => vizTest.sky().cloudX - clouds.centres(VIZ.playbackTime())[0][0];
+  // hidden by hand, so the level switch (which re-runs the animation) is not involved: only the
+  // sync() that render() makes before drawing can bring the shown clouds to the new time
   vizTest.setTick(__NOON__); await frames(); const offA = offset(), tA = VIZ.playbackTime();
-  VIZ.setQuality("low"); vizTest.setTick(__NOON__ + 5); await frames();
-  VIZ.setQuality("medium"); await new Promise((r) => requestAnimationFrame(r));
+  clouds.mesh.visible = false; vizTest.setTick(__NOON__ + 5); await frames();
+  clouds.mesh.visible = true; VIZ.requestRender(); await new Promise((r) => requestAnimationFrame(r));
   out.cloudSync = [offA, offset(), tA, VIZ.playbackTime()];
   const sunAt = (h) => { VIZ.setSky(h); return VIZ.world.sky.objects.sun.position.clone(); };
   out.sunClamp = [sunAt(6), sunAt(20)].map((v) => { const c = VIZ.world.camera.position.clone(); VIZ.orbit.update(); VIZ.world.camera.updateMatrixWorld(); v.project(VIZ.world.camera); return v.x; });
@@ -565,9 +567,9 @@ WATER_CHECK = """
   const read = () => JSON.stringify(vizTest.water().heights) + JSON.stringify(vizTest.water().foam);
   const out = {};
   VIZ.setQuality("low"); vizTest.setTick(__NOON__); await frames();
-  const low = read();
+  const low = read(), poses = vizTest.water().poses;
   vizTest.setTick(__NOON__ + 1); await frames();
-  out.lowStill = read() === low;
+  out.lowStill = read() === low && vizTest.water().poses === poses; // and no vertex work at all
   VIZ.setQuality("medium"); await frames();
   const first = read();
   out.mediumMoves = first !== low; // switching on the waves at once, without a tick change
