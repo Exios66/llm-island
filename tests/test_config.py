@@ -147,6 +147,32 @@ def test_shorthand_and_full_path_factor_collision_is_config_error(smoke_dict):
         expand_conditions(build(smoke_dict))
 
 
+@pytest.mark.parametrize("a, b", [
+    ("population.mix[*].logic", "population.mix[0].logic"),
+    ("population.mix[1].logic", "population.mix[*].logic"),
+    ("logic", "population.mix[0].logic"),
+    ("population.mix", "population.mix[0].logic"),
+    ("population.mix[0]", "population.mix[0].logic"),
+    ("population", "population.mix[1].model"),
+    ("population.mix[0].logic", "population.mix[00].logic"),
+])
+def test_overlapping_factor_paths_are_config_errors(smoke_dict, a, b):
+    slices = smoke_dict["population"]["mix"]
+    values = {"logic": ["rational"], "population.mix": [slices]}
+    smoke_dict["factors"] = {a: values.get(a, ["rational"]), b: ["minimal"]}
+    with pytest.raises(ConfigError, match=rf"{re.escape(repr(a))} and {re.escape(repr(b))} overlap"):
+        expand_conditions(build(smoke_dict))
+
+
+def test_disjoint_factor_paths_on_one_list_are_allowed(smoke_dict):
+    smoke_dict["factors"] = {"population.mix[0].logic": ["minimal", "rational"],
+                             "population.mix[1].logic": ["esa"],
+                             "population.mix[*].model": ["mock"]}
+    conds = expand_conditions(build(smoke_dict))
+    assert [[s.logic for s in c.config.population.mix] for c in conds] == [
+        ["minimal", "esa"], ["rational", "esa"]]
+
+
 @pytest.mark.parametrize("path, values, setup", [
     ("population.personas[*].age", [30, 40], lambda d: d["population"].update(personas=[])),
     ("structure.groups[*].fraction", [0.2, 0.8], lambda d: d.update(structure={})),

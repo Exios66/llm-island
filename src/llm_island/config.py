@@ -432,6 +432,22 @@ def _parse_path(path: str) -> list[tuple[str, str | None]]:
     return segs
 
 
+def _overlap(a: list[tuple[str, str | None]], b: list[tuple[str, str | None]]) -> bool:
+    """Whether two factor paths can set the same field (one would overwrite the other).
+
+    They overlap when, over their common prefix, every key is the same and every pair of
+    indices may name the same element: equal, either one `*`, or either one absent (the whole
+    list). `mix[0].logic` and `mix[1].logic` do not overlap; `mix[*].logic` and `mix[0].logic`,
+    or `mix` and `mix[0].logic`, do.
+    """
+    for (key_a, idx_a), (key_b, idx_b) in zip(a, b):
+        if key_a != key_b:
+            return False
+        if None not in (idx_a, idx_b) and "*" not in (idx_a, idx_b) and int(idx_a) != int(idx_b):
+            return False
+    return True
+
+
 def _set_path(data: Any, segs: list[tuple[str, str | None]], value: Any, path: str) -> None:
     key, idx = segs[0]
     if not isinstance(data, dict) or key not in data:
@@ -467,12 +483,16 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
         return [Condition("default", cfg, {})]
     paths: dict[str, list] = {}
     given: dict[str, str] = {}
+    parsed: dict[str, list[tuple[str, str | None]]] = {}
     for key, vals in cfg.factors.items():
         path = FACTOR_SHORTHAND.get(key, key)
-        if path in paths:
-            raise ConfigError(f"factors: {given[path]!r} and {key!r} both set {path!r}; keep one")
-        paths[path], given[path] = vals, key
-    parsed = {p: _parse_path(p) for p in paths}
+        segs = _parse_path(path)
+        for other, other_segs in parsed.items():
+            if _overlap(segs, other_segs):
+                what = (f"both set {path!r}" if other == path
+                        else f"{other!r} and {path!r} set some of the same fields")
+                raise ConfigError(f"factors: {given[other]!r} and {key!r} overlap ({what}); keep one")
+        paths[path], given[path], parsed[path] = vals, key, segs
     base = cfg.model_dump(mode="python")
     base["factors"] = {}
     conditions = []
