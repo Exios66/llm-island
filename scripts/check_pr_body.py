@@ -40,15 +40,15 @@ PLACEHOLDER_LINE = re.compile(
     r"^(todo|tbd|fixme|wip)\b|^lorem ipsum|^n/?a\.?$|^(\.{2,}|\u2026|-+|x+|\?+|_+)$", re.I
 )
 
-MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(\s*<?([^)\s>]*)>?[^)]*\)")
+IMG_URL = re.compile(r"\s*<?([^\s>]{0,2048})")
 TAG_START = re.compile(r"<[a-zA-Z][a-zA-Z0-9]*(?=[\s/>])")
 TAG_DELIM = re.compile(r"[>\"']")
 BARE_ATTACHMENT = re.compile(r"^[ \t]*(https?://github\.com/user-attachments/assets/\S+)[ \t]*$", re.M)
-MEDIA_LINK = re.compile(r"\]\(\s*<?([^)\s>]+\.(?:mp4|mov|webm|gif))(?:\?[^)\s>]*)?>?[^)]*\)", re.I)
-INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
+MEDIA_URL = re.compile(r"\s*<?([^\s>\]]{1,2048}\.(?:mp4|mov|webm|gif))", re.I)
+TICK_RUN = re.compile(r"`+")
 RESULT_NUMBER = re.compile(
-    r"\b(?!0+\b)\d+\s*/\s*\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
-    r"|\b(?!0+\b)\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
+    r"\b(?!0+\b)\d+\s*/\s*(?!0+\b)\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
+    r"|(?<!/)\b(?!0+\b)\d+\s+(?:tests?\s+)?(?:passed|ok)\b"
     r"|\bOK\s*\(\d+\s+tests?\)"
     r"|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
     re.I,
@@ -60,7 +60,7 @@ TEST_RESULT = re.compile(
 )
 SESSION_LINK = re.compile(r"claude\.(?:ai|com)/code/session", re.I)
 ZERO_WIDTH = re.compile("[\u200b-\u200d\u2060\ufeff\u00ad]")
-CHECKBOX = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*\[(.*?)\]\s*(.*?)\s*$")
+LIST_MARKER = re.compile(r"(?:[-*+]|\d+[.)])")
 FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})")
 
 # The checklist items that .github/pull_request_template.md requires; a test keeps them in sync.
@@ -98,41 +98,30 @@ COMMENT_OR_TICKS = re.compile(r"<!--|`+")
 def clean(text: str) -> str:
     """Remove HTML comments (also unclosed ones) outside code, as GitHub hides them.
 
-    One pass that understands fenced blocks and inline code spans first: `<!--` inside code is literal
-    text. A code span closes within its paragraph (no blank line or fence line in between); an
-    unmatched backtick run is literal. Inside a comment nothing but `-->` is recognised, so a comment
-    hides fence markers and backticks. Linear: backtick runs are indexed once and closers found by bisect.
+    Fails closed: only fenced blocks and inline code spans that sit on ONE line, with an unescaped
+    opening backtick run and a closing run of the same length, shield a `<!--`. Anything doubtful
+    (multi-line spans, escaped or unmatched backticks) leaves `<!--` a comment. Inside a comment only
+    `-->` is recognised, so a comment hides fence markers and backticks. Linear time.
     """
-    lines = text.split("\n")
-    n = len(lines)
-    runs: dict[int, list[tuple[int, int]]] = {}  # run length -> [(line, col)] in text order
-    for i, line in enumerate(lines):
-        if "`" in line:
-            for m in TICKS.finditer(line):
-                runs.setdefault(m.end() - m.start(), []).append((i, m.start()))
-    para_end = [n] * (n + 1)  # first line at or after i that is blank or looks like a fence line
-    for i in range(n - 1, -1, -1):
-        para_end[i] = i if (not lines[i].strip() or FENCE_OPEN.match(lines[i])) else para_end[i + 1]
-
-    out, fence, in_comment, i = [], None, False, 0
-    while i < n:
-        line = lines[i]
+    out, fence, in_comment = [], None, False
+    for line in text.split("\n"):
         if fence:
             out.append(line)
             if _fence_closes(line, fence):
                 fence = None
-            i += 1
             continue
         if not in_comment:
             m = FENCE_OPEN.match(line)
             if m:
                 fence = m.group(1)
                 out.append(line)
-                i += 1
                 continue
-        kept, pos, cur = [], 0, i  # kept: pieces of the output line; pos: column in lines[cur]
+        closers: dict[int, list[int]] = {}  # run length -> columns, built once per line when needed
+        if not in_comment and "`" in line and "<!--" in line:
+            for m in TICKS.finditer(line):
+                closers.setdefault(m.end() - m.start(), []).append(m.start())
+        kept, pos = [], 0
         while True:
-            line = lines[cur]
             if in_comment:
                 j = line.find("-->", pos)
                 if j < 0:
@@ -148,22 +137,19 @@ def clean(text: str) -> str:
                 in_comment, pos = True, m.end()
                 continue
             length = m.end() - m.start()
-            lst = runs[length]
-            k = bisect.bisect_right(lst, (cur, m.start()))
-            if k < len(lst) and lst[k][0] < para_end[cur]:  # closing run of the same length
-                cl, cc = lst[k]
-                if cl == cur:
-                    kept.append(line[pos : cc + length])
-                else:
-                    out.append("".join(kept) + line[pos:])
-                    out.extend(lines[cur + 1 : cl])
-                    kept, cur = [lines[cl][: cc + length]], cl
-                pos = cc + length
+            slashes, q = 0, m.start() - 1
+            while q >= 0 and line[q] == "\\":
+                slashes, q = slashes + 1, q - 1
+            lst = closers.get(length, [])
+            k = bisect.bisect_right(lst, m.start())
+            if slashes % 2 == 0 and k < len(lst):  # unescaped opener with a same-length closer on this line
+                end = lst[k] + length
+                kept.append(line[pos:end])
+                pos = end
             else:
-                kept.append(line[pos : m.end()])  # unmatched run: literal
+                kept.append(line[pos : m.end()])
                 pos = m.end()
         out.append("".join(kept))
-        i = cur + 1
     return "\n".join(out)
 
 
@@ -234,10 +220,113 @@ def blank_tags(text: str) -> str:
     return "".join(out)
 
 
+def code_spans(text: str) -> list[tuple[int, int]]:
+    """Inline code spans (start, end): a backtick run closed by the next run of the same length. Linear."""
+    runs = [(m.start(), m.end()) for m in TICK_RUN.finditer(text)]
+    starts: dict[int, list[int]] = {}
+    for s, e in runs:
+        starts.setdefault(e - s, []).append(s)
+    spans, consumed = [], 0
+    for s, e in runs:
+        if s < consumed:
+            continue
+        lst = starts[e - s]
+        k = bisect.bisect_left(lst, e + 1)
+        if k < len(lst):
+            consumed = lst[k] + (e - s)
+            spans.append((s, consumed))
+    return spans
+
+
+def md_images(text: str):
+    """Markdown images ![alt](url ...) as (start, end, alt, url); url is capped at 2048 characters. Linear."""
+    found, pos, rb, cp = [], 0, -1, -1
+    while True:
+        i = text.find("![", pos)
+        if i < 0:
+            break
+        if rb < i + 2:
+            rb = text.find("]", i + 2)
+            if rb < 0:
+                break
+        if text[rb + 1 : rb + 2] != "(":
+            pos = i + 1
+            continue
+        if cp < rb + 2:
+            cp = text.find(")", rb + 2)
+            if cp < 0:
+                break
+        m = IMG_URL.match(text, rb + 2, cp)
+        found.append((i, cp + 1, text[i + 2 : rb], m.group(1)))
+        pos = cp + 1
+    return found
+
+
+def media_links(text: str) -> list[str]:
+    """URLs of ](url.mp4|mov|webm|gif ...) links (url without ']' or whitespace, at most 2048 characters). Linear."""
+    found, pos, cp = [], 0, -1
+    while True:
+        i = text.find("](", pos)
+        if i < 0:
+            break
+        if cp < i + 2:
+            cp = text.find(")", i + 2)
+            if cp < 0:
+                break
+        m = MEDIA_URL.match(text, i + 2, cp)
+        if m:
+            found.append(m.group(1))
+            pos = cp + 1
+        else:
+            pos = i + 1
+    return found
+
+
 def strip_code(text: str) -> str:
     """Drop fenced blocks and inline code spans: media inside them is not rendered by GitHub."""
     text = "\n".join(line for line, fenced in iter_lines(text) if not fenced)
-    return INLINE_CODE.sub(" ", text)
+    out, last = [], 0
+    for st, en in code_spans(text):
+        out.append(text[last:st])
+        out.append(" ")
+        last = en
+    out.append(text[last:])
+    return "".join(out)
+
+
+def parse_checkbox(line: str):
+    """(box text, item text) for a task-list line like '- [x] item', else None. Linear."""
+    rest = line.lstrip()
+    m = LIST_MARKER.match(rest)
+    if not m:
+        return None
+    rest = rest[m.end() :].lstrip()
+    if not rest.startswith("["):
+        return None
+    close = rest.find("]")
+    if close < 0:
+        return None
+    return rest[1:close], rest[close + 1 :].strip()
+
+
+def parse_heading(line: str):
+    """Lower-cased name of a '## Name' heading (closing #s dropped), else None. Linear."""
+    if not line.startswith("##"):
+        return None
+    rest = line[2:]
+    body = rest.lstrip(" \t")
+    k = len(rest) - len(body)
+    if k == 0:
+        return None
+    name = body.rstrip(" \t").rstrip("#").rstrip(" \t")
+    if not name:
+        if body:
+            name = body[0]
+        elif k >= 2:
+            name = rest[-1]
+        else:
+            return None
+    return name.strip().lower()
 
 
 def split_sections(text: str):
@@ -247,9 +336,9 @@ def split_sections(text: str):
     for i, (line, fenced) in enumerate(iter_lines(text)):
         if fenced:
             continue
-        m = re.match(r"^##[ \t]+(.+?)[ \t]*#*[ \t]*$", line)
-        if m:
-            found.append((m.group(1).strip().lower(), i))
+        name = parse_heading(line)
+        if name is not None:
+            found.append((name, i))
     sections = {}
     for n, (name, idx) in enumerate(found):
         end = found[n + 1][1] if n + 1 < len(found) else len(lines)
@@ -306,10 +395,16 @@ def collect_media(text: str):
     images = list(parser.images)
     others = list(parser.others)
     no_tags = blank_tags(text)  # markup inside attribute values is not markdown
-    images += [(m.group(1).strip(), m.group(2)) for m in MD_IMAGE.finditer(no_tags)]
-    no_images = MD_IMAGE.sub(" ", no_tags)
+    imgs = md_images(no_tags)
+    images += [(alt.strip(), url) for _, _, alt, url in imgs]
+    parts, last = [], 0
+    for st, en, _, _ in imgs:
+        parts += [no_tags[last:st], " "]
+        last = en
+    parts.append(no_tags[last:])
+    no_images = "".join(parts)
     others.extend(m.group(1) for m in BARE_ATTACHMENT.finditer(no_images))
-    others.extend(m.group(1) for m in MEDIA_LINK.finditer(no_images))
+    others.extend(media_links(no_images))
     return images, others
 
 
@@ -411,7 +506,7 @@ def check(body: str, changed_files=None) -> list[str]:
     verified = sections.get("how it was verified", "")
     if verified.strip():
         vlines = verified.splitlines()
-        has_code = bool(INLINE_CODE.search(verified))
+        has_code = bool(code_spans(verified))
         has_result = bool(RESULT_NUMBER.search(verified))
         if not has_code:
             problems.append("'How it was verified' must name at least one command in backticks.")
@@ -419,22 +514,22 @@ def check(body: str, changed_files=None) -> list[str]:
             problems.append(
                 "'How it was verified' must give a passing result with a number (e.g. '337 passed', 'exit 0')."
             )
-        if has_code and has_result and not any(INLINE_CODE.search(ln) and RESULT_NUMBER.search(ln) for ln in vlines):
+        if has_code and has_result and not any(code_spans(ln) and RESULT_NUMBER.search(ln) for ln in vlines):
             problems.append("'How it was verified' must give the command and its result on the same line.")
 
     checklist = sections.get("checklist", "")
     if checklist.strip():
         items = []
         for ln, fenced in iter_lines(checklist):
-            m = None if fenced else CHECKBOX.match(ln)
+            m = None if fenced else parse_checkbox(ln)
             if m:
                 items.append(m)
         if not items:
             problems.append("Checklist has no items.")
         for m in items:
-            if m.group(1) not in ("x", "X"):
-                problems.append(f"Checklist item is not checked: '{m.group(2)}'.")
-        listed = {norm_item(m.group(2)) for m in items}
+            if m[0] not in ("x", "X"):
+                problems.append(f"Checklist item is not checked: '{m[1]}'.")
+        listed = {norm_item(m[1]) for m in items}
         for req in REQUIRED_CHECKLIST:
             if items and not any(item_matches(t, req) for t in listed):
                 problems.append(f"Checklist is missing the required item: '{req}'.")

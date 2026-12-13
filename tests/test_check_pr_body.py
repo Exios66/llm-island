@@ -148,11 +148,15 @@ FIXES = [
     ("14 zero passed verified", body(How_it_was_verified="- `python -m pytest -q`: 0 passed"), SRC, "number"),
     ("14 ten passed ok", body(How_it_was_verified="- `python -m pytest -q`: 10 passed"), SRC, None),
     ("14 failed alt is a test log", body(Evidence=BEHAVIOUR_IMG + "\n![pytest -q: 3 failed, 5 passed](https://x.io/b.png)"), SRC, None),
+    ("16 zero passed with failures is no result", body(How_it_was_verified="- `python -m pytest -q`: 0 passed, 5 failed"), SRC, "number"),
+    ("16 zero of five is no result", body(How_it_was_verified="- `python -m pytest -q`: 0/5 passed"), SRC, "number"),
+    ("16 five of zero is no result", body(How_it_was_verified="- `python -m pytest -q`: 5/0 passed"), SRC, "number"),
+    ("16 three of five ok", body(How_it_was_verified="- `python -m pytest -q`: 3/5 passed"), SRC, None),
     ("14 failed only alt is a test log", body(Evidence=BEHAVIOUR_IMG + "\n![pytest -q: 3 failed](https://x.io/b.png)"), SRC, None),
     # 15: comment markers inside code are literal text
     ("15 open marker in inline code", body(Summary="The `<!--` token."), SRC, None),
     ("15 open marker in double-backtick span", body(Summary="The ``a ` <!-- b`` token."), SRC, None),
-    ("15 open marker in multi-line span", body(Summary="The `a\n<!-- b` token."), SRC, None),
+    ("15 multi-line span does not shield a comment", body(Summary="The `a\n<!-- b` token."), SRC, "Missing section"),
     ("15 open marker in backtick fence", body(Summary="Text\n```\n<!--\n```\nMore text"), SRC, None),
     ("15 open marker in tilde fence", body(Summary="Text\n~~~\n<!--\n~~~\nMore text"), SRC, None),
     ("15 closed comment hides fence marker", body(Summary="Text <!-- ```\n-->\nMore text"), SRC, None),
@@ -160,6 +164,9 @@ FIXES = [
     ("15 unclosed comment outside code still hides rest", body(Summary="Text <!-- oops"), SRC, "Missing section"),
     ("15 unmatched backtick does not shield comment", body(Summary="a ` b <!-- oops"), SRC, "Missing section"),
     ("15 span does not cross a blank line", body(Summary="a ` b\n\n<!-- oops"), SRC, "Missing section"),
+    ("15 span across list item hides checklist", body(Checklist="`\n- y\n<!--\n" + DEFAULTS["Checklist"] + "\n-->\n`"), SRC, "Checklist has no items"),
+    ("15 escaped backtick does not shield", body(Checklist="\\` <!--\n" + DEFAULTS["Checklist"] + "\n--> `"), SRC, "Checklist has no items"),
+    ("15 double-escaped backtick does shield", body(Summary="a \\\\`<!--` b"), SRC, None),
     ("15 unclosed comment hides later sections", body(Evidence=BEHAVIOUR_IMG + "\n" + LOG_IMG + "\n<!--"), SRC, "Missing section: '## How it was verified'"),
 ]
 
@@ -216,7 +223,7 @@ def test_template_fails_only_as_unfilled():
 
 def test_template_checklist_matches_required_items():
     template = (ROOT / ".github" / "pull_request_template.md").read_text()
-    items = [m.group(2) for m in map(checker.CHECKBOX.match, template.splitlines()) if m]
+    items = [m[1] for m in map(checker.parse_checkbox, template.splitlines()) if m]
     assert items == checker.REQUIRED_CHECKLIST
 
 
@@ -268,19 +275,46 @@ def test_cli_env_and_changed_files(tmp_path):
     assert r.returncode == 1 and "changed files is empty" in r.stdout
 
 
-@pytest.mark.parametrize(
-    "unit,expected_tags",
-    [("<a ", 0), ('<a "', 0), ("<a '", 0), ("<a \"x\" '", 0), ("<a href='x' <b ", 0),
-     ("` ", 0), ("`` ` ", 0), ("<!-- ` ", 0), ("`<!--\n", 0), ("```\n<!--\n~~~\n", 0)],
-)
-def test_tag_scanning_is_linear(unit, expected_tags):
+LINEAR_UNITS = [
+    "<a ", '<a "', "<a '", "<a \"x\" '", "<a href='x' <b ", "` ", "`` ` ", "<!-- ` ", "`<!--\n", "```\n<!--\n~~~\n",
+    "` <!--", "`\n", "<!-- ", "![", "![a](", "![a](b ", "![a](b", "](a.mp4", "](a.mp4)", "](aaa", "\n", "## ", "## a ",
+    "- [x] a ", "- [", "[x] ", "] ", "1 ", "1/", "exit ", "\\`", "\\", "&#x", "%2", "\u200b",
+    "https://github.com/user-attachments/assets/a \t", "\t ", "- [x] x\n",
+]
+
+
+@pytest.mark.parametrize("unit", LINEAR_UNITS, ids=[repr(u) for u in LINEAR_UNITS])
+def test_scanning_is_linear(unit):
     import time
 
     text = unit * (200_000 // len(unit))
+    for pad in ("", " " * 5000 + "x"):
+        t = text + pad
+        start = time.perf_counter()
+        checker.collect_media(t)
+        assert time.perf_counter() - start < 1.0
+        start = time.perf_counter()
+        checker.check("## Evidence\n" + t)
+        assert time.perf_counter() - start < 1.0
+        start = time.perf_counter()
+        checker.check("## Summary\n" + t[:60_000] + "\n## How it was verified\n" + t[:60_000] + "\n## Checklist\n" + t[:60_000])
+        assert time.perf_counter() - start < 1.0
+
+
+def test_single_huge_whitespace_runs_are_linear():
+    import time
+
+    ws = " " * 200_000
     start = time.perf_counter()
-    checker.collect_media(text)
-    checker.check("## Evidence\n" + text)
+    checker.check(f"## Evidence\n## a{ws}b\n- [x] a{ws}b\n![pytest{ws}x](https://x.io/a.png)\n1{ws}x")
     assert time.perf_counter() - start < 1.0
+
+
+def test_media_scanners_match_documented_semantics():
+    assert checker.md_images("x ![alt text](<https://a.io/i.png> \"t\") y") == [(2, 39, "alt text", "https://a.io/i.png")]
+    assert checker.md_images("![a](") == []
+    assert checker.media_links("[v](https://a.io/v.mp4?x=1) [w](https://a.io/w.txt)") == ["https://a.io/v.mp4"]
+    assert checker.code_spans("a `b` ``c ` d`` e `f") == [(2, 5), (6, 15)]
 
 
 def test_blank_tags_matches_html_tag_semantics():
