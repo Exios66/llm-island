@@ -27,15 +27,22 @@ def copy_run(src, dst):
     return out
 
 
+@pytest.fixture(scope="module")
+def town(viz_town_run):
+    """The reference run, loaded, and its full digest, built once for this module. Read-only:
+    tests only look (a test that edits a run or a digest builds its own)."""
+    run = load_run(viz_town_run)
+    return run, build_digest(run)
+
+
 def write_events(path, events):
     path.mkdir(parents=True, exist_ok=True)
     (path / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
     return path
 
 
-def test_counts_match_logs(viz_town_run):
-    run = load_run(viz_town_run)
-    d = build_digest(run)
+def test_counts_match_logs(town):
+    run, d = town
     ev = run.events
     assert d["v"] == 1 and d["meta"]["detail"] == "full"
     assert len(d["agents"]) == 12
@@ -49,9 +56,8 @@ def test_counts_match_logs(viz_town_run):
     assert d["meta"]["end"]["reason"] == "completed" and d["meta"]["missing"] == []
 
 
-def test_positions_equal_tick_events(viz_town_run):
-    run = load_run(viz_town_run)
-    d = build_digest(run)
+def test_positions_equal_tick_events(town):
+    run, d = town
     ids = [a["id"] for a in d["agents"]]
     tick_events = [e for e in run.events if e["type"] == "tick"]
     for tk, e in zip(d["ticks"], tick_events, strict=True):
@@ -59,9 +65,8 @@ def test_positions_equal_tick_events(viz_town_run):
     assert d["ticks"][0]["hour"] == 7.0 and d["ticks"][0]["t"] == tick_events[0]["tick"]
 
 
-def test_tone_joined_by_conversation_and_turn(viz_town_run):
-    run = load_run(viz_town_run)
-    d = build_digest(run)
+def test_tone_joined_by_conversation_and_turn(town):
+    run, d = town
     tone = {(r["conversation_id"], r["turn"]): r for r in run.tone}
     convs = {e["id"]: e for e in run.events if e["type"] == "conversation"}
     seen = 0
@@ -98,8 +103,8 @@ def test_unrated_turn_is_none(viz_town_run, tmp_path):
     assert conv["u"][idx]["val"] is None
 
 
-def test_shock_about_is_cohort(viz_town_run):
-    d = build_digest(load_run(viz_town_run))
+def test_shock_about_is_cohort(town):
+    _, d = town
     ids = [a["id"] for a in d["agents"]]
     by_type = {s["type"]: s for s in d["shocks"]}
     assert by_type["exclusion"]["about"] == [ids.index("a00")]
@@ -290,9 +295,8 @@ def test_persona_strings_clipped(viz_town_run, tmp_path):
     assert b["meta"]["detail"] == "no_text"
 
 
-def test_membership_from_structure(viz_town_run):
-    run = load_run(viz_town_run)
-    d = build_digest(run)
+def test_membership_from_structure(town):
+    run, d = town
     st = run.structure
     assert [h["id"] for h in d["households"]] == [h["id"] for h in st["households"]]
     ids = [a["id"] for a in d["agents"]]
@@ -642,9 +646,8 @@ def test_deep_marker_says_what_happened():
     assert node == "… (nested deeper than 32 levels)"
 
 
-def test_decisions_and_outcomes(viz_town_run):
-    run = load_run(viz_town_run)
-    d = build_digest(run)
+def test_decisions_and_outcomes(town):
+    run, d = town
     decisions = [e for e in run.events if e["type"] == "decision"]
     actions = {(e["agent_id"], e["tick"]): e for e in run.events if e["type"] == "action"}
     ids = [a["id"] for a in d["agents"]]
@@ -697,8 +700,8 @@ def test_parse_failure_flag(viz_town_run, tmp_path):
     assert flagged == [("a02", 3)]
 
 
-def test_esa_thought_fields(viz_town_run):
-    d = build_digest(load_run(viz_town_run))
+def test_esa_thought_fields(town):
+    _, d = town
     thoughts = [r["thought"] for r in d["decisions"]]
     assert all(set(t) <= {"emotion", "valence", "self", "situation"} for t in thoughts)
     assert any(t.get("emotion") for t in thoughts) and any(t == {} for t in thoughts)
@@ -724,9 +727,8 @@ def test_thought_is_typed(tmp_path):
     assert th[4] == {"assessment": "weighed it up"}
 
 
-def test_mood_from_esm_affect_only(viz_town_run):
-    run = load_run(viz_town_run)
-    d = build_digest(run)
+def test_mood_from_esm_affect_only(town):
+    run, d = town
     ticks = {r["tick"] for r in run.measures if r.get("instrument") == "esm_affect"}
     assert d["mood"] and {m[0] for m in d["mood"]} <= ticks and d["mood"][0][0] == 3
     assert all(-1 <= m[2] <= 1 for m in d["mood"])
@@ -752,8 +754,8 @@ def test_mood_needs_both_means(tmp_path):
     assert d["mood"] == [[3, 0, 1.0]]
 
 
-def test_graph_visible_only_after_day_end(viz_town_run):
-    d = build_digest(load_run(viz_town_run))
+def test_graph_visible_only_after_day_end(town):
+    _, d = town
     assert [g["day"] for g in d["graph"]] == [1, 2, 3, 4]
     assert [g["from_t"] for g in d["graph"]] == [7, 15, 23, 31]
 
@@ -779,9 +781,9 @@ def test_graph_edges_from_snapshot(viz_town_run, tmp_path):
                   round(raw["trust"] * 100), raw["familiarity"]]
 
 
-def test_resources_from_logs(viz_town_run):
-    run = load_run(viz_town_run)
-    food = next(r for r in build_digest(run)["resources"] if r["name"] == "food")
+def test_resources_from_logs(town):
+    run, d = town
+    food = next(r for r in d["resources"] if r["name"] == "food")
     logged = [r for r in run.resources if r["type"] == "state" and r["resource"] == "food"]
     assert food["initial"] == 100 and [s[0] for s in food["states"]] == [7, 15, 23, 31]
     assert [s[1] for s in food["states"]] == [r["quantity"] for r in logged]
@@ -789,7 +791,7 @@ def test_resources_from_logs(viz_town_run):
     assert food["scope"] == "town" and food["init_capacity"] == 150
     ledger = [r for r in run.resources if r["type"] == "ledger" and r["resource"] == "food"]
     assert len(food["ledger"]) == len(ledger) > 0
-    assert [r["name"] for r in build_digest(run)["resources"]] == sorted(r["name"] for r in build_digest(run)["resources"])
+    assert [r["name"] for r in d["resources"]] == sorted(r["name"] for r in d["resources"])
 
 
 def _with_custom_shock(viz_town_run, tmp_path, effects, tick=20):
@@ -831,9 +833,8 @@ def test_no_config_means_no_initial(viz_town_run, tmp_path):
     assert d["resources"] and all(r["initial"] is None and r["init_capacity"] is None for r in d["resources"])
 
 
-def test_rules_and_votes(viz_town_run):
-    run = load_run(viz_town_run)
-    d = build_digest(run)
+def test_rules_and_votes(town):
+    run, d = town
     assert len(d["rules"]) == sum(e["type"] == "rule" for e in run.events) > 0
     assert all("votes" not in r for r in d["rules"])
     ok_votes = [e for e in run.events if e["type"] == "action" and e["kind"] == "vote" and e["ok"]]
@@ -855,9 +856,8 @@ def replay(d, rule_id, proposer, upto):
     return votes
 
 
-def test_vote_replay_matches_closing_event(viz_town_run):
-    run = load_run(viz_town_run)
-    d = build_digest(run)
+def test_vote_replay_matches_closing_event(town):
+    run, d = town
     closing = [e for e in run.events if e["type"] == "rule" and e["event"] != "proposed"]
     assert closing
     for e in closing:

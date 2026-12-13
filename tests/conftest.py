@@ -1,3 +1,5 @@
+import copy
+import functools
 from pathlib import Path
 
 import pytest
@@ -11,10 +13,17 @@ def smoke_path() -> Path:
     return FIXTURES / "smoke.yaml"
 
 
+@functools.cache
+def _parsed(path: Path) -> dict:
+    """A YAML file, parsed once per process. Never handed out: callers get a deep copy."""
+    return yaml.safe_load(path.read_text())
+
+
 @pytest.fixture
 def smoke_dict(smoke_path) -> dict:
-    """Fresh, mutable raw dict of the smoke config."""
-    return yaml.safe_load(smoke_path.read_text())
+    """Fresh, mutable raw dict of the smoke config (a deep copy of it parsed once per process:
+    most tests mutate it, and 170 of them use it)."""
+    return copy.deepcopy(_parsed(smoke_path))
 
 
 def run_fixture(name: str, out_dir: Path) -> Path:
