@@ -12,6 +12,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
+from llm_island.chaos import MODES
+
 
 class ConfigError(ValueError):
     """Raised for any invalid experiment configuration."""
@@ -38,13 +40,38 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ChaosSettings(_Strict):
+    """How a `chaos` backend misbehaves (see llm_island.chaos)."""
+
+    rate: float = 0.3
+    modes: dict[str, float] = {}
+    permanent_error_share: float = 0.0
+
+    @model_validator(mode="after")
+    def _check(self) -> ChaosSettings:
+        if not 0.0 <= self.rate <= 1.0:
+            raise ValueError("chaos.rate must be in [0, 1]")
+        if not 0.0 <= self.permanent_error_share <= 1.0:
+            raise ValueError("chaos.permanent_error_share must be in [0, 1]")
+        allowed = tuple(m for m in MODES if m != "ok")
+        for name, weight in self.modes.items():
+            if name not in allowed:
+                raise ValueError(f"chaos.modes: unknown mode {name!r}; expected one of {allowed}")
+            if not weight >= 0:
+                raise ValueError(f"chaos.modes[{name}]: weight must be >= 0")
+        if self.modes and sum(self.modes.values()) <= 0:
+            raise ValueError("chaos.modes: at least one weight must be > 0")
+        return self
+
+
 class ModelProfile(_Strict):
-    backend: Literal["anthropic", "openai_compatible", "mock"]
+    backend: Literal["anthropic", "openai_compatible", "mock", "chaos"]
     model: str = "mock"
     base_url: str | None = None
     api_key_env: str | None = None
     temperature: float = 0.8
     max_tokens: int = 600
+    chaos: ChaosSettings | None = None
 
 
 class PopulationSlice(_Strict):
