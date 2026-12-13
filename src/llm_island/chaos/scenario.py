@@ -426,6 +426,27 @@ def _mutate(cfg: dict, rng: np.random.Generator) -> str:
 # --- the generator ------------------------------------------------------------------------
 
 
+def describe(cfg: dict) -> str:
+    """A one-line summary of a scenario config, for its `note`: sizes, shock types, a call
+    budget and planted personas. Tolerates any mapping (a mutated config is still described)."""
+
+    def get(d, key, default=None):
+        value = d.get(key, default) if isinstance(d, dict) else default
+        return value if default is None or isinstance(value, type(default)) else default
+
+    shocks = get(cfg, "shocks") or []
+    kinds = ",".join(str(get(s, "type")) for s in shocks) if isinstance(shocks, list) else "?"
+    notes = [f"agents={get(get(cfg, 'population'), 'size')}", f"days={get(cfg, 'days')}",
+             f"ticks={get(cfg, 'ticks_per_day')}", f"profiles={len(get(cfg, 'models', {}))}",
+             f"shocks={kinds or 'none'}"]  # fmt: skip
+    budget = get(get(cfg, "budget"), "max_llm_calls")
+    if budget is not None:
+        notes.append(f"budget={budget}")
+    if get(get(cfg, "population"), "personas"):
+        notes.append("hostile_personas")
+    return "; ".join(notes)
+
+
 def generate(seed: int, tier: str) -> Scenario:
     """One random scenario; identical for the same `(seed, tier)`."""
     if tier not in ("fast", "deep"):
@@ -465,12 +486,7 @@ def generate(seed: int, tier: str) -> Scenario:
         "runtime": {"concurrency": 1},
     }
     _valid_exclusions(cfg)
-    notes = [f"agents={n}", f"days={days}", f"ticks={tpd}", f"profiles={len(models)}",
-             f"shocks={','.join(s['type'] for s in shocks) or 'none'}"]  # fmt: skip
-    if budget:
-        notes.append(f"budget={cfg['budget']['max_llm_calls']}")
-    if hostile:
-        notes.append("hostile_personas")
+    notes = [describe(cfg)]
 
     expect = "runs"
     mutate = _chance(rng, 0.25)

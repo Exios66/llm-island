@@ -21,7 +21,7 @@ from llm_island.chaos.runner import (
     run_batch,
     write_failure,
 )
-from llm_island.chaos.scenario import Scenario, ScenarioVersionError, generate
+from llm_island.chaos.scenario import Scenario, ScenarioVersionError, describe, generate
 from llm_island.chaos.shrink import shrink
 from llm_island.cli import main
 from llm_island.config import ConfigError, ExperimentConfig
@@ -89,6 +89,11 @@ def test_shrink_reduces():
     assert small.config["measurement"]["individual"] == {} and small.config["measurement"]["group"] == {}
     assert small.seed == big.seed and small.tier == big.tier and small.expect == big.expect
     assert big.id in small.note  # names the scenario it was shrunk from
+    # and describes the shrunk scenario, not the original one
+    assert small.note == f"{describe(small.config)}; shrunk from {big.id}"
+    c = small.config
+    assert small.note.startswith(f"agents={c['population']['size']}; days={c['days']}; ")
+    assert "shocks=rumour;" in small.note and "hostile_personas" not in small.note
 
 
 def test_shrink_disables_modes_and_lowers_the_rate():

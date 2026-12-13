@@ -82,7 +82,7 @@
   },
   "expect": "runs",
   "harness_version": 1,
-  "note": "agents=2; days=4; ticks=2; profiles=2; shocks=job_loss,job_loss; hostile_personas; shrunk from 733d880d",
+  "note": "agents=1; days=1; ticks=2; profiles=2; shocks=none; shrunk from 733d880d",
   "seed": 66824775,
   "tier": "deep"
  },

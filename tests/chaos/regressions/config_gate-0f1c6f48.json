@@ -97,7 +97,7 @@
   },
   "expect": "runs",
   "harness_version": 1,
-  "note": "agents=3; days=1; ticks=2; profiles=3; shocks=job_loss; hostile_personas; shrunk from da0d65f0",
+  "note": "agents=3; days=1; ticks=2; profiles=3; shocks=job_loss; shrunk from da0d65f0",
   "seed": 126,
   "tier": "fast"
  },

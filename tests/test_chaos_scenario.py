@@ -3,7 +3,7 @@ import json
 import pytest
 
 from llm_island.chaos import HARNESS_VERSION, MODES
-from llm_island.chaos.scenario import MUTATION_KINDS, Scenario, ScenarioVersionError, generate
+from llm_island.chaos.scenario import MUTATION_KINDS, Scenario, ScenarioVersionError, describe, generate
 from llm_island.config import KNOWN_SHOCKS, ConfigError, ExperimentConfig
 from llm_island.sim.runner import validate_run_config
 
@@ -184,3 +184,15 @@ def test_instrument_lists_come_from_the_instruments_module():
     assert scenario.GROUP_INSTRUMENTS is instruments.GROUP_INSTRUMENTS
     assert set(instruments.INSTRUMENT_NAMES) == set(scenario.INDIVIDUAL_INSTRUMENTS + scenario.GROUP_INSTRUMENTS)
     assert {instruments.Instrument.load(n).level for n in scenario.INDIVIDUAL_INSTRUMENTS} == {"individual"}
+
+
+def test_generated_note_describes_the_config():
+    # The shrinker rewrites a note from the shrunk config with `describe`; the generator uses it
+    # too, so the two cannot disagree.
+    for tier in TIERS:
+        for s in range(50):
+            sc = generate(s, tier)
+            if sc.expect == "runs":
+                assert sc.note == describe(sc.config)
+            else:
+                describe(sc.config)  # a mutated (invalid) config is still described, not an error
