@@ -305,6 +305,23 @@ def test_non_finite_number_anywhere_is_config_error_naming_the_path(smoke_dict, 
         build(smoke_dict)
 
 
+@pytest.mark.parametrize("scalar", ["float16", "float32", "float64"])
+def test_non_finite_non_builtin_numbers_are_config_errors(smoke_dict, scalar):
+    import numpy as np
+
+    # Only builtin floats were checked: a numpy scalar slipped past into a free-form field.
+    smoke_dict["rumours"] = [{"id": "r", "claim": "c", "extra": getattr(np, scalar)("nan")}]
+    with pytest.raises(ConfigError, match=re.escape("rumours[0].extra: expected a finite number")):
+        build(smoke_dict)
+
+
+def test_finite_non_builtin_numbers_and_bools_stay_valid(smoke_dict):
+    import numpy as np
+
+    smoke_dict["rumours"] = [{"id": "r", "claim": "c", "extra": [np.float32(1.5), True, 3]}]
+    build(smoke_dict)
+
+
 def test_non_finite_number_in_yaml_is_config_error(smoke_path, tmp_path):
     text = smoke_path.read_text() + "\nrumours:\n  - {id: r, claim: c, about: .nan}\n"
     (tmp_path / "c.yaml").write_text(text)

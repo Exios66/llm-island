@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import itertools
 import math
+import numbers
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -440,8 +441,9 @@ def _non_finite(value: Any, path: str) -> tuple[str, float] | None:
     """The first NaN or infinite float in `value` (mappings and lists searched in order), with
     its path in the style of the other hand-written config errors, like
     `shocks[0].params.reason`; None if there is none."""
-    if isinstance(value, float):
-        return None if math.isfinite(value) else (path, value)
+    if isinstance(value, numbers.Real) and not isinstance(value, (bool, numbers.Integral)):
+        # numpy floats too; integers are finite, and float() of a huge one overflows
+        return None if math.isfinite(float(value)) else (path, float(value))
     if isinstance(value, dict):
         for k, v in value.items():
             found = _non_finite(v, f"{path}.{k}" if path else str(k))
