@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import warnings
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -242,21 +244,57 @@ def cache_key(pop: PopulationConfig, generator_model: str = "") -> dict:
     }
 
 
-@contextlib.contextmanager
-def _locked(path: Path):
-    """Exclusive lock on `<path>.lock` (between processes and threads); a no-op without fcntl."""
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock(path: Path) -> threading.Lock:
+    """One in-process lock per lock file, so threads serialise even where files cannot be locked."""
+    with _THREAD_LOCKS_GUARD:
+        return _THREAD_LOCKS.setdefault(os.path.abspath(path), threading.Lock())
+
+
+def _lock_file(fh) -> Callable[[], None]:
+    """Lock `fh` exclusively between processes; returns the unlock function.
+
+    fcntl on POSIX, msvcrt on Windows; with neither, only the in-process lock applies.
+    """
     try:
         import fcntl
-    except ImportError:  # pragma: no cover - not POSIX
-        yield
-        return
-    lock_path = path.with_name(path.name + ".lock")
-    with lock_path.open("a") as fh:
+    except ImportError:
+        fcntl = None
+    if fcntl is not None:
         fcntl.flock(fh, fcntl.LOCK_EX)
+        return lambda: fcntl.flock(fh, fcntl.LOCK_UN)
+    try:
+        import msvcrt
+    except ImportError:  # pragma: no cover - neither POSIX nor Windows
+        return lambda: None
+    fh.seek(0)
+    while True:
+        try:  # LK_LOCK gives up after about 10 seconds; a cold start can take longer
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            break
+        except OSError:
+            continue
+
+    def unlock() -> None:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+    return unlock
+
+
+@contextlib.contextmanager
+def _locked(path: Path):
+    """Exclusive lock on `<path>.lock`, between threads and between processes."""
+    lock_path = path.with_name(path.name + ".lock")
+    with _thread_lock(lock_path), lock_path.open("a") as fh:
+        unlock = _lock_file(fh)
         try:
             yield
         finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+            unlock()
 
 
 def _read_cache(cache_path: Path, key: dict) -> list[Persona] | None:

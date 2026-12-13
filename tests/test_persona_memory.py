@@ -290,7 +290,7 @@ class SlowDistinctClient:
         return LLMResponse(text=text, model="d", input_tokens=1, output_tokens=1, latency_s=0.0)
 
 
-def test_concurrent_cold_starts_generate_once_and_agree(tmp_path):
+def _cold_start_twice(tmp_path):
     path = tmp_path / "personas.json"
     client = SlowDistinctClient()
     results = [None, None]
@@ -307,6 +307,31 @@ def test_concurrent_cold_starts_generate_once_and_agree(tmp_path):
     assert client.calls == 4  # one generation: 2 personas x (worldview + memories)
     assert json.loads(path.read_text())["personas"] == [p.to_dict() for p in results[0]]
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_concurrent_cold_starts_generate_once_and_agree(tmp_path):
+    _cold_start_twice(tmp_path)
+
+
+def test_concurrent_cold_starts_agree_without_fcntl_or_msvcrt(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # `import fcntl` raises ImportError
+    monkeypatch.setitem(sys.modules, "msvcrt", None)
+    _cold_start_twice(tmp_path)
+
+
+def test_cold_start_locks_the_file_with_msvcrt_without_fcntl(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    calls = []
+    fake = SimpleNamespace(LK_LOCK=1, LK_UNLCK=0,
+                           locking=lambda fd, mode, n: calls.append((mode, n)))
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    _cold_start_twice(tmp_path)
+    assert calls == [(1, 1), (0, 1), (1, 1), (0, 1)]  # each cold start: lock, then unlock
 
 
 class NoCalls:
