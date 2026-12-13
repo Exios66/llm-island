@@ -1,6 +1,7 @@
 """Digest of a run directory: timeline, conversations, shocks."""
 
 import json
+import math
 import shutil
 
 import pytest
@@ -11,6 +12,7 @@ from llm_island.viz.digest import (
     DEEP_MARKER,
     DETAIL_LEVELS,
     NotARunError,
+    RunFiles,
     build_digest,
     clip,
     clip_details,
@@ -941,6 +943,8 @@ def test_nan_becomes_none(tmp_path):
 
 
 def test_nonfinite_raw_values_everywhere_become_none(tmp_path):
+    """In memory: file tokens are corrupt lines (see test_nan_tokens_are_corrupt_lines), but a value
+    can still reach the digest non-finite (a RunFiles built by hand), and `_scrub` must catch it."""
     nan, inf = float("nan"), float("inf")
     events = [
         {"type": "run_start", "experiment": "e", "seed": nan, "factor_values": {"x": [inf, -inf]}},
@@ -954,11 +958,13 @@ def test_nonfinite_raw_values_everywhere_become_none(tmp_path):
              {"op": "set_param", "resource": "food", "quantity": nan, "capacity": inf}]}},
         {"type": "rule", "event": "proposed", "rule_id": "r", "tick": inf, "max_take_per_agent_per_day": nan},
     ]
-    run_dir = write_events(tmp_path / "r", events)
-    (run_dir / "personas.json").write_text(json.dumps([{"id": "a00", "name": "A", "age": nan}]))
-    (run_dir / "resources.jsonl").write_text(json.dumps(
-        {"type": "state", "tick": 7, "resource": "food", "quantity": nan, "capacity": inf, "cap": -inf}) + "\n")
-    d = build_digest(load_run(run_dir))
+    run = RunFiles(
+        run_dir=tmp_path,
+        events=events,
+        personas=[{"id": "a00", "name": "A", "age": nan}],
+        resources=[{"type": "state", "tick": 7, "resource": "food", "quantity": nan, "capacity": inf, "cap": -inf}],
+    )
+    d = build_digest(run)
     json.dumps(d, allow_nan=False)
     assert d["agents"][0]["age"] is None
     assert d["shocks"][0]["details"]["n"] is None and d["shocks"][0]["details"]["deep"] == [None, {"m": None}]
@@ -970,9 +976,12 @@ def test_nonfinite_raw_values_everywhere_become_none(tmp_path):
 BAD_TICKS = ["abc", [1], {"a": 1}, float("nan"), float("inf"), -1, True, 2.5, None]
 
 
+FILE_BAD_TICKS = [b for b in BAD_TICKS if not (isinstance(b, float) and not math.isfinite(b))]   # tokens are corrupt lines
+
+
 def test_wrong_typed_ticks_skip_records(tmp_path):
     events = [{"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}}]
-    for i, bad in enumerate(BAD_TICKS):
+    for i, bad in enumerate(FILE_BAD_TICKS):
         events += [
             decision("a00", bad),
             {"type": "reflection", "agent_id": "a00", "tick": bad, "text": f"r{i}"},
@@ -982,16 +991,16 @@ def test_wrong_typed_ticks_skip_records(tmp_path):
         ]
     events += [decision("a00", 4), {"type": "reflection", "agent_id": "a00", "tick": 4, "text": "ok"}]
     run_dir = write_events(tmp_path / "r", events)
-    lines = [{"type": "state", "tick": b, "resource": "food", "quantity": 1} for b in BAD_TICKS]
+    lines = [{"type": "state", "tick": b, "resource": "food", "quantity": 1} for b in FILE_BAD_TICKS]
     lines += [{"type": "ledger", "tick": b, "resource": "food", "agent_id": "a00", "op": "take", "amount": 1}
-              for b in BAD_TICKS]
+              for b in FILE_BAD_TICKS]
     lines += [{"type": "state", "tick": 4, "resource": "food", "quantity": 7, "capacity": None, "cap": None},
               {"type": "ledger", "tick": 4, "resource": "food", "agent_id": "a00", "op": "take", "amount": 2,
                "secret": False}]
     (run_dir / "resources.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
     scores = {"happiness": 5, "anger": 1}
     measures = [{"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": b, "scores": scores}
-                for b in [*BAD_TICKS, 4]]
+                for b in [*FILE_BAD_TICKS, 4]]
     (run_dir / "measures.jsonl").write_text("".join(json.dumps(x) + "\n" for x in measures))
     run = load_run(run_dir)
     assert len(run.resources) == len(lines) and len(run.measures) == len(measures)   # real lines, not skipped
@@ -1084,3 +1093,24 @@ def test_wrong_typed_ticks_skip_tick_conversation_shock_records(tmp_path):
     every_t = [x["t"] for k in ("ticks", "conversations", "shocks", "decisions", "reflections", "rules", "votes")
                for x in d[k]]
     assert all(isinstance(t, int) and t >= 0 for t in every_t)
+
+
+def test_nonfinite_ticks_in_memory_skip_records_across_keys(tmp_path):
+    nan, inf = float("nan"), float("inf")
+    events = [{"type": "tick", "tick": 0, "day": 1, "locations": {"a00": "x"}}]
+    for bad in (nan, inf, float("-inf")):
+        events += [
+            {"type": "tick", "tick": bad, "day": 1, "locations": {"a00": "x"}},
+            decision("a00", bad),
+            {"type": "reflection", "agent_id": "a00", "tick": bad, "text": "r"},
+            {"type": "rule", "event": "proposed", "rule_id": "r", "tick": bad},
+            {"type": "conversation", "id": "c", "tick": bad, "participant_ids": [], "utterances": []},
+            {"type": "shock", "shock_type": "custom", "tick": bad, "day": 1, "targets": [], "details": {}},
+        ]
+    run = RunFiles(run_dir=tmp_path, events=events, measures=[
+        {"type": "measure", "instrument": "esm_affect", "agent_id": "a00", "tick": nan,
+         "scores": {"happiness": 5, "anger": 1}}])
+    d = build_digest(run)
+    assert [len(d[k]) for k in ("decisions", "reflections", "rules", "conversations", "shocks", "mood")] == [0] * 6
+    assert len(d["ticks"]) == 1
+    json.dumps(d, allow_nan=False)
