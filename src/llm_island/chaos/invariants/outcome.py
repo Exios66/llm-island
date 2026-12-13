@@ -1,28 +1,21 @@
-"""Invariant checkers over a scenario's run directory.
-
-Each checker takes a `RunContext` and returns a list of `Violation`s (empty when the invariant
-holds). `INVARIANTS` maps invariant ids to checkers, kept in the order of `INVARIANT_IDS`.
-Checkers must never report a violation on a correct run: where an invariant cannot be checked
-exactly from the logs, the checker implements a weaker sound version and says so.
-"""
+"""Run-outcome invariants: robustness, config gate, determinism, concurrency and budget."""
 
 from __future__ import annotations
 
-import json
 from collections import Counter
-from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 
-from llm_island.chaos.scenario import Scenario
-from llm_island.config import ExperimentConfig
+from llm_island.chaos.invariants.core import (
+    MAX_DETAILS,
+    RunContext,
+    Violation,
+    call_records,
+    invariant,
+    read_events,
+    snippet,
+)
 from llm_island.llm.base import _extract_object
 from llm_island.sim.runner import estimate_calls
-
-INVARIANT_IDS: tuple[str, ...] = (
-    "robustness", "locality", "measurement_isolation", "resources", "config_gate",
-    "determinism", "concurrency", "budget", "log_schema", "measures", "audit", "analysis",
-)  # fmt: skip
 
 RUN_END_REASONS = ("completed", "budget_exhausted", "error")
 # Error types a run may end with: injected provider failures (transient ones after retries).
@@ -31,28 +24,6 @@ CALL_LOGS = ("llm_calls.jsonl", "llm_calls_personas.jsonl")
 COMPARED_STREAMS = ("events.jsonl", "measures.jsonl")
 MAX_PARSE_RETRIES = 2  # `complete_json`'s default; every simulation call uses it
 ESTIMATE_FACTOR = 3  # successful calls may not exceed this multiple of `estimate_calls`
-# Required keys of every record type the product writes (sim/runner.py, sim/game_master.py,
-# sim/shocks.py); a type not listed is a log_schema violation.
-_RULE_KEYS = ("rule_id", "resource", "max_take_per_agent_per_day", "proposer_id", "votes", "status")
-EVENT_KEYS: dict[str, tuple[str, ...]] = {
-    "run_start": ("experiment", "condition", "seed", "factor_values"),
-    "tick": ("day", "tick", "time", "locations"),
-    "decision": ("agent_id", "day", "tick", "intent", "trace"),
-    "action": ("agent_id", "day", "tick", "location_id", "kind", "intent", "ok", "reason"),
-    "narration": ("day", "tick", "location_id", "present", "text", "fallback"),
-    "conversation": ("day", "tick", "id", "location_id", "participant_ids", "utterances", "ended_by"),
-    "rule": ("event", "day", "tick", "location_id", *_RULE_KEYS),
-    "shock": ("day", "tick", "shock_type", "targets", "controls", "details"),
-    "reflection": ("agent_id", "day", "tick", "text"),
-    "parse_failure": ("purpose", "day", "tick"),
-    "run_end": ("reason", "ticks_completed"),
-}
-RESOURCE_KEYS: dict[str, tuple[str, ...]] = {
-    "ledger": ("tick", "op", "agent_id", "resource", "amount", "day", "secret", "forced"),
-    "state": ("tick", "day", "resource", "scope", "scope_id", "quantity", "regen_per_day",
-              "capacity", "cap"),
-}
-_TYPED_STREAMS = {"events.jsonl": ("event", EVENT_KEYS), "resources.jsonl": ("resource record", RESOURCE_KEYS)}
 # Call purposes whose failed parse (complete_json giving up) must be logged as a parse_failure
 # event of the same purpose, with the keys complete_json requires for each.
 PARSE_CHECKED: dict[str, tuple[str, ...]] = {
@@ -62,82 +33,6 @@ PARSE_CHECKED: dict[str, tuple[str, ...]] = {
     "tone": ("ratings",),
     "questionnaire": ("answers",),
 }
-SNIPPET = 200  # characters of a line shown in a violation detail
-MAX_DETAILS = 5  # violations reported per file before summarising the rest
-
-
-@dataclass(frozen=True)
-class Violation:
-    invariant: str
-    detail: str
-
-
-@dataclass
-class RunContext:
-    scenario: Scenario
-    cfg: ExperimentConfig | None = None
-    run_dir: Path | None = None
-    error: str | None = None  # the run's recorded error, or an exception that escaped
-    config_error: str | None = None
-    rerun_dir: Path | None = None  # the determinism re-run
-    concurrent_dir: Path | None = None  # the runtime.concurrency=4 re-run
-    rerun_error: str | None = None  # an exception the determinism re-run raised
-    concurrent_error: str | None = None  # an exception the concurrency re-run raised
-
-
-Checker = Callable[[RunContext], list[Violation]]
-INVARIANTS: dict[str, Checker] = {}
-
-
-def invariant(name: str) -> Callable[[Checker], Checker]:
-    """Register a checker under `name`, keeping `INVARIANTS` in `INVARIANT_IDS` order."""
-    if name not in INVARIANT_IDS:
-        raise ValueError(f"unknown invariant id {name!r}; known: {list(INVARIANT_IDS)}")
-
-    def register(fn: Checker) -> Checker:
-        INVARIANTS[name] = fn
-        ordered = sorted(INVARIANTS.items(), key=lambda kv: INVARIANT_IDS.index(kv[0]))
-        INVARIANTS.clear()
-        INVARIANTS.update(ordered)
-        return fn
-
-    return register
-
-
-# --- helpers ------------------------------------------------------------------------------
-
-
-def snippet(text: str, limit: int = SNIPPET) -> str:
-    """`text` shortened to `limit` characters, with a marker when cut."""
-    return text if len(text) <= limit else f"{text[:limit]}... ({len(text)} chars)"
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    """The records of a JSONL file (lenient: NaN is accepted; `log_schema` is strict)."""
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
-
-
-def read_events(path: Path) -> tuple[list[dict], list[str]]:
-    """The event objects of `events.jsonl`, plus a problem description per unusable line."""
-    events, problems = [], []
-    for no, line in enumerate(path.read_text(encoding="utf-8", errors="replace").split("\n"), 1):
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError as e:
-            problems.append(f"events.jsonl line {no} is not valid JSON ({e}): {snippet(line)!r}")
-            continue
-        if isinstance(rec, dict):
-            events.append(rec)
-        else:
-            problems.append(f"events.jsonl line {no} is not a JSON object: {snippet(line)!r}")
-    return events, problems
-
-
-def call_records(run_dir: Path, name: str = "llm_calls.jsonl") -> list[dict]:
-    path = run_dir / name
-    return read_jsonl(path) if path.exists() else []
 
 
 def _error_type(error: str) -> str:
@@ -190,7 +85,6 @@ def gave_up_calls(calls: list[dict]) -> Counter:
                 and not _parses(str(group[-1]["response"]), PARSE_CHECKED[purpose])):  # fmt: skip
             out[(purpose, group[0].get("agent_id"))] += 1
     return out
-
 
 # --- robustness ---------------------------------------------------------------------------
 
@@ -257,7 +151,6 @@ def check_robustness(ctx: RunContext) -> list[Violation]:
                 bad(f"{n} {purpose} call(s) of agent {agent!r} failed to parse on every attempt "
                     f"but only {logged[(purpose, agent)]} parse_failure event(s) were logged")  # fmt: skip
     return v
-
 
 # --- config gate --------------------------------------------------------------------------
 
@@ -344,67 +237,4 @@ def check_budget(ctx: RunContext) -> list[Violation]:
     if n > limit:
         v.append(Violation("budget", f"{n} successful calls logged, over the estimate x "
                                      f"{ESTIMATE_FACTOR} = {limit}"))  # fmt: skip
-    return v
-
-
-# --- log schema ---------------------------------------------------------------------------
-
-
-def _reject_constant(name: str):
-    raise ValueError(f"non-finite number {name}")
-
-
-def _finite_float(text: str) -> float:
-    """`float(text)`, rejecting literals such as 1e400 that overflow to infinity."""
-    value = float(text)
-    if value in (float("inf"), float("-inf")):
-        raise ValueError(f"non-finite number {text}")
-    return value
-
-
-@invariant("log_schema")
-def check_log_schema(ctx: RunContext) -> list[Violation]:
-    """Every JSONL line is a JSON object without NaN/Infinity; event and resource records have a
-    known type and carry its required keys."""
-    if ctx.run_dir is None:
-        return []
-    v = []
-    for path in sorted(ctx.run_dir.rglob("*.jsonl")):
-        rel = path.relative_to(ctx.run_dir).as_posix()
-        found = []
-        raw = path.read_bytes()
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError as e:
-            found.append(f"{rel}: not valid UTF-8 ({e})")
-            text = raw.decode("utf-8", "replace")
-        lines = text.split("\n")
-        if lines[-1] == "":
-            lines.pop()  # the final newline
-        else:
-            found.append(f"{rel}: the last line has no newline")
-        for no, line in enumerate(lines, 1):
-            try:
-                rec = json.loads(line, parse_constant=_reject_constant, parse_float=_finite_float)
-            except ValueError as e:
-                found.append(f"{rel} line {no}: not valid JSON ({e}): {snippet(line)!r}")
-                continue
-            if not isinstance(rec, dict):
-                found.append(f"{rel} line {no}: not a JSON object: {snippet(line)!r}")
-                continue
-            if rel in _TYPED_STREAMS:
-                label, required = _TYPED_STREAMS[rel]
-                kind = rec.get("type")
-                if not isinstance(kind, str):
-                    found.append(f"{rel} line {no}: {label} without a type: {snippet(line)!r}")
-                    continue
-                if kind not in required:
-                    found.append(f"{rel} line {no}: unknown {label} type {snippet(kind)!r}")
-                    continue
-                missing = [k for k in required[kind] if k not in rec]
-                if missing:
-                    found.append(f"{rel} line {no}: {kind} {label} lacks {missing}")
-        v += [Violation("log_schema", d) for d in found[:MAX_DETAILS]]
-        if len(found) > MAX_DETAILS:
-            v.append(Violation("log_schema", f"{rel}: {len(found) - MAX_DETAILS} more problem line(s)"))
     return v

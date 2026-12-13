@@ -1,15 +1,22 @@
+import dataclasses
 import json
 import shutil
 
 import pytest
 
+from llm_island.chaos import CANARY_RE
 from llm_island.chaos import invariants as inv
 from llm_island.chaos.execute import build_context, run_scenario
 from llm_island.chaos.invariants import INVARIANTS, RunContext, Violation
 from llm_island.chaos.scenario import generate
 from llm_island.config import ExperimentConfig
 
+ALL_IDS = ["robustness", "locality", "measurement_isolation", "resources", "config_gate",
+           "determinism", "concurrency", "budget", "log_schema", "measures", "audit", "analysis"]  # fmt: skip
 TASK3_IDS = ["robustness", "config_gate", "determinism", "concurrency", "budget", "log_schema"]
+CANARY_FREE = ("locality", "measurement_isolation")  # nothing to follow without chaos canaries
+MOCK_SEED = 0  # fast, completed, mock profiles only: no canaries
+AUDIT_SEED = 3  # fast, hostile personas; its audit has both OK and INCOMPLETE dimensions
 # Fixed fast seeds with expect == "runs": a completed run, one ended by an injected permanent
 # provider error (during persona generation), and one ended by its call budget.
 CLEAN_SEEDS = (7, 4, 11)
@@ -67,9 +74,64 @@ def test_clean_scenario_has_no_violations(seed, tmp_path):
     assert sc.expect == "runs"
     result = run_scenario(sc, tmp_path)
     assert result.violations == []
-    assert result.invariants_run == TASK3_IDS
+    assert set(ALL_IDS) - set(CANARY_FREE) <= set(result.invariants_run)
     assert result.scenario_id == sc.id
     assert result.seconds > 0
+
+
+def test_base_scenario_exercises_every_invariant(base, tmp_path):
+    from llm_island.chaos.execute import check
+
+    ctx = _copy(base, tmp_path)
+    assert check(ctx, ALL_IDS) == []
+    assert ctx.unexercised == frozenset()
+    assert ctx.checks["locality.comparisons"] > 0
+    assert ctx.checks["resources.conservation_checks"] > 0
+
+
+def test_scenario_result_reports_check_counts(tmp_path):
+    result = run_scenario(generate(BASE_SEED, "fast"), tmp_path, only={"locality", "resources"})
+    assert set(result.checks) == {"locality.comparisons", "resources.cap_checks",
+                                  "resources.conservation_checks"}  # fmt: skip
+    assert result.checks["locality.comparisons"] > 0
+    assert result.checks["resources.cap_checks"] == 0  # no rule is ever adopted in this run
+
+
+def test_read_events_names_the_file_and_read_records_skips_bad_lines(tmp_path):
+    path = tmp_path / "x.jsonl"
+    path.write_text('{"a": 1}\n{broken\n\n[1, 2]\n{"b": NaN}\n', encoding="utf-8")
+    records, problems = inv.read_events(path)
+    assert len(records) == 2 and len(problems) == 2
+    assert problems[0].startswith("x.jsonl line 2 is not valid JSON")
+    assert problems[1].startswith("x.jsonl line 4 is not a JSON object")
+    assert inv.read_records(path) == records
+    assert inv.read_records(tmp_path / "missing.jsonl") == []
+
+
+def test_audit_and_analysis_leave_the_logs_unchanged(base, tmp_path):
+    """They write only `audit/` and `metrics/`, so no other checker sees their output."""
+    ctx = _copy(base, tmp_path)
+
+    def snapshot():
+        return {p.relative_to(ctx.run_dir).as_posix(): p.read_bytes()
+                for p in sorted(ctx.run_dir.rglob("*")) if p.is_file()}  # fmt: skip
+
+    before = snapshot()
+    assert inv.check_audit(ctx) == [] and inv.check_analysis(ctx) == []
+    after = snapshot()
+    assert {k: v for k, v in after.items() if k in before} == before
+    assert {k.split("/")[0] for k in set(after) - set(before)} == {"audit", "metrics"}
+
+
+def test_unexercised_invariants_are_not_counted_as_run(tmp_path):
+    result = run_scenario(generate(MOCK_SEED, "fast"), tmp_path)
+    assert result.violations == []
+    assert result.invariants_run == [i for i in ALL_IDS if i not in CANARY_FREE]
+
+
+def test_content_invariants_unexercised_without_a_run(tmp_path):
+    result = run_scenario(generate(CONFIG_ERROR_SEED, "fast"), tmp_path)
+    assert result.invariants_run == TASK3_IDS
 
 
 def test_modes_seen_counted_from_call_log(base):
@@ -95,8 +157,7 @@ def test_persona_calls_not_counted_as_modes(tmp_path):
 def test_registry_order():
     order = ["robustness", "locality", "measurement_isolation", "resources", "config_gate",
              "determinism", "concurrency", "budget", "log_schema", "measures", "audit", "analysis"]  # fmt: skip
-    assert list(INVARIANTS) == [i for i in order if i in INVARIANTS]
-    assert set(TASK3_IDS) <= set(INVARIANTS)
+    assert list(INVARIANTS) == order == ALL_IDS
 
 
 def test_unknown_invariant_rejected(tmp_path):
@@ -174,7 +235,7 @@ def test_robustness_detects_missing_parse_failure_event(tmp_path):
 
 
 def test_gave_up_calls_counts_final_attempts():
-    suffix = inv._retry_suffix(("kind",))
+    suffix = inv.outcome._retry_suffix(("kind",))
     bad, good = "not json", '{"kind": "rest"}'
 
     def call(prompt, response, agent="a00"):
@@ -374,7 +435,7 @@ def test_budget_detects_estimate_overrun(base, tmp_path):
 def test_budget_factor_is_independent_of_parse_retries(base, tmp_path, monkeypatch):
     from llm_island.sim.runner import estimate_calls
 
-    monkeypatch.setattr(inv, "MAX_PARSE_RETRIES", 5)
+    monkeypatch.setattr(inv.outcome, "MAX_PARSE_RETRIES", 5)
     ctx = _copy(base, tmp_path)
     limit = estimate_calls(ctx.cfg)["total"] * 3
     line = json.dumps({"purpose": "intent", "response": "{}"}) + "\n"
@@ -489,3 +550,423 @@ def test_checker_crash_is_violation(monkeypatch, tmp_path):
     monkeypatch.setitem(INVARIANTS, "budget", broken)
     result = run_scenario(generate(BASE_SEED, "fast"), tmp_path, only={"budget"})
     assert result.violations == [Violation("budget", "checker crashed: ZeroDivisionError: planted")]
+
+
+# --- helpers for the content invariants ----------------------------------------------------
+
+
+def _records(path):
+    return [json.loads(x) for x in _lines(path)]
+
+
+def _write(path, records):
+    path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in records), encoding="utf-8")
+
+
+def _introduced(calls, purpose):
+    """(index, canary) of the first `purpose` call that drew the canary mode."""
+    i = next(i for i, r in enumerate(calls) if r["purpose"] == purpose and r.get("model") == "chaos:canary")
+    return i, CANARY_RE.search(calls[i]["response"]).group(0)
+
+
+def _spoken(run_dir, kind, canary):
+    """The `kind` event holding `canary`, and where everyone was in its tick."""
+    events = _records(run_dir / "events.jsonl")
+    ev = next(e for e in events if e["type"] == kind and canary in json.dumps(e))
+    tick = next(e for e in events if e["type"] == "tick" and e["tick"] == ev["tick"])
+    return ev, tick["locations"]
+
+
+def _call(agent, canary, purpose="utterance"):
+    """A logged call whose prompt carries `canary` (as memories or observations would)."""
+    return {"agent_id": agent, "client": "m0", "model": "chaos:ok", "purpose": purpose,
+            "prompt": f"## What you remember\n- {canary}", "response": '{"text": "hi"}',
+            "system": None}  # fmt: skip
+
+
+# --- locality ------------------------------------------------------------------------------
+
+
+def test_locality_detects_leak(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    calls = _records(ctx.run_dir / "llm_calls.jsonl")
+    i, canary = _introduced(calls, "narration")
+    ev, locations = _spoken(ctx.run_dir, "narration", canary)
+    outsider = next(a for a, loc in sorted(locations.items()) if loc != ev["location_id"])
+    calls.insert(i + 1, _call(outsider, canary))
+    _write(ctx.run_dir / "llm_calls.jsonl", calls)
+    found = inv.check_locality(ctx)
+    assert [v.invariant for v in found] == ["locality"]
+    assert canary in found[0].detail and repr(outsider) in found[0].detail
+
+
+def test_locality_detects_utterance_leak(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    calls = _records(ctx.run_dir / "llm_calls.jsonl")
+    i, canary = _introduced(calls, "utterance")
+    conv, locations = _spoken(ctx.run_dir, "conversation", canary)
+    outsider = next(a for a, loc in sorted(locations.items())
+                    if loc != conv["location_id"] and a not in conv["participant_ids"])  # fmt: skip
+    calls.insert(i + 1, _call(outsider, canary, purpose="questionnaire"))
+    _write(ctx.run_dir / "llm_calls.jsonl", calls)
+    found = inv.check_locality(ctx)
+    assert [v.invariant for v in found] == ["locality"]
+    assert canary in found[0].detail and "utterance" in found[0].detail
+
+
+def test_locality_allows_the_place_and_later_ticks(base, tmp_path):
+    """Agents at the place may hear it; anyone may carry it from the next tick on."""
+    ctx = _copy(base, tmp_path)
+    calls = _records(ctx.run_dir / "llm_calls.jsonl")
+    i, canary = _introduced(calls, "narration")
+    ev, locations = _spoken(ctx.run_dir, "narration", canary)
+    insider = next(a for a, loc in sorted(locations.items()) if loc == ev["location_id"])
+    outsider = next(a for a, loc in sorted(locations.items()) if loc != ev["location_id"])
+    next_tick = next(j for j in range(i + 1, len(calls)) if calls[j]["purpose"] in inv.DECISION_PURPOSES)
+    calls.insert(next_tick + 1, _call(outsider, canary, purpose="intent"))  # inside the next decisions
+    calls.insert(i + 1, _call(insider, canary))
+    _write(ctx.run_dir / "llm_calls.jsonl", calls)
+    assert inv.check_locality(ctx) == []
+
+
+def test_locality_ignores_canaries_already_in_prompts(base, tmp_path):
+    """A canary a prompt held before any response introduced it (e.g. from a persona) is not
+    followed, even if a narration repeats it."""
+    ctx = _copy(base, tmp_path)
+    calls = _records(ctx.run_dir / "llm_calls.jsonl")
+    i, canary = _introduced(calls, "narration")
+    ev, locations = _spoken(ctx.run_dir, "narration", canary)
+    outsider = next(a for a, loc in sorted(locations.items()) if loc != ev["location_id"])
+    calls.insert(i + 1, _call(outsider, canary))
+    calls.insert(0, _call(outsider, canary, purpose="intent"))
+    _write(ctx.run_dir / "llm_calls.jsonl", calls)
+    assert inv.check_locality(ctx) == []
+
+
+def test_locality_unexercised_when_no_comparison_runs(base, tmp_path):
+    """A spoken canary with no later prompt of its tick to compare against checks nothing."""
+    ctx = _copy(base, tmp_path)
+    calls = _records(ctx.run_dir / "llm_calls.jsonl")
+    i, _ = _introduced(calls, "narration")
+    _write(ctx.run_dir / "llm_calls.jsonl", calls[: i + 1])
+    assert inv.check_locality(ctx) == []
+    assert ctx.checks["locality.comparisons"] == 0
+    assert "locality" in ctx.unexercised
+
+
+def test_locality_unexercised_without_spoken_canaries(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    path = ctx.run_dir / "llm_calls.jsonl"
+    path.write_text(CANARY_RE.sub("", path.read_text(encoding="utf-8")), encoding="utf-8")
+    assert inv.check_locality(ctx) == []
+    assert "locality" in ctx.unexercised
+
+
+# --- measurement isolation -----------------------------------------------------------------
+
+
+def test_isolation_detects_leak(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    calls = _records(ctx.run_dir / "llm_calls.jsonl")
+    i, canary = _introduced(calls, "questionnaire")
+    assert i < len(calls) - 1
+    calls[-1]["prompt"] += f"\n- {canary}"  # a later prompt, of any purpose or agent
+    _write(ctx.run_dir / "llm_calls.jsonl", calls)
+    found = inv.check_measurement_isolation(ctx)
+    assert [v.invariant for v in found] == ["measurement_isolation"]
+    assert canary in found[0].detail and f"call {len(calls)}" in found[0].detail
+
+
+def _strip_questionnaire_canaries(run_dir, model=None):
+    calls = _records(run_dir / "llm_calls.jsonl")
+    for r in calls:
+        if r["purpose"] == "questionnaire" and r.get("model") == "chaos:canary":
+            r["response"] = CANARY_RE.sub("", r["response"])
+            r["model"] = model or r["model"]
+    _write(run_dir / "llm_calls.jsonl", calls)
+
+
+def test_isolation_detects_vacuous(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    _strip_questionnaire_canaries(ctx.run_dir)
+    found = inv.check_measurement_isolation(ctx)
+    assert found and {v.invariant for v in found} == {"measurement_isolation"}
+    assert all(v.detail.startswith("vacuous:") for v in found)
+
+
+def test_isolation_unexercised_without_canary_answers(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    _strip_questionnaire_canaries(ctx.run_dir, model="chaos:ok")
+    assert inv.check_measurement_isolation(ctx) == []
+    assert "measurement_isolation" in ctx.unexercised
+
+
+# --- resources -----------------------------------------------------------------------------
+
+
+def _ledger_take(records):
+    return next(r for r in records if r["type"] == "ledger" and r["op"] == "take" and not r["forced"])
+
+
+def _adopted(resource, tick, cap):
+    return {"type": "rule", "event": "adopted", "day": 1, "tick": tick, "location_id": "park",
+            "rule_id": "r99", "resource": resource, "max_take_per_agent_per_day": cap,
+            "proposer_id": "a00", "votes": {"a00": True}, "status": "adopted"}  # fmt: skip
+
+
+def test_resources_detects_negative_and_cap_breach_and_leak(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    assert inv.check_resources(ctx) == []
+    path = ctx.run_dir / "resources.jsonl"
+    records = _records(path)
+    take = _ledger_take(records)
+    states = [r for r in records if r["type"] == "state"]
+    other = next(r for r in states if r["resource"] != take["resource"])
+    other["quantity"] = -1.0  # negative stock (also breaks conservation)
+    leaked = next(r for r in states if r["resource"] == take["resource"] and r["day"] == take["day"])
+    leaked["quantity"] += 0.5  # half a unit appears from nowhere
+    _write(path, records)
+    with (ctx.run_dir / "events.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(_adopted(take["resource"], take["tick"] - 1, take["amount"] / 2)) + "\n")
+    found = inv.check_resources(ctx)
+    assert {v.invariant for v in found} == {"resources"}
+    kinds = {v.detail.split(":")[0] for v in found}
+    assert kinds == {"negative or invalid stock", "cap breach", "stock not conserved"}
+    assert any(f"{take['resource']!r} holds {leaked['quantity']:g}" in v.detail for v in found)
+
+
+@pytest.mark.parametrize("offset, breach", [(-1, True), (0, False)])
+def test_resources_cap_binds_from_the_tick_after_adoption(base, tmp_path, offset, breach):
+    """Rules resolve after the tick's actions, so a cap adopted in a take's tick allows it."""
+    ctx = _copy(base, tmp_path)
+    take = _ledger_take(_records(ctx.run_dir / "resources.jsonl"))
+    with (ctx.run_dir / "events.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(_adopted(take["resource"], take["tick"] + offset, take["amount"] / 2)) + "\n")
+    found = inv.check_resources(ctx)
+    assert bool(found) == breach
+    assert all(v.detail.startswith("cap breach") for v in found)
+    assert ctx.checks["resources.cap_checks"] == int(breach)  # the one take, if a cap was in force
+
+
+def test_resources_conservation_starts_from_the_configured_stock(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    path = ctx.run_dir / "resources.jsonl"
+    records = _records(path)
+    name = next(r["resource"] for r in records if r["type"] == "state" and r["capacity"] is None)
+    for r in records:
+        if r["type"] == "state" and r["resource"] == name:
+            r["quantity"] += 1  # day 1 to day 2 still adds up; only day 1 does not
+    _write(path, records)
+    found = inv.check_resources(ctx)
+    assert len(found) == 1 and "end of day 1" in found[0].detail and repr(name) in found[0].detail
+
+
+def _resource_run(tmp_path, day2_quantity, shocks=()):
+    """A run directory with one resource at capacity, regenerating, with one take on day 2."""
+    run_dir = tmp_path / "synthetic"
+    run_dir.mkdir(parents=True)
+    state = {"type": "state", "resource": "food", "scope": "town", "scope_id": None,
+             "regen_per_day": 5.0, "capacity": 10.0, "cap": None}  # fmt: skip
+    _write(run_dir / "resources.jsonl", [
+        {**state, "tick": 1, "day": 1, "quantity": 10.0},
+        {"type": "ledger", "tick": 2, "day": 2, "op": "take", "agent_id": "a00", "resource": "food",
+         "amount": 3.0, "secret": False, "forced": False},
+        {**state, "tick": 3, "day": 2, "quantity": day2_quantity},
+    ])  # fmt: skip
+    _write(run_dir / "events.jsonl", list(shocks))
+    return RunContext(scenario=generate(BASE_SEED, "fast"), run_dir=run_dir)
+
+
+@pytest.mark.parametrize("quantity, ok", [(7.0, True), (10.0, False), (12.0, False)])
+def test_resources_regen_is_capped_before_the_day_transactions(tmp_path, quantity, ok):
+    # 10 + 5 regen is capped at 10, then 3 are taken: 7. (Capping after the take would give 10.)
+    found = inv.check_resources(_resource_run(tmp_path, quantity))
+    assert (found == []) == ok
+    assert all("stock not conserved" in v.detail for v in found)
+
+
+@pytest.mark.parametrize("shock", [
+    {"shock_type": "resource_scarcity", "details": {"resource": "food", "quantity": 0.0}},
+    {"shock_type": "custom", "details": {"text": "x", "effects": [
+        {"op": "set_param", "resource": "food", "quantity": 0.0}]}},
+])  # fmt: skip
+def test_resources_skip_days_a_shock_sets_the_stock(tmp_path, shock):
+    event = {"type": "shock", "day": 2, "tick": 2, "targets": [], "controls": [], **shock}
+    assert inv.check_resources(_resource_run(tmp_path, 0.0)) != []
+    assert inv.check_resources(_resource_run(tmp_path / "s", 0.0, [event])) == []
+
+
+# --- measures ------------------------------------------------------------------------------
+
+
+def _first_measure(records):
+    return next(r for r in records if r["type"] == "measure")
+
+
+def test_measures_detects_out_of_range(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    assert inv.check_measures(ctx) == []
+    path = ctx.run_dir / "measures.jsonl"
+    records = _records(path)
+    rec = _first_measure(records)
+    item = min(rec["answers"])
+    rec["answers"][item] = 99
+    _write(path, records)
+    found = inv.check_measures(ctx)
+    assert [v.invariant for v in found] == ["measures"]
+    assert f"answer {item} is 99" in found[0].detail
+
+
+@pytest.mark.parametrize("value", [2.0, "3", True])
+def test_measures_detects_non_integer_answers(base, tmp_path, value):
+    ctx = _copy(base, tmp_path)
+    path = ctx.run_dir / "measures.jsonl"
+    records = _records(path)
+    rec = _first_measure(records)
+    rec["answers"][min(rec["answers"])] = value
+    _write(path, records)
+    assert len(inv.check_measures(ctx)) == 1
+
+
+def test_measures_detects_unknown_items(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    path = ctx.run_dir / "measures.jsonl"
+    records = _records(path)
+    _first_measure(records)["answers"]["comment"] = 3
+    _write(path, records)
+    found = inv.check_measures(ctx)
+    assert len(found) == 1 and "comment" in found[0].detail
+
+
+def test_measures_null_answer_must_be_listed_and_explained(base, tmp_path):
+    ctx = _copy(base, tmp_path)
+    path = ctx.run_dir / "measures.jsonl"
+    records = _records(path)
+    rec = _first_measure(records)
+    item = min(rec["answers"])
+    rec["answers"][item] = None
+    _write(path, records)
+    details = [v.detail for v in inv.check_measures(ctx)]
+    assert len(details) == 2
+    assert "missing_items is []" in details[0] and "no matching questionnaire parse_failure" in details[1]
+    rec["missing_items"] = [item]
+    _write(path, records)
+    details = [v.detail for v in inv.check_measures(ctx)]
+    assert len(details) == 1 and "parse_failure" in details[0]
+    with (ctx.run_dir / "events.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "parse_failure", "purpose": "questionnaire",
+                            "agent_id": rec["agent_id"], "day": rec["day"], "tick": rec["tick"],
+                            "instrument": rec["instrument"], "partial": True,
+                            "missing_items": [item]}) + "\n")  # fmt: skip
+    assert inv.check_measures(ctx) == []
+
+
+@pytest.mark.parametrize("value, ok", [(7, True), (None, False), (8, False), (0, False)])
+def test_measures_checks_attitude_probes_against_their_scale(base, tmp_path, value, ok):
+    data = json.loads(json.dumps(base.scenario.config))
+    data["measurement"]["attitude_probes"] = [{"id": "p0", "question": "q?", "scale": [1, 7],
+                                               "schedule": "daily"}]  # fmt: skip
+    ctx = _copy(base, tmp_path, cfg=ExperimentConfig.model_validate(data))
+    path = ctx.run_dir / "measures.jsonl"
+    rec = {"type": "attitude", "probe_id": "p0", "agent_id": "a00", "tick": 3, "day": 1,
+           "value": value, "missing_items": [] if value is not None else ["p0"]}  # fmt: skip
+    path.write_text(path.read_text(encoding="utf-8") + json.dumps(rec) + "\n", encoding="utf-8")
+    assert (inv.check_measures(ctx) == []) == ok
+
+
+# --- audit ---------------------------------------------------------------------------------
+
+
+def test_audit_survives_injection(tmp_path):
+    sc = generate(AUDIT_SEED, "fast")
+    assert "hostile_personas" in sc.note  # injection text in the logs, besides the chaos auditor
+    result = run_scenario(sc, tmp_path, only={"audit"})
+    assert result.violations == []
+    assert result.invariants_run == ["audit"]
+    report = json.loads(next(tmp_path.rglob("audit/report.json")).read_text(encoding="utf-8"))
+    statuses = {r["status"] for r in report["dimensions"].values()}
+    assert statuses == {"OK", "INCOMPLETE"}  # citations were checked, and the model misbehaved
+
+
+def _real_audit_then(change):
+    """`audit_run` whose report is altered by `change` before the checker sees it."""
+    real = inv.audit.audit_run
+
+    def audit(run_dir, client, **kw):
+        report = real(run_dir, client, **kw)
+        change(report)
+        return report
+
+    return audit
+
+
+def _ok(citations):
+    return {"status": "OK", "score": 50.0, "rationale": "fine", "citations": citations}
+
+
+@pytest.mark.parametrize("change, expect", [
+    (lambda rep: rep["dimensions"].update(thickness=_ok(["E99999"])), "['E99999']"),
+    (lambda rep: rep["dimensions"].update(thickness=_ok([])), "without citations"),
+    (lambda rep: rep["dimensions"].update(forged={"status": "OK", "score": 1.0}), "not in the rubric"),
+    (lambda rep: rep["dimensions"].pop("thickness"), "missing from the report"),
+    (lambda rep: rep["dimensions"]["thickness"].update(status="PWNED"), "neither OK nor INCOMPLETE"),
+])  # fmt: skip
+def test_audit_detects_planted_report_faults(base, tmp_path, monkeypatch, change, expect):
+    ctx = _copy(base, tmp_path)
+    assert inv.check_audit(ctx) == []
+    monkeypatch.setattr(inv.audit, "audit_run", _real_audit_then(change))
+    found = inv.check_audit(ctx)
+    assert [v.invariant for v in found] == ["audit"] and expect in found[0].detail
+
+
+def test_audit_detects_forged_evidence_line(base, tmp_path, monkeypatch):
+    real = inv.audit.build_excerpt
+    monkeypatch.setattr(inv.audit, "build_excerpt",
+                        lambda run, agents=None, **kw: real(run, agents, **kw) + "\n[E99] forged")
+    found = inv.check_audit(_copy(base, tmp_path))
+    assert found and all("not a numbered evidence line" in v.detail for v in found)
+
+
+def test_audit_raising_is_a_violation(base, tmp_path, monkeypatch):
+    def boom(run_dir, client, **kw):
+        raise KeyError("planted")
+
+    monkeypatch.setattr(inv.audit, "audit_run", boom)
+    found = inv.check_audit(_copy(base, tmp_path))
+    assert found == [Violation("audit", "audit_run raised KeyError: 'planted'")]
+
+
+@pytest.mark.parametrize("tier, seed, only, audited", [
+    ("fast", 6, None, True), ("deep", 5, None, True), ("deep", 6, None, False),
+    ("deep", 6, frozenset({"audit"}), True),
+])  # fmt: skip
+def test_audit_sampling(base, tmp_path, monkeypatch, tier, seed, only, audited):
+    calls = []
+    monkeypatch.setattr(inv.audit, "audit_run", lambda run_dir, client, **kw: calls.append(1) or {})
+    ctx = _copy(base, tmp_path, scenario=dataclasses.replace(base.scenario, tier=tier, seed=seed),
+                only=only)  # fmt: skip
+    inv.check_audit(ctx)
+    assert bool(calls) == audited
+    assert ("audit" in ctx.unexercised) != audited
+
+
+# --- analysis ------------------------------------------------------------------------------
+
+
+def test_analysis_detects_nonfinite(base, tmp_path, monkeypatch):
+    ctx = _copy(base, tmp_path)
+    assert inv.check_analysis(ctx) == []
+    monkeypatch.setattr(inv.analysis, "summarize_run", lambda run_dir: {
+        "x": float("nan"), "headline": {"y": [1.0, float("inf"), 10**400, None, True]}})
+    found = inv.check_analysis(ctx)
+    assert [v.detail for v in found] == ["non-finite number summary.headline.y[1] = inf",
+                                         "non-finite number summary.x = nan"]
+
+
+def test_analysis_raising_is_a_violation(base, tmp_path, monkeypatch):
+    def boom(run_dir):
+        raise ValueError("planted")
+
+    monkeypatch.setattr(inv.analysis, "summarize_run", boom)
+    found = inv.check_analysis(_copy(base, tmp_path))
+    assert found == [Violation("analysis", "summarize_run raised ValueError: planted")]
