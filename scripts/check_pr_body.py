@@ -483,6 +483,22 @@ BOT_TITLE = "## **CodeAnt-AI Description**"
 TOP_HEADING = re.compile(r" {0,3}#{1,2}(\s|$)")
 
 
+def _has_top_heading(lines: list[str]) -> bool:
+    """True if a `#` or `##` line appears outside a closed code fence; fails closed on an unclosed fence."""
+    if any(TOP_HEADING.match(line) and not fenced for line, fenced in iter_lines("\n".join(lines))):
+        return True
+    fence = None
+    for line in lines:  # an unclosed fence at the end hides nothing: scan every line instead
+        if fence:
+            if _fence_closes(line, fence):
+                fence = None
+            continue
+        m = FENCE_OPEN.match(line)
+        if m:
+            fence = m.group(1)
+    return fence is not None and any(TOP_HEADING.match(line) for line in lines)
+
+
 def strip_bot_wrapper(text: str) -> tuple[str, str]:
     """Split the wrapper the CodeAnt review bot adds off a description: (author text, stripped tail).
 
@@ -504,7 +520,7 @@ def strip_bot_wrapper(text: str) -> tuple[str, str]:
         while j < len(lines) and not lines[j].strip():
             j += 1
         if j < len(lines) and lines[j] == BOT_TITLE:
-            if not any(TOP_HEADING.match(x) for x in lines[j + 1 :]):
+            if not _has_top_heading(lines[j + 1 :]):
                 lines, tail = lines[:i], lines[i:]
             break
     return "\n".join(lines), "\n".join(tail)

@@ -488,3 +488,17 @@ def test_author_text_reference_image_must_use_https():
     # a reference image inside code is not rendered and not checked
     code = body(Summary=f"{FENCE}\n{REF_IMG}{FENCE}")
     assert checker.check(code, SRC) == []
+
+
+def test_fenced_heading_like_line_in_bot_block_does_not_defeat_stripping():
+    tail = BOT_TAIL + "\n### Example\n```\n## Example\n# comment\n```\n~~~\n## Other\n~~~\n"
+    assert checker.check(wrapped(body(), tail=tail), SRC) == []
+    assert checker.check(body() + tail, SRC) == []
+    # hazards inside the fence are still seen
+    hazard = BOT_TAIL + "\n```\n## Example\n- [ ] hidden\n```\n"
+    assert any("task-list" in p for p in checker.check(body() + hazard, SRC))
+
+
+def test_unclosed_fence_or_unfenced_heading_in_bot_block_still_fails():
+    for tail in (BOT_TAIL + "\n```\n## Example\n", BOT_TAIL + "\n```\nx\n```\n## Example\nx\n", BOT_TAIL + "\n## Example\n"):
+        assert any("Unknown section" in p for p in checker.check(body() + tail, SRC)), tail
