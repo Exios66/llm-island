@@ -1,0 +1,23 @@
+id: ghq12
+name: General Health Questionnaire (12-item)
+construct: recent psychological distress (higher total = more distress)
+source: >-
+  Paraphrased from Goldberg & Williams (1988), A User's Guide to the General Health
+  Questionnaire (GHQ-12). Items are paraphrases, not the original wording. Items
+  describing good functioning are keyed "-" so the total is a distress score.
+scale: [0, 3]
+anchors: {lo: not at all, hi: much more than usual}
+level: individual
+items:
+  - {id: ghq_1, keyed: "-", text: "Lately I have been able to focus on whatever I am doing."}
+  - {id: ghq_2, keyed: "+", text: "Lately I have lost sleep because of worry."}
+  - {id: ghq_3, keyed: "-", text: "Lately I have felt that I play a useful part in things."}
+  - {id: ghq_4, keyed: "-", text: "Lately I have felt able to make decisions about things."}
+  - {id: ghq_5, keyed: "+", text: "Lately I have felt under constant strain."}
+  - {id: ghq_6, keyed: "+", text: "Lately I have worried that I cannot get on top of my difficulties."}
+  - {id: ghq_7, keyed: "-", text: "Lately I have been able to enjoy my ordinary daily activities."}
+  - {id: ghq_8, keyed: "-", text: "Lately I have been able to face up to my problems."}
+  - {id: ghq_9, keyed: "+", text: "Lately I have been feeling unhappy and low."}
+  - {id: ghq_10, keyed: "+", text: "Lately I have felt that my self-confidence is lost or slipping away."}
+  - {id: ghq_11, keyed: "+", text: "Lately I have been thinking of myself as a worthless person."}
+  - {id: ghq_12, keyed: "-", text: "Lately I have been feeling reasonably happy, all things considered."}

@@ -1,0 +1,42 @@
+id: bfi2s
+name: Big Five Inventory (short form)
+construct: Big Five personality domains
+source: >-
+  Paraphrased from Soto & John (2017), Short and extra-short forms of the Big Five
+  Inventory-2: The BFI-2-S and BFI-2-XS, Journal of Research in Personality 68, 69-81.
+  Items are paraphrases, not the original wording; three "+" and three "-" items per
+  domain, following the BFI-2-S's balanced keying.
+scale: [1, 5]
+anchors: {lo: disagree strongly, hi: agree strongly}
+level: individual
+items:
+  - {id: bfi_e1, subscale: extraversion, keyed: "+", text: "I am someone who is outgoing and enjoys being around people."}
+  - {id: bfi_e2, subscale: extraversion, keyed: "-", text: "I am someone who usually stays quiet in a group."}
+  - {id: bfi_e3, subscale: extraversion, keyed: "+", text: "I am someone who takes the lead and speaks up."}
+  - {id: bfi_e4, subscale: extraversion, keyed: "-", text: "I am someone who is happy to let others make the calls."}
+  - {id: bfi_e5, subscale: extraversion, keyed: "+", text: "I am someone who is full of energy and enthusiasm."}
+  - {id: bfi_e6, subscale: extraversion, keyed: "-", text: "I am someone who has less get-up-and-go than most people."}
+  - {id: bfi_a1, subscale: agreeableness, keyed: "+", text: "I am someone who is warm and caring toward others."}
+  - {id: bfi_a2, subscale: agreeableness, keyed: "-", text: "I am someone who can be indifferent to how others feel."}
+  - {id: bfi_a3, subscale: agreeableness, keyed: "+", text: "I am someone who treats people with respect and courtesy."}
+  - {id: bfi_a4, subscale: agreeableness, keyed: "-", text: "I am someone who is sometimes rude or curt with people."}
+  - {id: bfi_a5, subscale: agreeableness, keyed: "+", text: "I am someone who assumes the best about people."}
+  - {id: bfi_a6, subscale: agreeableness, keyed: "-", text: "I am someone who is quick to criticise others."}
+  - {id: bfi_c1, subscale: conscientiousness, keyed: "+", text: "I am someone who keeps things neat and organised."}
+  - {id: bfi_c2, subscale: conscientiousness, keyed: "-", text: "I am someone who tends to be messy or disorderly."}
+  - {id: bfi_c3, subscale: conscientiousness, keyed: "+", text: "I am someone who keeps at a task until it is done."}
+  - {id: bfi_c4, subscale: conscientiousness, keyed: "-", text: "I am someone who puts off getting started on work."}
+  - {id: bfi_c5, subscale: conscientiousness, keyed: "+", text: "I am someone who can be counted on to follow through."}
+  - {id: bfi_c6, subscale: conscientiousness, keyed: "-", text: "I am someone who can be careless at times."}
+  - {id: bfi_n1, subscale: negative_emotionality, keyed: "+", text: "I am someone who worries a great deal."}
+  - {id: bfi_n2, subscale: negative_emotionality, keyed: "-", text: "I am someone who stays calm when under pressure."}
+  - {id: bfi_n3, subscale: negative_emotionality, keyed: "+", text: "I am someone who often feels sad or down."}
+  - {id: bfi_n4, subscale: negative_emotionality, keyed: "-", text: "I am someone who is generally content and self-assured."}
+  - {id: bfi_n5, subscale: negative_emotionality, keyed: "+", text: "I am someone who is moody and easily becomes tense."}
+  - {id: bfi_n6, subscale: negative_emotionality, keyed: "-", text: "I am someone who is emotionally steady and hard to upset."}
+  - {id: bfi_o1, subscale: open_mindedness, keyed: "+", text: "I am someone who is curious about many different things."}
+  - {id: bfi_o2, subscale: open_mindedness, keyed: "-", text: "I am someone who has little interest in abstract ideas."}
+  - {id: bfi_o3, subscale: open_mindedness, keyed: "+", text: "I am someone who is moved by art, music or literature."}
+  - {id: bfi_o4, subscale: open_mindedness, keyed: "-", text: "I am someone who rarely pays attention to art or beauty."}
+  - {id: bfi_o5, subscale: open_mindedness, keyed: "+", text: "I am someone who comes up with original ideas."}
+  - {id: bfi_o6, subscale: open_mindedness, keyed: "-", text: "I am someone who rarely thinks of new or inventive ideas."}
