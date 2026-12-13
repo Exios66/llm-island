@@ -28,7 +28,11 @@ llm-island = "llm_island.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/llm_island"]
-include = ["src/llm_island/**/*.py", "src/llm_island/**/*.txt", "src/llm_island/**/*.yaml"]
+include = [
+  "src/llm_island/**/*.py", "src/llm_island/**/*.txt", "src/llm_island/**/*.yaml",
+  "src/llm_island/**/*.js", "src/llm_island/**/*.css", "src/llm_island/**/*.html",
+  "src/llm_island/viz/vendor/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
