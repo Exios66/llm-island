@@ -557,3 +557,39 @@ def test_pressed_buttons_text_contrast():
             for k, v in re.findall(r"(?<![-\w])([\w-]+):\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3})\b", rule.group(1))}  # fmt: skip
     assert _contrast(decl["color"], decl["background"]) >= 4.5, decl
     assert _contrast("#ffffff", "#2e9e4a") < 4.5  # the colour it replaced did not
+
+
+# 2,000 agents nowhere at tick 0, all arriving at one place at tick 1, then staying at tick 2.
+_ARRIVAL_CHECK = _AGENTS_CHECK.split("import(pathToFileURL")[0] + r"""
+import(pathToFileURL(three).href).then((THREE) => {
+  const n = 2000;
+  const ticks = [{ t: 0, loc: new Array(n).fill(null) }, { t: 1, loc: new Array(n).fill("p") }, { t: 2, loc: new Array(n).fill("p") }];
+  VIZ.world = { scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(45, 1, 0.5, 1200),
+                renderer: { domElement: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) } } };
+  VIZ.state = { tick: 0, phase: 1 };
+  VIZ.frameHooks = [];
+  VIZ.requestRender = () => {};
+  VIZ.modules[0](THREE, { agents: agentsOf(n), ticks, layout });
+  const key = (p) => p[0].toFixed(6) + "," + p[2].toFixed(6);
+  const slots = new Set(Array.from({ length: n }, (_, k) => key(VIZ.slotWorld("p", k, n))));
+  const at = (i) => Array.from({ length: n }, (_, a) => VIZ.agentPositionAt(a, i, 1));
+  const one = at(1), two = at(2);
+  console.log(JSON.stringify({
+    probes: window.vizTest.slotProbes(),
+    dense: one.every((p) => p && slots.has(key(p))) && new Set(one.map(key)).size === n,
+    kept: one.every((p, a) => key(p) === key(two[a])),
+    order: [0, 1, n - 1].map((a) => key(one[a]) === key(VIZ.slotWorld("p", a, n))),
+  }));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_big_simultaneous_arrival_takes_dense_slots_in_linear_time(tmp_path):
+    """2,000 agents arriving at one place in one tick take slots 0..1999 (agent a slot a, no gap)
+    in one pass: the free-slot search resumes where the last arrival stopped, so the probes are
+    linear in the crowd (from slot 0 each time they would be about n^2 / 2 = 2,000,000)."""
+    out = _run_agents_check(tmp_path, _ARRIVAL_CHECK)
+    assert out["dense"] is True and out["order"] == [True, True, True]
+    assert out["kept"] is True  # staying at tick 2: the same slots
+    assert out["probes"] <= 2 * 2000, out["probes"]

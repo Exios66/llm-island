@@ -131,6 +131,7 @@
     // standing there moves when others come or go. All of it from the digest alone, once.
     const slotIndex = []; // per tick: each agent's slot index at its location, or null
     const slotCount = new Map(); // location id -> the slots its rings are laid out for
+    let slotProbes = 0; // free-slot checks made by the pass (for the tests)
     {
       let before = new Array(n).fill(null);
       let beforeLoc = new Array(n).fill(null);
@@ -145,12 +146,21 @@
           slotCount.set(locs[a], Math.max(slotCount.get(locs[a]) || 0, k + 1));
         };
         for (let a = 0; a < n; a++) if (locs[a] !== null && locs[a] === beforeLoc[a]) take(a, before[a]);
+        // Arrivals in index order: each takes the lowest free slot. Every slot below the last one
+        // given out at a place is taken by then, so the search there resumes from the slot after
+        // it (a per-place cursor): linear in the crowd per tick, not quadratic.
+        const cursor = new Map(); // location id -> the lowest slot not yet known to be taken
         for (let a = 0; a < n; a++) {
           if (locs[a] === null || index[a] !== null) continue;
           const taken = used.get(locs[a]) || new Set();
-          let k = 0;
-          while (taken.has(k)) k++;
+          let k = cursor.get(locs[a]) || 0;
+          slotProbes++;
+          while (taken.has(k)) {
+            k++;
+            slotProbes++;
+          }
           take(a, k);
+          cursor.set(locs[a], k + 1);
         }
         slotIndex.push(index);
         before = index;
@@ -445,6 +455,7 @@
     test.agentScreen = (a) => VIZ.agentScreen(a);
     test.labelTextureSize = () => (sprites.length ? [sprites[0].material.map.image.width, sprites[0].material.map.image.height] : null);
     test.slotCacheSize = () => slotCache.size;
+    test.slotProbes = () => slotProbes;
 
     // Each frame: place every sprite; on a tick change, re-tint. Ask for a render when anything moved.
     let tinted = null;
