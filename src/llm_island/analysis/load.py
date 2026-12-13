@@ -14,7 +14,7 @@ NEGATIVE_AFFECT = ("anger", "disgust", "fear", "anxiety", "sadness", "loneliness
 POSITIVE_AFFECT = ("relaxation", "happiness", "desire")
 
 MEASURE_COLUMNS = ["agent_id", "day", "tick", "instrument", "level", "scope", "group_id",
-                   "target_id", "score_name", "value"]
+                   "former_member", "target_id", "score_name", "value"]
 ATTITUDE_COLUMNS = ["agent_id", "day", "tick", "probe_id", "value"]
 TONE_COLUMNS = ["conversation_id", "tick", "day", "location_id", "speaker", "speaker_id",
                 "listeners", "label", "valence", "blame", "gossip_about", "exclusion",
@@ -35,6 +35,7 @@ class RunData:
     shock_events: list[dict]
     shock_targets: set[str]
     excluded_agents: set[str]
+    shocked_cohort: set[str] = field(default_factory=set)
     agents: list[str] = field(default_factory=list)
 
 
@@ -68,7 +69,7 @@ def measures_to_long(records: list[dict]) -> pd.DataFrame:
         base = {"agent_id": r.get("agent_id"), "day": r.get("day"), "tick": r.get("tick"),
                 "instrument": r.get("instrument"), "level": r.get("level"),
                 "scope": r.get("group_scope"), "group_id": r.get("group_id"),
-                "target_id": r.get("target_id")}
+                "former_member": r.get("former_member"), "target_id": r.get("target_id")}
         scores = r.get("scores") or {}
         for name, value in scores.items():
             if value is None:
@@ -83,6 +84,25 @@ def measures_to_long(records: list[dict]) -> pd.DataFrame:
     df = _frame(rows, MEASURE_COLUMNS)
     df["value"] = pd.to_numeric(df["value"])
     return df
+
+
+_FOCAL_AGENT = ("exclusion", "leader_change", "betrayal")
+
+
+def shock_cohort(event: dict) -> list[str]:
+    """The agents a shock event is about: the "shocked" cohort compared with controls.
+
+    exclusion: the excluded agent; leader_change: the new leader; betrayal: the betrayer;
+    rumour: its subject (`details.about`; nobody if it has none); job_loss, mugging,
+    resource_scarcity and custom: the targeted agents.
+    """
+    kind = event.get("shock_type")
+    details = event.get("details") or {}
+    if kind in _FOCAL_AGENT:
+        return [details["agent"]] if details.get("agent") else []
+    if kind == "rumour":
+        return [details["about"]] if details.get("about") else []
+    return sorted(event.get("targets") or [])
 
 
 def _structure_groups(structure: dict) -> dict[str, list[str]]:
@@ -119,9 +139,11 @@ def load_run(run_dir: str | Path) -> RunData:
 
     shock_events = [e for e in events_rows if e.get("type") == "shock"]
     shock_targets: set[str] = set()
+    cohort: set[str] = set()
     excluded: set[str] = set()
     for e in shock_events:
         shock_targets |= set(e.get("targets") or [])
+        cohort |= set(shock_cohort(e))
         if e.get("shock_type") == "exclusion" and (e.get("details") or {}).get("agent"):
             excluded.add(e["details"]["agent"])
 
@@ -140,5 +162,6 @@ def load_run(run_dir: str | Path) -> RunData:
         shock_events=shock_events,
         shock_targets=shock_targets,
         excluded_agents=excluded,
+        shocked_cohort=cohort,
         agents=sorted(assignment),
     )

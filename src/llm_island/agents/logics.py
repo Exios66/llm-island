@@ -82,7 +82,8 @@ class DecisionLogic(ABC):
     @abstractmethod
     def decide(self, agent: Agent, ctx: DecisionContext) -> Intent: ...
 
-    def end_of_day(self, agent: Agent, day: int, tick: int) -> None:
+    def end_of_day(self, agent: Agent, day: int, tick: int) -> str | None:
+        """End-of-day work; returns the day's reflection text if one was written."""
         return None
 
 
@@ -249,7 +250,7 @@ class ESALogic(DecisionLogic):
         )
         return _finish_intent(agent, _call(agent, prompt, "intent", ("kind",)))
 
-    def end_of_day(self, agent: Agent, day: int, tick: int) -> None:
+    def end_of_day(self, agent: Agent, day: int, tick: int) -> str | None:
         entries = [e.text for e in agent.memory.recent(12)]
         data = _call(
             agent,
@@ -264,8 +265,10 @@ class ESALogic(DecisionLogic):
             ("text",),
         )
         text = _text(data)
-        if text:
-            agent.memory.add(tick, f"Journal (day {day}): {text}", importance=0.8, kind="reflection")
+        if not text:
+            return None
+        agent.memory.add(tick, f"Journal (day {day}): {text}", importance=0.8, kind="reflection")
+        return text
 
 
 _LOGICS = {"minimal": MinimalLogic, "rational": RationalLogic, "esa": ESALogic}

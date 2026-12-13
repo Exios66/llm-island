@@ -58,6 +58,8 @@ class SocialStructure:
         self.households = households
         self.workplaces = workplaces
         self.groups = groups
+        # agent id -> scopes they were excluded from, in order (see `exclude_member`)
+        self.former: dict[str, list[tuple[str, str]]] = {}
 
     def _scope(self, scope_kind: str, scope_id: str):
         coll = {"household": self.households, "workplace": self.workplaces,
@@ -85,6 +87,18 @@ class SocialStructure:
             s.member_ids.remove(agent_id)
         if getattr(s, "leader_id", None) == agent_id:
             s.leader_id = s.member_ids[0] if s.member_ids else None
+
+    def exclude_member(self, scope_kind: str, scope_id: str, agent_id: str) -> None:
+        """Remove `agent_id` and remember the scope as one they were excluded from."""
+        self.remove_member(scope_kind, scope_id, agent_id)
+        scopes = self.former.setdefault(agent_id, [])
+        if (scope_kind, scope_id) not in scopes:
+            scopes.append((scope_kind, scope_id))
+
+    def former_groups_of(self, agent_id: str) -> list[tuple[str, str]]:
+        """Scopes `agent_id` was excluded from and has not rejoined."""
+        current = set(self.groups_of(agent_id))
+        return [s for s in self.former.get(agent_id, []) if s not in current]
 
     def add_member(self, scope_kind: str, scope_id: str, agent_id: str) -> None:
         s = self._scope(scope_kind, scope_id)

@@ -72,11 +72,11 @@ llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `a
 
 | Command | What it does |
 |---|---|
-| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition as JSON and writes nothing. Prints each run directory. |
+| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition as JSON and writes nothing. Prints each run directory. A run that fails (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
-| `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: summarises every run below it into `summary.csv` and prints its path and row count. |
+| `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |
-| `llm-island validate CONFIG` | Checks the config (schema, instruments, venues, factors) and prints the conditions. |
+| `llm-island validate CONFIG` | Checks the config (schema, instruments, venues, factors, explicit members and leaders, resource scopes, rumours, and every shock dry-applied to the town's structure) without any LLM call, and prints the conditions. `run` makes the same checks first. |
 
 An invalid config prints `error: <message naming the field>` on stderr and exits with code 2.
 
@@ -101,9 +101,14 @@ metrics to look at.
 
 ## Experiment config reference
 
-All sections of the YAML file. Unknown model profiles, `mix` fractions not summing to 1 (+/-0.01), a
-shock day outside `1..days`, an unknown shock type or instrument, or an unknown factor path all raise
-a `ConfigError` naming the field.
+All sections of the YAML file. Unknown keys (typos such as `shockz:` or `max_turn:`) in any section or
+model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unknown model profiles,
+`mix` fractions not summing to 1 (+/-0.01), a shock day outside `1..days`, an unknown shock type or
+instrument, an unknown factor path or an empty factor value list; the message names the field. (The
+free-form entries of `structure` and `population.personas` are not checked for unknown keys.) Before any
+LLM call, every shock is also dry-applied (in firing order) to the run's structure,
+built from `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys,
+malformed custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
 
 ```yaml
 name: scarcity_demo              # output directory name
@@ -132,7 +137,7 @@ population:
       name: Priya Nair
       age: 34
       occupation: nurse
-      traits: {agreeableness: 0.3, neuroticism: 0.5}   # override sampled axes, range -1..1
+      traits: {agreeableness: 0.3, neuroticism: 0.5}   # override sampled axes (sampled values lie in -1..1; overrides are used as given, not clamped)
       worldview: "..."
       reaction_style: "..."
       formative_memories: ["...", "..."]
@@ -144,6 +149,8 @@ structure:
   groups:                        # voluntary, may overlap; ids g00, g01, ...
     - {name: "Garden Club", kind: club, size: 8, venue: park, meeting_days: [2, 5], meeting_tick: 3,
        members: [a00, a01, a02], leader: a01, norms: "..."}   # `members` overrides `size`/`fraction`
+  # A configured `leader` who was not drawn as a member is added to the members; unknown ids in
+  # `members` or `leader` are a ConfigError.
   # Omit workplaces/groups to get the built-in defaults. venue: town_square, community_centre,
   # clinic, place_of_worship, park, cafe, market. meeting_days: 0 = Monday (day 1 is a Monday).
 
@@ -164,7 +171,8 @@ measurement:
 
 conversation: {max_conversations_per_location: 1, max_participants: 4, max_turns: 6}
 budget: {max_llm_calls: 20000}   # optional; the run stops cleanly with reason budget_exhausted
-rumours: []                      # optional initial rumours; the rumour shock registers its own
+runtime: {concurrency: 1}        # optional; > 1 runs independent LLM calls of a step on that many threads
+rumours: []                      # optional initial rumours [{id, claim, about}]; the rumour shock registers its own
 
 factors:                         # full-factorial sweep: one condition per combination
   logic: [minimal, rational, esa]          # shorthand for population.mix[*].logic
@@ -182,15 +190,26 @@ Notes:
 - **Planted agents**: personas are numbered by order, so `population.personas[0]` is `a00`. Reference
   them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.
   An explicit persona with `worldview` and `formative_memories` costs no persona LLM calls.
-- The persona cache is keyed only on `size` and `persona_seed`; delete the cache file after editing
-  planted personas.
+- The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the
+  instrument profile (name and model) that writes personas; a mismatch regenerates it.
+- **`runtime.concurrency`** (default 1): with N > 1, the agents' decisions of a tick, the per-location
+  narrations and the questionnaires run on N threads. Results are applied and logged in the same order
+  as with 1, so `events.jsonl` and `measures.jsonl` are byte-identical for mock runs (unless the run
+  stops on `budget.max_llm_calls`, where the calls that fit the budget can differ). Only the order of
+  lines in `llm_calls.jsonl` may change. Conversations and everything that changes the world stay
+  sequential.
+- **Movement**: agents follow a schedule (home at the first and last tick of the day, work on workdays,
+  group meetings), but a `move` chosen in one tick takes them there at the next tick, whatever the
+  schedule says.
 
 ## Shock reference
 
 Shocks change the situation (observations, state); they never script behaviour. `targets` is an
 optional selector: `fraction` (random share, using the run seed), `scope: {kind, id}` (a household,
-workplace or group), `agents: [ids]`, `exclude: [ids]`. Everyone not targeted is logged as a control.
-Each shock has `day`, optional `tick` (default 0).
+workplace or group), `agents: [ids]`, `exclude: [ids]` (unknown ids are an error). Everyone not
+targeted is logged as a control. Each shock has `day`, optional `tick` (default 0). For analysis the
+*shocked cohort* is the agent the shock is about where there is one (the excluded agent, the new leader,
+the betrayer, the rumour's subject), else the targets; see `shock_cohort` in `analysis/load.py`.
 
 | Type | `params` | Who observes | What it manipulates |
 |---|---|---|---|
@@ -198,7 +217,7 @@ Each shock has `day`, optional `tick` (default 0).
 | `mugging` | `item` (default `phone`), `place` | Targeted agents | Item removed from their possessions; acute personal event (paper manipulation) |
 | `resource_scarcity` | `resource` (required), `quantity`, `regen_per_day` | Targets among the resource's eligible members | Stock and/or regrowth cut; scarcity becomes public knowledge |
 | `rumour` | `claim` (required), `about` (agent id), `id` | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
-| `exclusion` | `agent`, `scope: {kind, id}` (required), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | Agent removed from the group/workplace; the situation is announced, not the reaction |
+| `exclusion` | `agent`, `scope: {kind, id}` (required), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | Agent removed from the group/workplace and remembered as a former member; the situation is announced, not the reaction |
 | `leader_change` | `agent`, `scope: {kind, id}` (required; not households) | Members of the scope (filtered by `targets`) | Agent added to the scope if absent, installed as leader; members are told |
 | `betrayal` | `agent`, `resource`, `amount` (required) | Targets among the resource's other members (use `targets.agents` for chosen observers) | The agent secretly takes from the resource (forced, secret); observers learn of it |
 | `custom` | `text` (required), `effects: [...]` | Targeted agents | Free-text event plus optional state effects: `{op: set_param, resource, quantity/regen_per_day/capacity}`, `{op: remove_member, scope, agent}`, `{op: set_leader, scope, agent}` |
@@ -207,8 +226,10 @@ Each shock has `day`, optional `tick` (default 0).
 
 Instruments are administered out of world as one questionnaire call per respondent per due
 instrument; answers are logged to `measures.jsonl` and never written to agent memory. Items are
-stored as data in `src/llm_island/measures/data/*.yaml`, each with its source citation. Missing or
-out-of-range answers become `null`; an unparseable reply is also logged as a `parse_failure`.
+stored as data in `src/llm_island/measures/data/*.yaml`, each with its source citation. Answers given as
+whole-number floats or numeric strings are accepted; missing, non-numeric or out-of-range answers become
+`null` and are listed in the record's `missing_items`. Any missing answer logs a `parse_failure` event
+(`partial: true` if the rest of the reply parsed).
 
 | Instrument (`measurement` key) | Construct | Level | Scale | Source |
 |---|---|---|---|---|
@@ -225,8 +246,10 @@ out-of-range answers become `null`; an unparseable reply is also logged as a `pa
 | attitude probe (`attitude_probes`) | A single configured question | individual | configurable | Yours |
 
 Group instruments are asked of each group the respondent belongs to (household, workplace, each
-voluntary group). Sociometric targets are fellow members plus the `sociometric_k` most familiar
-others, capped at `sociometric_max_targets`.
+voluntary group), and also of each group an `exclusion` shock removed them from, so the effect of
+being excluded can be measured; those records carry `former_member: true` (all others `false`).
+Sociometric targets are fellow members plus the `sociometric_k` most familiar others, capped at
+`sociometric_max_targets`.
 
 ## Outputs
 
@@ -236,33 +259,36 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 |---|---|
 | `config.resolved.yaml` | The condition's fully resolved config (used by `audit`) |
 | `personas.json`, `assignment.json`, `structure.json` | Personas; agent -> model/logic/slice; households, workplaces, groups |
-| `events.jsonl` | `run_start`, `tick`, `decision`, `action`, `narration`, `conversation`, `shock` (with `targets`/`controls`), `rule`, `parse_failure`, `run_end` (with `reason`: `completed`, `budget_exhausted` or `error`) |
+| `events.jsonl` | `run_start`, `tick` (everyone's location), `decision`, `action`, `narration`, `conversation`, `shock` (with `targets`/`controls`), `rule`, `reflection` (ESA end-of-day journal), `parse_failure`, `run_end` (with `reason`: `completed`, `budget_exhausted` or `error`, plus `error: "<type>: <message>"` for the last) |
 | `measures.jsonl` | Every questionnaire response with item answers and scores; attitude-probe records |
 | `tone.jsonl` | Per-utterance tone label, valence and flags (blame, gossip, exclusion, support offer, rumour ids) |
 | `resources.jsonl` | Ledger of takes/contributions and daily resource state |
 | `graph/day_XX.json` | Daily snapshot of the relationship graph |
-| `llm_calls.jsonl` | Every simulation call: prompt, response, model, tokens, latency |
+| `llm_calls.jsonl` | Every simulation call: prompt, response, model, tokens, latency; a call that failed after the retries has `error` instead of a response. Line order may vary with `runtime.concurrency` > 1 |
 | `llm_calls_personas.jsonl` | Persona-generation calls (logged apart, not counted in the budget) |
 | `metrics/*.csv`, `metrics/summary.json` | After `analyze`: `network`, `blame`, `ostracism`, `contagion`, `conflict_support`, `rumour_reach`, `belief_convergence`, `resource_behaviour`, `trajectories`, and the headline summary |
 | `audit/report.md`, `audit/report.json`, `audit/llm_calls.jsonl` | After `audit` |
+
+Rerunning into the same run directory overwrites the logs and deletes the old `metrics/` and `audit/`.
 | `runs/<name>/summary.csv` | After `analyze` on the experiment directory: one row per run, headline keys as columns |
 | `runs/<name>/personas.json` | Shared persona cache (unless `persona_cache` is set) |
 
 ## Metrics reference
 
-`metrics/summary.json` holds `headline` (below) plus `n_agents`, `shock_targets`, `excluded_agents`.
-These are the columns of `summary.csv`.
+`metrics/summary.json` holds `headline` (below) plus `n_agents`, `shock_targets` (everyone any shock
+targeted), `shocked_cohort` (see the shock reference) and `excluded_agents`. The headline keys are the
+columns of `summary.csv`. Cohort comparisons (`swls_*`, `trajectories.csv`) use the shocked cohort.
 
 | Headline key | Group phenomenon it indexes |
 |---|---|
-| `net_first_*`, `net_last_*` | Network on the first and last day: `density`, `mean_weighted_degree`, `clustering` (cohesion); `modularity`, `n_communities` (polarization proxy); `within_between_affinity_ratio` (in-group favouritism); `isolates` (social isolation); `reciprocity` |
+| `net_first_*`, `net_last_*` | Network on the first and last day: `density`, `mean_weighted_degree`, `clustering` (cohesion); `modularity`, `n_communities` (polarization proxy); `within_between_affinity_ratio` (in-group favouritism); `isolates` (social isolation); `reciprocity`. The graph starts from the social structure (households, workplaces, groups), so read these as change from day 1, not as levels |
 | `blame_gini` | Scapegoating: concentration of blame across agents (0 = even, near 1 = one target) |
-| `ostracism_ratio_mean` | Ostracism: mean ratio of an agent's daily incoming conversations after vs before the first shock (below 1 = being left out) |
-| `contagion_r`, `contagion_p` | Negative emotional contagion: coupling of next-day negative affect with partners' affect, against a permutation baseline |
-| `hostile_rate`, `supportive_rate` | Conflict vs support: share of hostile and of warm/supportive utterances; per-day and per-location values (with an escalation measure) are in `conflict_support.csv` |
+| `ostracism_ratio_mean` | Ostracism: mean over agents of `after / before`, where each is the number of conversations others started with the agent divided by the number of ticks at which the agent shared a location with at least one other agent (from the per-tick locations), before vs from the first shock day. Below 1 = approached less often for the same chance of being found |
+| `contagion_r`, `contagion_p` | Negative emotional contagion: partial correlation of an agent's negative affect on day d+1 with the mean negative affect of that day-d conversation partners, controlling for the agent's own day-d affect. `p` is two-sided against a null that keeps each agent's own series and swaps the partners for equally many random non-partners measured that day (1000 draws) |
+| `hostile_rate`, `negative_rate`, `supportive_rate` | Conflict vs support: share of utterances labelled hostile, of utterances with negative valence (hostile or dismissive), and of warm/supportive utterances or offers of help; per-day and per-location values (with an escalation measure) are in `conflict_support.csv` |
 | `swls_shocked_pre/post`, `swls_control_pre/post` | Wellbeing of shocked vs control cohorts before and from the first shock day (recovery vs lasting harm) |
 | `rumour_max_reach` | Rumour spread: most agents any rumour reached (per-day curve in `rumour_reach.csv`) |
-| `free_rider_index_mean` | Cooperation: how much agents take relative to what they contribute to shared resources |
+| `free_rider_index_mean` | Cooperation: how much agents take relative to what they contribute to shared resources. Taking has no private payoff in the simulation (nothing is eaten or spent), so this measures symbolic choices, not material self-interest; secret takes are counted apart |
 | `first_shock_day` | Day of the first shock (null if none) |
 | `parse_failures` | Number of unparseable LLM replies that fell back to defaults |
 
@@ -281,11 +307,16 @@ Legible (55+), Performed (35+), Degenerate. The 7 group dimensions (cohesion, mu
 conflict escalation, scapegoating/ostracism, polarization, conformity/groupthink,
 recovery/resilience) measure how strongly a phenomenon is *present*, not its quality. The auditor
 sees a sample of agents (`--sample-agents`, default 10), so it is a screen and not a measurement.
+Its evidence excerpt keeps every shock, all of the sampled agents' lines from a day before to a day
+after each shock, and evenly spaced lines of every other day (if the window around the shocks alone is
+too long, it is thinned and the other days still get up to half the space); decision traces appear as
+`THOUGHT` lines and ESA journal entries as `REFLECTION` lines.
 
 ## Reproducibility
 
 - **Same config + same seed + mock model gives byte-identical `events.jsonl` and `measures.jsonl`.**
-  No wall-clock time is written to those files (latency goes only to `llm_calls.jsonl`).
+  No wall-clock time is written to those files (latency goes only to `llm_calls.jsonl`). This holds
+  for any `runtime.concurrency`.
 - `population.persona_seed` fixes the population: personas, households/workplaces/groups, initial
   relationships and which agents get which model/logic. These are identical across conditions and
   run seeds, so conditions compare like with like.
@@ -303,10 +334,33 @@ LLM calls scale roughly as **agents x ticks x calls per decision** (minimal 1, r
 a daily reflection per ESA agent, one narration call per occupied location per tick, one call per
 conversation turn plus one tone call per conversation, and one questionnaire call per agent per due
 instrument. `llm-island run CONFIG --dry-run` prints an upper-bound estimate per condition
-(first attempts only; retries after parse failures add more). A 20-agent, 10-day, all-ESA town with
-the example measurement schedule is tens of thousands of calls per run, so start with `--seed 1
---condition ...`, fewer agents or days, sparser schedules, a cheaper agent model, or set
-`budget.max_llm_calls`.
+(first attempts only; retries after parse failures add more). A 20-agent, 12-day, all-ESA town with
+the example measurement schedule (`paper_job_loss.yaml`, `logic=esa`) is up to about 18,000 calls per
+run. At one to a few seconds per call that is many hours per run when calls go one at a time, so
+start with `--seed 1 --condition ...`, fewer agents or days, sparser schedules, a cheaper agent model,
+or set `budget.max_llm_calls`, and use `runtime.concurrency` to run the independent calls of each step
+in parallel (bounded by your provider's rate limits; conversations stay sequential). Nothing has been
+tuned for, or tested at, a particular town size beyond the mock tests.
+
+Provider calls are retried on transient errors only (rate limits, timeouts, connection errors, 5xx):
+up to 5 attempts, waiting 2 s doubling to a cap of 60 s, with jitter. The SDKs' own retries are off.
+
+## Modelling choices that shape the results
+
+- **Who talks with whom.** Each tick one seeded permutation of the agents sets the order in which
+  intents are applied (who gets a scarce resource first) and in which conversation partners are
+  sought. At each place an agent who chose to talk with someone present gets that person; otherwise a
+  would-be talker gets their highest-affinity partner; if nobody chose to talk, the highest-affinity
+  pair present talks. This last fallback is built-in homophily: friends keep meeting friends.
+- **What speakers know.** Each utterance prompt holds the speaker's place in town (home, job, groups,
+  shared resources), how they feel, the five memories best cued by the other participants, the place
+  and the last utterance, and what happened around them this tick. Rumours, losses and earlier talks
+  can therefore come up in conversation, and rumours spread only that way.
+- **Rules.** Proposed caps on a shared resource become known to those present when they are
+  proposed or resolved, and then to anyone who shares a place with someone who knows; they are not
+  spread by what is said in conversation.
+- **Taking.** `take` options are offered openly and as secret takes. Taking has no private payoff
+  (nobody eats or spends what they take), so resource behaviour is symbolic.
 
 ## Caveats
 
@@ -319,7 +373,8 @@ the example measurement schedule is tens of thousands of calls per run, so start
 - **The mock model is for testing only.** It exercises every code path deterministically; its
   output carries no psychological meaning.
 - **Short horizons.** Runs span days; phenomena that unfold over weeks (entrenched factions, slow
-  recovery) are out of range. Town size is tuned for 20 to 50 agents in a single process.
+  recovery) are out of range. Large towns cost time and money in proportion to agents x ticks (see
+  Cost); run `--dry-run` first.
 - Metrics such as the ostracism ratio, contagion and belief variance are descriptive and noisy at
   this scale; use several seeds.
 

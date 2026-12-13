@@ -140,6 +140,23 @@ class Budget(_Strict):
     max_llm_calls: int | None = None
 
 
+class RuntimeConfig(_Strict):
+    """How a run executes; never changes what is simulated.
+
+    `concurrency` > 1 runs the independent LLM calls of a step (agents' decisions,
+    per-location narrations, questionnaires) on that many threads; results are applied
+    and logged in the sequential order, so events and measures are unchanged.
+    """
+
+    concurrency: int = 1
+
+    @model_validator(mode="after")
+    def _check(self) -> RuntimeConfig:
+        if self.concurrency < 1:
+            raise ValueError("runtime.concurrency must be >= 1")
+        return self
+
+
 class ExperimentConfig(_Strict):
     name: str
     seeds: list[int]
@@ -156,6 +173,7 @@ class ExperimentConfig(_Strict):
     measurement: MeasurementConfig = MeasurementConfig()
     conversation: ConversationConfig = ConversationConfig()
     budget: Budget = Budget()
+    runtime: RuntimeConfig = RuntimeConfig()
     rumours: list[dict] = []
     factors: dict[str, list] = {}
 
