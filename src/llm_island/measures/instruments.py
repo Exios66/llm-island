@@ -210,11 +210,13 @@ def administer(
     groups: list[tuple[str, str, str]] | None = None,
     targets: list[tuple[str, str]] | None = None,
     max_tokens: int | None = None,
+    former_groups: list[tuple[str, str, str]] | None = None,
 ) -> list[dict]:
     """Ask `agent` one instrument in a single questionnaire call; one record per unit.
 
     Individual instruments yield one record. Group instruments are asked about each
-    `(scope_kind, scope_id, group_name)` in `groups`, dyadic ones about each
+    `(scope_kind, scope_id, group_name)` in `groups` and then in `former_groups` (groups the
+    agent was excluded from; records carry `former_member`), dyadic ones about each
     `(agent_id, name)` in `targets`; items are expanded per unit as `<item_id>@<unit_id>`
     and each unit gets its own record. No units means no call and no records.
 
@@ -222,8 +224,10 @@ def administer(
     or off the scale becomes None and is listed in the record's `missing_items`.
     """
     if instrument.level == "group":
-        units = [(sid, {"group_scope": kind, "group_id": sid}, {"group": gname})
-                 for kind, sid, gname in groups or []]  # fmt: skip
+        units = [(sid, {"group_scope": kind, "group_id": sid, "former_member": former},
+                  {"group": gname})
+                 for former, unit_groups in ((False, groups), (True, former_groups))
+                 for kind, sid, gname in unit_groups or []]  # fmt: skip
     elif instrument.level == "dyadic":
         units = [(tid, {"target_id": tid}, {"target": tname}) for tid, tname in targets or []]
     else:

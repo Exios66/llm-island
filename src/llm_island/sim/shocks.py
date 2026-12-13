@@ -209,7 +209,7 @@ def _exclusion(world: World, shock: ShockConfig, tick: int, rng):
     who = _agent(world, p, "agent", "exclusion")
     kind, sid = _scope(world, p, "exclusion")
     sname = world.scope_name(kind, sid)
-    world.structure.remove_member(kind, sid, who)
+    world.structure.exclude_member(kind, sid, who)
     remaining = world.structure.members(kind, sid)
     targets = select_targets(world, shock.targets, rng, remaining)
     text = p.get("text") or f"{sname.capitalize()} has decided to exclude {world.name(who)}."

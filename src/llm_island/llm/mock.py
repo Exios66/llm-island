@@ -54,6 +54,9 @@ def _after(prompt: str, marker: str) -> list[str]:
 
 
 class MockLLM:
+    """Deterministic test model. Thread-safe: it keeps no state between calls (each reply
+    comes from a generator seeded by the seed, the purpose and the prompt)."""
+
     def __init__(self, name: str, seed: int):
         self.name = name
         self.seed = seed

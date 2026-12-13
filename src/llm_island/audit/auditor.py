@@ -18,6 +18,7 @@ from llm_island.prompts import render
 _REF_LINE_RE = re.compile(r"^\[E(\d+)\]", re.MULTILINE)
 _REF_RE = re.compile(r"^\[?E(\d+)\]?$")
 MIN_PAPER_FOR_COMPOSITE = 6
+AUDIT_MAX_TOKENS = 4096  # room for a score, rationale and citations per dimension
 
 
 def load_rubric() -> dict:
@@ -57,32 +58,34 @@ def _flat(text: object) -> str:
     return " ".join(str(text).split()).replace("## Dimensions", "# Dimensions")
 
 
-def _lines(run: RunData) -> list[tuple[set[str] | None, str]]:
-    """(agents involved or None for always-kept, text) in chronological order."""
+def _lines(run: RunData) -> list[tuple[set[str] | None, int | None, str]]:
+    """(agents involved or None for always-kept, day, text) in chronological order."""
     names = _names(run.run_dir)
     nm = lambda a: names.get(a, a)  # noqa: E731
-    out: list[tuple[set[str] | None, str]] = []
+    out: list[tuple[set[str] | None, int | None, str]] = []
     for ev in read_jsonl(run.run_dir / "events.jsonl"):
         t = ev.get("type")
+        day = ev.get("day") if isinstance(ev.get("day"), int) else None
         when = f"Day {ev.get('day')} tick {ev.get('tick')}"
         if t == "shock":
             tg = ", ".join(nm(a) for a in ev.get("targets") or []) or "nobody"
-            out.append((None, f"{when} SHOCK {ev.get('shock_type')} targets=[{tg}] "
-                              f"details={_flat(json.dumps(ev.get('details'), sort_keys=True))}"))
+            out.append((None, day, f"{when} SHOCK {ev.get('shock_type')} targets=[{tg}] "
+                                   f"details={_flat(json.dumps(ev.get('details'), sort_keys=True))}"))
         elif t == "action":
             a = ev["agent_id"]
             intent = ev.get("intent") or {}
             said = _flat(intent.get("text") or "")
             outcome = "ok" if ev.get("ok") else f"refused ({ev.get('reason')})"
-            out.append(({a}, f"{when} ACTION {nm(a)} at {ev.get('location_id')}: "
-                             f"{_intent_desc(ev)}; says \"{said}\"; outcome={outcome}"))
+            out.append(({a}, day, f"{when} ACTION {nm(a)} at {ev.get('location_id')}: "
+                                  f"{_intent_desc(ev)}; says \"{said}\"; outcome={outcome}"))
         elif t == "conversation":
             ps = set(ev.get("participant_ids") or [])
             for u in ev.get("utterances") or []:
                 s = u.get("speaker_id")
-                out.append((ps | {s}, f"{when} @{ev.get('location_id')} {nm(s)}: {_flat(u.get('text'))}"))
+                out.append((ps | {s}, day,
+                            f"{when} @{ev.get('location_id')} {nm(s)}: {_flat(u.get('text'))}"))
         elif t == "narration":
-            out.append((set(ev.get("present") or []),
+            out.append((set(ev.get("present") or []), day,
                         f"{when} NARRATION @{ev.get('location_id')}: {_flat(ev.get('text'))}"))
         elif t == "decision":
             tr = ev.get("trace") or {}
@@ -96,34 +99,102 @@ def _lines(run: RunData) -> list[tuple[set[str] | None, str]]:
                 parts.append(f"appraisal({ap.get('emotion')}): {_flat(ap['text'])}")
             if parts:
                 a = ev["agent_id"]
-                out.append(({a}, f"{when} REFLECTION {nm(a)}: " + " | ".join(parts)))
+                out.append(({a}, day, f"{when} THOUGHT {nm(a)}: " + " | ".join(parts)))
+        elif t == "reflection":
+            a = ev["agent_id"]
+            out.append(({a}, day, f"{when} REFLECTION {nm(a)}: {_flat(ev.get('text'))}"))
     return out
 
 
+def _downsample(idx: list[int], days: list[int | None], cost: list[int], budget: int) -> list[int]:
+    """Evenly spaced lines of each day, the budget shared equally between days."""
+    by_day: dict[int | None, list[int]] = {}
+    for i in idx:
+        by_day.setdefault(days[i], []).append(i)
+    # Cheapest days first, so what they leave unused goes to the days that follow.
+    order = sorted(by_day, key=lambda d: (sum(cost[i] for i in by_day[d]), str(d)))
+    chosen: list[int] = []
+    left = budget
+    for k, d in enumerate(order):
+        lines = by_day[d]
+        share = left // (len(order) - k)
+        total = sum(cost[i] for i in lines)
+        if total <= share:
+            pick = lines
+        else:
+            m = len(lines) * share // max(total, 1)
+            pick = []
+            while m > 0:
+                pick = [lines[int((j + 0.5) * len(lines) / m)] for j in range(m)]
+                if sum(cost[i] for i in pick) <= share:
+                    break
+                m -= 1
+                pick = []
+        chosen += pick
+        left -= sum(cost[i] for i in pick)
+    return chosen
+
+
+def _select(days: list[int | None], always: list[int], cost: list[int], budget: int) -> set[int]:
+    """Shock lines; then the sampled agents' lines within a day of a shock; then the rest,
+    downsampled evenly per day. If the shock window alone does not fit, the other days are
+    still given up to half of what is left (so the excerpt keeps a before and an after) and
+    the window is downsampled into the remainder."""
+    chosen = set(always)
+    left = max(budget - sum(cost[i] for i in always), 0)
+    shock_days = {days[i] for i in always if days[i] is not None}
+    near = {d + k for d in shock_days for k in (-1, 0, 1)}
+    window = [i for i in range(len(days)) if i not in chosen and days[i] in near]
+    rest = [i for i in range(len(days)) if i not in chosen and days[i] not in near]
+    if sum(cost[i] for i in window) <= left:
+        chosen.update(window)
+        left -= sum(cost[i] for i in window)
+        chosen.update(_downsample(rest, days, cost, left))
+        return chosen
+    picked = _downsample(rest, days, cost, left // 2)
+    chosen.update(picked)
+    chosen.update(_downsample(window, days, cost, left - sum(cost[i] for i in picked)))
+    return chosen
+
+
 def build_excerpt(run: RunData, agent_ids: list[str] | None = None, max_chars: int = 60000) -> str:
+    """Numbered evidence lines `[E<n>]` for the auditor, within about `max_chars`.
+
+    Lines involve the sampled `agent_ids` (all agents if None); shock lines are always
+    kept. When everything does not fit, the sampled agents' lines from a day before to a
+    day after each shock come next, and the remaining budget is filled by evenly spaced
+    lines of every day (see `_select` for a window too large to keep whole). Numbers are
+    those of the full excerpt; gaps are marked.
+    """
     keep = set(agent_ids) if agent_ids is not None else None
-    lines = [_flat(text) for who, text in _lines(run) if keep is None or who is None or who & keep]
-    numbered = [f"[E{i}] {text}" for i, text in enumerate(lines, 1)]
-    if sum(len(x) + 1 for x in numbered) <= max_chars:
+    picked = [(who, day, _flat(text)) for who, day, text in _lines(run)
+              if keep is None or who is None or who & keep]
+    numbered = [f"[E{i}] {text}" for i, (_, _, text) in enumerate(picked, 1)]
+    cost = [len(x) + 1 for x in numbered]
+    if sum(cost) <= max_chars:
         return "\n".join(numbered)
-    half = max_chars // 2
-    head: list[str] = []
-    used = 0
-    for x in numbered:
-        if used + len(x) + 1 > half:
-            break
-        head.append(x)
-        used += len(x) + 1
-    tail: list[str] = []
-    used = 0
-    for x in reversed(numbered[len(head):]):
-        if used + len(x) + 1 > half:
-            break
-        tail.append(x)
-        used += len(x) + 1
-    tail.reverse()
-    omitted = len(numbered) - len(head) - len(tail)
-    return "\n".join(head + [f"[... {omitted} lines omitted ...]"] + tail)
+    days = [day for _, day, _ in picked]
+    always = [i for i, (who, _, _) in enumerate(picked) if who is None]
+    budget = max_chars
+    for _ in range(8):  # shrink the budget until the gap markers fit too
+        chosen = _select(days, always, cost, budget)
+        out: list[str] = []
+        gap = 0
+        for i, line in enumerate(numbered):
+            if i in chosen:
+                if gap:
+                    out.append(f"[... {gap} lines omitted ...]")
+                    gap = 0
+                out.append(line)
+            else:
+                gap += 1
+        if gap:
+            out.append(f"[... {gap} lines omitted ...]")
+        text = "\n".join(out)
+        if len(text) <= max_chars or len(chosen) <= len(always):
+            return text
+        budget -= len(text) - max_chars + 64
+    return text
 
 
 def excerpt_refs(excerpt: str) -> set[str]:
@@ -158,7 +229,8 @@ def _score_set(client: LLMClient, dims: list[dict], excerpt: str) -> dict[str, d
         f"Anchors: 0 = {d['anchors'][0]} 50 = {d['anchors'][50]} 100 = {d['anchors'][100]}"
         for d in dims)
     prompt = render("audit", excerpt=excerpt, dimensions=dim_text)
-    resp = complete_json(client, prompt, purpose="audit", required=("scores",))
+    resp = complete_json(client, prompt, purpose="audit", required=("scores",),
+                         max_tokens=AUDIT_MAX_TOKENS)  # fmt: skip
     if resp is None:
         return {d["id"]: {"status": "INCOMPLETE", "reason": "parse_failure"} for d in dims}
     scores = resp["scores"] if isinstance(resp["scores"], dict) else {}

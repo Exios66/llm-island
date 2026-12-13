@@ -203,3 +203,126 @@ def test_render_template():
     assert render("_test_echo", name="Ada") == "Hello Ada, cost $5.\n"
     with pytest.raises(KeyError):
         render("_test_echo")
+
+
+# --- resilience -----------------------------------------------------------------------
+
+
+class _Status(Exception):
+    def __init__(self, status):
+        super().__init__(f"status {status}")
+        self.status_code = status
+
+
+class RateLimitError(Exception):
+    pass
+
+
+def _flaky(failures):
+    calls = []
+
+    def fn():
+        calls.append(1)
+        if len(calls) <= len(failures):
+            raise failures[len(calls) - 1]
+        return "ok"
+
+    return fn, calls
+
+
+def test_backoff_retries_transient_errors_with_capped_delays():
+    from llm_island.llm import providers
+
+    slept = []
+    fn, calls = _flaky([_Status(429), _Status(503), RateLimitError("slow"), TimeoutError()])
+    assert providers._with_backoff(fn, "prompt", sleep=slept.append) == "ok"
+    assert len(calls) == 5 and len(slept) == 4
+    delays = providers.backoff_delays("prompt")
+    assert slept == delays == providers.backoff_delays("prompt")  # reproducible jitter
+    for k, d in enumerate(delays):
+        base = min(60.0, 2.0 * 2**k)
+        assert 0.5 * base <= d < base
+
+
+def test_backoff_gives_up_after_five_attempts_and_skips_permanent_errors():
+    from llm_island.llm import providers
+
+    slept = []
+    fn, calls = _flaky([_Status(500)] * 9)
+    with pytest.raises(_Status):
+        providers._with_backoff(fn, "p", sleep=slept.append)
+    assert len(calls) == 5 and len(slept) == 4
+    fn, calls = _flaky([_Status(400), _Status(500)])
+    with pytest.raises(_Status, match="400"):
+        providers._with_backoff(fn, "p", sleep=slept.append)
+    assert len(calls) == 1
+    fn, calls = _flaky([ValueError("bad request")])
+    with pytest.raises(ValueError):
+        providers._with_backoff(fn, "p", sleep=slept.append)
+    assert len(calls) == 1
+    assert max(providers.backoff_delays("x" * 50)) < 60.0
+
+
+def test_sdk_retries_disabled(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    seen = {}
+    fake = SimpleNamespace(Anthropic=lambda **kw: seen.setdefault("anthropic", kw),
+                           OpenAI=lambda **kw: seen.setdefault("openai", kw))
+    monkeypatch.setitem(sys.modules, "anthropic", fake)
+    monkeypatch.setitem(sys.modules, "openai", fake)
+    providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m"))
+    providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m"))
+    assert seen["anthropic"]["max_retries"] == 0 and seen["openai"]["max_retries"] == 0
+
+
+class Exploding:
+    name = "boom"
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        raise ConnectionError("network down")
+
+
+def test_call_log_records_failed_calls_and_reraises(tmp_path):
+    log = CallLog(tmp_path / "calls.jsonl", 5)
+    client = log.wrap(Exploding())
+    with pytest.raises(ConnectionError):
+        client.complete("hello", purpose="intent", agent_id="a01")
+    rec = json.loads((tmp_path / "calls.jsonl").read_text())
+    assert rec["error"] == "ConnectionError: network down"
+    assert rec["purpose"] == "intent" and rec["agent_id"] == "a01" and rec["prompt"] == "hello"
+    assert "response" not in rec and log.count == 0  # failures do not use the budget
+
+
+def test_call_log_thread_safe_budget(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    log = CallLog(tmp_path / "calls.jsonl", 50)
+    client = log.wrap(MockLLM("m", 1))
+
+    def call(i):
+        try:
+            client.complete(f"p{i}", purpose="narration")
+            return True
+        except BudgetExhausted:
+            return False
+
+    with ThreadPoolExecutor(8) as pool:
+        ok = list(pool.map(call, range(200)))
+    assert sum(ok) == 50 and log.count == 50
+    lines = (tmp_path / "calls.jsonl").read_text().splitlines()
+    assert len(lines) == 50 and all(json.loads(x)["purpose"] == "narration" for x in lines)
+
+
+def test_mock_same_answers_across_threads():
+    from concurrent.futures import ThreadPoolExecutor
+
+    m = MockLLM("m", 3)
+    prompts = [f"Scale: 1 (a) to 5 (b)\n## Items\n- [q{i}] item" for i in range(40)]
+    seq = [m.complete(p, purpose="questionnaire").text for p in prompts]
+    with ThreadPoolExecutor(8) as pool:
+        par = list(pool.map(lambda p: m.complete(p, purpose="questionnaire").text, prompts))
+    assert par == seq

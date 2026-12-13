@@ -223,7 +223,23 @@ def run_single(
     *,
     factor_values: dict | None = None,
 ) -> Path:
-    """Run one condition with one seed into `<out_dir>/<experiment>/<condition>/seed_<n>`."""
+    """Run one condition with one seed into `<out_dir>/<experiment>/<condition>/seed_<n>`.
+
+    A run that fails part-way is not raised: it ends with a `run_end` event whose `reason`
+    is "error" and whose `error` names the exception (see `run_single_checked`).
+    """
+    return run_single_checked(cfg, condition_name, seed, out_dir, factor_values=factor_values)[0]
+
+
+def run_single_checked(
+    cfg: ExperimentConfig,
+    condition_name: str,
+    seed: int,
+    out_dir: Path,
+    *,
+    factor_values: dict | None = None,
+) -> tuple[Path, str | None]:
+    """Like `run_single`, also returning the error ("<type>: <message>") if the run failed."""
     validate_run_config(cfg)
     exp_dir = Path(out_dir) / cfg.name
     run_dir = exp_dir / condition_name / f"seed_{seed}"
@@ -237,7 +253,8 @@ def run_single(
     logger = RunLogger(run_dir)
     logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
                   "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
-    reason, done = "error", 0
+    reason, done, error = "error", 0, None
+    gm: GameMaster | None = None
     try:
         clients = build_clients(cfg, seed, call_log)
         # Personas come from the instrument model seeded by persona_seed, so the same
@@ -261,10 +278,25 @@ def run_single(
         reason = "completed"
     except BudgetExhausted:
         reason = "budget_exhausted"
+    except Exception as exc:  # noqa: BLE001 - any failure ends this run, not the experiment
+        error = f"{type(exc).__name__}: {exc}"
     finally:
-        logger.event({"type": "run_end", "reason": reason, "ticks_completed": done})
+        if gm is not None:
+            gm.close()
+        end = {"type": "run_end", "reason": reason, "ticks_completed": done}
+        if error is not None:
+            end["error"] = error
+        logger.event(end)
         logger.close()
-    return run_dir
+    return run_dir, error
+
+
+class ExperimentRuns(list):
+    """The run directories of an experiment, in order, plus `failed`: (run_dir, error) pairs."""
+
+    def __init__(self, dirs=(), failed=()):
+        super().__init__(dirs)
+        self.failed: list[tuple[Path, str]] = list(failed)
 
 
 def run_experiment(
@@ -273,8 +305,12 @@ def run_experiment(
     *,
     seeds: list[int] | None = None,
     conditions: list[str] | None = None,
-) -> list[Path]:
-    """Every (condition, seed) run in order; `conditions` selects by name, `seeds` replaces the config's."""
+) -> ExperimentRuns:
+    """Every (condition, seed) run in order; `conditions` selects by name, `seeds` replaces the config's.
+
+    A run that fails is logged as such and the experiment goes on; failures are listed in
+    the result's `failed`.
+    """
     conds = expand_conditions(cfg)
     if conditions is not None:
         known = [c.name for c in conds]
@@ -284,11 +320,15 @@ def run_experiment(
         conds = [c for c in conds if c.name in conditions]
     for c in conds:
         validate_run_config(c.config)
-    dirs = []
+    runs = ExperimentRuns()
     for c in conds:
         for seed in (list(seeds) if seeds is not None else c.config.seeds):
-            dirs.append(run_single(c.config, c.name, seed, out_dir, factor_values=c.factor_values))
-    return dirs
+            run_dir, error = run_single_checked(c.config, c.name, seed, out_dir,
+                                                factor_values=c.factor_values)  # fmt: skip
+            runs.append(run_dir)
+            if error is not None:
+                runs.failed.append((run_dir, error))
+    return runs
 
 
 # --- cost estimate ------------------------------------------------------------------------

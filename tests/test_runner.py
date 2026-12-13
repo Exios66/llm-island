@@ -1,9 +1,15 @@
 import json
+import os
 import re
+from pathlib import Path
 
 import pytest
+import yaml
+from click.testing import CliRunner
 
 from llm_island.agents.intent import Intent
+from llm_island.analysis.summary import summarize_experiment, summarize_run
+from llm_island.cli import main
 from llm_island.agents.logics import DecisionLogic
 from llm_island.config import ConfigError, ExperimentConfig
 from llm_island.llm.base import CallLog, LLMResponse
@@ -709,3 +715,112 @@ def test_utterance_prompt_carries_memory_and_situation(smoke_dict, tmp_path):
         assert "You live at" in prompt.split("## Your place in town\n", 1)[1]
     # peeking does not drain: the observations are still pending for the next decision
     assert all(a.pending_observations for a in gm.world.agents.values())
+
+
+# --- concurrency, failures, stale outputs ------------------------------------------------
+
+
+def test_concurrency_gives_identical_logs(smoke_dict, tmp_path):
+    smoke_dict["population"]["mix"] = [
+        {"fraction": 0.34, "model": "mock", "logic": "minimal"},
+        {"fraction": 0.33, "model": "mock", "logic": "rational"},
+        {"fraction": 0.33, "model": "mock", "logic": "esa"},
+    ]
+    a = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "seq")
+    smoke_dict["runtime"] = {"concurrency": 4}
+    b = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "par")
+    assert events_of(b)[-1]["reason"] == "completed"
+    for f in ("events.jsonl", "measures.jsonl", "tone.jsonl", "resources.jsonl"):
+        assert (a / f).read_bytes() == (b / f).read_bytes(), f
+    calls_a = sorted((a / "llm_calls.jsonl").read_text().splitlines())
+    calls_b = sorted((b / "llm_calls.jsonl").read_text().splitlines())
+    assert calls_a == calls_b  # same calls; only their order in the file may differ
+
+
+def test_concurrency_must_be_positive(smoke_dict):
+    smoke_dict["runtime"] = {"concurrency": 0}
+    with pytest.raises(ConfigError, match="runtime.concurrency"):
+        cfg_of(smoke_dict)
+
+
+class FailsAt:
+    """Wraps a client and raises once the n-th narration call is reached."""
+
+    def __init__(self, inner, n):
+        self.inner, self.n, self.name = inner, n, inner.name
+        self.seen = 0
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        if purpose == "narration":
+            self.seen += 1
+            if self.seen >= self.n:
+                raise RuntimeError("provider exploded")
+        return self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id,
+                                   max_tokens=max_tokens)  # fmt: skip
+
+
+def _failing_clients(monkeypatch, fail_seeds, n=3):
+    from llm_island.sim import runner
+
+    real = runner.build_clients
+
+    def build(cfg, seed, log):
+        clients = real(cfg, seed, log)
+        if seed in fail_seeds:
+            clients = {k: FailsAt(c, n) for k, c in clients.items()}
+        return clients
+
+    monkeypatch.setattr(runner, "build_clients", build)
+
+
+@pytest.mark.parametrize("concurrency", [1, 3])
+def test_run_error_logged_and_experiment_continues(smoke_dict, tmp_path, monkeypatch, concurrency):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    smoke_dict["runtime"] = {"concurrency": concurrency}
+    _failing_clients(monkeypatch, fail_seeds={1})
+    runs = run_experiment(cfg_of(smoke_dict), tmp_path)
+    assert len(runs) == 2
+    bad, good = runs
+    end = events_of(bad)[-1]
+    assert end["type"] == "run_end" and end["reason"] == "error"
+    assert end["error"] == "RuntimeError: provider exploded"
+    assert events_of(good)[-1]["reason"] == "completed"
+    assert runs.failed == [(bad, "RuntimeError: provider exploded")]
+
+
+def test_cli_run_exits_nonzero_when_a_run_fails(tmp_path, monkeypatch):
+    _failing_clients(monkeypatch, fail_seeds={1})
+    config = tmp_path / "c.yaml"
+    raw = yaml.safe_load((Path(__file__).parent / "fixtures" / "smoke.yaml").read_text())
+    raw["days"], raw["shocks"] = 1, []
+    config.write_text(yaml.safe_dump(raw))
+    r = CliRunner().invoke(main, ["run", str(config), "--out", str(tmp_path / "out")])
+    assert r.exit_code == 1
+    assert "1 run(s) failed" in r.output and "RuntimeError: provider exploded" in r.output
+
+
+def test_rerun_clears_stale_metrics_and_audit(smoke_dict, tmp_path):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    summarize_run(run_dir)
+    (run_dir / "audit").mkdir()
+    (run_dir / "audit" / "report.json").write_text("{}")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert not (run_dir / "metrics").exists() and not (run_dir / "audit").exists()
+
+    first = summarize_experiment(tmp_path / "smoke")
+    sj = run_dir / "metrics" / "summary.json"
+    stale = json.loads(sj.read_text())
+    stale["headline"]["blame_gini"] = 123.0
+    sj.write_text(json.dumps(stale))
+    assert summarize_experiment(tmp_path / "smoke")["blame_gini"].tolist() == [123.0]  # fresh
+    assert summarize_experiment(tmp_path / "smoke", force=True)["blame_gini"].tolist() == \
+        first["blame_gini"].tolist()
+    sj.write_text(json.dumps(stale))
+    ev = run_dir / "events.jsonl"
+    os.utime(sj, (ev.stat().st_mtime - 100, ev.stat().st_mtime - 100))
+    assert summarize_experiment(tmp_path / "smoke")["blame_gini"].tolist() == \
+        first["blame_gini"].tolist()  # older than events.jsonl: recomputed

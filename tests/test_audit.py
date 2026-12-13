@@ -77,13 +77,89 @@ def test_excerpt_truncation_keeps_refs_stable(smoke_run_dir):
     run = load_run(smoke_run_dir)
     full = build_excerpt(run)
     short = build_excerpt(run, max_chars=2000)
-    assert len(short) < len(full)
+    assert len(short) <= 2000 < len(full)
     marker = [ln for ln in short.splitlines() if ln.startswith("[... ")]
-    assert len(marker) == 1 and "lines omitted" in marker[0]
+    assert marker and all("lines omitted" in m for m in marker)
+    assert " SHOCK " in short
     full_by_ref = {ln.split("]")[0]: ln for ln in full.splitlines()}
     for ln in short.splitlines():
         if ln.startswith("[E"):
             assert full_by_ref[ln.split("]")[0]] == ln
+
+
+def _synthetic_run(tmp_path, days=20, shock_day=10, agents=("a00", "a01", "a02", "a03")):
+    rows = []
+    for day in range(1, days + 1):
+        for tick in range((day - 1) * 8, day * 8):
+            for a in agents:
+                rows.append({"type": "action", "agent_id": a, "day": day, "tick": tick,
+                             "location_id": "cafe", "kind": "rest", "ok": True,
+                             "intent": {"kind": "rest", "text": f"{a} rests on day {day} " + "z" * 40}})
+            if day == shock_day and tick == (day - 1) * 8 + 4:
+                rows.append({"type": "shock", "shock_type": "mugging", "day": day, "tick": tick,
+                             "targets": ["a01"], "details": {"item": "phone"}})
+        rows.append({"type": "reflection", "agent_id": "a00", "day": day, "tick": day * 8 - 1,
+                     "text": f"journal of day {day}"})
+    d = tmp_path / "long_run"
+    d.mkdir()
+    (d / "events.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    return load_run(d)
+
+
+def test_excerpt_keeps_mid_run_shock_and_its_window(tmp_path):
+    run = _synthetic_run(tmp_path)
+    full = build_excerpt(run, ["a00", "a01"], max_chars=10**9)
+    ex = build_excerpt(run, ["a00", "a01"], max_chars=20000)
+    assert len(ex) <= 20000 < len(full)
+    assert sum(" SHOCK mugging" in ln for ln in ex.splitlines()) == 1
+    lines = [ln for ln in ex.splitlines() if ln.startswith("[E")]
+    by_day = {}
+    for ln in lines:
+        day = int(ln.split("Day ", 1)[1].split()[0])
+        by_day[day] = by_day.get(day, 0) + 1
+    full_by_day = {}
+    for ln in full.splitlines():
+        day = int(ln.split("Day ", 1)[1].split()[0])
+        full_by_day[day] = full_by_day.get(day, 0) + 1
+    for d in (9, 10, 11):  # a day either side of the shock is kept whole
+        assert by_day[d] == full_by_day[d]
+    assert set(by_day) == set(range(1, 21))  # every other day still represented
+    assert max(by_day[d] for d in (1, 5, 15, 20)) - min(by_day[d] for d in (1, 5, 15, 20)) <= 1
+    full_by_ref = {ln.split("]")[0]: ln for ln in full.splitlines()}
+    assert all(full_by_ref[ln.split("]")[0]] == ln for ln in lines)
+    assert "a02 rests" not in ex  # unsampled agents stay out
+
+
+def test_excerpt_keeps_other_days_when_shock_window_overflows(tmp_path):
+    run = _synthetic_run(tmp_path, days=6, shock_day=3)
+    ex = build_excerpt(run, ["a00", "a01"], max_chars=8000)
+    assert len(ex) <= 8000 and " SHOCK mugging" in ex
+    days = [int(ln.split("Day ", 1)[1].split()[0]) for ln in ex.splitlines() if ln.startswith("[E")]
+    window = sum(d in (2, 3, 4) for d in days)
+    assert {1, 5, 6} <= set(days) and window >= len(days) // 2
+
+
+def test_excerpt_labels_reflections_and_thoughts(smoke_run_dir, tmp_path):
+    run = _synthetic_run(tmp_path, days=2, shock_day=1)
+    assert "REFLECTION a00: journal of day 1" in build_excerpt(run)
+    ex = build_excerpt(load_run(smoke_run_dir))
+    assert " THOUGHT " in ex and " REFLECTION " in ex
+    events = [json.loads(x) for x in (smoke_run_dir / "events.jsonl").read_text().splitlines()]
+    refl = [e for e in events if e["type"] == "reflection"]
+    assert refl and set(refl[0]) == {"type", "agent_id", "day", "tick", "text"}
+    assert {e["day"] for e in refl} == {1, 2} and all(e["tick"] % 8 == 7 for e in refl)
+
+
+def test_audit_asks_for_room_to_answer(smoke_run_dir):
+    seen = []
+
+    class Tokens(FakeClient):
+        def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+            seen.append(max_tokens)
+            return super().complete(prompt, purpose=purpose)
+
+    audit_run(smoke_run_dir, Tokens(text="x"))
+    assert seen and set(seen) == {4096}
 
 
 def test_uncited_score_marked_incomplete(smoke_run_dir):
@@ -141,7 +217,8 @@ def test_audit_on_smoke_run_with_mock(smoke_run_dir):
     ex = build_excerpt(load_run(smoke_run_dir))
     assert " ACTION " in ex and " NARRATION " in ex
     assert any(ln.startswith("[E") and "@" in ln and " ACTION " not in ln
-               and " NARRATION " not in ln and " SHOCK " not in ln and " REFLECTION " not in ln
+               and " NARRATION " not in ln and " SHOCK " not in ln and " THOUGHT " not in ln
+               and " REFLECTION " not in ln
                for ln in ex.splitlines())  # utterance line
     assert rep["band"] in {"Inhabited", "Legible", "Performed", "Degenerate"}
     audit_dir = smoke_run_dir / "audit"
