@@ -99,8 +99,9 @@ def _job_loss(world: World, shock: ShockConfig, tick: int, rng):
         world.agents[a].employed = False
         world.structure.remove_member("workplace", w.id, a)
         world.agents[a].observe(
-            tick, f"You received a termination notice from {w.name}: your role has been "
-                  f"replaced by {reason}. Your workplace access has been revoked.",
+            tick, f"You received a termination notice from {w.name}: you have been laid off "
+                  f"and your role has been replaced by {reason}. Your workplace access has been "
+                  f"revoked.",
             IMPORTANCE["job_loss"])
     return targets, {"reason": reason, "workplaces": {a: employer[a].id for a in targets}}
 
