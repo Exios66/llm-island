@@ -497,6 +497,72 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
         assert out[key] == [{"error": webgl}, False, webgl], key
 
 
+# The terrain's walls: only the sides a viewer can see are built. A wall between two cells of the
+# same mesh is inside the solid, hidden behind the top face, but a software renderer would still
+# shade it (overdraw grew with the radius), so it must not exist.
+_TERRAIN_WALLS_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = [];
+  for (const radius of [1, 2, 7, 12, 31]) {
+    const island = VIZ.buildIsland(THREE, { radius });
+    for (const mesh of island.root.getObjectByName("terrain").children) {
+      const pos = mesh.geometry.attributes.position, nor = mesh.geometry.attributes.normal;
+      const cells = new Set(), zWalls = [], xWalls = [];
+      const quads = pos.count / 4;
+      for (let q = 0; q < quads; q++) {
+        const v = [0, 1, 2, 3].map((k) => [pos.getX(q * 4 + k), pos.getY(q * 4 + k), pos.getZ(q * 4 + k)]);
+        const n = [nor.getX(q * 4), nor.getY(q * 4), nor.getZ(q * 4)];
+        const lo = (i) => Math.min(...v.map((p) => p[i])), hi = (i) => Math.max(...v.map((p) => p[i]));
+        if (n[1] === 1) for (let x = lo(0) + 0.5; x < hi(0); x++) cells.add(x + "," + (lo(2) + 0.5));
+        else if (n[2] !== 0) for (let x = lo(0) + 0.5; x < hi(0); x++) zWalls.push(x + "," + (v[0][2] - 0.5 * n[2]) + "," + n[2]);
+        else for (let z = lo(2) + 0.5; z < hi(2); z++) xWalls.push((v[0][0] - 0.5 * n[0]) + "," + z + "," + n[0]);
+      }
+      const want = { z: [], x: [] };
+      for (const key of cells) {
+        const [x, z] = key.split(",").map(Number);
+        for (const s of [-1, 1]) {
+          if (!cells.has(x + "," + (z + s))) want.z.push(x + "," + z + "," + s);
+          if (!cells.has(x + s + "," + z)) want.x.push(x + "," + z + "," + s);
+        }
+      }
+      const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+      out.push({ radius, name: mesh.material.map ? mesh.name : "", cells: cells.size, zWalls: zWalls.length, wantZ: want.z.length,
+                 zOk: same(zWalls, want.z), xOk: same(xWalls, want.x), triangles: mesh.geometry.index.count / 3 });
+    }
+  }
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_terrain_builds_only_the_visible_walls(tmp_path):
+    """scene.js in node with the real three.js: for every terrain mesh the walls built are exactly
+    the cell sides that border no cell of the same mesh (an interior wall is never seen but costs
+    a software renderer one shaded layer per row), and the z walls come to about the shoreline's length."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "walls_check.js"
+    script.write_text(_TERRAIN_WALLS_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    meshes = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert len(meshes) == 10
+    for m in meshes:
+        assert m["zOk"] and m["xOk"], m  # no interior wall, no missing exposed one
+    big = [m for m in meshes if m["radius"] == 31]
+    assert sum(m["zWalls"] for m in big) < 6 * 31 * 4, big  # about the shore's length, not one wall per row and side
+
+
 _SKY_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");

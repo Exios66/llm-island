@@ -249,6 +249,21 @@
       if (front) idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
       else idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
     }
+    // The cells of each row, to leave out the walls between neighbouring rows: such a wall is inside
+    // the solid, never seen, yet a software renderer shades it once per row it overlaps on screen.
+    const rows = new Map();
+    for (const [x0, x1, z] of slabs) {
+      if (!rows.has(z)) rows.set(z, []);
+      rows.get(z).push([x0, x1]);
+    }
+    // The parts of x0..x1 not covered by the slabs of row `z`, as [from, to] cell ranges.
+    function uncovered(x0, x1, z) {
+      let open = [[x0, x1]];
+      for (const [c0, c1] of rows.get(z) || []) {
+        open = open.flatMap(([a, b]) => (c1 < a || c0 > b ? [[a, b]] : [...(a < c0 ? [[a, c0 - 1]] : []), ...(b > c1 ? [[c1 + 1, b]] : [])]));
+      }
+      return open;
+    }
     for (const [x0, x1, z] of slabs) {
       const xa = x0 - 0.5;
       const xb = x1 + 0.5;
@@ -259,8 +274,16 @@
       quad([[xa, T, za], [xa, T, zb], [xb, T, zb], [xb, T, za]], [0, 1, 0], [[xa + 0.5, za + 0.5], [xa + 0.5, zb + 0.5], [xb + 0.5, zb + 0.5], [xb + 0.5, za + 0.5]]);
       quad([[xb, B, za], [xb, T, za], [xb, T, zb], [xb, B, zb]], [1, 0, 0], [[za, B], [za, T], [zb, T], [zb, B]]);
       quad([[xa, B, za], [xa, T, za], [xa, T, zb], [xa, B, zb]], [-1, 0, 0], [[za, B], [za, T], [zb, T], [zb, B]]);
-      quad([[xa, B, zb], [xb, B, zb], [xb, T, zb], [xa, T, zb]], [0, 0, 1], [[xa, B], [xb, B], [xb, T], [xa, T]]);
-      quad([[xa, B, za], [xb, B, za], [xb, T, za], [xa, T, za]], [0, 0, -1], [[xa, B], [xb, B], [xb, T], [xa, T]]);
+      for (const [a, b] of uncovered(x0, x1, z + 1)) {
+        const ya = a - 0.5;
+        const yb = b + 0.5;
+        quad([[ya, B, zb], [yb, B, zb], [yb, T, zb], [ya, T, zb]], [0, 0, 1], [[ya, B], [yb, B], [yb, T], [ya, T]]);
+      }
+      for (const [a, b] of uncovered(x0, x1, z - 1)) {
+        const ya = a - 0.5;
+        const yb = b + 0.5;
+        quad([[ya, B, za], [yb, B, za], [yb, T, za], [ya, T, za]], [0, 0, -1], [[ya, B], [yb, B], [yb, T], [ya, T]]);
+      }
     }
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
