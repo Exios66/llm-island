@@ -1,6 +1,8 @@
 import importlib.util
+import math
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -307,27 +309,55 @@ LINEAR_UNITS = [
 ]
 
 
+# Growing an input LINEAR_GROWTH times costs about LINEAR_GROWTH times as much in a linear scan,
+# and its square (64x) in a quadratic one, such as a regex that backtracks over the rest of the
+# text from every start. A ratio measured within one process does not depend on how loaded the
+# machine is, so small inputs suffice; the limit sits between the two, with room on both sides.
+LINEAR_SMALL, LINEAR_GROWTH = 2_000, 8
+LINEAR_MAX_RATIO = 3 * LINEAR_GROWTH
+
+
+def _unit_text(unit, size, padded):
+    """`unit` repeated to `size` chars; `padded` ends it with a whitespace run an eighth as long."""
+    text = unit * (size // len(unit))
+    return text + " " * (size // 8) + "x" if padded else text
+
+
+def _scan_calls(text):
+    third = text[: len(text) * 3 // 10]
+    return (
+        lambda: checker.collect_media(text),
+        lambda: checker.check("## Evidence\n" + text),
+        lambda: checker.check("## Summary\n" + third + "\n## How it was verified\n" + third + "\n## Checklist\n" + third),
+    )
+
+
+def _fastest(call, reps):
+    best = math.inf
+    for _ in range(reps):
+        start = time.perf_counter()
+        call()
+        best = min(best, time.perf_counter() - start)
+    return best
+
+
+def _growth(unit, padded, reps):
+    """Per scanning call, how many times slower the LINEAR_GROWTH times longer input is (fastest of `reps`)."""
+    small = _scan_calls(_unit_text(unit, LINEAR_SMALL, padded))
+    big = _scan_calls(_unit_text(unit, LINEAR_SMALL * LINEAR_GROWTH, padded))
+    return [_fastest(b, reps) / _fastest(s, reps) for s, b in zip(small, big, strict=True)]
+
+
 @pytest.mark.parametrize("unit", LINEAR_UNITS, ids=[repr(u) for u in LINEAR_UNITS])
 def test_scanning_is_linear(unit):
-    import time
-
-    text = unit * (200_000 // len(unit))
-    for pad in ("", " " * 5000 + "x"):
-        t = text + pad
-        start = time.perf_counter()
-        checker.collect_media(t)
-        assert time.perf_counter() - start < 1.0
-        start = time.perf_counter()
-        checker.check("## Evidence\n" + t)
-        assert time.perf_counter() - start < 1.0
-        start = time.perf_counter()
-        checker.check("## Summary\n" + t[:60_000] + "\n## How it was verified\n" + t[:60_000] + "\n## Checklist\n" + t[:60_000])
-        assert time.perf_counter() - start < 1.0
+    for padded in (False, True):
+        ratios = _growth(unit, padded, reps=3)
+        if max(ratios) > LINEAR_MAX_RATIO:  # measure again, longer, so one descheduling cannot fail it
+            ratios = _growth(unit, padded, reps=7)
+        assert max(ratios) <= LINEAR_MAX_RATIO, (padded, ratios)
 
 
 def test_single_huge_whitespace_runs_are_linear():
-    import time
-
     ws = " " * 200_000
     start = time.perf_counter()
     checker.check(f"## Evidence\n## a{ws}b\n- [x] a{ws}b\n![pytest{ws}x](https://x.io/a.png)\n1{ws}x")

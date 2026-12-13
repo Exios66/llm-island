@@ -23,8 +23,8 @@ CLEAN_SEEDS = (7, 4, 11)
 BASE_SEED = 7  # completed, many chaos modes, with determinism and concurrency re-runs
 # Deep seed 11 completes with a narration call whose every attempt failed to parse.
 PARSE_SEED, PARSE_PURPOSE = 11, "narration"
-# Deep seeds whose completed run holds a gave-up group for each parse-checked purpose.
-PARSE_SEEDS = {"intent": 218, "narration": 11, "utterance": 155, "tone": 30, "questionnaire": 30}
+# Fast seeds whose completed run holds a gave-up group for each parse-checked purpose.
+PARSE_SEEDS = {"intent": 95, "narration": 7, "utterance": 53, "tone": 181, "questionnaire": 40}
 PROVIDER_ERROR_SEED = 1  # deep: ends with an injected permanent error on a simulation call
 CONFIG_ERROR_SEED = 10  # expect == "config_error"
 
@@ -265,7 +265,7 @@ def test_gave_up_calls_counts_final_attempts():
 def test_parse_check_is_not_vacuous_for_any_purpose(purpose, tmp_path):
     """Guards drift between `PARSE_CHECKED`/`_retry_suffix` and the product's re-ask prompts."""
     assert set(PARSE_SEEDS) == set(inv.PARSE_CHECKED)
-    ctx = build_context(generate(PARSE_SEEDS[purpose], "deep"), tmp_path, only={"robustness"})
+    ctx = build_context(generate(PARSE_SEEDS[purpose], "fast"), tmp_path, only={"robustness"})
     gave_up = inv.gave_up_calls(inv.call_records(ctx.run_dir))
     assert sum(n for (p, _), n in gave_up.items() if p == purpose) > 0
     assert inv.check_robustness(ctx) == []
