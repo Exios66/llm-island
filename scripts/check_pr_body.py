@@ -452,11 +452,27 @@ def ref_image_urls(text: str) -> list[str]:
     return urls
 
 
+def _norm_url(url: str) -> str:
+    """Strip the URL and lowercase its scheme and host; the path, query and fragment are case-sensitive."""
+    url = url.strip()
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    return urllib.parse.urlunsplit(parts._replace(scheme=parts.scheme.lower(), netloc=_norm_netloc(parts)))
+
+
+def _norm_netloc(parts) -> str:
+    netloc = parts.netloc
+    userinfo, at, hostport = netloc.rpartition("@")
+    return userinfo + at + hostport.lower()
+
+
 def has_result_number(text: str) -> bool:
     """True if text has a passing result; an 'n/m passed' fraction only counts when n == m."""
     for m in RESULT_NUMBER.finditer(text):
         f = FRACTION.match(m.group(0))
-        if f is None or int(f.group(1)) == int(f.group(2)):
+        if f is None or f.group(1).lstrip("0") == f.group(2).lstrip("0"):
             return True
     return False
 
@@ -619,9 +635,9 @@ def check(body: str, changed_files=None) -> list[str]:
                     f"< {MIN_ALT_WORDS} words) or generic; describe what the image shows."
                 )
         logs = [i for i in images if is_test_log(i[0])]
-        log_urls = {u.strip() for _a, u in logs}
-        behaviour = [i for i in images if not is_test_log(i[0]) and i[1].strip() not in log_urls]
-        behaviour += [u for u in others if u.strip() not in log_urls]
+        log_urls = {_norm_url(u) for _a, u in logs}
+        behaviour = [i for i in images if not is_test_log(i[0]) and _norm_url(i[1]) not in log_urls]
+        behaviour += [u for u in others if _norm_url(u) not in log_urls]
         log_needed = needs_test_log(changed_files)
         if log_needed and not logs:
             problems.append(
