@@ -445,6 +445,8 @@ API keys.
 
 ```bash
 scripts/ci fast                          # unit tests + chaos fast tier; fails past 60 s
+scripts/ci fast --base origin/staging    # ... with the browser tests if viz paths changed since the ref
+scripts/ci fast --browser                # ... with the browser tests whatever changed
 scripts/ci deep --budget-minutes 30      # chaos deep tier from a random (printed) seed; --seed N repeats one
 scripts/ci changed --base origin/main    # prints yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change
 scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or scripts/ci changed in 7 days
@@ -474,12 +476,25 @@ scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/ or 
   processes are killed at once rather than waited for. Failures are shrunk and written to
   `chaos-out/failures/`, and the command to promote them is printed; it exits nonzero.
 
+**Browser tests.** `tests/test_viz_browser.py` opens the `viz` page in headless Chromium through
+`tests/viz_drive.js` (Node 22 and Playwright 1.63, test-only: `require('playwright')` must resolve,
+e.g. through `NODE_PATH`). Without Node or Playwright these tests skip with a reason, unless
+`VIZ_REQUIRE_BROWSER=1` is set, which makes the skip a failure.
+
+- **Deep** always runs them, after the chaos run and whatever its result, with
+  `VIZ_REQUIRE_BROWSER=1`: a missing Node, Playwright or Chromium fails the deep tier.
+- **Fast** runs them only when a changed path starts with `src/llm_island/viz/`,
+  `tests/test_viz_` or `tests/viz_` (compared with `--base REF`; without it, with `HEAD`, i.e.
+  uncommitted changes), when the changed files cannot be listed, or with `--browser`. It prints
+  `browser tests: included (<why>)` or `browser tests: skipped (...)`. All other tests always run.
+
 **When to run them** (guidance for any CI service; `.github/workflows/ci.yml` is one optional
 adapter that follows it and only calls `scripts/ci`):
 
 - Fast tier on pull requests and on pushes to the default branch only. Skip it when
-  `scripts/ci changed --base <merge base>` prints `no` (docs-only changes). Cancel superseded runs
-  of the same branch.
+  `scripts/ci changed --base <merge base>` prints `no` (docs-only changes); otherwise run
+  `scripts/ci fast --base <merge base>`, so the browser tests run when viz paths changed. Cancel
+  superseded runs of the same branch.
 - Pushes to feature branches trigger nothing; run `scripts/ci fast` yourself before pushing.
 - Deep tier weekly and on demand. A scheduled run first calls `scripts/ci should-deep --since 7d`
   and does nothing when it exits nonzero (an idle repository). `should-deep` only saves cost: it
@@ -496,7 +511,7 @@ executable.
 #!/bin/sh
 # Run the fast tier before every push that changes code.
 base=$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD~1)
-[ "$(scripts/ci changed --base "$base")" = no ] || exec scripts/ci fast
+[ "$(scripts/ci changed --base "$base")" = no ] || exec scripts/ci fast --base "$base"
 ```
 
 **Regression flow.** A deep run finds a failure, shrinks it and writes
