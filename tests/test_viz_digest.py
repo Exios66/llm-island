@@ -9,8 +9,12 @@ import pytest
 from llm_island.config import ExperimentConfig
 from llm_island.sim.runner import run_single
 from llm_island.viz.digest import (
+    DEEP_FACTOR_MARKER,
     DEEP_MARKER,
     DETAIL_LEVELS,
+    FACTOR_DEPTH_MAX,
+    FACTOR_ITEMS_MAX,
+    NAME_MAX,
     NotARunError,
     RunFiles,
     build_digest,
@@ -301,6 +305,40 @@ def test_persona_strings_clipped(viz_town_run, tmp_path):
     b = build_digest(run, "no_text")
     assert b["agents"][0]["worldview"] == "" and b["agents"][0]["name"] == "N" * 80 + "…"
     assert b["meta"]["detail"] == "no_text"
+
+
+def _strings(x: object, path: str = "") -> list[tuple[str, str]]:
+    """Every string in a JSON value, dict keys included, with its path."""
+    if isinstance(x, dict):
+        return [p for k, v in x.items() for p in [(f"{path}/{{key}}", k), *_strings(v, f"{path}/{k[:20]}")]]
+    if isinstance(x, list):
+        return [p for v in x for p in _strings(v, path + "[]")]
+    return [(path, x)] if isinstance(x, str) else []
+
+
+def test_nested_factor_values_clipped(tmp_path):
+    """Structured factor values (dicts and lists of config choices) are clipped like flat ones,
+    at any depth and at every detail level: strings and keys at the name cap, long containers cut
+    with a marker naming how many more, deep nesting replaced by a marker."""
+    deep: object = "x"
+    for _ in range(10):
+        deep = [deep]
+    values = {"model": {"choice": {"prompt": "P" * 10_000, "K" * 10_000: ["Q" * 10_000, 2]}},
+              "list": list(range(100)), "map": {f"k{i}": i for i in range(100)}, "deep": deep}  # fmt: skip
+    run_dir = write_events(tmp_path / "run", [{"type": "run_start", "experiment": "x", "condition": "c", "seed": 1,
+                                               "factor_values": values}])  # fmt: skip
+    for detail in ("full", "no_text"):
+        fv = build_digest(load_run(run_dir), detail)["meta"]["factor_values"]
+        choice = fv["model"]["choice"]
+        assert choice["prompt"] == "P" * NAME_MAX + "…"
+        assert choice["K" * NAME_MAX + "…"] == ["Q" * NAME_MAX + "…", 2]
+        assert fv["list"] == [*range(FACTOR_ITEMS_MAX), f"… ({100 - FACTOR_ITEMS_MAX} more)"]
+        assert len(fv["map"]) == FACTOR_ITEMS_MAX + 1 and fv["map"]["…"] == f"{100 - FACTOR_ITEMS_MAX} more"
+        level = fv["deep"]
+        for _ in range(FACTOR_DEPTH_MAX - 1):
+            level = level[0]
+        assert level == DEEP_FACTOR_MARKER
+        assert max(len(s) for _, s in _strings(fv)) <= NAME_MAX + 1
 
 
 def test_raw_labels_and_ids_clipped(tmp_path):

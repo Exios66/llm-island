@@ -26,6 +26,10 @@ ERROR_MAX = 400
 DETAILS_MIN = 120
 DETAILS_MAX_DEPTH = 32
 DEEP_MARKER = f"… (nested deeper than {DETAILS_MAX_DEPTH} levels)"
+# run_start factor_values: a structured value is clipped like a flat one, within these bounds.
+FACTOR_DEPTH_MAX = 6
+FACTOR_ITEMS_MAX = 32
+DEEP_FACTOR_MARKER = f"… (nested deeper than {FACTOR_DEPTH_MAX} levels)"
 
 _FREE_TEXT_KEYS = ("text", "claim", "item", "place")
 _TIME_RE = re.compile(r"(\d{1,2}):(\d{2})")
@@ -194,13 +198,31 @@ def _name(x: object) -> str | None:
 
 
 def _factor_values(x: object) -> object:
-    """run_start `factor_values` ({factor path: value}) with its keys and string values (and the
-    strings of a list value) clipped at NAME_MAX; numbers and anything else as logged."""
+    """run_start `factor_values` ({factor path: value}) with every string clipped at NAME_MAX,
+    dict keys included, at any depth: a structured factor value (a dict or list of config
+    choices) is walked like a flat one. Containers are bounded too: at most FACTOR_ITEMS_MAX
+    entries each (then one marker naming how many more there are) and FACTOR_DEPTH_MAX levels
+    (then DEEP_FACTOR_MARKER). Numbers and anything else as logged."""
     if not isinstance(x, dict):
         return x
-    return {
-        _clipped(k): [_clipped(i) for i in v] if isinstance(v, list) else _clipped(v) for k, v in x.items()
-    }
+
+    def walk(value: object, depth: int) -> object:
+        if isinstance(value, (dict, list)) and depth >= FACTOR_DEPTH_MAX:
+            return DEEP_FACTOR_MARKER
+        if isinstance(value, dict):
+            items = list(value.items())
+            out = {_clipped(k): walk(v, depth + 1) for k, v in items[:FACTOR_ITEMS_MAX]}
+            if len(items) > FACTOR_ITEMS_MAX:
+                out["…"] = f"{len(items) - FACTOR_ITEMS_MAX} more"
+            return out
+        if isinstance(value, list):
+            out = [walk(v, depth + 1) for v in value[:FACTOR_ITEMS_MAX]]
+            if len(value) > FACTOR_ITEMS_MAX:
+                out.append(f"… ({len(value) - FACTOR_ITEMS_MAX} more)")
+            return out
+        return _clipped(value)
+
+    return walk(x, 0)
 
 
 def _named(entries: object) -> list[dict]:
