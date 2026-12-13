@@ -1354,7 +1354,8 @@ def _ties(digest: dict, a: int, t_value: int) -> list[int] | None:
 
 
 def _overlay_count(digest: dict, i: int) -> int:
-    """Unordered pairs of the visible snapshot with max(|aff_ij|, |aff_ji|) >= 20, both agents placed."""
+    """Unordered pairs of the visible snapshot with max(|aff_ij|, |aff_ji|) >= 20 and a non-zero mean of
+    the logged directions, both agents placed."""
     snap = _snapshot(digest, digest["ticks"][i]["t"])
     if snap is None:
         return 0
@@ -1363,11 +1364,28 @@ def _overlay_count(digest: dict, i: int) -> int:
     for src, dst, aff, _trust, _fam in snap["edges"]:
         if src != dst:
             pairs.setdefault(frozenset((src, dst)), []).append(aff)
-    return sum(1 for pair, affs in pairs.items() if pair <= placed and max(abs(x) for x in affs) >= 20)
+    # a pair whose logged directions average exactly 0 would be fully transparent: not drawn
+    return sum(1 for pair, affs in pairs.items() if pair <= placed and max(abs(x) for x in affs) >= 20 and sum(affs) != 0)
 
 
 # Every tick with the panel on agent __A__: what the time-dependent sections show.
 TIMELINE_CHECK = """JSON.stringify(VIZ.digest.ticks.map((_, i) => { VIZ.openPanel(__A__); vizTest.setTick(i); return JSON.parse(__PANEL__); }))"""
+
+# At tick __T__ (an agent walks into it), phases 0.2 and 1: each agent's VIZ.agentPositionAt
+# against its drawn sprite (after two frames), and, with the overlay on, each tie's ends.
+POSITIONS_CHECK = """(async () => {
+  const t = __T__, out = [], toggle = document.getElementById('overlay-toggle');
+  vizTest.setTick(t); toggle.click();
+  for (const p of [0.2, 1]) {
+    VIZ.state.phase = p; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const sprites = VIZ.digest.agents.map((g, a) => { const s = VIZ.world.scene.getObjectByName('agent:' + g.id);
+      return [VIZ.agentPositionAt(a, t, p), s.visible ? [s.position.x, s.position.y, s.position.z] : null]; });
+    const ties = vizTest.overlayPairs().map((x) => [x.ends, VIZ.agentPositionAt(x.i, t, p), VIZ.agentPositionAt(x.j, t, p)]);
+    out.push({ p, sprites, ties });
+  }
+  toggle.click(); VIZ.state.phase = 1;
+  return JSON.stringify(out);
+})()"""
 
 # The first candidate agent (one alone at its place) with the camera close on it: its screen point.
 _SELECT_SINGLE = """(() => { const canvas = document.querySelector('#stage canvas');
@@ -1395,6 +1413,8 @@ def panel_page(viz_town_run, tmp_path_factory):
     crowd = [a for a, loc in enumerate(ticks[crowd_i]["loc"]) if loc == crowd_loc]
     follow_a = 3
     t_move = next(i for i in range(1, len(ticks)) if ticks[i]["loc"][follow_a] != ticks[i - 1]["loc"][follow_a])
+    # someone walks into this tick, and a snapshot (day 1's, from tick 7) is visible
+    t_walk = next(i for i in range(1, len(ticks)) if ticks[i]["t"] > digest["graph"][0]["from_t"] and ticks[i]["loc"] != ticks[i - 1]["loc"])
     counts = Counter(ticks[t_move - 1]["loc"])
     single = [a for a, loc in enumerate(ticks[t_move - 1]["loc"]) if a != follow_a and loc and counts[loc] == 1]
     crowd_steps = []
@@ -1409,14 +1429,6 @@ def panel_page(viz_town_run, tmp_path_factory):
             (f"crowd_closed_{a}", _eval("[vizTest.panelAgent(), getComputedStyle(document.getElementById('panel')).display]")),
         ]  # fmt: skip
     ev = evidence_dir(tmp)
-    overlay_shot = []  # viz-overlay.png (evidence only): day 4 at noon, the day-3 snapshot's lines
-    if os.environ.get("VIZ_EVIDENCE_DIR"):
-        noon4 = next(i for i, row in enumerate(ticks) if row["day"] == 4 and row["hour"] is not None and row["hour"] >= 12)
-        overlay_shot = [
-            ("overlay_frames", _eval(f"(async () => {{ vizTest.setTick({noon4}); VIZ.orbit.target.set(0, 0, 0); VIZ.orbit.distance = 70;"
-                                     f" VIZ.orbit.update(); {_FRAMES} return true; }})()")),
-            ("overlay_shot", {"do": "screenshot", "path": str(ev / "viz-overlay.png")}),
-        ]
     toggle = "document.getElementById('overlay-toggle')"
     out, r = _run_steps(html, [
         ("ready", {"do": "wait_ready"}),
@@ -1460,7 +1472,6 @@ def panel_page(viz_town_run, tmp_path_factory):
         ("overlay_0", _eval(f"(() => {{ vizTest.setTick(0); {toggle}.click(); return [vizTest.overlayLines(), {toggle}.getAttribute('aria-pressed'), {toggle}.hidden]; }})()")),
         ("overlay_all", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => (vizTest.setTick(i), vizTest.overlayLines())))")),
         ("overlay_walk", _eval(f"(() => {{ vizTest.setTick({len(ticks) - 1}); VIZ.state.phase = 0.2; const n = vizTest.overlayLines(); VIZ.state.phase = 1; return n; }})()")),
-        *overlay_shot,
         ("overlay_off", _eval(f"(() => {{ vizTest.setTick({len(ticks) - 1}); const on = vizTest.overlayLines(); {toggle}.click();"
                               f" return [on, vizTest.overlayLines(), {toggle}.getAttribute('aria-pressed')]; }})()")),
         # the keyboard path: the agent list opens the panel, Escape closes it and focus goes back
@@ -1469,6 +1480,11 @@ def panel_page(viz_town_run, tmp_path_factory):
         ("focus_follow", _eval("document.getElementById('follow').focus(); document.activeElement.id")),
         ("escape", {"do": "key", "key": "Escape"}),
         ("escaped", _eval("[vizTest.panelAgent(), document.activeElement.id, document.getElementById('agent-select').value]")),
+        ("switch_focus", _eval("(() => { VIZ.openPanel(1); document.getElementById('follow').focus(); VIZ.openPanel(2);"
+                               " const a = [vizTest.panelAgent(), document.activeElement.id];"
+                               " document.getElementById('panel-close').focus(); VIZ.openPanel(3);"
+                               " const b = [vizTest.panelAgent(), document.activeElement.id]; VIZ.closePanel(); return [a, b]; })()")),
+        ("positions", _eval(POSITIONS_CHECK.replace("__T__", str(t_walk)))),
         ("controls", _eval("(() => { VIZ.openPanel(1); const r = ['panel-close', 'follow', 'overlay-toggle'].map((id) => document.getElementById(id).tagName);"
                            " const p = document.getElementById('panel'); r.push(p.getAttribute('aria-label')); VIZ.closePanel(); return r; })()")),
     ])  # fmt: skip
@@ -1590,6 +1606,30 @@ def test_panel_keyboard_path(panel_page):
     assert r["focus_follow"] == "follow"
     assert r["escaped"] == [None, "agent-select", ""]  # Escape closed it; focus is back on the list
     assert r["controls"] == ["BUTTON", "BUTTON", "BUTTON", "Agent details"]
+    # switching agents rebuilds the panel; focus on Follow or Close stays on the same control
+    assert r["switch_focus"] == [[2, "follow"], [3, "panel-close"]]
+
+
+@needs_browser
+def test_sprites_and_ties_drawn_at_agent_positions(panel_page):
+    """The overlay and the follow aim at VIZ.agentPositionAt: it is where each sprite is drawn,
+    mid-walk and at rest, and each tie runs between those points (1.0 above the feet)."""
+    assert_clean(panel_page["out"])
+    seen = json.loads(panel_page["r"]["positions"])
+    assert [x["p"] for x in seen] == [0.2, 1]
+    walking = 0
+    for x in seen:
+        for a, (world, sprite) in enumerate(x["sprites"]):
+            assert (world is None) == (sprite is None), (x["p"], a)
+            if world is not None:
+                assert all(abs(u - v) < 1e-6 for u, v in zip(world, sprite, strict=True)), (x["p"], a, world, sprite)
+        assert x["ties"]
+        for ends, a, b in x["ties"]:
+            for end, at in zip(ends, (a, b), strict=True):
+                assert all(abs(u - v) < 1e-6 for u, v in zip(end, (at[0], at[1] + 1.0, at[2]), strict=True))
+    for (w02, _), (w1, _) in zip(seen[0]["sprites"], seen[1]["sprites"], strict=True):
+        walking += w02 is not None and w1 is not None and math.dist(w02, w1) > 0.5
+    assert walking >= 1  # phase 0.2 really is mid-walk for someone
 
 
 def _decision_edits(viz_town_run: Path, tmp: Path) -> tuple[Path, dict]:
@@ -1672,6 +1712,10 @@ def test_panel_hostile_name_isolated(viz_hostile_run, tmp_path):
                        f" return [document.getElementById('panel-name').textContent, document.querySelectorAll('#panel img, #panel script').length,"
                        f" before === {label}]; }}))")),
         ("options", _eval("[...document.querySelectorAll('#agent-select option')].map((o) => o.textContent)")),
+        ("select_bidi", _eval(f"(() => {{ const s = document.getElementById('agent-select'), before = {label};"
+                              " const out = []; for (let k = 0; k < VIZ.digest.agents.length; k++) { s.value = String(k);"
+                              f" s.dispatchEvent(new Event('change')); out.push(before === {label}); }}"
+                              " return [getComputedStyle(s).unicodeBidi, [...s.options].slice(1).map((o) => o.getAttribute('dir')), out]; })()")),
     ])  # fmt: skip
     assert_clean(out)  # a CSP-blocked onerror handler would show as a console error
     got = json.loads(r["panel"])
@@ -1681,3 +1725,76 @@ def test_panel_hostile_name_isolated(viz_hostile_run, tmp_path):
     for k, (shown, injected, same_label) in enumerate(json.loads(r["each"])):
         assert shown.startswith(digest["agents"][k]["name"]) and injected == 0 and same_label, k
     assert all(any(o.startswith(g["name"]) for o in r["options"]) for g in digest["agents"])
+    # the closed agent list shows a hostile name: it is bidi-isolated, each option takes its own direction
+    bidi, dirs, same_label = r["select_bidi"]
+    assert bidi == "isolate" and dirs == ["auto"] * len(digest["agents"]) and all(same_label)
+
+
+# A copy of the reference run whose day-1 snapshot has known ties between agents standing apart at a
+# day-2 noon tick: positive both ways, negative both ways (twice more for the evidence image), one
+# direction only, and +40/-40 (mean 0).
+TIES = {"positive": (90, 70), "negative": (-90, -70), "one_way": (60, None), "mean_zero": (40, -40),
+        "negative_2": (-60, -50), "negative_3": (-80, None)}  # fmt: skip
+
+
+def _ties_run(viz_town_run: Path, tmp: Path) -> tuple[Path, int, dict]:
+    run = tmp / "run"
+    shutil.copytree(viz_town_run, run)
+    ticks = [e for e in _events(run) if e.get("type") == "tick"]
+    i = next(k for k, e in enumerate(ticks) if e["day"] == 2 and int(e["time"].split(", ")[1][:2]) >= 12)
+    locs = ticks[i]["locations"]
+    ids = sorted(locs)
+    pairs, used = {}, set()
+    for name in TIES:
+        disjoint = name in ("positive", "negative", "one_way", "mean_zero")
+        pair = next((x, y) for x in ids for y in ids if x < y and locs[x] != locs[y] and (x, y) not in pairs.values()
+                    and not (disjoint and ({x, y} & used)))  # fmt: skip
+        pairs[name] = pair
+        used |= set(pair)
+    path = run / "graph" / "day_01.json"
+    graph = json.loads(path.read_text(encoding="utf-8"))
+    chosen = {frozenset(pair) for pair in pairs.values()}
+    graph["edges"] = [e for e in graph["edges"] if frozenset((e["source"], e["target"])) not in chosen]
+    for name, (x, y) in pairs.items():
+        for src, dst, aff in ((x, y, TIES[name][0]), (y, x, TIES[name][1])):
+            if aff is not None:
+                graph["edges"].append({"source": src, "target": dst, "affinity": aff / 100, "trust": 0.5, "familiarity": 1, "last_tick": 7})
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    return run, i, pairs
+
+
+@needs_browser
+def test_overlay_colour_and_opacity(viz_town_run, tmp_path):
+    """Colour by the sign of the mean of the logged directions, opacity |mean| / 100: a missing
+    direction is left out of the mean (never taken as 0), and a mean of 0 is neither drawn nor
+    counted. The ties are drawn over the scenery on a dark under-stroke."""
+    run, i, pairs = _ties_run(viz_town_run, tmp_path)
+    html = write_html(run, tmp_path / "ties.html")
+    digest = _digest(html)
+    index = {g["id"]: k for k, g in enumerate(digest["agents"])}
+    shot = []
+    if os.environ.get("VIZ_EVIDENCE_DIR"):  # viz-overlay.png: the whole island at that noon tick
+        shot = [("shot_frames", _eval(f"(async () => {{ VIZ.orbit.target.set(0, 0, 0); VIZ.orbit.distance = 70; VIZ.orbit.update(); {_FRAMES} return true; }})()")),
+                ("shot", {"do": "screenshot", "path": str(evidence_dir(tmp_path) / "viz-overlay.png")})]  # fmt: skip
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        ("ties", _eval(f"(() => {{ document.getElementById('overlay-toggle').click(); vizTest.setTick({i});"
+                       " return JSON.stringify([vizTest.overlayLines(), vizTest.overlayPairs()]); })()")),
+        ("meshes", _eval("['relationships-under', 'relationships'].map((n) => { const m = VIZ.world.scene.getObjectByName(n);"
+                         " return [m.visible, m.renderOrder, m.material.depthTest, m.material.transparent]; })")),
+        *shot,
+    ])  # fmt: skip
+    assert_clean(out)
+    count, drawn = json.loads(r["ties"])
+    assert count == len(drawn) == _overlay_count(digest, i)
+    by_pair = {(x["i"], x["j"]): x["rgba"] for x in drawn}
+    green, red = [0x6B / 255, 1.0, 0x8A / 255], [1.0, 0x3B / 255, 0x30 / 255]
+    expected = {"positive": green + [0.8], "negative": red + [0.8], "one_way": green + [0.6],
+                "negative_2": red + [0.55], "negative_3": red + [0.8]}  # fmt: skip
+    for name, (x, y) in pairs.items():
+        key = tuple(sorted((index[x], index[y])))
+        if name == "mean_zero":
+            assert key not in by_pair  # +40 and -40: mean 0, not drawn
+        else:
+            assert by_pair[key] == pytest.approx(expected[name], abs=1e-6), name
+    assert r["meshes"] == [[True, 10, False, True], [True, 11, False, True]]  # under-stroke, then colour, over the scenery

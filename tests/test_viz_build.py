@@ -22,6 +22,7 @@ from llm_island.viz.build import (
     write_html,
 )
 from llm_island.viz.digest import DETAIL_LEVELS, build_digest, load_run
+from llm_island.viz.vendored import read_three
 
 APP_DIR = Path(build.__file__).parent / "app"
 
@@ -100,14 +101,21 @@ def test_large_run_degrades_within_budget(viz_town_run, tmp_path, monkeypatch):
 
     _rewrite_events(run, fat)
     full_conversations = len(fit_digest(load_run(run))[0]["conversations"])
-    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", 250_000)
-    # 1.1 MB: the 250 KB digest, three.js (692 KB) and the app, its CSS and the template (about
-    # 120 KB with the panel; the plan allows up to about 350 KB for app and CSS).
-    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", 1_100_000)
+    # A scaled-down page budget: what the page holds besides the digest (three.js, the app, its
+    # CSS and the template, measured from the files, so app growth moves it), the patched 250 KB
+    # digest budget, and 4 KB for the CSP hash, the title and the template's own placeholders.
+    digest_budget = 250_000
+    fixed = len(read_three().encode()) + len(build._read_app().encode())
+    fixed += sum(len((build._VIZ_DIR / name).read_bytes()) for name in ("app/viz.css", "template.html"))
+    html_budget = fixed + digest_budget + 4_000
+    monkeypatch.setattr(build, "DIGEST_BUDGET_BYTES", digest_budget)
+    monkeypatch.setattr(build, "HTML_BUDGET_BYTES", html_budget)
+    # Without the ladder the run would not fit: its full-detail digest alone is over the budget.
+    assert len(embed_json(build_digest(load_run(run), "full"))) > html_budget - fixed
     html = build_html(run)
     digest = json.loads(_digest_part(html))
     assert digest["meta"]["detail"] != "full"
-    assert len(html.encode()) <= 1_100_000
+    assert len(html.encode()) <= html_budget
     assert len(digest["conversations"]) == full_conversations
 
 

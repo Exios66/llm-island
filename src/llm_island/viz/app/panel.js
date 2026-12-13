@@ -15,13 +15,15 @@
   const NOT_LOGGED = "not logged";
   const FOLLOW_RATE = 4; // per second: the follow closes 1 - e^(-4 dt) of the gap each frame
   const OVERLAY_MIN = 20; // affinity x 100: a pair is drawn when either logged direction reaches it
-  const LINE_Y = 1.0; // the overlay's lines run at this height above the agents' feet
+  const LINE_Y = 1.0; // the overlay's ties run at this height above the agents' feet
+  const STROKE_PX = 3; // CSS px: the coloured stroke of a tie
+  const UNDER_PX = 6; // CSS px: the dark under-stroke beneath it
+  const UNDER = [0.04, 0.06, 0.08, 0.55]; // the under-stroke's colour and opacity
   const SPARK_W = 280;
   const SPARK_H = 64;
   const SPARK_PAD = 6;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const ALPHA_MIN = 128; // a sprite pixel takes a click when its alpha is at least this (alphaTest 0.5)
-  // Bright enough to read over grass and buildings (WebGL lines are always 1 px wide).
   const POSITIVE = [0x6b / 255, 0xff / 255, 0x8a / 255];
   const NEGATIVE = [0xff / 255, 0x3b / 255, 0x30 / 255];
 
@@ -143,7 +145,7 @@
     select.appendChild(el("option", { attrs: { value: "" } }, "Inspect agent…"));
     agents.forEach((g, a) => {
       const label = nameOf(a) + (typeof g.id === "string" && g.id !== nameOf(a) ? " (" + g.id + ")" : "");
-      select.appendChild(el("option", { cls: "logtext", attrs: { value: String(a) } }, label));
+      select.appendChild(el("option", { cls: "logtext", attrs: { value: String(a), dir: "auto" } }, label));
     });
     select.addEventListener("change", () => {
       if (select.value === "") VIZ.closePanel();
@@ -325,6 +327,8 @@
       if (shown === a) return true;
       const active = document.activeElement;
       if (shown === null) opener = active && active !== document.body && !panel.contains(active) ? active : null;
+      // Switching agents rebuilds the panel: focus on one of its controls moves to the new one.
+      const focusId = active && panel.contains(active) ? active.id || "panel-close" : null;
       setFollow(null);
       shown = a;
       body = null;
@@ -344,6 +348,7 @@
       actions.appendChild(followButton);
       panel.replaceChildren(head, actions);
       renderBody();
+      if (focusId) (document.getElementById(focusId) || close).focus();
       select.value = String(a);
       VIZ.requestRender();
       return true;
@@ -444,7 +449,10 @@
       VIZ.requestRender();
     });
 
-    // Per snapshot (cached): the unordered pairs to draw, each with the mean of its logged directions.
+    // Per snapshot (cached): the unordered pairs to draw, each with the mean of its logged
+    // directions (a direction the snapshot does not list is left out of the mean, never taken as
+    // 0). A pair whose mean is exactly 0 would be drawn fully transparent (opacity is |mean|), so
+    // it is not drawn, and not counted, at all.
     const pairCache = new Map();
     function pairsOf(snap) {
       if (pairCache.has(snap)) return pairCache.get(snap);
@@ -460,60 +468,104 @@
       const out = [];
       for (const p of byPair.values()) {
         if (Math.max(...p.affs.map(Math.abs)) < OVERLAY_MIN) continue;
-        out.push({ i: p.i, j: p.j, mean: p.affs.reduce((s, x) => s + x, 0) / p.affs.length });
+        const mean = p.affs.reduce((s, x) => s + x, 0) / p.affs.length;
+        if (mean === 0) continue;
+        out.push({ i: p.i, j: p.j, mean });
       }
       pairCache.set(snap, out);
       return out;
     }
 
-    const lineGeometry = new THREE.BufferGeometry();
+    // Each tie is a ribbon of constant screen width facing the camera: a dark under-stroke
+    // (UNDER_PX wide, UNDER_ALPHA) so it reads over grass and roofs, and on it the coloured stroke
+    // (STROKE_PX wide): red for a negative mean, green for a positive one, opacity |mean| / 100.
+    // Both are drawn over the scenery (no depth test). They are rebuilt when the tick, the phase,
+    // the camera or the canvas height changes.
+    function ribbon(name, order) {
+      const geometry = new THREE.BufferGeometry();
+      const mesh = new THREE.Mesh(
+        geometry,
+        new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide })
+      );
+      mesh.name = name;
+      mesh.renderOrder = order;
+      mesh.frustumCulled = false;
+      mesh.visible = false;
+      world.scene.add(mesh);
+      return mesh;
+    }
+    const under = ribbon("relationships-under", 10);
+    const stroke = ribbon("relationships", 11);
     let capacity = 0;
-    const lines = new THREE.LineSegments(
-      lineGeometry,
-      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, depthTest: false })
-    );
-    lines.name = "relationships";
-    lines.renderOrder = 10; // drawn over the scenery, so a building never hides a tie
-    lines.frustumCulled = false;
-    lines.visible = false;
-    world.scene.add(lines);
+    function grow(count) {
+      capacity = count;
+      const index = [];
+      for (let q = 0; q < count; q++) index.push(4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 2, 4 * q + 1, 4 * q + 3);
+      for (const mesh of [under, stroke]) {
+        mesh.geometry.setIndex(index);
+        mesh.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(count * 12), 3));
+        mesh.geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(count * 16), 4));
+      }
+    }
+
     let overlayKey = null;
-    let lineCount = 0;
+    let drawn = []; // what is drawn: {i, j, rgba, ends}
+    const cam = new THREE.Vector3();
+    const dir = new THREE.Vector3();
+    const side = new THREE.Vector3();
+    const toCam = new THREE.Vector3();
+
+    // Fill quad q of a ribbon mesh from a to b, `px` CSS px wide, in one RGBA colour.
+    function quad(mesh, q, a, b, px, rgba, pxWorld) {
+      const pos = mesh.geometry.getAttribute("position");
+      const col = mesh.geometry.getAttribute("color");
+      dir.set(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      [a, b].forEach((end, k) => {
+        toCam.set(cam.x - end[0], cam.y - end[1], cam.z - end[2]);
+        side.crossVectors(dir, toCam);
+        if (side.lengthSq() < 1e-12) side.set(1, 0, 0);
+        side.normalize().multiplyScalar((px / 2) * toCam.length() * pxWorld);
+        pos.setXYZ(4 * q + 2 * k, end[0] + side.x, end[1] + side.y, end[2] + side.z);
+        pos.setXYZ(4 * q + 2 * k + 1, end[0] - side.x, end[1] - side.y, end[2] - side.z);
+        for (let v = 0; v < 2; v++) col.setXYZW(4 * q + 2 * k + v, rgba[0], rgba[1], rgba[2], rgba[3]);
+      });
+    }
 
     function drawOverlay(t, phase) {
-      const key = overlayOn + "|" + t + "|" + phase;
+      const camera = world.camera;
+      camera.updateMatrixWorld();
+      const height = Math.max(canvas.clientHeight, 1);
+      const key = overlayOn ? [t, phase, height, ...camera.matrixWorld.elements].join(",") : "off";
       if (key === overlayKey) return;
+      const wasOff = overlayKey === "off" || overlayKey === null;
       overlayKey = key;
-      if (!overlayOn && lineCount === 0) return; // off, and nothing drawn: nothing to clear
+      if (!overlayOn && wasOff && !drawn.length) return; // off, and nothing drawn: nothing to clear
       const snap = overlayOn ? snapshotAt(tickValue(t)) : undefined;
       const pairs = snap ? pairsOf(snap) : [];
-      if (pairs.length > capacity) {
-        capacity = pairs.length;
-        lineGeometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(capacity * 6), 3));
-        lineGeometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(capacity * 8), 4));
+      if (pairs.length > capacity) grow(pairs.length);
+      cam.setFromMatrixPosition(camera.matrixWorld);
+      // world units per CSS px at unit distance from the camera
+      const pxWorld = (2 * Math.tan(((camera.fov / 2) * Math.PI) / 180)) / height;
+      const out = [];
+      for (const p of pairs) {
+        const a = VIZ.agentPositionAt(p.i, t, phase);
+        const b = VIZ.agentPositionAt(p.j, t, phase);
+        if (!a || !b) continue;
+        const ends = [[a[0], a[1] + LINE_Y, a[2]], [b[0], b[1] + LINE_Y, b[2]]];
+        const rgba = [...(p.mean < 0 ? NEGATIVE : POSITIVE), Math.min(1, Math.abs(p.mean) / 100)];
+        quad(under, out.length, ends[0], ends[1], UNDER_PX, UNDER, pxWorld);
+        quad(stroke, out.length, ends[0], ends[1], STROKE_PX, rgba, pxWorld);
+        out.push({ i: p.i, j: p.j, rgba, ends });
       }
-      let k = 0;
-      if (pairs.length) {
-        const pos = lineGeometry.getAttribute("position");
-        const col = lineGeometry.getAttribute("color");
-        for (const p of pairs) {
-          const a = VIZ.agentPositionAt(p.i, t, phase);
-          const b = VIZ.agentPositionAt(p.j, t, phase);
-          if (!a || !b) continue;
-          pos.setXYZ(2 * k, a[0], a[1] + LINE_Y, a[2]);
-          pos.setXYZ(2 * k + 1, b[0], b[1] + LINE_Y, b[2]);
-          const rgb = p.mean < 0 ? NEGATIVE : POSITIVE;
-          const alpha = Math.min(1, Math.abs(p.mean) / 100);
-          col.setXYZW(2 * k, rgb[0], rgb[1], rgb[2], alpha);
-          col.setXYZW(2 * k + 1, rgb[0], rgb[1], rgb[2], alpha);
-          k++;
+      for (const mesh of [under, stroke]) {
+        if (out.length) {
+          mesh.geometry.getAttribute("position").needsUpdate = true;
+          mesh.geometry.getAttribute("color").needsUpdate = true;
         }
-        pos.needsUpdate = true;
-        col.needsUpdate = true;
+        mesh.geometry.setDrawRange(0, 6 * out.length);
+        mesh.visible = out.length > 0;
       }
-      lineGeometry.setDrawRange(0, 2 * k);
-      lines.visible = k > 0;
-      lineCount = k;
+      drawn = out;
       VIZ.requestRender();
     }
 
@@ -555,7 +607,12 @@
     test.followAgent = () => following;
     test.overlayLines = () => {
       drawOverlay(VIZ.state.tick, VIZ.state.phase);
-      return lineCount;
+      return drawn.length;
+    };
+    // The drawn ties: {i, j, rgba (the coloured stroke), ends (world points)}.
+    test.overlayPairs = () => {
+      drawOverlay(VIZ.state.tick, VIZ.state.phase);
+      return JSON.parse(JSON.stringify(drawn));
     };
     test.cameraTarget = () => [orbit.target.x, orbit.target.y, orbit.target.z];
   });
