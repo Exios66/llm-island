@@ -55,6 +55,7 @@ RESULT_NUMBER = re.compile(
     r"|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
     re.I,
 )
+FRACTION = re.compile(r"(\d+)\s*/\s*(\d+)")
 TEST_COMMAND = re.compile(r"pytest|scripts/ci|unittest", re.I)
 TEST_RESULT = re.compile(
     r"\b(?!0+\b)\d+\s+(?:tests?\s+)?passed\b|\b\d+\s+(?:tests?\s+)?failed\b|\bOK\s*\((?!0+\s)\d+\s+tests?\)|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b",
@@ -451,6 +452,31 @@ def ref_image_urls(text: str) -> list[str]:
     return urls
 
 
+def _norm_url(url: str) -> str:
+    """Strip the URL and lowercase its scheme and host; the path, query and fragment are case-sensitive."""
+    url = url.strip()
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    return urllib.parse.urlunsplit(parts._replace(scheme=parts.scheme.lower(), netloc=_norm_netloc(parts)))
+
+
+def _norm_netloc(parts) -> str:
+    netloc = parts.netloc
+    userinfo, at, hostport = netloc.rpartition("@")
+    return userinfo + at + hostport.lower()
+
+
+def has_result_number(text: str) -> bool:
+    """True if text has a passing result; an 'n/m passed' fraction only counts when n == m."""
+    for m in RESULT_NUMBER.finditer(text):
+        f = FRACTION.match(m.group(0))
+        if f is None or f.group(1).lstrip("0") == f.group(2).lstrip("0"):
+            return True
+    return False
+
+
 def is_test_log(alt: str) -> bool:
     return bool(TEST_COMMAND.search(alt) and TEST_RESULT.search(alt))
 
@@ -609,30 +635,36 @@ def check(body: str, changed_files=None) -> list[str]:
                     f"< {MIN_ALT_WORDS} words) or generic; describe what the image shows."
                 )
         logs = [i for i in images if is_test_log(i[0])]
-        behaviour = [i for i in images if not is_test_log(i[0])] + others
-        if needs_test_log(changed_files):
-            if not logs:
-                problems.append(
-                    "Evidence needs a test-log screenshot whose alt text names the test command and a "
-                    "numeric result (e.g. 'pytest -q: 337 passed'); required unless only *.md files changed."
-                )
-            if not behaviour and (images or others):
-                problems.append(
-                    "Evidence needs a behaviour screenshot or recording in addition to the test-log screenshot."
-                )
+        log_urls = {_norm_url(u) for _a, u in logs}
+        behaviour = [i for i in images if not is_test_log(i[0]) and _norm_url(i[1]) not in log_urls]
+        behaviour += [u for u in others if _norm_url(u) not in log_urls]
+        log_needed = needs_test_log(changed_files)
+        if log_needed and not logs:
+            problems.append(
+                "Evidence needs a test-log screenshot whose alt text names the test command and a "
+                "numeric result (e.g. 'pytest -q: 337 passed'); required unless only *.md files changed."
+            )
+        if not behaviour and (images or others):
+            problems.append(
+                "Evidence needs a behaviour screenshot or recording in addition to the test-log screenshot "
+                "(a different image from the log)."
+                if log_needed
+                else "Evidence needs a behaviour screenshot or recording; the test-log screenshot does not count "
+                "as behaviour evidence."
+            )
 
     verified = sections.get("how it was verified", "")
     if verified.strip():
         vlines = verified.splitlines()
         has_code = bool(code_spans(verified))
-        has_result = bool(RESULT_NUMBER.search(verified))
+        has_result = has_result_number(verified)
         if not has_code:
             problems.append("'How it was verified' must name at least one command in backticks.")
         if not has_result:
             problems.append(
                 "'How it was verified' must give a passing result with a number (e.g. '337 passed', 'exit 0')."
             )
-        if has_code and has_result and not any(code_spans(ln) and RESULT_NUMBER.search(ln) for ln in vlines):
+        if has_code and has_result and not any(code_spans(ln) and has_result_number(ln) for ln in vlines):
             problems.append("'How it was verified' must give the command and its result on the same line.")
 
     checklist = sections.get("checklist", "")
