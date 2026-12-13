@@ -123,7 +123,7 @@ A11Y_CHECK = """
   const summary = document.getElementById(c.getAttribute("aria-describedby"));
   out.cls = summary && summary.className;
   const cs = summary && getComputedStyle(summary);
-  out.hidden = cs ? [cs.position, cs.width, cs.height, cs.overflow] : null;
+  out.hidden = cs ? [cs.position, cs.width, cs.height, cs.overflow, cs.whiteSpace] : null;
   await scrub(0); out.at0 = summary.textContent;
   await scrub(9); out.at9 = summary.textContent;
   return JSON.stringify(out);
@@ -229,7 +229,8 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert r[14] == ["function", True, "function"]
     a11y = json.loads(r[13])
     assert a11y["role"] == "img" and "island" in a11y["label"]
-    assert a11y["cls"] == "sr-only logtext" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden"]
+    # visually hidden: one clipped 1px box, kept on one line (.logtext must not make it wrap)
+    assert a11y["cls"] == "sr-only logtext" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden", "nowrap"]
     layout = _layout(html)
     for kind in {loc["kind"] for loc in layout["locations"].values()}:
         n = sum(1 for loc in layout["locations"].values() if loc["kind"] == kind)
