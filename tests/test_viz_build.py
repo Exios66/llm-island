@@ -408,6 +408,35 @@ import(pathToFileURL(three).href).then((THREE) => {
   const tiles = new Set();
   for (let i = 0; i < square.count; i++) tiles.add(square.instanceColor.getX(i).toFixed(4) + "," + square.instanceColor.getY(i).toFixed(4));
   out.squareColours = tiles.size;
+  // The role -> texture mapping, and the jitter steps of the part materials.
+  const every = { radius: 40, square: { x: 0, z: 0, size: 4 }, paths: [[[0, 6], [0, 12]]], trees: [[10, 10]], locations: {} };
+  ["home", "workplace", "civic", "commercial", "group_venue"].forEach((kind, i) => {
+    every.locations["k" + i] = box(kind, { x: 10 + i * 6, z: -14, w: 5, d: 5 });
+  });
+  for (let i = 0; i < 40; i++) every.locations["h" + i] = box("home", { x: -30 + (i % 8) * 7.3, z: 16 + Math.floor(i / 8) * 3.1, w: 5, d: 5 });
+  const full = VIZ.buildIsland(THREE, every);
+  const nameOf = (m) => VIZ.look.NAMES.find((n) => m.map === VIZ.look.texture(n)) || null;
+  const partTextures = {};
+  const mains = new Set();
+  for (const child of full.root.children) {
+    if (!child.name.startsWith("building:")) continue;
+    const kind = child.userData.kind;
+    if (kind === "home") mains.add(child.children[0].material);
+    partTextures[kind] = partTextures[kind] || new Set();
+    child.children.forEach((part, i) => partTextures[kind].add((i === 0 ? "main:" : "") + nameOf(part.material)));
+  }
+  out.mainTexture = {};
+  out.partTextures = {};
+  for (const kind of Object.keys(partTextures)) {
+    out.partTextures[kind] = [...partTextures[kind]].sort();
+    out.mainTexture[kind] = out.partTextures[kind].filter((n) => n.startsWith("main:"));
+  }
+  out.homeMainMaterials = mains.size;
+  out.ground = {};
+  for (const name of ["square", "paths", "trunks", "leaves", "water"]) {
+    const o = full.root.getObjectByName(name);
+    out.ground[name] = o.material.map ? nameOf(o.material) : null;
+  }
   out.bigMap = big.root.getObjectByName("terrain").children.map((m) => [m.material.map.image.width, m.material.map.image.height]);
   out.textured = island.textured;
   // WebGL: a null context, then a context the renderer constructor throws on.
@@ -447,7 +476,13 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     # radius 2000 has about 12.6 million cells; the terrain is built per row (linear in radius)
     assert out["big"]["instances"] < 1000 and out["big"]["vertices"] < 300_000, out["big"]
     assert out["maps"]["with"] > 0 and out["maps"]["without"] == [], out["maps"]  # every lit part has a texture
-    assert out["squareColours"] >= 2 and out["textured"] is True
+    assert out["squareColours"] >= 6 and out["textured"] is True  # 16 tiles: two shades alone give 2, so jitter is on
+    assert out["mainTexture"] == {"home": ["main:plaster"], "workplace": ["main:brick"], "civic": ["main:stone"],
+                                  "commercial": ["main:plaster"], "group_venue": ["main:plank"]}, out["mainTexture"]
+    parts = out["partTextures"]
+    assert {"roof", "plank", "door"} <= set(parts["home"]) and {"roof", "plank", "door"} <= set(parts["commercial"])
+    assert out["ground"] == {"square": "stone", "paths": "path", "trunks": "bark", "leaves": "leaves", "water": None}
+    assert 2 <= out["homeMainMaterials"] <= 5, out["homeMainMaterials"]  # 41 homes share at most 5 jitter steps
     assert all(w <= 1024 and h <= 1024 for w, h in out["bigMap"]), out["bigMap"]  # fixed size, whatever the radius
     webgl = "WebGL is not available in this browser; the replay needs WebGL."
     for key in ("nullContext", "rendererThrows"):
@@ -493,6 +528,10 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.jitter = { min: Math.min(...js), max: Math.max(...js), distinct: new Set(js).size, again: js.every((v, i) => v === VIZ.look.jitter(Math.floor(i / 10), 3, i % 10)) };
   out.wild = [VIZ.look.jitter(-1e6, 0.5, 1e9), VIZ.look.jitter(0, 0, 0), VIZ.look.jitter(NaN, 1, 1)];
   const terrain = VIZ.look.terrainPixels([0x6aa84f, 0x5d9b45], 4);
+  const gs = VIZ.look.pixels("grass_side").data;
+  const rowLum = (y) => { let t = 0; for (let x = 2; x < 14; x++) t += gs[(y * 16 + x) * 4 + 2]; return t / 12; };
+  out.grassSide = [rowLum(14), rowLum(2)]; // top of the face is the last row (flipY is false)
+  out.terrainCached = VIZ.look.terrainTexture([0x6aa84f], 4, "grass") === VIZ.look.terrainTexture([0x6aa84f], 4, "grass");
   out.terrain = { size: terrain.size, bytes: terrain.data.length };
   const g = VIZ.look.texture("grass");
   out.texture = {
@@ -529,9 +568,13 @@ def test_look_textures(tmp_path):
     assert out["roof"] == ROOF_TEXTURE_HASH
     j = out["jitter"]
     assert 0.94 <= j["min"] and j["max"] <= 1.06 and j["distinct"] >= 3 and j["again"], j
+    assert j["min"] <= 0.96 and j["max"] >= 1.04, j  # the grid spans the range, not one value
     assert all(0.94 <= v <= 1.06 for v in out["wild"]), out["wild"]
     assert out["terrain"] == {"size": 64, "bytes": 64 * 64 * 4}
     assert all(out["texture"].values()), out["texture"]
+    top, bottom = out["grassSide"]
+    assert top > bottom + 10, out["grassSide"]  # the pale grass band is at the top of the face
+    assert out["terrainCached"] is True
 
 
 # quality.js in node with the real three.js: the pure level logic (no renderer).

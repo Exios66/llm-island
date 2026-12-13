@@ -414,6 +414,7 @@
           const uv = g.attributes.uv;
           for (let i = 0; i < uv.count; i++) {
             const [u, v] = faces[Math.floor(i / 4)];
+            // whole tiles only (at least 1), so the baked edge shading always lands on the part's edges
             uv.setXY(i, uv.getX(i) * Math.max(1, Math.round(u)), uv.getY(i) * Math.max(1, Math.round(v)));
           }
         }

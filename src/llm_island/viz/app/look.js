@@ -42,7 +42,8 @@
       return grey(232 + Math.floor(n(2) * 14));
     },
     grass_side(x, y, n) {
-      if (y < 3 + (n(0) < 0.4 ? 1 : 0)) return grey(246 - Math.floor(n(1) * 10));
+      // flipY is false: row 0 is the bottom of the face, so the grass band is in the last rows
+      if (y > 15 - (3 + (n(0) < 0.4 ? 1 : 0))) return grey(246 - Math.floor(n(1) * 10));
       return [214 + Math.floor(n(2) * 14), 206 + Math.floor(n(2) * 14), 196 + Math.floor(n(2) * 12)];
     },
     sand(x, y, n) {
@@ -215,10 +216,14 @@
       }
       return textures.get(name);
     },
-    // The terrain atlas as a texture (not cached: it depends on the shades).
+    // The terrain atlas as a texture, cached by its shades, tile and pattern like the others.
     terrainTexture(shades, tile, name) {
-      const p = terrainPixels(shades, tile, name);
-      return dataTexture(p.data, p.size);
+      const key = ["terrain", name || "grass", tile, shades.join(",")].join("|");
+      if (!textures.has(key)) {
+        const p = terrainPixels(shades, tile, name);
+        textures.set(key, dataTexture(p.data, p.size));
+      }
+      return textures.get(key);
     },
   };
 })();
