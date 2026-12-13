@@ -76,6 +76,7 @@
     for (const { object, minLevel } of world.optional.values()) object.visible = rank >= LEVELS.indexOf(minLevel);
     const select = document.getElementById("quality-select");
     if (select) select.value = level;
+    VIZ.animateAgain(); // waves and foam still at low, moving above it
     world.dirty = true;
     return true;
   };

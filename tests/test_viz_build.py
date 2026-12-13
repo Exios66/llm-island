@@ -187,6 +187,7 @@ def test_csp_hash_matches_app(viz_town_run):
 
 def test_app_files_load_order():
     assert APP_FILES[0] == "util.js" and APP_FILES[-1] == "main.js"
+    assert APP_FILES[:6] == ("util.js", "look.js", "scene.js", "sky.js", "water.js", "quality.js")
     util = (APP_DIR / "util.js").read_text(encoding="utf-8")
     assert "VIZ.modules" in util and "VIZ.frameHooks" in util
     assert util.index("VIZ.modules") < util.index("VIZ.frameHooks")
@@ -346,7 +347,7 @@ def test_viewer_nits_in_source():
 _SCENE_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
-const [util, look, scene, sky, three] = process.argv.slice(2);
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
 global.window = {};
 const fatal = { textContent: "", hidden: true };
 let context = null; // what canvas.getContext("webgl2") returns
@@ -354,7 +355,7 @@ global.document = {
   createElement: () => ({ getContext: () => context, addEventListener() {} }),
   getElementById: (id) => (id === "fatal" ? fatal : null),
 };
-eval([util, look, scene, sky].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 
 const box = (kind, extra) => Object.assign({ kind, x: 8, z: 0, angle: 0, w: 4, d: 4 }, extra);
 const hostile = {
@@ -396,7 +397,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.big = { ms: Date.now() - t0, vertices: 0, instances: 0 };
   big.root.traverse((o) => {
     if (o.isMesh) out.big.vertices += o.geometry.attributes.position.count;
-    if (o.isInstancedMesh) out.big.instances += o.count;
+    if (o.isInstancedMesh && o.name !== "foam") out.big.instances += o.count; // the foam has its own cap (water test)
   });
   // Textures: every lit material of the island has a map, except the water; the square's tiles vary.
   const maps = { with: 0, without: [] };
@@ -404,7 +405,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   island.root.traverse((o) => {
     if (!o.isMesh) return;
     for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
-      if (!m.isMeshLambertMaterial || o.name === "water") continue;
+      if (!m.isMeshLambertMaterial || o.name === "water" || o.name === "foam") continue;
       if (m.map) maps.with += 1;
       else maps.without.push(o.name || o.parent.name);
     }
@@ -467,7 +468,7 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "scene_check.js"
     script.write_text(_SCENE_CHECK, encoding="utf-8")
-    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js")]
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
     proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -499,10 +500,10 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
 _SKY_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
-const [util, look, scene, sky, three] = process.argv.slice(2);
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
 global.window = {};
 global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
-eval([util, look, scene, sky].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 import(pathToFileURL(three).href).then((THREE) => {
   const out = {};
   const lum = (hex) => {
@@ -586,7 +587,7 @@ def test_sky(tmp_path):
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "sky_check.js"
     script.write_text(_SKY_CHECK, encoding="utf-8")
-    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js")]
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
     proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -610,6 +611,130 @@ def test_sky(tmp_path):
     assert all(2 <= e <= 8 for e in out["discs"]["sun"]) and all(4 <= e <= 8 for e in out["discs"]["moon"]), out["discs"]
     assert out["discs"]["distinctSun"] == 6
     assert out["hidden"] == [True, True, True]
+
+
+_WATER_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const lum = (hex) => { const c = new THREE.Color(hex); return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b; };
+  const rb = (hex) => ((hex >> 16) & 255) / (hex & 255);
+  // waveHeight: pure, bounded
+  let worst = 0, same = true, moves = false;
+  for (let x = -40; x <= 40; x += 3.7) for (let z = -40; z <= 40; z += 4.1) for (let t = 0; t < 60; t += 1.3) {
+    const h = VIZ.waveHeight(x, z, t);
+    worst = Math.max(worst, Math.abs(h));
+    same = same && h === VIZ.waveHeight(x, z, t);
+    moves = moves || h !== VIZ.waveHeight(x, z, t + 0.5);
+  }
+  out.wave = { worst, same, moves, bad: [NaN, null, "x"].map((v) => VIZ.waveHeight(v, 1, 1)) };
+  const R = 14;
+  const layout = { radius: R, locations: {}, paths: [] };
+  const a = VIZ.buildIsland(THREE, layout), b = VIZ.buildIsland(THREE, layout);
+  const w = a.root.getObjectByName("water"), foam = a.root.getObjectByName("foam");
+  const m = w.material;
+  out.material = { phong: m.isMeshPhongMaterial, color: m.color.getHex(), specular: m.specular.getHex(), shininess: m.shininess,
+    opacity: m.opacity, vertexColors: m.vertexColors, receive: w.receiveShadow, cast: w.castShadow, vertices: w.geometry.attributes.position.count };
+  // shore band lighter than 20 out
+  const pos = w.geometry.attributes.position, col = w.geometry.attributes.color;
+  const band = [], far = [];
+  for (let i = 0; i < pos.count; i++) {
+    const r = Math.hypot(pos.getX(i), pos.getZ(i));
+    const l = 0.2126 * col.getX(i) + 0.7152 * col.getY(i) + 0.0722 * col.getZ(i);
+    if (r >= R - 1 && r <= R + 4) band.push(l);
+    else if (r >= R + 20) far.push(l);
+  }
+  const mean = (v) => v.reduce((p, c) => p + c, 0) / v.length;
+  out.band = [band.length, far.length, mean(band), mean(far)];
+  // the surface faces up
+  const nrm = w.geometry.attributes.normal;
+  out.up = Array.from({ length: nrm.count }, (_, i) => nrm.getY(i)).every((y) => y > 0.9);
+  // foam on the shoreline
+  const mat = new THREE.Matrix4(), p = new THREE.Vector3();
+  const spots = (f) => Array.from({ length: f.count }, (_, i) => (f.getMatrixAt(i, mat), p.setFromMatrixPosition(mat).toArray()));
+  const s = spots(foam);
+  out.foam = { instanced: foam.isInstancedMesh, count: foam.count, maxOff: Math.max(...s.map(([x, , z]) => Math.abs(Math.hypot(x, z) - R))) };
+  let shore = 0;
+  const half = (z) => (R * R - z * z < 0 ? -1 : Math.floor(Math.sqrt(R * R - z * z) + 1e-9));
+  for (let z = -R; z <= R; z++) for (let x = -R; x <= R; x++) {
+    if (Math.abs(x) > half(z)) continue;
+    if ([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => Math.abs(x + dx) > half(z + dz))) shore += 1;
+  }
+  out.shore = shore;
+  out.deterministic = JSON.stringify(s) === JSON.stringify(spots(b.root.getObjectByName("foam")));
+  // no cell of foam over land: every piece is outside the land cells
+  out.overLand = s.filter(([x, , z]) => Math.abs(Math.round(x)) <= half(Math.round(z)) && Math.abs(x - Math.round(x)) < 0.2 && Math.abs(z - Math.round(z)) < 0.2).length;
+  // raycasting ignores both
+  out.noRaycast = [w, foam].every((o) => o.raycast.length === 0 && o.raycast() === undefined);
+  const ray = new THREE.Raycaster(new THREE.Vector3(R + 0.5, 5, 0), new THREE.Vector3(0, -1, 0));
+  out.hits = ray.intersectObject(a.root, true).map((h) => h.object.name);
+  // animation: update(time) moves the vertices and foam; the same time is the same state
+  const y0 = pos.array.slice(), f0 = spots(foam);
+  a.water.update(7);
+  const y7 = pos.array.slice(), f7 = spots(foam);
+  out.moved = [y0.some((v, i) => v !== y7[i]), JSON.stringify(f0) !== JSON.stringify(f7)];
+  out.follows = Math.abs(pos.getY(100) - VIZ.waveHeight(pos.getX(100), pos.getZ(100), 7)) < 1e-5;
+  out.foamY = Math.max(...f7.map(([x, y, z]) => Math.abs(y - (-0.6 + VIZ.waveHeight(x, z, 7)))));
+  VIZ.quality = () => "low";
+  a.water.update(12);
+  out.lowStill = Array.from(pos.array).every((v, i) => v === y0[i]);
+  delete VIZ.quality;
+  // colour follows the sky
+  const t = (h) => VIZ.waterTint(VIZ.skyColours(h));
+  out.tint = { noon: t(12), nightDark: lum(t(2)) < lum(t(12)), dusk: rb(t(19)) > rb(t(12)), dawn: rb(t(7)) > rb(t(12)), nullHour: t(null) === t(12) };
+  a.water.tint(VIZ.skyColours(2));
+  out.painted = w.material.color.getHex() === t(2);
+  // a huge island stays cheap and capped
+  const t0 = Date.now();
+  const big = VIZ.buildIsland(THREE, { radius: 2000 });
+  out.big = { ms: Date.now() - t0, vertices: big.root.getObjectByName("water").geometry.attributes.position.count, foam: big.root.getObjectByName("foam").count };
+  const tiny = VIZ.buildIsland(THREE, { radius: 3 });
+  out.tiny = [tiny.root.getObjectByName("foam").count > 0, Number.isFinite(tiny.root.getObjectByName("water").geometry.attributes.position.getY(5))];
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_water_and_foam(tmp_path):
+    """water.js in node with the real three.js: waveHeight is pure and within 0.08; the water is
+    glossy Phong with a lighter shore band and faces up; foam is one InstancedMesh on the real
+    land/water boundary cells (about 75% of them, seeded, repeatable, no raycast); both move
+    with the time but stay still at low; the colour follows the sky; huge islands stay capped."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "water_check.js"
+    script.write_text(_WATER_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["wave"]["worst"] <= 0.08 and out["wave"]["same"] and out["wave"]["moves"] and out["wave"]["bad"] == [0, 0, 0]
+    mat = out["material"]
+    assert mat["phong"] and mat["color"] == 0x2B7BB9 and mat["specular"] == 0x9FD4FF and mat["shininess"] == 90
+    assert mat["opacity"] == 0.9 and mat["vertexColors"] and mat["receive"] is True and mat["cast"] is False
+    assert mat["vertices"] < 20000
+    n_band, n_far, band, far = out["band"]
+    assert n_band > 50 and n_far > 50 and band > far * 1.3, out["band"]
+    assert out["up"] is True
+    foam = out["foam"]
+    assert foam["instanced"] and foam["maxOff"] <= 1.5, foam
+    assert 0.5 * out["shore"] <= foam["count"] <= 0.9 * out["shore"], (foam, out["shore"])
+    assert out["deterministic"] and out["overLand"] == 0 and out["noRaycast"]
+    assert not {"water", "foam"} & set(out["hits"]), out["hits"]
+    assert out["moved"] == [True, True] and out["follows"] and out["foamY"] < 0.1 and out["lowStill"]
+    tint = out["tint"]
+    assert tint["noon"] == 0x2B7BB9 and tint["nightDark"] and tint["dusk"] and tint["dawn"] and tint["nullHour"]
+    assert out["painted"]
+    assert out["big"]["vertices"] < 20000 and out["big"]["foam"] <= 6000 and out["big"]["ms"] < 5000, out["big"]
+    assert out["tiny"] == [True, True]
 
 
 # look.js in node with the real three.js: the pure pixel-art generator.
@@ -739,10 +864,10 @@ def test_look_textures(tmp_path):
 _QUALITY_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
-const [util, look, scene, sky, quality, three] = process.argv.slice(2);
+const [util, look, scene, sky, water, quality, three] = process.argv.slice(2);
 global.window = {};
 global.document = { createElement: () => ({}), getElementById: () => null };
-eval([util, look, scene, sky, quality].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+eval([util, look, scene, sky, water, quality].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 
 import(pathToFileURL(three).href).then((THREE) => {
   const hashes = ["#quality=high", "#Quality=LOW", "#x=1&quality=medium", "#quality=ultra", "#quality=", "", "#qualityx=high"];
@@ -769,7 +894,7 @@ def test_quality_logic(tmp_path):
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "quality_check.js"
     script.write_text(_QUALITY_CHECK, encoding="utf-8")
-    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "quality.js")]
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js", "quality.js")]
     proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])

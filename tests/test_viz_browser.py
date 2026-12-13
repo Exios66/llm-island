@@ -546,6 +546,34 @@ ANIMATED_SKY_CHECK = """
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
 
+# The water and foam: still at low (also across a tick change), moving at medium only when the
+# time changes, unchanged while paused, and tinted by the sky (dark at night).
+WATER_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const read = () => JSON.stringify(vizTest.water().heights) + JSON.stringify(vizTest.water().foam);
+  const out = {};
+  VIZ.setQuality("low"); vizTest.setTick(__NOON__); await frames();
+  const low = read();
+  vizTest.setTick(__NOON__ + 1); await frames();
+  out.lowStill = read() === low;
+  VIZ.setQuality("medium"); await frames();
+  const first = read();
+  out.mediumMoves = first !== low; // switching on the waves at once, without a tick change
+  await frames();
+  out.pausedStill = read() === first;
+  vizTest.setTick(__NOON__ + 2); await frames();
+  out.tickMoves = read() !== first;
+  const noon = vizTest.water();
+  vizTest.setTick(__NIGHT__); await frames();
+  const night = vizTest.water();
+  out.noonColour = noon.colour; out.nightColour = night.colour;
+  out.raycast = noon.raycast; out.names = noon.names; out.count = noon.count; out.visible = noon.visible;
+  VIZ.setQuality("low"); await frames();
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
 # Pause mid-walk at tick T (phase 0.2): the paused view is phase 1 (positions and, after a frame,
 # sprites at the tick's slots); the next play resumes at 0.2.
 PAUSE_MID_CHECK = """
@@ -684,6 +712,7 @@ def agents_page(viz_town_run, tmp_path_factory):
                          " (_, a) => VIZ.agentPositionAt(a, i, 1))))")),
         ("toward", _eval(TOWARD_CHECK)),
         ("sky", _eval(ANIMATED_SKY_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
+        ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "t_move": t_move, "first": first, "mixed": mixed, "night": night,
@@ -2330,3 +2359,14 @@ def test_overlay_colour_and_opacity(viz_town_run, tmp_path):
         else:
             assert by_pair[key] == pytest.approx(expected[name], abs=1e-6), name
     assert r["meshes"] == [[True, 10, False, True], [True, 11, False, True]]  # under-stroke, then colour, over the scenery
+
+
+@needs_browser
+def test_water_and_foam_move_with_playback_time(agents_page):
+    assert_clean(agents_page["out"])
+    w = json.loads(agents_page["r"]["water"])
+    assert w["lowStill"] and w["mediumMoves"] and w["pausedStill"] and w["tickMoves"], w
+    assert w["raycast"] is True and w["names"] == ["water", "foam"] and w["count"] > 20 and w["visible"] == [True, True]
+    assert w["noonColour"] == 0x2B7BB9
+    lum = lambda c: 0.2126 * (c >> 16 & 255) + 0.7152 * (c >> 8 & 255) + 0.0722 * (c & 255)
+    assert lum(w["nightColour"]) < lum(w["noonColour"]), w

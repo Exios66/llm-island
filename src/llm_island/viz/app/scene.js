@@ -350,14 +350,11 @@
     }
     named("leaves", instanced(cube, lit("leaves"), leaves, (c, m) => m.makeScale(c.s, c.s * 0.6 + 0.4, c.s).setPosition(c.x, c.y, c.z))).castShadow = true;
 
-    // Water: a wide flat sheet below the beach.
-    const water = new THREE.Mesh(
-      new THREE.CircleGeometry(radius * 6, 64),
-      new THREE.MeshLambertMaterial({ color: 0x2b7bb9 })
-    );
-    water.rotation.x = -Math.PI / 2;
-    water.position.y = -0.6;
-    named("water", water);
+    // Water and shore foam (water.js), on the terrain's own land/water boundary.
+    const sea = VIZ.buildWater(THREE, radius, (z) => halfWidth(radius, z));
+    named("water", sea.mesh);
+    named("foam", sea.foam);
+    return sea;
 
     // Every ground object receives shadows; trees and buildings also cast them.
     function named(name, object) {
@@ -417,14 +414,14 @@
       }
       return geometries.get(key);
     };
-    buildGround(root, lay, cube, lay.radius, lit);
+    const water = buildGround(root, lay, cube, lay.radius, lit);
     const built = buildBuildings(root, lay, partMaterial, partGeometry);
     // Every lit surface but the water has a texture.
     let textured = true;
     root.traverse((o) => {
-      if (o.isMesh && o.name !== "water" && !(o.material && o.material.map)) textured = false;
+      if (o.isMesh && o.name !== "water" && o.name !== "foam" && !(o.material && o.material.map)) textured = false;
     });
-    return { root, built, radius: lay.radius, layout: lay, textured };
+    return { root, built, radius: lay.radius, layout: lay, textured, water };
   };
 
   VIZ.setSky = function (hour) {
@@ -449,6 +446,7 @@
     lights.sun.color.setHex(twilight > 0.3 ? 0xffc48a : f > 0 ? 0xfff4e0 : 0x9fb4ff);
     lights.hemi.intensity = 0.35 + 0.9 * f;
     world.renderer.toneMappingExposure = colours.exposure;
+    world.water.tint(colours); // the water takes the sky's light
     if (world.sky.objects) VIZ.paintSky(THREE, world.sky.objects, colours, lights, f, h);
     world.sky.hour = h;
     world.dirty = true;
@@ -606,7 +604,7 @@
     const scene = new THREE.Scene();
     scene.fog = new THREE.Fog(VIZ.skyColours(12).horizon, 160, 420);
     const camera = new THREE.PerspectiveCamera(45, 1, 0.5, 1200);
-    const { root, built, radius, layout: lay, textured } = VIZ.buildIsland(THREE, layout);
+    const { root, built, radius, layout: lay, textured, water } = VIZ.buildIsland(THREE, layout);
     scene.add(root);
 
     const hemi = new THREE.HemisphereLight(0xdff1ff, 0x5a6b3a, 1);
@@ -631,6 +629,7 @@
       layout: lay,
       built,
       textured,
+      water,
       lights: { hemi, sun },
       dirty: true,
       drawn: { matrix: new THREE.Matrix4(), tick: null, phase: null },
@@ -646,6 +645,7 @@
     const objects = VIZ.buildSky(THREE, radius);
     scene.add(objects.dome, objects.sun, objects.moon, objects.stars, objects.clouds.mesh);
     world.sky.objects = objects;
+    VIZ.onAnimate(water.update); // waves and foam move with playback time
     world.optional.set("clouds", { object: objects.clouds.mesh, minLevel: "medium" });
     VIZ.setSky(12); // until playback sets the hour of a tick
     return { scene, camera, renderer, root };

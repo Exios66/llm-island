@@ -86,6 +86,10 @@
     animGroups = [];
     animTime = null;
   };
+  // Run the groups again at the next VIZ.animate, even for the same time (a level was switched).
+  VIZ.animateAgain = function () {
+    animTime = null;
+  };
   VIZ.animate = function (time) {
     if (time === animTime) return;
     animTime = time;
