@@ -405,6 +405,9 @@ def _start_pool(workers: int, context) -> tuple[ProcessPoolExecutor, set[int]]:
                 f.result(timeout=POOL_START_S)
         except Exception as e:  # noqa: BLE001 - retried, then reported in the batch
             why = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        except BaseException:  # Ctrl-C while the workers start: stop them, then raise
+            _kill_workers(pool, _new_children(before))
+            raise
         else:
             pids = _new_children(before)
             if len(pids) == workers:

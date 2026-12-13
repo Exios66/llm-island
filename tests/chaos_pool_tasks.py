@@ -110,3 +110,9 @@ def seed_0_sleeps(seed: int, tier: str, out: Path):
 def exit_at_once() -> int:
     """A warm-up task whose worker exits, so the pool cannot start."""
     os._exit(3)
+
+
+def sleep_an_hour() -> int:
+    """A warm-up task that does not finish, so a pool start can be interrupted while it waits."""
+    time.sleep(3600)
+    return os.getpid()

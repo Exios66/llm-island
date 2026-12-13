@@ -2,8 +2,10 @@ import copy
 import dataclasses
 import json
 import math
+import multiprocessing
 import os
 import shutil
+import signal
 import time
 from pathlib import Path
 
@@ -699,6 +701,31 @@ def test_an_interrupt_kills_the_workers_without_waiting_for_their_scenarios(tmp_
     pid = int((tmp_path / "seed-0-pid").read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_an_interrupt_during_pool_start_kills_its_workers(monkeypatch):
+    """Ctrl-C while the workers start (here a timer's KeyboardInterrupt during a warm-up task
+    that never finishes) stops them and is raised; no worker outlives it (CodeAnt #29, 1)."""
+    monkeypatch.setattr(chaos_runner, "WARM_UP", chaos_pool_tasks.sleep_an_hour)
+    before = {p.pid for p in multiprocessing.active_children()}
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    old = signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, 1.0)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            chaos_runner._start_pool(2, multiprocessing.get_context("spawn"))
+        assert time.monotonic() - t0 < 10
+        assert {p.pid for p in multiprocessing.active_children()} - before == set()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+        for p in multiprocessing.active_children():  # so a failing run does not hang pytest's exit
+            if p.pid not in before:
+                p.kill()
 
 
 @pytest.mark.parametrize("value", [math.inf, math.nan, 1e300, 86400.5, 0, -1])
