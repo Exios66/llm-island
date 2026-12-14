@@ -458,7 +458,7 @@ def run_single_checked(
             # fails the run like any other error: reason "error", never a silent budget_exhausted.
             gm.log_pending_rules()
             reason = "budget_exhausted" if exhausted else "completed"
-        except BudgetExhausted:
+        except BudgetExhausted:  # from the set-up only (the persona build, say): the loop catches its own
             reason = "budget_exhausted"
         except KeyboardInterrupt as exc:  # Ctrl-C, or Terminated: logged below, then raised again
             reason, error, unwinding = "interrupted", interrupt_error(exc), exc
