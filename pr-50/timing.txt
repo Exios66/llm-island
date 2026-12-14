@@ -1,0 +1,28 @@
+scripts/ci fast --browser and fast, taskset -c 0,1 (2 cores), base staging f234988 vs this branch, alternating
+
+== Implementer's runs (head c1c8782) ==
+base 1 --browser | pytest process 1 of 2: exit 0, 51.2 s| pytest process 2 of 2: exit 0, 52.1 s| fast tier: 52.2 s wall-clock with 2 process(es); budget 60 s | OK
+head 1 --browser |  pytest process 1 of 2: exit 0, 48.6 s| pytest process 2 of 2: exit 0, 47.3 s| fast tier: 48.6 s wall-clock with 2 process(es); budget 60 s | OK
+base 2 --browser | pytest process 1 of 2: exit 0, 49.4 s| pytest process 2 of 2: exit 0, 48.8 s| fast tier: 49.4 s wall-clock with 2 process(es); budget 60 s | OK
+head 2 --browser |  pytest process 1 of 2: exit 0, 47.7 s| pytest process 2 of 2: exit 0, 46.3 s| fast tier: 47.7 s wall-clock with 2 process(es); budget 60 s | OK
+base 3 --browser | pytest process 1 of 2: exit 0, 50.3 s| pytest process 2 of 2: exit 0, 49.1 s| fast tier: 50.4 s wall-clock with 2 process(es); budget 60 s | OK
+head 3 --browser |  pytest process 1 of 2: exit 0, 48.9 s| pytest process 2 of 2: exit 0, 47.5 s| fast tier: 49.0 s wall-clock with 2 process(es); budget 60 s | OK
+
+base 1  |  pytest process 1 of 2: exit 0, 41.0 s| pytest process 2 of 2: exit 0, 42.9 s| fast tier: 43.0 s wall-clock with 2 process(es); budget 60 s | OK
+head 1  |  pytest process 1 of 2: exit 0, 40.4 s| pytest process 2 of 2: exit 0, 41.6 s| fast tier: 41.6 s wall-clock with 2 process(es); budget 60 s | OK
+base 2  |  pytest process 1 of 2: exit 0, 40.1 s| pytest process 2 of 2: exit 0, 41.5 s| fast tier: 41.5 s wall-clock with 2 process(es); budget 60 s | OK
+head 2  |  pytest process 1 of 2: exit 0, 38.7 s| pytest process 2 of 2: exit 0, 39.0 s| fast tier: 39.0 s wall-clock with 2 process(es); budget 60 s | OK
+base 3  |  pytest process 1 of 2: exit 0, 41.7 s| pytest process 2 of 2: exit 0, 44.1 s| fast tier: 44.2 s wall-clock with 2 process(es); budget 60 s | OK
+head 3  |  pytest process 1 of 2: exit 0, 40.9 s| pytest process 2 of 2: exit 0, 41.9 s| fast tier: 42.0 s wall-clock with 2 process(es); budget 60 s | OK
+
+== Final runs at head c7da2c7, later and slower hour ==
+base 1: fast tier: 52.9 s procs 52.9 52.6  OK
+head 1: fast tier: 52.3 s procs 52.2 49.9  OK
+base 2: fast tier: 51.1 s procs 51.0 50.1  OK
+head 2: fast tier: 49.2 s procs 49.1 47.7  OK
+base 3: fast tier: 49.2 s procs 49.2 48.6  OK
+head 3: fast tier: 46.7 s procs 46.7 45.4  OK
+
+Summed test work, both processes: --browser -4.9 s, plain fast -2.9 s (implementer runs)
+Example configs on the mock backend, CPU: 40.0 -> 31.0 s; outputs byte-identical (344 files, same sha256)
+43 fast chaos scenarios: 1124 files, events/measures byte-identical (llm_calls equal when sorted)
