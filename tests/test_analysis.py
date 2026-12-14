@@ -901,6 +901,20 @@ def test_one_pass_conflict_support_rates_equal_the_old_ones(case):
         assert len(new) > 12 and new["escalation"].notna().any()
 
 
+def test_contagion_partners_grouped_by_position_give_the_old_results():
+    """Golden values from staging 2ac429e, which grouped conversations with a frame per group.
+    Within 1e-12: the null's mean moves in its last digit with the number of BLAS threads."""
+    tone = _random_tone(120, [1, 2, 3, 4, 5], ["park", "cafe"], seed=3, n_agents=14)
+    rng = np.random.default_rng(5)
+    m = pd.DataFrame([{"agent_id": f"a{i}", "day": d, "instrument": "esm_affect", "score_name": "negative_affect",
+                       "value": float(rng.uniform(1, 7))} for d in range(1, 7) for i in range(14)])
+    assert emotional_contagion(m, tone, n_perm=200, seed=1) == pytest.approx({
+        "r": -0.023582141147435107, "null_mean": -0.04744144349843083, "p": 1.0, "n_pairs": 70}, rel=1e-12, abs=0)
+    assert emotional_contagion(*_contagion_data(4), n_perm=100, seed=7) == pytest.approx({
+        "r": 0.015911652474408608, "null_mean": -0.00870025231204647, "p": 0.7722772277227723, "n_pairs": 180},
+        rel=1e-12, abs=0)
+
+
 def _counting_summarize_run(monkeypatch):
     from llm_island.analysis import summary as summary_mod
 

@@ -194,12 +194,14 @@ def emotional_contagion(measures_df: pd.DataFrame, tone_df: pd.DataFrame,
     for (a, d), v in affect.items():
         by_day.setdefault(int(d), {})[a] = float(v)
     partners: dict[tuple[str, int], set[str]] = {}
-    for _, grp in tone_df.groupby(["conversation_id", "day"]):
-        people = set(grp["speaker_id"])
-        for ls in grp["listeners"]:
-            people.update(_listeners(ls))
+    # Per conversation and day (rows read by position, column-wise: no frame per group).
+    speakers, listeners, days = tone_df["speaker_id"].tolist(), tone_df["listeners"].tolist(), tone_df["day"].tolist()
+    for _, pos in _group_rows(tone_df, ["conversation_id", "day"]):
+        people = {speakers[i] for i in pos}
+        for i in pos:
+            people.update(_listeners(listeners[i]))
         for a in people:
-            partners.setdefault((a, int(grp["day"].iloc[0])), set()).update(people - {a})
+            partners.setdefault((a, int(days[pos[0]])), set()).update(people - {a})
     xs, ys, zs, pools, sizes = [], [], [], [], []
     for (a, d), ps in sorted(partners.items()):
         today = by_day.get(d, {})
