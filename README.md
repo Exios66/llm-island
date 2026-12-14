@@ -453,7 +453,7 @@ to its length.
 - **The same run gives byte-identical `metrics/` files and `summary.csv`** whatever the analysing
   process's `PYTHONHASHSEED` or BLAS thread count: network metrics visit agents in sorted order and
   sum with `math.fsum` (exact, so independent of order); clustering and modularity follow networkx's
-  definitions but are computed that way; the contagion statistics use no matrix products.
+  definitions but are computed that way; the contagion and escalation statistics use no matrix products.
 - `population.persona_seed` fixes the population: personas, households/workplaces/groups, initial
   relationships and which agents get which model/logic. These are identical across conditions and
   run seeds, so conditions compare like with like.
