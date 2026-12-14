@@ -399,11 +399,14 @@
   const BED_FACE = { home: (w, d) => -(d - 0.6) / 2, commercial: (w, d) => 0.2 - (d - 0.8) / 2 };
   const LAMP_EVERY = 8;
   const CLEAR_RADIUS = 1.0;
+  const BED_CLEAR = 0.45; // a flower bed's box stays this far from a slot point: half the sprite's width
   const LAMP_MARGIN = 1.4; // a lamp stands this far outside any building's footprint (awnings reach 0.6, the head is 0.36 wide)
   const CORNER_SPOTS = [0.6, 1.0, 1.4, 1.8, 2.2, 2.6]
     .flatMap((ox) => [0.6, 1.0, 1.4, 1.8, 2.2, 2.6].map((oz) => [ox, oz]))
     .sort((p, q) => p[0] * p[0] + p[1] * p[1] - (q[0] * q[0] + q[1] * q[1]) || p[0] - q[0]);
 
+  // One live props group per build: placing again replaces the night-light registry's lamp material,
+  // so an older group's lamp heads stop glowing (the app places once, after the slots are known).
   VIZ.placeProps = function (layout, clearPoints) {
     const lay = isObject(layout) ? layout : {};
     const radius = positive(lay.radius) ? lay.radius : 0;
@@ -504,13 +507,30 @@
 
     // Flower beds: a soil bed beside the door of each home and shop, with seeded flowers. Tried in
     // order: a 1 x 2 bed on either side of the door at three offsets along the facade; then,
-    // where agent slots crowd the door, a 1 x 1 bed that keeps only 0.65 from a slot (agents still
-    // never stand in it). A building where nothing fits gets no bed, the same way on every run.
+    // where agent slots crowd the door, a 1 x 1 bed at four. Either way the bed's box keeps at least
+    // BED_CLEAR (half a sprite's width) from every slot point, so no agent stands on a bed. A
+    // building where nothing fits gets no bed, the same way on every run.
     const soil = [];
     const flowers = [];
+    // Is the bed box (1 deep, `len` along the facade, centred at (lx, lz) in the building's frame)
+    // at least BED_CLEAR from every clear point? Distance from the point to the box, not the centre.
+    const bedClear = (pl, lx, lz, len) => {
+      const reach = Math.hypot(0.5, len / 2) + BED_CLEAR;
+      const [cx, cz] = toWorld(pl, lx, lz);
+      for (let dx = -2; dx <= 2; dx++) {
+        for (let dz = -2; dz <= 2; dz++) {
+          for (const c of clear.get(Math.floor(cx) + dx + "," + (Math.floor(cz) + dz)) || []) {
+            if (Math.hypot(c[0] - cx, c[1] - cz) > reach) continue;
+            const [px, pz] = toLocal(pl, c[0], c[1]);
+            if (Math.hypot(Math.max(Math.abs(px - lx) - 0.5, 0), Math.max(Math.abs(pz - lz) - len / 2, 0)) < BED_CLEAR) return false;
+          }
+        }
+      }
+      return true;
+    };
     const BED_TRIES = [
-      { len: 2, clearR: CLEAR_RADIUS + 0.05, offsets: [1.0, 1.3, 1.6] },
-      { len: 1, clearR: 0.65, offsets: [0.5, 0.9, 1.3, 1.7] },
+      { len: 2, offsets: [1.0, 1.3, 1.6] },
+      { len: 1, offsets: [0.5, 0.9, 1.3, 1.7] },
     ];
     for (const pl of places) {
       const face = BED_FACE[pl.loc.kind];
@@ -518,12 +538,12 @@
       const lx = face(pl.loc.w, pl.loc.d) - 0.55;
       const first = cellHash(Math.round(pl.loc.x * 4), Math.round(pl.loc.z * 4)) < 0.5 ? -1 : 1;
       let bed = null;
-      for (const { len, clearR, offsets } of BED_TRIES) {
+      for (const { len, offsets } of BED_TRIES) {
         for (const off of offsets) {
           for (const sgn of [first, -first]) {
             const lz = sgn * (pl.half + 0.2 + off);
             const samples = len === 2 ? [-0.9, 0, 0.9] : [0];
-            if (samples.some((e) => blocked(...toWorld(pl, lx, lz + e), pl, clearR))) continue;
+            if (samples.some((e) => blocked(...toWorld(pl, lx, lz + e), pl, 0)) || !bedClear(pl, lx, lz, len)) continue;
             bed = { len, lz };
             break;
           }
@@ -548,9 +568,12 @@
 
     // Lamp posts: every 8th path cell (beside the path) and one at each corner of the square.
     const lamps = [];
+    let lampCandidates = 0;
+    let pathLamps = 0;
     for (const line of pathLines(lay)) {
       const cells = line.filter(([x, z]) => !(square && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= square.size / 2) && Math.hypot(x, z) <= radius - 1);
       for (let i = LAMP_EVERY / 2; i < cells.length; i += LAMP_EVERY) {
+        lampCandidates++;
         const [x, z] = cells[i];
         const [px, pz] = cells[Math.max(i - 1, 0)];
         const [qx, qz] = cells[Math.min(i + 1, cells.length - 1)];
@@ -563,6 +586,7 @@
           const lz = z + sgn * nz * 1.3;
           if (!blocked(lx, lz, null, CLEAR_RADIUS + 0.05, LAMP_MARGIN)) {
             lamps.push([lx, lz]);
+            pathLamps++;
             break;
           }
         }
@@ -618,7 +642,7 @@
     night.lamp = lampMaterial;
     night.glows.add(lampMaterial);
     applyNight();
-    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), lampMaterial, heads };
+    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), pathLamps, lampCandidates, lampMaterial, heads };
     return group;
   };
 

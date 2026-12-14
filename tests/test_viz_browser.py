@@ -633,7 +633,14 @@ BUILDINGS_CHECK = """
   const soil = props.children.find((c) => c.name === "soil"), spots = Array.from({ length: soil.count }, (_, i) => (soil.getMatrixAt(i, m), [m.elements[12], m.elements[14]]));
   out.beds = Object.entries(VIZ.digest.layout.locations).filter(([, l]) => l.kind === "home" || l.kind === "commercial")
     .map(([id, l]) => [id, Math.min(...spots.map((p) => Math.hypot(p[0] - l.door[0], p[1] - l.door[1])))]);
-  out.bedClear = Math.min(...spots.map((p) => Math.min(...clear.map((c) => Math.hypot(c[0] - p[0], c[1] - p[1])))));
+  // from each slot to the nearest bed's box (a unit cube scaled and turned by the instance matrix)
+  const boxDist = (i, px, pz) => {
+    soil.getMatrixAt(i, m);
+    const e = m.elements, s = [0, 4, 8].map((k) => Math.hypot(e[k], e[k + 1], e[k + 2])), inv = m.clone().invert().elements;
+    const ux = inv[0] * px + inv[8] * pz + inv[12] + inv[4] * 0.09, uz = inv[2] * px + inv[10] * pz + inv[14] + inv[6] * 0.09;
+    return Math.hypot(Math.max(Math.abs(ux) * s[0] - s[0] / 2, 0), Math.max(Math.abs(uz) * s[2] - s[2] / 2, 0));
+  };
+  out.bedClear = Math.min(...Array.from({ length: soil.count }, (_, i) => Math.min(...clear.map((c) => boxDist(i, c[0], c[1])))));
   const points2 = props.children.filter((c) => c.name !== "soil" && c.name !== "flowers").flatMap((c) => Array.from({ length: c.count }, (_, i) => (c.getMatrixAt(i, m), [m.elements[12], m.elements[14]])));
   out.props = {
     names: props.children.map((c) => c.name), counts: props.children.map((c) => c.count), inScene: props.parent === VIZ.world.root,
@@ -2234,6 +2241,7 @@ def test_panel_is_time_faithful(panel_page):
 def test_follow_moves_camera(panel_page):
     assert_clean(panel_page["out"])
     r, a = panel_page["r"], panel_page["follow_a"]
+    assert r["follow_settle"] is True and r["follow_wait"] is True, "camera did not settle in 8 s"
     assert r["follow_on"] == ["true", a]
     before, there = r["follow_move"]
     assert math.dist(before, there) > 4  # the agent walks somewhere else
@@ -2508,7 +2516,7 @@ def test_windows_lamps_and_smoke_follow_the_hour(agents_page):
     assert len(p["names"]) <= 8 and sum(p["counts"]) > 100, p  # a few instanced meshes
     assert p["clear"] > 0 and p["near"] == 0, p  # nothing within 1.0 of an agent's slot (beds: 0.65)
     assert b["beds"] and all(d <= 3.0 for _, d in b["beds"]), b["beds"]  # a bed beside every home's and shop's door
-    assert b["bedClear"] >= 0.65 - 1e-9, b["bedClear"]  # and no agent stands in one
+    assert b["bedClear"] >= 0.45 - 1e-9, b["bedClear"]  # and no agent (a sprite 0.9 wide) stands in one
     assert p["raycast"] is True, p  # props and smoke cannot be picked
 
 
