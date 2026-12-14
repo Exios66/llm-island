@@ -541,13 +541,16 @@ import json, sys, yaml
 from llm_island.config import ExperimentConfig, expand_conditions
 d = yaml.safe_load(open(sys.argv[1]))
 d["factors"] = {"shocks[0].params.quantity": [{"x", "y", "z", "w"}, {3: "a", "b": 2, (1, 2): 0}, {"q": {"s", "t", "u"}}]}
-print(json.dumps([c.name for c in expand_conditions(ExperimentConfig.model_validate(d))]))
+from llm_island.config import shortened_lines
+conds = expand_conditions(ExperimentConfig.model_validate(d))
+print(json.dumps([[c.name, c.label] for c in conds] + shortened_lines(conds)))
 """
 
 
 def test_shortened_names_do_not_depend_on_the_hash_seed(smoke_path):
-    # Sets and mappings with keys of mixed types have no order of their own: the digest must
-    # not follow iteration order, which changes with PYTHONHASHSEED.
+    # Sets and mappings with keys of mixed types have no order of their own: the digest, the
+    # full-value name and the mapping line must not follow iteration order, which changes with
+    # PYTHONHASHSEED.
     import os
     import subprocess
     import sys
@@ -681,3 +684,15 @@ def test_an_empty_mapping_and_its_text_are_one_name(smoke_dict):
     smoke_dict["factors"] = {FREE: [{}, "{}"]}
     with pytest.raises(ConfigError, match=r"^factors: condition name 'quantity=\{\}' is given twice"):
         expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("value, label", [
+    ({"b", "a", "c"}, "quantity={'a', 'b', 'c'}"),
+    ([frozenset({2, 1}), set()], "quantity=[frozenset({1, 2}), set()]"),
+    ({"k": {"y", "x"}, 1: ("t",)}, "quantity={'k': {'x', 'y'}, 1: ('t',)}"),
+], ids=["set", "frozenset-in-list", "set-in-mapping"])
+def test_a_set_values_full_value_name_is_printed_sorted(smoke_dict, value, label):
+    smoke_dict["factors"] = {FREE: [value]}
+    (cond,) = expand_conditions(build(smoke_dict))
+    assert cond.label == label
+    assert shortened_lines([cond]) == [f"{cond.name} -> {label}"]

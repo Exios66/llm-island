@@ -608,9 +608,10 @@ _SEGMENT = re.compile(r"^([A-Za-z_]\w*)(?:\[(\*|\d+)\])?$")
 @dataclass
 class Condition:
     """One combination of factor values. `name` is its directory name (`key=value,...`, with
-    values shortened where needed); `label` is the same built from the full values (`str(value)`),
-    the name before values were shortened, which `--condition` also accepts. `shortened` maps each
-    shortened `key=<digest>` part of `name` to its full `key=value` part."""
+    values shortened where needed); `label` is the same built from the full values (`str(value)`,
+    with a set's members sorted), the name before values were shortened, which `--condition` also
+    accepts. `shortened` maps each shortened `key=<digest>` part of `name` to its full `key=value`
+    part."""
 
     name: str
     config: ExperimentConfig
@@ -685,6 +686,11 @@ def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+def _order(x: Any) -> tuple[str, str]:
+    """Sort key for members of a set or keys of a mixed mapping: (type name, canonical JSON)."""
+    return type(x).__name__, _json(_canonical(x))
+
+
 def _canonical(value: Any) -> Any:
     """`value` as plain JSON data that does not depend on order or on PYTHONHASHSEED.
 
@@ -694,9 +700,6 @@ def _canonical(value: Any) -> Any:
     canonical JSON); any other non-JSON value `{"<type name>": str(value)}`.
     """
 
-    def order(x: Any) -> tuple[str, str]:
-        return type(x).__name__, _json(_canonical(x))
-
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, (list, tuple)):
@@ -704,9 +707,9 @@ def _canonical(value: Any) -> Any:
     if isinstance(value, dict):
         if all(isinstance(k, str) for k in value):
             return {k: _canonical(v) for k, v in value.items()}
-        return {"<mapping>": [[_canonical(k), _canonical(value[k])] for k in sorted(value, key=order)]}
+        return {"<mapping>": [[_canonical(k), _canonical(value[k])] for k in sorted(value, key=_order)]}
     if isinstance(value, (set, frozenset)):
-        return {"<set>": [_canonical(v) for v in sorted(value, key=order)]}
+        return {"<set>": [_canonical(v) for v in sorted(value, key=_order)]}
     return {f"<{type(value).__name__}>": str(value)}
 
 
@@ -718,6 +721,27 @@ def _digest(value: Any, where: str) -> str:
         raise ConfigError(f"{where}: value {_shown(str(value))} contains a lone surrogate "
                           f"({e.object[e.start]!r}), which cannot be written as UTF-8") from e
     return hashlib.sha256(data).hexdigest()
+
+
+def _sorted_repr(value: Any) -> str:
+    """repr(value) with every set's members in `_order`, so it does not follow PYTHONHASHSEED."""
+    if isinstance(value, (set, frozenset)):
+        inner = ", ".join(_sorted_repr(v) for v in sorted(value, key=_order))
+        if isinstance(value, frozenset):
+            return f"frozenset({{{inner}}})" if value else "frozenset()"
+        return f"{{{inner}}}" if value else "set()"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_sorted_repr(k)}: {_sorted_repr(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_sorted_repr(v) for v in value) + "]"
+    if isinstance(value, tuple):
+        return "(" + ", ".join(_sorted_repr(v) for v in value) + ("," if len(value) == 1 else "") + ")"
+    return repr(value)
+
+
+def _full_text(value: Any) -> str:
+    """How a value reads in a condition's full-value name: `str(value)`, with sets sorted."""
+    return _sorted_repr(value) if _has_set(value) else str(value)
 
 
 def _has_set(value: Any) -> bool:
@@ -826,7 +850,7 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     base["factors"] = {}
     keys = {p: parsed[p][-1][0] for p in paths}
     parts = [list(zip((f"{keys[p]}={t}" for t in _value_texts(given[p], keys[p], vals)),
-                      (f"{keys[p]}={v}" for v in vals)))
+                      (f"{keys[p]}={_full_text(v)}" for v in vals)))
              for p, vals in paths.items()]  # (directory part, readable part) per value
     combos = list(zip(itertools.product(*paths.values()), itertools.product(*parts)))
     _check_names([(",".join(d for d, _ in named), {given[p]: v for p, v in zip(paths, combo)})
