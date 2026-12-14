@@ -286,8 +286,9 @@ Notes:
   max(`cap_s`, `retry_after_max_s`): 7 x 300 s, about 35 minutes, with the defaults. With
   `runtime.concurrency` > 1 the calls of a step stall together, since a provider that rate-limits
   one usually rate-limits all; lowering `retry_after_max_s` or `attempts` shortens the stall (and
-  fails the run sooner). Ctrl-C or SIGTERM still stops a run at once: retry waits on its worker
-  threads give up with the error they were retrying. Unknown keys and bad values are config errors.
+  fails the run sooner). Ctrl-C or SIGTERM stops a run without waiting out retry waits (those on its
+  worker threads give up with the error they were retrying; a request already in flight still
+  finishes or times out). Unknown keys and bad values are config errors.
   The `chaos` backend ignores it (see the chaos section).
 - **Movement**: agents follow a schedule (home at the first and last tick of the day, work on workdays,
   group meetings), but a `move` chosen in one tick takes them there at the next tick, whatever the
