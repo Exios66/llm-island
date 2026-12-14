@@ -404,3 +404,23 @@ def test_render_reads_each_template_once_under_concurrent_first_use(monkeypatch)
         t.join()
     assert reads == {"alpha": 1, "beta": 1}
     assert sorted(out) == sorted(f"{names[i % 2]}:{i}" for i in range(16))
+
+
+def test_mock_questionnaire_noise_cache_keeps_equal_seeds_of_other_types_apart():
+    """The item noise is cached per (seed, item id). Seeds 1, 1.0 and True are equal and hash
+    alike, but format differently into the noise's key text, so each must get its own answers,
+    whichever seed ran first."""
+    from llm_island.llm import mock
+
+    items = [f"- [it_{i}] I am fine." for i in range(12)]
+
+    def fresh(seed):  # with an empty cache: what the seed gives on its own
+        mock._wobble.cache_clear()
+        return _answers(_q_prompt(items=items), seed=seed)
+
+    seeds = (1, 1.0, True)  # a list, not dict keys: as keys the three are one
+    alone = [fresh(seed) for seed in seeds]
+    assert alone[0] != alone[1] and alone[0] != alone[2]  # the check below is not vacuous
+    mock._wobble.cache_clear()
+    for seed, expected in zip(seeds, alone):  # one cache for all three: none reads another's entries
+        assert _answers(_q_prompt(items=items), seed=seed) == expected, repr(seed)

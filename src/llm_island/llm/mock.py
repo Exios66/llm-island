@@ -56,9 +56,10 @@ def _after(prompt: str, marker: str) -> list[str]:
 
 # Pure functions of their arguments, memoised: a run asks the same items and offers the same
 # options thousands of times (Task H5). Bounded, so a long chaos batch cannot grow them freely.
-@functools.lru_cache(maxsize=4096)
+@functools.lru_cache(maxsize=4096, typed=True)
 def _wobble(seed: int, item_id: str) -> int:
-    """A questionnaire item's noise: a function of (seed, item id) only."""
+    """A questionnaire item's noise: a function of (seed, item id) only. The cache is typed: the
+    seed is formatted into the key text, so 1, 1.0 and True (equal, same hash) give other noise."""
     return random.Random(zlib.crc32(f"{seed}|questionnaire|{item_id}".encode())).choice([-1, 0, 0, 1])
 
 
@@ -70,7 +71,9 @@ def _negative_item(text: str) -> bool:
 
 @functools.lru_cache(maxsize=4096)
 def _option(raw: str) -> dict:
-    """An offered option, parsed. Shared between calls: callers copy it before changing it."""
+    """An offered option, parsed. Shared between calls: callers take a shallow copy before
+    changing it, which is enough because options are flat (scalars only); a nested field would
+    be shared, and changing it would change every later reply."""
     return json.loads(raw)
 
 
