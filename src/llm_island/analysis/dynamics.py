@@ -23,10 +23,13 @@ def gini(values) -> float:
 
 
 def _pearson(x, y) -> float | None:
+    """Pearson r (as np.corrcoef: clipped to [-1, 1]), None for fewer than three values or none
+    varying. Computed elementwise, without BLAS, whose sums split by thread count and CPU."""
     x, y = np.asarray(x, float), np.asarray(y, float)
     if x.size < 3 or np.std(x) == 0 or np.std(y) == 0:
         return None
-    return float(np.corrcoef(x, y)[0, 1])
+    xc, yc = x - x.mean(), y - y.mean()
+    return float(np.clip((xc * yc).sum() / np.sqrt((xc * xc).sum() * (yc * yc).sum()), -1.0, 1.0))
 
 
 def _listeners(v) -> list[str]:
@@ -156,10 +159,18 @@ def ostracism_index(events_df: pd.DataFrame, day_split: int) -> pd.DataFrame:
 
 
 def _residualise(v: np.ndarray, z: np.ndarray) -> np.ndarray:
-    """Residuals of each row of `v` after OLS on [1, z] (works on 1-D or 2-D `v`)."""
-    design = np.column_stack([np.ones_like(z), z])
-    hat = design @ np.linalg.pinv(design)
-    return v - v @ hat.T
+    """Residuals of each row of `v` after OLS on [1, z] (works on 1-D or 2-D `v`): v - mean(v)
+    - b (z - mean(z)), b = cov(v, z) / var(z), and b = 0 for a constant z.
+
+    Closed form, elementwise: a matrix product would go through BLAS, whose sums split with the
+    number of threads (and the CPU), changing the last digits from one process to the next.
+    """
+    zc = z - z.mean()
+    vc = v - v.mean(axis=-1, keepdims=True)
+    szz = (zc * zc).sum()
+    if szz == 0:
+        return vc
+    return vc - ((vc * zc).sum(axis=-1, keepdims=True) / szz) * zc
 
 
 def _row_corr(a: np.ndarray, b: np.ndarray) -> np.ndarray:

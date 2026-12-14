@@ -15,6 +15,8 @@ import yaml
 from conftest import FIXTURES, write_run
 
 from llm_island.analysis.dynamics import (
+    _pearson,
+    _residualise,
     belief_convergence,
     blame_concentration,
     conflict_support_rates,
@@ -180,6 +182,22 @@ def test_contagion_deterministic_and_keys():
     b = emotional_contagion(*_contagion_data(4), n_perm=100, seed=7)
     assert a == b and set(a) == {"r", "p", "null_mean", "n_pairs"}
     assert 1 / 101 <= a["p"] <= 1
+
+
+def test_residualise_and_pearson_match_least_squares_and_corrcoef():
+    """The closed forms used instead of BLAS give OLS residuals on [1, z] and np.corrcoef's r."""
+    rng = np.random.default_rng(5)
+    z = rng.uniform(1, 7, 50)
+    v = rng.uniform(1, 7, (30, 50)) + 0.3 * z
+    design = np.column_stack([np.ones_like(z), z])
+    expected = v - (design @ np.linalg.lstsq(design, v.T, rcond=None)[0]).T
+    assert np.abs(_residualise(v, z) - expected).max() <= 1e-12
+    assert np.abs(_residualise(v[3], z) - expected[3]).max() <= 1e-12
+    assert np.array_equal(_residualise(v, np.full(50, 2.5)), v - v.mean(axis=1, keepdims=True))
+    for row in v[:5]:
+        assert abs(_pearson(row, z) - np.corrcoef(row, z)[0, 1]) <= 1e-12
+    assert _pearson(z, z) == 1.0 and _pearson(z, -z) == -1.0
+    assert _pearson([1, 2], [3, 4]) is None and _pearson([1, 1, 1], [1, 2, 3]) is None
 
 
 def test_contagion_empty_and_degenerate():
