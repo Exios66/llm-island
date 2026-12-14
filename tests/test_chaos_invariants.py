@@ -566,6 +566,7 @@ def test_log_schema_detects_bad_utf8_and_missing_newline(base, tmp_path):
     ("events.jsonl", '{"type":"parse_failure","day":1,"tick":0}', "lacks ['purpose']"),
     ("events.jsonl", '{"type":"reflection","agent_id":"a00","day":1,"tick":7}', "lacks ['text']"),
     ("events.jsonl", '{"type":"rule","day":1,"tick":0}', "rule event lacks"),
+    ("events.jsonl", '{"type":"rules_pending","day":1,"tick":0}', "rules_pending event lacks ['rules']"),
     ("resources.jsonl", '{"type":"ledger","tick":0,"op":"take"}', "ledger resource record lacks"),
     ("resources.jsonl", '{"type":"state","tick":7,"day":1}', "state resource record lacks"),
     ("resources.jsonl", '{"type":"weather"}', "unknown resource record type 'weather'"),
@@ -588,7 +589,7 @@ def test_event_keys_cover_what_the_product_writes(tmp_path):
     kinds = {json.loads(x)["type"] for x in _lines(run_dir / "events.jsonl")}
     res_kinds = {json.loads(x)["type"] for x in _lines(run_dir / "resources.jsonl")}
     assert {"run_start", "tick", "decision", "action", "narration", "conversation", "shock",
-            "run_end"} <= kinds
+            "rule", "rules_pending", "run_end"} <= kinds
     assert kinds <= set(inv.EVENT_KEYS) and res_kinds <= set(inv.RESOURCE_KEYS)
     ctx = RunContext(scenario=generate(BASE_SEED, "fast"), cfg=None, run_dir=run_dir, error=None,
                      config_error=None)

@@ -128,6 +128,7 @@ class GameMaster:
         self.rule_knowers: dict[str, set[str]] = {}
         self._adopted: list[str] = []  # rule ids in adoption order
         self._parse_failed: set[str] = set()  # agents whose intent this tick was unparseable
+        self.last_tick: int | None = None  # the last tick `step` started
         workers = cfg.runtime.concurrency
         if workers > 1 and cfg.budget.max_llm_calls is not None:
             # Budget slots go to calls in completion order, so which calls fit a finite budget
@@ -141,6 +142,7 @@ class GameMaster:
     def step(self, tick: int) -> None:
         clock = self.world.clock
         day, tod = clock.day(tick), clock.tick_of_day(tick)
+        self.last_tick = tick
         if tod == 0 and tick > 0:  # day 1 starts with the configured quantities
             self.world.resources.regenerate()
         for shock in self.cfg.shocks:
@@ -164,6 +166,18 @@ class GameMaster:
         self._measure(tick, day, tod)
         if tod == clock.ticks_per_day - 1:
             self._end_of_day(tick, day)
+
+    def log_pending_rules(self) -> None:
+        """At the end of a run that completed or ran out of budget, just before its `run_end`: one
+        `rules_pending` event listing every rule still pending (`_rule_record`, in id order, that
+        is the order they were proposed), stamped with the day and tick of the last tick started.
+        Nothing is written when no rule is pending."""
+        pending = [r for r in self.world.resources.rules if r.status == "pending"]
+        if not pending or self.last_tick is None:
+            return
+        tick = self.last_tick
+        self.logger.event({"type": "rules_pending", "day": self.world.clock.day(tick), "tick": tick,
+                           "rules": [_rule_record(r) for r in pending]})  # fmt: skip
 
     def close(self) -> None:
         """Stop the worker threads (if any). Provider calls waiting to retry on them give up

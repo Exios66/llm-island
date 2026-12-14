@@ -79,6 +79,30 @@ def test_quorum_not_met_stays_pending_then_supersede_and_revote():
     assert r.state("well")["cap"] == 1            # newer adopted cap supersedes
 
 
+def test_quorum_is_half_the_members_rounded_up_and_a_tie_is_rejected():
+    """As the README says: quorum ceil(members/2) of votes cast, adopted only if yes > no."""
+    r = make()
+    r.propose_rule("a0", "fish", 1)  # town scope: 6 members, quorum 3; a0 counts yes
+    r.vote("a1", "r00", False)
+    assert r.resolve_rules({"a0"}) == []  # 2 votes < 3
+    r.vote("a2", "r00", True)
+    r.vote("a3", "r00", False)  # 2 yes, 2 no
+    (rule,) = r.resolve_rules({"a0"})
+    assert rule.status == "rejected" and r.state("fish")["cap"] is None
+
+
+def test_proposer_counts_yes_until_voting_again_and_duplicates_get_their_own_ids():
+    r = make()
+    first = r.propose_rule("a0", "well", 2)
+    again = r.propose_rule("a0", "well", 2)  # the same proposal twice: two rules
+    assert (first.id, again.id) == ("r00", "r01") and first.votes == {"a0": True}
+    assert r.vote("a0", "r00", False).ok  # the proposer may vote against their own rule
+    r.vote("a1", "r00", False)
+    assert [x.status for x in r.resolve_rules({"a1"})] == ["rejected"]  # r01 has 1 vote < 2
+    assert r.vote("a1", "r00", True).reason == "not_pending"
+    assert r.rules[1].status == "pending"
+
+
 def test_vote_refusals():
     r = make()
     r.propose_rule("a0", "well", 1)

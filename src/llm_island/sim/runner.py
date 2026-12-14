@@ -399,6 +399,10 @@ def run_single_checked(
     run directory as `run_dir` and, as `run_started`, whether the run's logger had started (if
     not, the directory still holds whatever an earlier run left there).
 
+    A run that completed or ran out of budget logs its rules still pending, if any, in one
+    `rules_pending` event just before its `run_end` (`GameMaster.log_pending_rules`); an error or
+    interrupted run does not.
+
     The returned error is always the one the run's `run_end` logs. An error closing the run's
     measures, tone or resources log (a flush on a full disk) fails the run, appended to its own
     error if it had one; one closing events.jsonl, after run_end, only warns on stderr. Neither
@@ -443,10 +447,17 @@ def run_single_checked(
             _write_json(run_dir / "assignment.json", assignment)
             _write_json(run_dir / "structure.json", _structure_dict(world.structure))
             gm = GameMaster(world, cfg, clients, logger, world.rng)
-            for tick in range(cfg.days * cfg.ticks_per_day):
-                gm.step(tick)
-                done += 1
-            reason = "completed"
+            exhausted = False
+            try:
+                for tick in range(cfg.days * cfg.ticks_per_day):
+                    gm.step(tick)
+                    done += 1
+            except BudgetExhausted:
+                exhausted = True
+            # Just before run_end, which stays the last line. A failure writing it (a full disk)
+            # fails the run like any other error: reason "error", never a silent budget_exhausted.
+            gm.log_pending_rules()
+            reason = "budget_exhausted" if exhausted else "completed"
         except BudgetExhausted:
             reason = "budget_exhausted"
         except KeyboardInterrupt as exc:  # Ctrl-C, or Terminated: logged below, then raised again

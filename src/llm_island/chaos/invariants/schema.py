@@ -24,6 +24,7 @@ EVENT_KEYS: dict[str, tuple[str, ...]] = {
     "narration": ("day", "tick", "location_id", "present", "text", "fallback"),
     "conversation": ("day", "tick", "id", "location_id", "participant_ids", "utterances", "ended_by"),
     "rule": ("event", "day", "tick", "location_id", *_RULE_KEYS),
+    "rules_pending": ("day", "tick", "rules"),
     "shock": ("day", "tick", "shock_type", "targets", "controls", "details"),
     "reflection": ("agent_id", "day", "tick", "text"),
     "parse_failure": ("purpose", "day", "tick"),
