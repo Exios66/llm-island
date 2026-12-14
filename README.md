@@ -445,6 +445,10 @@ to its length.
 - **Same config + same seed + mock model gives byte-identical `events.jsonl` and `measures.jsonl`.**
   No wall-clock time is written to those files (latency goes only to `llm_calls.jsonl`). This holds
   for any `runtime.concurrency` (a run with a finite `budget.max_llm_calls` is always sequential).
+- **The same run gives byte-identical `metrics/` files and `summary.csv`** whatever the analysing
+  process's `PYTHONHASHSEED` or BLAS thread count: network metrics visit agents in sorted order and
+  sum with `math.fsum` (exact, so independent of order); clustering and modularity follow networkx's
+  definitions but are computed that way; the contagion statistics use no matrix products.
 - `population.persona_seed` fixes the population: personas, households/workplaces/groups, initial
   relationships and which agents get which model/logic. These are identical across conditions and
   run seeds, so conditions compare like with like.

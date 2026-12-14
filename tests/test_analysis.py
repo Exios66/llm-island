@@ -4,6 +4,8 @@ import math
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -42,6 +44,7 @@ from llm_island.analysis.network import (
 )
 from llm_island.analysis.summary import (
     ANALYZER_VERSION,
+    METRIC_TABLES,
     RUN_COLUMNS,
     config_sha,
     experiment_warnings,
@@ -449,6 +452,73 @@ def test_summarize_experiment(smoke_run):
     df = summarize_experiment(out)
     assert (out / "summary.csv").exists()
     assert list(df["condition"]) == ["default"] and list(df["seed"]) == [1]
+
+
+def _write_dense_run(run_dir: Path) -> Path:
+    """A hand-made run big enough for the summation orders that depend on the hash seed (weighted
+    clustering and modularity over triangles of 20 agents) and on the BLAS thread count (the
+    contagion null over 220 pairs, as in the example runs) to show. On staging's code, with
+    OpenBLAS 0.3.34 on x86-64, the affect drawn from seed 0 gave a null_mean differing in its last
+    digit between 1 and 4 threads, and the graphs drawn from seed 1 a clustering differing between
+    hash seeds 0 and 1 (most seeds show neither: summation order seldom changes a rounding)."""
+    rng, other, graphs = np.random.default_rng(0), np.random.default_rng(11), np.random.default_rng(1)
+    agents = [f"a{i:02d}" for i in range(20)]
+    measures, tone = [], []
+    for day in range(1, 13):
+        for a in agents:
+            measures.append({"type": "measure", "agent_id": a, "day": day, "tick": day * 8, "level": "individual",
+                             "instrument": "esm_affect", "scores": {"anger": float(rng.uniform(1, 7))}})
+        order = rng.permutation(agents)
+        for k in range(0, len(agents), 2):
+            tone.append({"conversation_id": f"c{day}_{k}", "tick": day * 8, "day": day, "location_id": "l",
+                         "speaker_id": str(order[k]), "listeners": [str(order[k + 1])], "label": "warm",
+                         "valence": float(other.uniform(-1, 1)), "turn": 0})
+    write_run(run_dir, end=_END, config=_config(), measures="".join(json.dumps(m) + "\n" for m in measures))
+    (run_dir / "tone.jsonl").write_text("".join(json.dumps(t) + "\n" for t in tone))
+    (run_dir / "assignment.json").write_text(json.dumps(dict.fromkeys(agents, "x")))
+    (run_dir / "graph").mkdir()
+    for day in (1, 2, 3):
+        edges = []
+        for i in agents:
+            for j in agents:
+                if i != j:
+                    affinity = float(graphs.uniform(-0.5, 1))
+                    if graphs.random() < 0.5:
+                        edges.append({"source": i, "target": j, "affinity": affinity})
+        (run_dir / "graph" / f"day_{day:02d}.json").write_text(json.dumps({"nodes": agents, "edges": edges}))
+    return run_dir
+
+
+_SUMMARISE = "import sys; from llm_island.analysis.summary import summarize_run; summarize_run(sys.argv[1])"
+
+
+def test_metrics_are_identical_across_hash_seeds_and_blas_threads(tmp_path):
+    """Every metrics/ file of a run is byte for byte the same whatever PYTHONHASHSEED (the order
+    of sets of agent ids) and BLAS thread count (how a matrix product splits its sums) the
+    analysing process has. The three processes run at once."""
+    src = Path(__import__("llm_island").__file__).resolve().parents[1]
+    base = _write_dense_run(tmp_path / "base" / "default" / "seed_1")
+    variants = {"hash0-threads1": ("0", "1"), "hash1-threads1": ("1", "1"), "hash0-threads4": ("0", "4")}
+    procs = {}
+    for name, (hash_seed, threads) in variants.items():
+        run_dir = tmp_path / name
+        shutil.copytree(base, run_dir)  # mtimes kept, so the cache fingerprints agree too
+        env = {**os.environ, "PYTHONHASHSEED": hash_seed, "OPENBLAS_NUM_THREADS": threads,
+               "OMP_NUM_THREADS": threads, "MKL_NUM_THREADS": threads,
+               "PYTHONPATH": os.pathsep.join([str(src), *filter(None, [os.environ.get("PYTHONPATH")])])}
+        procs[name] = (run_dir, subprocess.Popen([sys.executable, "-c", _SUMMARISE, str(run_dir)], env=env,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+    files = {}
+    for name, (run_dir, proc) in procs.items():
+        out = proc.communicate(timeout=120)[0]
+        assert proc.returncode == 0, out.decode()
+        files[name] = {p.name: p.read_bytes() for p in sorted((run_dir / "metrics").iterdir())}
+    ref = files["hash0-threads1"]
+    assert set(ref) == {*(f"{t}.csv" for t in METRIC_TABLES), "summary.json"}
+    contagion = json.loads(ref["summary.json"])["contagion"]
+    assert contagion["n_pairs"] == 220 and contagion["null_mean"] is not None
+    others = ("hash1-threads1", "hash0-threads4")
+    assert {name: [f for f in ref if files[name].get(f) != ref[f]] for name in others} == {name: [] for name in others}
 
 
 def test_summarize_run_on_bare_run(tmp_path):

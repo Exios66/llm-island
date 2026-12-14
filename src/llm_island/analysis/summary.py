@@ -25,7 +25,7 @@ from .load import RunData, cut_short_lines, cut_short_warning, load_run
 from .network import network_metrics
 
 # Bump when summary.json's content changes, so cached summaries are recomputed.
-ANALYZER_VERSION = 5
+ANALYZER_VERSION = 6
 # summary.csv: the leading columns, then the headline keys, then these (computed afresh each time,
 # never cached: a run resumed or cut short since its last summary is reported as it is now).
 LEAD_COLUMNS = ("experiment", "run", "condition", "seed")
