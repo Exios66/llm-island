@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -48,7 +49,9 @@ GRAPH_SNAPSHOTS = "graph/day_*.json"
 # and `warnings` (the cut-short lines skipped while reading, printed again on reuse).
 CACHE_KEY = "cache"
 # The temp files `_write_text_atomic` makes in metrics/ (`<file>.<uuid hex>.tmp`), for the tables
-# and summary.json: a recompute removes any a killed earlier write left behind.
+# and summary.json: a recompute removes any a killed earlier write left behind, once older than
+# TEMP_SWEEP_AGE_S, so a temp file another analyze of the same run is still writing is left alone.
+TEMP_SWEEP_AGE_S = 60.0
 _METRICS_TEMP = re.compile(
     rf"(?:{'|'.join(re.escape(f'{t}.csv') for t in METRIC_TABLES)}|summary\.json)\.[0-9a-f]{{32}}\.tmp")
 
@@ -169,9 +172,12 @@ def summarize_run(run_dir: str | Path) -> dict:
         run = load_run(run_dir)
     out_dir = run_dir / "metrics"
     out_dir.mkdir(exist_ok=True)
+    cutoff = time.time() - TEMP_SWEEP_AGE_S
     for leftover in out_dir.iterdir():
         if _METRICS_TEMP.fullmatch(leftover.name):
-            leftover.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # gone meanwhile, or not ours to remove
+                if leftover.stat().st_mtime < cutoff:
+                    leftover.unlink()
 
     shock_days = [int(e["day"]) for e in run.shock_events]
     first_shock = min(shock_days) if shock_days else None
