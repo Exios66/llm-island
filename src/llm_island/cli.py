@@ -21,6 +21,7 @@ from llm_island.config import (
     ExperimentConfig,
     expand_conditions,
     load_config,
+    models_config,
     seeds_problem,
     select_conditions,
     shortened_lines,
@@ -214,7 +215,9 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
             _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
         click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)
     try:
-        cfg = ExperimentConfig.model_validate(yaml.safe_load(resolved.read_text()))
+        cfg, note = models_config(yaml.safe_load(resolved.read_text()), resolved)  # may predate today's checks
+        if note:
+            click.echo(note, err=True)
         profile = model or cfg.instrument_model
         if profile not in cfg.models:
             raise ConfigError(f"--model: unknown model profile {profile!r}; known: {sorted(cfg.models)}")

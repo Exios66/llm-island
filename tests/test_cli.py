@@ -671,3 +671,48 @@ def test_run_by_readable_name_writes_the_shortened_directory(tmp_path, smoke_dic
     assert re.fullmatch(r"norms=[0-9a-f]{8}", run_dir.parent.name) and run_dir.name == "seed_1"
     start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
     assert start["factor_values"] == {"structure.groups[0].norms": text}
+
+
+@pytest.mark.parametrize("edit, reason", [
+    (lambda c: c.update(seeds=[1, 1]), "seeds: seed(s) [1] given more than once"),
+    (lambda c: c.update(name="exp:v2"), "name: 'exp:v2' contains ':'"),
+    (lambda c: c.update(resources=[{"name": "food", "scope": "town", "quantity": 1}] * 2),
+     "resources: name(s) ['food'] given more than once"),
+], ids=["seeds", "name", "resources"])
+def test_audit_reads_an_old_run_whose_config_no_longer_validates(tmp_path, edit, reason):
+    # A run finished before the current checks existed must still be auditable: audit needs only
+    # the saved model profiles, so it says why the config fails and goes on with those.
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    edit(resolved)
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert "composite:" in r.stdout
+    (note,) = r.stderr.splitlines()
+    assert note.startswith(f"note: {run_dir / 'config.resolved.yaml'} no longer validates ({reason}")
+    assert note.endswith("); audit uses only its model profiles")
+
+
+@pytest.mark.parametrize("edit, error", [
+    (lambda c: c.update(instrument_model="gone"), "instrument_model: unknown model profile 'gone'"),
+    (lambda c: c["models"]["instruments"].update(backend="nope"), "models.instruments.backend: Input should be"),
+], ids=["instrument_model", "backend"])
+def test_audit_still_refuses_a_saved_config_whose_models_are_broken(tmp_path, edit, error):
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    edit(resolved)
+    resolved["seeds"] = [1, 1]  # the full config fails too, so audit falls back, then fails on the models
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2
+    assert error in r.output
+    assert not (run_dir / "audit").exists()

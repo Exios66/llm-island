@@ -560,6 +560,30 @@ def _format_errors(e: ValidationError) -> str:
     return "; ".join(parts)
 
 
+def models_config(raw: Any, path: str | Path) -> tuple[ExperimentConfig, str | None]:
+    """The config saved with a finished run (`path`, parsed as `raw`), for reading the run with
+    its own model profiles (the audit), and None; or, if it no longer passes the current checks
+    (it may predate them), a config holding only its validated `models` and `instrument_model`,
+    with a note that says why. Broken models or instrument_model are still a ConfigError."""
+    try:
+        return ExperimentConfig.model_validate(raw), None
+    except ConfigError as e:
+        reason = str(e)
+    if not isinstance(raw, dict) or not isinstance(raw.get("models"), dict) or not raw["models"]:
+        raise ConfigError("models: needs a mapping of model profiles")
+    profiles = {}
+    for name, spec in raw["models"].items():
+        try:
+            profiles[str(name)] = ModelProfile.model_validate(spec)
+        except ValidationError as e:
+            raise ConfigError("; ".join(f"models.{name}.{part}" for part in _format_errors(e).split("; "))) from e
+    instrument = raw.get("instrument_model")
+    if instrument not in profiles:
+        raise ConfigError(f"instrument_model: unknown model profile {instrument!r}")
+    note = f"note: {path} no longer validates ({_display(reason, 300)}); audit uses only its model profiles"
+    return ExperimentConfig.model_construct(models=profiles, instrument_model=instrument), note
+
+
 def load_config(path: str | Path) -> ExperimentConfig:
     path = Path(path)
     try:
