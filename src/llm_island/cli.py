@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import signal
 import sys
+import threading
 from pathlib import Path
 
 import click
@@ -29,6 +32,8 @@ from llm_island.config import (
 
 EXIT_USAGE = 2
 EXIT_RUN_FAILED = 1
+EXIT_SIGINT = 130  # 128 + the signal's number, as a shell reports a process the signal killed
+EXIT_SIGTERM = 143
 
 
 def _fail(message: str) -> None:
@@ -63,6 +68,55 @@ def _load(path: str) -> ExperimentConfig:
     except ConfigError as e:
         _fail(str(e))
         raise  # unreachable
+
+
+@contextlib.contextmanager
+def _sigterm_interrupts():
+    """While the block runs, SIGTERM raises `Terminated` (a KeyboardInterrupt), so the run going
+    on logs its `run_end` with reason interrupted as on Ctrl-C. Further SIGTERMs are ignored
+    while that unwinds. The handler found is restored afterwards (the default one if it was not
+    set from Python). Outside the main thread, where no handler can be set, nothing changes."""
+    from llm_island.sim.runner import Terminated
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def terminate(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise Terminated
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
+def _interrupted(exc: KeyboardInterrupt) -> None:
+    """Report an interrupted `run` on stderr and exit 130 (SIGINT) or 143 (SIGTERM)."""
+    from llm_island.sim.runner import Terminated, interrupt_error
+
+    run_dir = getattr(exc, "run_dir", None)
+    if run_dir is None:  # before any run (or between runs)
+        where = ""
+    elif getattr(exc, "run_started", False):  # its logs were reset; it logged run_end interrupted
+        where = f" during run {run_dir}; no further run was started"
+    else:  # its directory still holds whatever an earlier run left there
+        where = f" before run {run_dir} started logging; no further run was started"
+    click.echo(f"{interrupt_error(exc)}{where}", err=True)
+    sys.exit(EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT)
+
+
+def _end_problem(end: dict | None) -> str | None:
+    """What is wrong with a run whose last event is `end` (`sim.logging.run_end`), or None if it
+    completed: it has no run_end, or its reason is not "completed" (then with its error)."""
+    if end is None:
+        return "has no run_end event (still running, killed, or its events.jsonl is cut short)"
+    if end.get("reason") == "completed":
+        return None
+    return (f"did not complete (run_end reason {end.get('reason')!r}"
+            + (f": {end['error']}" if end.get("error") else "") + ")")  # fmt: skip
 
 
 @click.group()
@@ -107,12 +161,15 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
                                                      conditions=list(conditions) or None)  # fmt: skip
             click.echo(json.dumps(estimates, indent=2, sort_keys=True))
             return
-        dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
-                              conditions=list(conditions) or None)
+        with _sigterm_interrupts():
+            dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
+                                  conditions=list(conditions) or None)
     except ConfigError as e:
         _fail(str(e))
     except CLIENT_SETUP_ERRORS as e:  # from the preflight, before any run directory is touched
         _fail(f"{e}")
+    except KeyboardInterrupt as e:  # Ctrl-C, or SIGTERM (Terminated): the run logged it
+        _interrupted(e)
     for d in dirs:
         click.echo(str(d))
     if dirs.failed:
@@ -169,11 +226,23 @@ def viz(run_dir: str, out: str | None) -> None:
 @click.argument("path", type=click.Path(exists=True))
 def analyze(path: str) -> None:
     """Compute metrics for a run directory, or summarise every run of an experiment directory."""
-    from llm_island.analysis.summary import summarize_experiment, summarize_run
+    from llm_island.analysis.summary import (
+        experiment_warnings,
+        summarize_experiment,
+        summarize_run,
+    )
+    from llm_island.sim.logging import run_end
 
     p = Path(path)
     if (p / "events.jsonl").exists():
-        summary = summarize_run(p)
+        try:
+            summary = summarize_run(p)
+        except Exception as e:  # noqa: BLE001 - a bad log line, a record of an odd shape: as summary.csv's error
+            click.echo(f"error: {type(e).__name__}: {e}", err=True)
+            sys.exit(EXIT_RUN_FAILED)
+        problem = _end_problem(run_end(p))
+        if problem:
+            click.echo(f"warning: {p} {problem}; its metrics cover only what it logged", err=True)
         click.echo(f"metrics written to {p / 'metrics'}")
         click.echo(json.dumps(summary["headline"], indent=2, sort_keys=True))
         return
@@ -181,6 +250,10 @@ def analyze(path: str) -> None:
         _fail(f"{p} is neither a run directory nor an experiment directory (no events.jsonl found)")
     df = summarize_experiment(p, force=True)
     click.echo(f"{p / 'summary.csv'} ({len(df)} rows)")
+    for line in experiment_warnings(df):
+        click.echo(line, err=True)
+    if (df["error"] != "").any():  # those runs still have a row, with their error
+        sys.exit(EXIT_RUN_FAILED)
 
 
 @main.command()
@@ -206,11 +279,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         click.echo(f"warning: {rd} stopped when its LLM call budget ran out, after "
                    f"{end.get('ticks_completed')} tick(s) (run_end reason 'budget_exhausted'); "
                    "auditing the days it ran", err=True)  # fmt: skip
-    elif end is None or end.get("reason") != "completed":
-        why = ("has no run_end event (still running, killed, or its events.jsonl is cut short)"
-               if end is None else
-               f"did not complete (run_end reason {end.get('reason')!r}"
-               + (f": {end['error']}" if end.get("error") else "") + ")")  # fmt: skip
+    elif (why := _end_problem(end)) is not None:
         if not allow_incomplete:
             _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
         click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)

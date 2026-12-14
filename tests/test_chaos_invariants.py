@@ -192,6 +192,20 @@ def test_robustness_detects_bad_reason(base, tmp_path):
     assert any("gave_up" in v.detail for v in inv.check_robustness(ctx))
 
 
+@pytest.mark.parametrize("error, says", [
+    ("interrupted (SIGINT)", "run_single_checked returned error None but run_end.error is 'interrupted (SIGINT)'"),
+    ("KeyboardInterrupt", "run_end.reason is interrupted but run_end.error is 'KeyboardInterrupt'"),
+])
+def test_robustness_knows_the_interrupted_reason(base, tmp_path, error, says):
+    """A known reason, with its own error; logged in a scenario it means an interrupt was
+    swallowed (run_single_checked raises it), which robustness reports."""
+    ctx = _copy(base, tmp_path)
+    _rewrite_run_end(ctx.run_dir, reason="interrupted", error=error)
+    details = [v.detail for v in inv.check_robustness(ctx)]
+    assert any(says in d for d in details), details
+    assert not any("not one of" in d and "reason is 'interrupted'" in d for d in details)
+
+
 def test_robustness_detects_unexplained_error(base, tmp_path):
     # Everything else agrees (ctx.error equals run_end.error, and the call log records the
     # error), so only the type filter can reject it.

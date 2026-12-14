@@ -279,6 +279,16 @@ def _clear_run_artifacts(run_dir: Path, persona_cache: Path) -> None:
             path.unlink(missing_ok=True)
 
 
+class Terminated(KeyboardInterrupt):
+    """SIGTERM, raised by the handler the `run` command installs while its runs go, so a run
+    stops on it as on Ctrl-C (one `except KeyboardInterrupt` covers both)."""
+
+
+def interrupt_error(exc: KeyboardInterrupt) -> str:
+    """The `error` of an interrupted run's `run_end`: "interrupted (SIGINT)" or "(SIGTERM)"."""
+    return f"interrupted ({'SIGTERM' if isinstance(exc, Terminated) else 'SIGINT'})"
+
+
 def run_single(
     cfg: ExperimentConfig,
     condition_name: str,
@@ -290,7 +300,8 @@ def run_single(
     """Run one condition with one seed into `<out_dir>/<experiment>/<condition>/seed_<n>`.
 
     A run that fails part-way is not raised: it ends with a `run_end` event whose `reason`
-    is "error" and whose `error` names the exception (see `run_single_checked`).
+    is "error" and whose `error` names the exception (see `run_single_checked`). An interrupt
+    (KeyboardInterrupt, or `Terminated`) is: the run first ends with reason "interrupted".
     """
     return run_single_checked(cfg, condition_name, seed, out_dir, factor_values=factor_values)[0]
 
@@ -303,7 +314,14 @@ def run_single_checked(
     *,
     factor_values: dict | None = None,
 ) -> tuple[Path, str | None]:
-    """Like `run_single`, also returning the error ("<type>: <message>") if the run failed."""
+    """Like `run_single`, also returning the error ("<type>: <message>") if the run failed.
+
+    A KeyboardInterrupt (Ctrl-C) or `Terminated` (SIGTERM under the `run` command) ends the run
+    with a `run_end` whose reason is "interrupted" and whose error is `interrupt_error(exc)`, and
+    is then raised again, so no further run starts. An interrupt leaving this function carries the
+    run directory as `run_dir` and, as `run_started`, whether the run's logger had started (if
+    not, the directory still holds whatever an earlier run left there).
+    """
     validate_run_config(cfg)
     exp_dir = Path(out_dir) / cfg.name
     run_dir = exp_dir / condition_name / f"seed_{seed}"
@@ -318,48 +336,63 @@ def run_single_checked(
     # so a clearing that fails partway still ends in this run's run_end with reason error,
     # never in the earlier run's `completed`.
     try:
-        run_dir.mkdir(parents=True, exist_ok=True)
-        logger = RunLogger(run_dir)  # truncates the streams, deletes metrics/, audit/ and viz.html
-        logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
-                      "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
-        _clear_run_artifacts(run_dir, cache)
-        # Written first, so even a run that fails at once records the config it was started with.
-        (run_dir / "config.resolved.yaml").write_text(
-            yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
-        # The budget covers the simulation only.
-        call_log = CallLog(run_dir / "llm_calls.jsonl", cfg.budget.max_llm_calls)
-        persona_calls_path = run_dir / "llm_calls_personas.jsonl"
-        persona_calls_path.write_text("", encoding="utf-8")
-        persona_log = CallLog(persona_calls_path, None)
-        clients = build_clients(cfg, seed, call_log)
-        # Personas come from the instrument model seeded by persona_seed, so the same
-        # population is generated whichever run happens to fill the cache. Their calls are
-        # logged apart and not budgeted, so a cold or warm cache leaves the simulation unchanged.
-        persona_client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed,
-                                      persona_log)  # fmt: skip
-        world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,
-                                                  persona_cache=cache)  # fmt: skip
-        _write_json(run_dir / "personas.json", [p.to_dict() for p in personas])
-        _write_json(run_dir / "assignment.json", assignment)
-        _write_json(run_dir / "structure.json", _structure_dict(world.structure))
-        gm = GameMaster(world, cfg, clients, logger, world.rng)
-        for tick in range(cfg.days * cfg.ticks_per_day):
-            gm.step(tick)
-            done += 1
-        reason = "completed"
-    except BudgetExhausted:
-        reason = "budget_exhausted"
-    except Exception as exc:  # noqa: BLE001 - any failure ends this run, not the experiment
-        error = f"{type(exc).__name__}: {exc}"
-    finally:
-        if gm is not None:
-            gm.close()
-        if logger is not None:  # else the directory could not be set up: nothing to log into
-            end = {"type": "run_end", "reason": reason, "ticks_completed": done}
-            if error is not None:
-                end["error"] = error
-            logger.event(end)
-            logger.close()
+        try:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            logger = RunLogger(run_dir)  # truncates the streams, deletes metrics/, audit/ and viz.html
+            logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
+                          "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
+            _clear_run_artifacts(run_dir, cache)
+            # Written first, so even a run that fails at once records the config it was started with.
+            (run_dir / "config.resolved.yaml").write_text(
+                yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
+            # The budget covers the simulation only.
+            call_log = CallLog(run_dir / "llm_calls.jsonl", cfg.budget.max_llm_calls)
+            persona_calls_path = run_dir / "llm_calls_personas.jsonl"
+            persona_calls_path.write_text("", encoding="utf-8")
+            persona_log = CallLog(persona_calls_path, None)
+            clients = build_clients(cfg, seed, call_log)
+            # Personas come from the instrument model seeded by persona_seed, so the same
+            # population is generated whichever run happens to fill the cache. Their calls are
+            # logged apart and not budgeted, so a cold or warm cache leaves the simulation unchanged.
+            persona_client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed,
+                                          persona_log)  # fmt: skip
+            world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,
+                                                      persona_cache=cache)  # fmt: skip
+            _write_json(run_dir / "personas.json", [p.to_dict() for p in personas])
+            _write_json(run_dir / "assignment.json", assignment)
+            _write_json(run_dir / "structure.json", _structure_dict(world.structure))
+            gm = GameMaster(world, cfg, clients, logger, world.rng)
+            for tick in range(cfg.days * cfg.ticks_per_day):
+                gm.step(tick)
+                done += 1
+            reason = "completed"
+        except BudgetExhausted:
+            reason = "budget_exhausted"
+        except KeyboardInterrupt as exc:  # Ctrl-C, or Terminated: logged below, then raised again
+            reason, error = "interrupted", interrupt_error(exc)
+            raise
+        except Exception as exc:  # noqa: BLE001 - any failure ends this run, not the experiment
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            # run_end first: shutting the pool down waits for calls in flight, and a second Ctrl-C (or
+            # a kill) then must not cost the run its run_end. Only this thread writes the logs, and
+            # closing the pool writes nothing, so the order changes no file.
+            try:
+                if logger is not None:  # else the directory could not be set up: nothing to log into
+                    end = {"type": "run_end", "reason": reason, "ticks_completed": done}
+                    if error is not None:
+                        end["error"] = error
+                    try:
+                        logger.event(end)
+                    finally:  # an interrupt mid-write still closes the log files
+                        logger.close()
+            finally:
+                if gm is not None:
+                    gm.close()
+    except KeyboardInterrupt as exc:  # from the run or from its clean-up: the CLI names the run
+        exc.run_dir = run_dir
+        exc.run_started = logger is not None  # its logs were reset and its run_end is due
+        raise
     return run_dir, error
 
 
@@ -403,7 +436,8 @@ def run_experiment(
 
     Every model client the selected runs need is built first (`preflight_clients`): a missing
     SDK or API key raises before any run directory is touched. A run that fails later is logged
-    as such and the experiment goes on; failures are listed in the result's `failed`.
+    as such and the experiment goes on; failures are listed in the result's `failed`. An
+    interrupt stops the experiment (see `run_single_checked`).
     """
     check_seeds(seeds)
     conds = _select(cfg, conditions)

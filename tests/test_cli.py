@@ -1,5 +1,10 @@
 import json
+import os
 import re
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -446,9 +451,11 @@ def _set_run_end(run_dir: Path, end: dict | None, cut: bool = False) -> None:
     ({"type": "run_end", "reason": "error", "ticks_completed": 0, "error": "ImportError: no sdk"},
      False, "reason 'error': ImportError: no sdk"),
     ({"type": "run_end", "reason": "who-knows", "ticks_completed": 3}, False, "reason 'who-knows'"),
+    ({"type": "run_end", "reason": "interrupted", "ticks_completed": 3, "error": "interrupted (SIGINT)"},
+     False, "reason 'interrupted': interrupted (SIGINT)"),
     (None, False, "no run_end"),  # killed: the last event is an ordinary one
     (None, True, "no run_end"),  # killed mid-write: the last line is cut short
-], ids=["error", "unknown-reason", "killed", "truncated"])
+], ids=["error", "unknown-reason", "interrupted", "killed", "truncated"])
 def test_audit_refuses_an_unfinished_run_exit_2(tmp_path, end, cut, says):
     run_dir = _mock_run(tmp_path)
     _set_run_end(run_dir, end, cut)
@@ -716,3 +723,198 @@ def test_audit_still_refuses_a_saved_config_whose_models_are_broken(tmp_path, ed
     assert r.exit_code == 2
     assert error in r.output
     assert not (run_dir / "audit").exists()
+
+
+# --- interrupted runs ---------------------------------------------------------------------
+
+
+def _long_mock_config(tmp_path, days=1) -> Path:
+    raw = yaml.safe_load((CONFIGS / "smoke_mock.yaml").read_text())
+    raw["days"], raw["shocks"], raw["seeds"] = days, [], [1, 2]
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    return path
+
+
+def _events(run_dir: Path) -> list[dict]:
+    return [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines() if line.strip()]
+
+
+def test_run_ctrl_c_exits_130_naming_the_interrupted_run(tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    real = runner.build_clients
+    calls = {"n": 0}
+
+    def build(cfg, seed, log):
+        clients = real(cfg, seed, log)
+        for c in clients.values():
+            inner = c.complete
+
+            def complete(*a, _inner=inner, **k):
+                calls["n"] += 1
+                if calls["n"] == 30:
+                    raise KeyboardInterrupt
+                return _inner(*a, **k)
+
+            c.complete = complete
+        return clients
+
+    monkeypatch.setattr(runner, "build_clients", build)
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(_long_mock_config(tmp_path)), "--out", str(out)])
+    run_dir = out / "smoke_mock" / "default" / "seed_1"
+    assert r.exit_code == 130, r.output
+    assert r.stdout == "" and r.stderr == f"interrupted (SIGINT) during run {run_dir}; no further run was started\n"
+    end = _events(run_dir)[-1]
+    assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGINT)"
+    assert not (out / "smoke_mock" / "default" / "seed_2").exists()
+
+
+def test_run_ctrl_c_before_a_run_starts_logging_says_so_and_leaves_its_old_logs(tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    def interrupted(run_dir):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "RunLogger", interrupted)
+    out = tmp_path / "runs"
+    run_dir = out / "smoke_mock" / "default" / "seed_1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "events.jsonl").write_text("an earlier run's log\n")
+    r = CliRunner().invoke(main, ["run", str(_long_mock_config(tmp_path)), "--out", str(out)])
+    assert r.exit_code == 130, r.output
+    assert r.stderr == f"interrupted (SIGINT) before run {run_dir} started logging; no further run was started\n"
+    assert (run_dir / "events.jsonl").read_text() == "an earlier run's log\n"
+    assert not (out / "smoke_mock" / "default" / "seed_2").exists()
+
+
+def test_run_restores_the_sigterm_handler_it_found(tmp_path):
+    """`run` handles SIGTERM only while its runs go; library callers and the caller's own handler
+    are left alone."""
+    def mine(signum, frame):
+        raise AssertionError("not restored")
+
+    before = signal.signal(signal.SIGTERM, mine)
+    try:
+        r = CliRunner().invoke(main, ["run", str(_long_mock_config(tmp_path)), "--out", str(tmp_path / "runs"),
+                                      "--seed", "1"])
+        assert r.exit_code == 0, r.output
+        assert signal.getsignal(signal.SIGTERM) is mine
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGTERM is POSIX")
+def test_run_sigterm_mid_run_logs_interrupted_and_exits_143(tmp_path):
+    """A real `llm-island run` sent SIGTERM during its first run: that run ends with reason
+    interrupted (SIGTERM), no later run starts, and the command exits 143 naming the run."""
+    import llm_island
+
+    out = tmp_path / "runs"
+    src = Path(llm_island.__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(src), os.environ.get("PYTHONPATH")]))}
+    proc = subprocess.Popen([sys.executable, "-m", "llm_island.cli", "run", str(_long_mock_config(tmp_path, 50)),
+                             "--out", str(out)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    run_dir = out / "smoke_mock" / "default" / "seed_1"
+    deadline = time.monotonic() + 60
+    try:
+        while not ((run_dir / "events.jsonl").exists() and b'"type": "tick"' in (run_dir / "events.jsonl").read_bytes()):
+            assert proc.poll() is None, proc.communicate()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=60)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert proc.returncode == 143, stderr
+    assert stdout == b"" and stderr.decode().startswith("interrupted (SIGTERM)") and str(run_dir) in stderr.decode()
+    end = _events(run_dir)[-1]
+    assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGTERM)"
+    assert 0 <= end["ticks_completed"] < 50 * 8
+    assert not (out / "smoke_mock" / "default" / "seed_2").exists()
+
+
+# --- analyze: run status, damaged logs, stale configs -------------------------------------
+
+_COMPLETED = {"type": "run_end", "reason": "completed", "ticks_completed": 1}
+
+
+def test_analyze_experiment_warns_about_unfinished_broken_and_stale_runs(tmp_path):
+    from conftest import write_run
+
+    exp = tmp_path / "town"
+    cfg = {"name": "town", "days": 1, "seeds": [1]}
+    write_run(exp / "logic=esa" / "seed_1", condition="logic=esa", end=_COMPLETED, config=cfg)
+    write_run(exp / "logic=esa" / "seed_2", condition="logic=esa", seed=2, config=cfg,
+              end={"type": "run_end", "reason": "interrupted", "ticks_completed": 0, "error": "interrupted (SIGTERM)"})
+    write_run(exp / "logic=esa" / "seed_3", condition="logic=esa", seed=3, config={**cfg, "days": 2}, end=_COMPLETED)
+    write_run(exp / "logic=min" / "seed_1", condition="logic=min", end=_COMPLETED, config=cfg,
+              measures="garbage\n{}\n")
+    for k in range(4, 9):  # killed runs: the list is clipped
+        write_run(exp / "logic=min" / f"seed_{k}", condition="logic=min", seed=k, config=cfg)
+    r = CliRunner().invoke(main, ["analyze", str(exp)])
+    assert r.exit_code == 1, r.output
+    assert r.stdout == f"{exp / 'summary.csv'} (9 rows)\n"
+    lines = r.stderr.splitlines()
+    assert len(lines) == 3 and all(line.startswith("warning: ") for line in lines)
+    assert lines[0].startswith("warning: run logic=min/seed_1 could not be summarised: ValueError: ")
+    assert f"{exp / 'logic=min' / 'seed_1' / 'measures.jsonl'} line 1" in lines[0]
+    assert lines[1] == ("warning: 6 of 9 runs did not complete: 1 interrupted (logic=esa/seed_2), "
+                        "5 missing (logic=min/seed_4, logic=min/seed_5, logic=min/seed_6, +2 more)")
+    assert re.fullmatch(r"warning: condition logic=esa has runs from 2 different configs "
+                        r"\(config_sha [0-9a-f]{12}, [0-9a-f]{12}\); rerun or move the stale runs", lines[2])
+    assert len((exp / "summary.csv").read_text().splitlines()) == 10
+
+
+def test_analyze_experiment_of_finished_runs_is_quiet(tmp_path):
+    from conftest import write_run
+
+    for seed in (1, 2):
+        write_run(tmp_path / "town" / "default" / f"seed_{seed}", seed=seed, end=_COMPLETED,
+                  config={"name": "town", "seeds": [seed]})
+    r = CliRunner().invoke(main, ["analyze", str(tmp_path / "town")])
+    assert r.exit_code == 0 and r.stderr == "", r.output
+
+
+@pytest.mark.parametrize("end, tail, says", [
+    ({"type": "run_end", "reason": "interrupted", "ticks_completed": 0, "error": "interrupted (SIGINT)"}, "",
+     "did not complete (run_end reason 'interrupted': interrupted (SIGINT))"),
+    ({"type": "run_end", "reason": "budget_exhausted", "ticks_completed": 1}, "",
+     "did not complete (run_end reason 'budget_exhausted')"),
+    (None, "", "has no run_end event"),
+    (_COMPLETED, '{"type": "x', "has no run_end event"),  # a line written after the run_end, cut short
+], ids=["interrupted", "budget", "missing", "cut-short"])
+def test_analyze_run_warns_when_the_run_did_not_complete(tmp_path, end, tail, says):
+    from conftest import write_run
+
+    run_dir = write_run(tmp_path / "run", end=end, tail=tail)
+    r = CliRunner().invoke(main, ["analyze", str(run_dir)])
+    assert r.exit_code == 0, r.output
+    assert r.stdout.startswith(f"metrics written to {run_dir / 'metrics'}")
+    assert f"warning: {run_dir} {says}" in r.stderr
+
+
+def test_analyze_run_of_a_completed_run_is_quiet_and_a_garbage_line_is_an_error(tmp_path):
+    from conftest import write_run
+
+    run_dir = write_run(tmp_path / "run", end=_COMPLETED)
+    r = CliRunner().invoke(main, ["analyze", str(run_dir)])
+    assert r.exit_code == 0 and r.stderr == "", r.output
+    events = run_dir / "events.jsonl"
+    events.write_text("{oops\n" + events.read_text())
+    r = CliRunner().invoke(main, ["analyze", str(run_dir)])
+    assert r.exit_code == 1 and r.stdout == ""
+    assert r.stderr == (f"error: ValueError: {events} line 1: not valid JSON "
+                        "(Expecting property name enclosed in double quotes: line 1 column 2 (char 1))\n")
+
+
+def test_analyze_run_with_a_record_of_an_odd_shape_is_an_error_not_a_traceback(tmp_path):
+    from conftest import write_run
+
+    run_dir = write_run(tmp_path / "run", end=_COMPLETED,
+                        measures='{"type": "measure", "instrument": "swls", "scores": [1, 2]}\n')
+    r = CliRunner().invoke(main, ["analyze", str(run_dir)])
+    assert r.exit_code == 1 and r.stdout == ""
+    assert r.stderr == "error: AttributeError: 'list' object has no attribute 'items'\n"
