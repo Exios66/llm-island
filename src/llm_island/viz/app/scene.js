@@ -672,8 +672,35 @@
     // on a path, LAMP_DOOR from the door of any place with slots and LAMP_SPACING from every lamp
     // already placed (where paths meet, as round the square, their lamps would crowd). A blocked
     // candidate slides along the path (one cell either way, then two) before it is dropped.
+    // On a small island every path is short and its one candidate can fall within LAMP_SPACING of a
+    // corner lamp at every slide: when the spacing alone would leave the island with no path lamp,
+    // the first spot it turned down (in path order) is placed after all, so a town of one or two
+    // households keeps a path lamp. Only an island where no spot passes the other rules (no paths,
+    // as with no places at all, or every spot blocked) keeps just the corner lamps.
+    // The placed lamps sit in LAMP_SPACING x LAMP_SPACING buckets: the spacing check reads the 3 x 3
+    // buckets around a spot, not every lamp, so a big island's lamps cost linear time.
     const doors = places.filter((pl) => slotted === undefined || (slotted !== null && typeof slotted[Symbol.iterator] === "function" && new Set(slotted).has(pl.id))).map((pl) => pl.door);
     const lamps = [];
+    const lampGrid = new Map(); // "floor(x / LAMP_SPACING),floor(z / LAMP_SPACING)" -> the lamps there
+    const cellOf = (v) => Math.floor(v / LAMP_SPACING);
+    const addLamp = (x, z) => {
+      lamps.push([x, z]);
+      const key = cellOf(x) + "," + cellOf(z);
+      if (!lampGrid.has(key)) lampGrid.set(key, []);
+      lampGrid.get(key).push([x, z]);
+    };
+    const crowds = (x, z) => {
+      const cx = cellOf(x);
+      const cz = cellOf(z);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const list = lampGrid.get(cx + dx + "," + (cz + dz));
+          if (list && list.some((l) => Math.hypot(l[0] - x, l[1] - z) < LAMP_SPACING)) return true;
+        }
+      }
+      return false;
+    };
+    let firstSpaced = null; // the first spot turned down for its spacing alone
     let lampCandidates = 0;
     let pathLamps = 0;
     let slidLamps = 0;
@@ -685,7 +712,7 @@
         for (const sz of [-1, 1]) {
           // the nearest free spot to the corner outside the square (a path may leave through it)
           const spot = CORNER_SPOTS.find(([ox, oz]) => !blocked(square.x + sx * (h + ox), square.z + sz * (h + oz), null, LAMP_CLEAR, LAMP_MARGIN));
-          if (spot) lamps.push([square.x + sx * (h + spot[0]), square.z + sz * (h + spot[1])]);
+          if (spot) addLamp(square.x + sx * (h + spot[0]), square.z + sz * (h + spot[1]));
         }
       }
     }
@@ -708,12 +735,17 @@
           for (const sgn of [flip, -flip]) {
             const lx = x + sgn * nx * 1.3;
             const lz = z + sgn * nz * 1.3;
+            // the spacing first (cheap): a crowded spot only needs the other rules while it could
+            // still mark this candidate as spaced out, or be the island's fallback lamp
+            const near = crowds(lx, lz);
+            if (near && crowded && firstSpaced) continue;
             if (blocked(lx, lz, null, LAMP_CLEAR, LAMP_MARGIN) || doors.some((d) => Math.hypot(d[0] - lx, d[1] - lz) < LAMP_DOOR)) continue;
-            if (lamps.some((l) => Math.hypot(l[0] - lx, l[1] - lz) < LAMP_SPACING)) {
+            if (near) {
               crowded = true;
+              if (!firstSpaced) firstSpaced = { at: [lx, lz], slid: shift !== 0 };
               continue;
             }
-            lamps.push([lx, lz]);
+            addLamp(lx, lz);
             pathLamps++;
             if (shift !== 0) slidLamps++;
             found = true;
@@ -723,6 +755,13 @@
         }
         if (!found && crowded) spacedLamps++;
       }
+    }
+    const fallbackLamp = pathLamps === 0 && firstSpaced !== null;
+    if (fallbackLamp) {
+      addLamp(firstSpaced.at[0], firstSpaced.at[1]);
+      pathLamps++;
+      spacedLamps--;
+      if (firstSpaced.slid) slidLamps++;
     }
 
     // Meshes: one InstancedMesh per prop part; none can be picked.
@@ -764,7 +803,7 @@
     night.lamp = lampMaterial;
     night.glows.add(lampMaterial);
     applyNight();
-    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), pathLamps, lampCandidates, slidLamps, spacedLamps, lampMaterial, heads };
+    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), pathLamps, lampCandidates, slidLamps, spacedLamps, fallbackLamp, lampMaterial, heads };
     return group;
   };
 

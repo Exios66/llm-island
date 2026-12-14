@@ -708,6 +708,72 @@ def test_building_draw_calls_stay_flat(tmp_path):
     assert out["missHit"] is None
 
 
+_SMALL_LAMPS_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three, layoutsPath] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const layouts = JSON.parse(fs.readFileSync(layoutsPath, "utf8"));
+  layouts.none = { radius: 20, square: { x: 0, z: 0, size: 6 }, paths: [], trees: [], locations: {} };
+  for (const [name, layout] of Object.entries(layouts)) {
+    VIZ.buildIsland(THREE, layout);
+    // agents' slots crowd every door, and every place has slots
+    const ids = Object.keys(layout.locations);
+    const crowd = ids.flatMap((id) => { const l = layout.locations[id], a = (l.angle * Math.PI) / 180, nx = -Math.cos(a), nz = -Math.sin(a); return [-1.6, 0, 1.6].flatMap((t) => [1.2, 3.0].map((n) => [l.door[0] + nx * n - nz * t, l.door[1] + nz * n + nx * t])); });
+    const u = VIZ.placeProps(layout, crowd, ids).userData;
+    const L = u.lamps, first = L.length - u.pathLamps;
+    let spacing = Infinity;
+    for (let i = first; i < L.length; i++) for (let j = 0; j < L.length; j++) if (j !== i) spacing = Math.min(spacing, Math.hypot(L[i][0] - L[j][0], L[i][1] - L[j][1]));
+    const path = L.slice(first);
+    out[name] = {
+      lamps: L.length, path: u.pathLamps, fallback: u.fallbackLamp, spacing, candidates: u.lampCandidates,
+      clear: Math.min(Infinity, ...path.flatMap(([x, z]) => crowd.map(([cx, cz]) => Math.hypot(cx - x, cz - z)))),
+      door: Math.min(Infinity, ...path.flatMap(([x, z]) => ids.map((id) => Math.hypot(layout.locations[id].door[0] - x, layout.locations[id].door[1] - z)))),
+    };
+  }
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_small_islands_keep_a_path_lamp(tmp_path):
+    """scene.js in node: on the smallest towns, whose short paths' lamp spots all fall near the
+    square's corner lamps, the 6.0 spacing does not take every path lamp. With agents' slots at
+    every door, a town of 1 or 2 households (0-2 workplaces) keeps at least one path lamp under the
+    full spacing rule; with no household the spacing would leave none, so the first spot it turned
+    down is placed after all (still clear of slots and busy doors). An island with no paths keeps
+    only its four corner lamps."""
+    from test_viz_layout import RESOURCES, synthetic
+
+    from llm_island.viz.layout import build_layout
+
+    layouts = {f"{h}h{w}w": build_layout(synthetic(h, w), RESOURCES, ["town_square"]) for h in (0, 1, 2) for w in (0, 1, 2)}
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    (tmp_path / "layouts.json").write_text(json.dumps(layouts), encoding="utf-8")
+    script = tmp_path / "small_lamps_check.js"
+    script.write_text(_SMALL_LAMPS_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three), str(tmp_path / "layouts.json")], capture_output=True, text=True,
+                          timeout=60, check=False)  # fmt: skip
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    for h in (1, 2):
+        for w in (0, 1, 2):
+            town = out[f"{h}h{w}w"]
+            assert town["path"] >= 1 and town["fallback"] is False and town["spacing"] >= 6.0 - 1e-9, (h, w, town)
+    for w in (0, 1, 2):
+        town = out[f"0h{w}w"]
+        assert town["candidates"] > 0 and town["path"] == 1 and town["fallback"] is True and town["lamps"] == 5, (w, town)
+        assert town["clear"] >= 2.2 - 1e-9 and town["door"] >= 3.0 - 1e-9, (w, town)  # the fallback keeps the other rules
+    assert out["none"]["lamps"] == 4 and out["none"]["path"] == 0 and out["none"]["fallback"] is False, out["none"]
+
+
 _PROPS_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
