@@ -184,8 +184,12 @@ def summarize_run(run_dir: str | Path) -> dict:
     tables = {"network": net, "blame": blame_df, "ostracism": ost, "contagion": pd.DataFrame([cont]),
               "conflict_support": rates, "rumour_reach": rum, "belief_convergence": belief,
               "resource_behaviour": res, "trajectories": traj}
+    # The old summary.json goes first: until the new one is in place (last, below), no summary
+    # vouches for tables a failed write may have left half-rewritten. Each table is put in place
+    # whole (the same bytes as to_csv on the path wrote).
+    (out_dir / "summary.json").unlink(missing_ok=True)
     for name in METRIC_TABLES:
-        tables[name].to_csv(out_dir / f"{name}.csv", index=False)
+        _write_text_atomic(out_dir / f"{name}.csv", tables[name].to_csv(index=False, lineterminator="\n"))
 
     headline: dict = {}
     if not net.empty:

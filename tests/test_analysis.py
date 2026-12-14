@@ -554,21 +554,78 @@ def test_cached_summary_with_non_finite_number_is_recomputed(tmp_path, raw):
 
 
 def test_summary_json_is_written_atomically(tmp_path, monkeypatch):
+    """A failed write leaves no partial summary.json: the old one is removed before the tables
+    are rewritten (so it cannot vouch for them), and the new one is put in place whole, last."""
     import os
 
     (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
     summarize_run(tmp_path)
     sj = tmp_path / "metrics" / "summary.json"
     before = sj.read_text()
+    real = os.replace
 
-    def crash(*a, **k):
-        raise OSError("interrupted before the new summary was in place")
+    def crash(src, dst, *a, **k):
+        if Path(dst).name == "summary.json":
+            raise OSError("interrupted before the new summary was in place")
+        return real(src, dst, *a, **k)
 
     monkeypatch.setattr(os, "replace", crash)
     with pytest.raises(OSError, match="interrupted"):
         summarize_run(tmp_path)
-    assert sj.read_text() == before  # a failed write leaves the previous summary intact
-    assert sorted(p.name for p in sj.parent.iterdir() if "summary" in p.name) == ["summary.json"]
+    assert not sj.exists()
+    assert not [p.name for p in sj.parent.iterdir() if p.name.endswith(".tmp")]
+    monkeypatch.setattr(os, "replace", real)
+    summarize_run(tmp_path)
+    assert sj.read_text() == before
+
+
+def test_a_recompute_cut_short_while_writing_tables_is_redone(cached_exp, monkeypatch):
+    """A table write that fails half way (an exception, a full disk) must not leave the old
+    summary.json vouching for a damaged table: the next call summarises the run again."""
+    import errno
+
+    exp, run_dir, calls = cached_exp
+    good = {p.name: p.read_bytes() for p in sorted((run_dir / "metrics").glob("*.csv"))}
+    real = pd.DataFrame.to_csv
+    seen = []
+
+    def full_disk(self, path_or_buf=None, *a, **k):
+        seen.append(1)
+        if len(seen) == 5:  # conflict_support.csv
+            if path_or_buf is not None:  # written in place: leave half a file, as a crash would
+                Path(path_or_buf).write_text("day,loc")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, path_or_buf, *a, **k)
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", full_disk)
+    df = summarize_experiment(exp, force=True)
+    assert df["error"].str.contains("No space left").all()
+    monkeypatch.setattr(pd.DataFrame, "to_csv", real)
+    calls.clear()
+    summarize_experiment(exp)
+    assert calls == [run_dir]
+    assert {p.name: p.read_bytes() for p in sorted((run_dir / "metrics").glob("*.csv"))} == good
+
+
+def test_metrics_tables_are_written_atomically(cached_exp, monkeypatch):
+    import os
+
+    _, run_dir, _ = cached_exp
+    table = run_dir / "metrics" / "conflict_support.csv"
+    before = table.read_bytes()
+    assert before.endswith(b"\n") and b"\r" not in before
+    real = os.replace
+
+    def crash(src, dst, *a, **k):
+        if Path(dst).name == "conflict_support.csv":
+            raise OSError("interrupted before the new table was in place")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", crash)
+    with pytest.raises(OSError, match="interrupted"):
+        summarize_run(run_dir)
+    assert table.read_bytes() == before
+    assert not [p.name for p in table.parent.iterdir() if p.name.endswith(".tmp")]
 
 
 def test_fresh_summary_of_this_analyzer_is_reused(tmp_path):
