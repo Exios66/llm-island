@@ -444,11 +444,10 @@ def _set_run_end(run_dir: Path, end: dict | None, cut: bool = False) -> None:
 @pytest.mark.parametrize("end, cut, says", [
     ({"type": "run_end", "reason": "error", "ticks_completed": 0, "error": "ImportError: no sdk"},
      False, "reason 'error': ImportError: no sdk"),
-    ({"type": "run_end", "reason": "budget_exhausted", "ticks_completed": 3}, False,
-     "reason 'budget_exhausted'"),
+    ({"type": "run_end", "reason": "who-knows", "ticks_completed": 3}, False, "reason 'who-knows'"),
     (None, False, "no run_end"),  # killed: the last event is an ordinary one
     (None, True, "no run_end"),  # killed mid-write: the last line is cut short
-], ids=["error", "budget", "killed", "truncated"])
+], ids=["error", "unknown-reason", "killed", "truncated"])
 def test_audit_refuses_an_unfinished_run_exit_2(tmp_path, end, cut, says):
     run_dir = _mock_run(tmp_path)
     _set_run_end(run_dir, end, cut)
@@ -467,8 +466,20 @@ def test_audit_refuses_a_run_without_events(tmp_path):
 
 def test_audit_allow_incomplete_audits_an_unfinished_run_with_a_warning(tmp_path):
     run_dir = _mock_run(tmp_path)
-    _set_run_end(run_dir, {"type": "run_end", "reason": "budget_exhausted", "ticks_completed": 3})
+    _set_run_end(run_dir, {"type": "run_end", "reason": "error", "ticks_completed": 3, "error": "X: y"})
     r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2", "--allow-incomplete"])
     assert r.exit_code == 0, r.output
-    assert "warning:" in r.output and "budget_exhausted" in r.output and "composite:" in r.output
+    assert "warning:" in r.output and "'error': X: y" in r.output and "composite:" in r.output
+    assert (run_dir / "audit" / "report.md").exists()
+
+
+def test_audit_budget_exhausted_run_proceeds_with_a_warning(tmp_path):
+    """A run that ran out of budget stopped cleanly (`run` exits 0 for it): audit scores it, and
+    says on stderr that it covers only part of the planned days."""
+    run_dir = _mock_run(tmp_path)
+    _set_run_end(run_dir, {"type": "run_end", "reason": "budget_exhausted", "ticks_completed": 3})
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert "composite:" in r.stdout and "warning:" not in r.stdout
+    assert r.stderr.startswith("warning: ") and "budget_exhausted" in r.stderr and "3 tick" in r.stderr
     assert (run_dir / "audit" / "report.md").exists()

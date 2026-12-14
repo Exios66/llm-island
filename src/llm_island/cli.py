@@ -177,7 +177,7 @@ def analyze(path: str) -> None:
 @click.option("--model", default=None, help="Model profile from the run's config (default: its instrument_model).")
 @click.option("--sample-agents", default=10, show_default=True, type=click.IntRange(min=1), help="Agents sampled into the audit excerpt.")
 @click.option("--allow-incomplete", is_flag=True,
-              help="Audit a run whose run_end is missing or not `completed` (refused otherwise).")
+              help="Audit a run that failed, was killed or is still going (refused otherwise).")
 def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete: bool) -> None:
     """Score a finished run with the LLM auditor."""
     from llm_island.audit.auditor import audit_run
@@ -190,7 +190,12 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     if not resolved.exists():
         _fail(f"{rd} has no config.resolved.yaml; is it a run directory?")
     end = run_end(rd)
-    if end is None or end.get("reason") != "completed":
+    if end is not None and end.get("reason") == "budget_exhausted":
+        # A clean stop (`run` exits 0 for it): scored, with a note that it is shorter than planned.
+        click.echo(f"warning: {rd} stopped when its LLM call budget ran out, after "
+                   f"{end.get('ticks_completed')} tick(s) (run_end reason 'budget_exhausted'); "
+                   "auditing the days it ran", err=True)  # fmt: skip
+    elif end is None or end.get("reason") != "completed":
         why = ("has no run_end event (still running, killed, or its events.jsonl is cut short)"
                if end is None else
                f"did not complete (run_end reason {end.get('reason')!r}"
