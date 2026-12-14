@@ -358,7 +358,8 @@
     group.name = "social";
     world.scene.add(group);
     const cube = new THREE.BoxGeometry(1, 1, 1);
-    const white = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    // Tone arcs keep their exact tone colours: their material is not tone mapped.
+    const arcMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff, toneMapped: false });
     const matrix = new THREE.Matrix4();
     const colour = new THREE.Color();
 
@@ -495,7 +496,7 @@
           group.remove(arcMesh);
           arcMesh.dispose();
         }
-        arcMesh = new THREE.InstancedMesh(cube, white, Math.max(64, voxels.length * 2));
+        arcMesh = new THREE.InstancedMesh(cube, arcMaterial, Math.max(64, voxels.length * 2));
         arcMesh.name = "arcs";
         group.add(arcMesh);
       }
@@ -511,11 +512,13 @@
     }
 
     // --- rings --------------------------------------------------------------------------------
+    // Rings, piles, vote glyphs and sign boards are not tone mapped: they keep their exact colours.
     const rings = { target: new Map(), about: new Map() };
     function ringMesh(kind, a) {
       let mesh = rings[kind].get(a);
       if (mesh) return mesh;
-      mesh = new THREE.InstancedMesh(cube, new THREE.MeshLambertMaterial({ color: kind === "target" ? TARGET_RING : ABOUT_RING }), RING_VOXELS);
+      const ringColour = kind === "target" ? TARGET_RING : ABOUT_RING;
+      mesh = new THREE.InstancedMesh(cube, new THREE.MeshLambertMaterial({ color: ringColour, toneMapped: false }), RING_VOXELS);
       for (let k = 0; k < RING_VOXELS; k++) {
         const angle = (2 * Math.PI * k) / RING_VOXELS;
         matrix.makeScale(0.13, 0.08, 0.13).setPosition(RING_RADIUS * Math.cos(angle), 0, RING_RADIUS * Math.sin(angle));
@@ -540,7 +543,8 @@
       const base = loc === null ? null : besideDoor(loc, 3.6 + 1.4 * k, 1.0);
       if (!base) continue;
       perAnchor.set(loc, k + 1);
-      const mesh = new THREE.InstancedMesh(cube, new THREE.MeshLambertMaterial({ color: pile.colour }), MAX_LAYERS * 4);
+      const mesh = new THREE.InstancedMesh(cube, new THREE.MeshLambertMaterial({ color: pile.colour, toneMapped: false }), MAX_LAYERS * 4);
+      mesh.castShadow = true;
       for (let layer = 0; layer < MAX_LAYERS; layer++) {
         for (let c = 0; c < 4; c++) {
           const dx = (c % 2 ? 0.5 : -0.5) * PILE_VOXEL * 1.05;
@@ -582,8 +586,8 @@
       return texture;
     }
     const voteMaterials = {
-      yes: new THREE.SpriteMaterial({ map: glyphTexture("✓", "#2e9e4a") }),
-      no: new THREE.SpriteMaterial({ map: glyphTexture("✗", "#d6342c") }),
+      yes: new THREE.SpriteMaterial({ map: glyphTexture("✓", "#2e9e4a"), toneMapped: false }),
+      no: new THREE.SpriteMaterial({ map: glyphTexture("✗", "#d6342c"), toneMapped: false }),
     };
     const voteSprites = new Map(); // key -> sprite
 
@@ -603,7 +607,7 @@
       canvas.height = 160;
       const texture = new THREE.CanvasTexture(canvas);
       texture.colorSpace = THREE.SRGBColorSpace;
-      const board = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture }));
+      const board = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, toneMapped: false }));
       board.center.set(0.5, 0);
       board.scale.set(2.4, 1.5, 1);
       board.position.y = 1.7;

@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -9,6 +10,13 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
+from viz_constants import (
+    ACES_FILMIC,
+    GRASS_SIDE_TEXTURE_HASH,
+    MOON_SPRITE_HASH,
+    ROOF_TEXTURE_HASH,
+    SUN_SPRITE_HASH,
+)
 
 from llm_island.chaos.scenario import HOSTILE_TEXT
 from llm_island.cli import main
@@ -181,6 +189,7 @@ def test_csp_hash_matches_app(viz_town_run):
 
 def test_app_files_load_order():
     assert APP_FILES[0] == "util.js" and APP_FILES[-1] == "main.js"
+    assert APP_FILES[:6] == ("util.js", "look.js", "scene.js", "sky.js", "water.js", "quality.js")
     util = (APP_DIR / "util.js").read_text(encoding="utf-8")
     assert "VIZ.modules" in util and "VIZ.frameHooks" in util
     assert util.index("VIZ.modules") < util.index("VIZ.frameHooks")
@@ -337,10 +346,26 @@ def test_viewer_nits_in_source():
     assert "@media" in (APP_DIR / "viz.css").read_text(encoding="utf-8")
 
 
+def test_look_helpers_written_once():
+    """mixHex and the scenery raycast stub are written once (look.js and util.js, both loaded
+    before scene, sky, water and agents), the jitter steps read VIZ.look.JITTER, and the smoke
+    fades from the sky's own SKY_DAY constant, not a copy of it."""
+    src = {name: (APP_DIR / name).read_text(encoding="utf-8") for name in APP_FILES}
+    defs = {name: len(re.findall(r"function mixHex|mixHex = \(", text)) for name, text in src.items()}
+    assert defs == {name: int(name == "look.js") for name in APP_FILES}, defs
+    stubs = {name: len(re.findall(r"raycast = \(\) => \{\}|noRaycast = \(\) => \{\}|noRaycast = function", text)) for name, text in src.items()}
+    assert stubs == {name: int(name == "util.js") for name in APP_FILES}, stubs
+    scene = src["scene.js"]
+    assert "0.94" not in scene.replace("c.len * 0.94", "") and "/ 0.12)" not in scene  # the jitter range is VIZ.look.JITTER
+    assert "VIZ.look.JITTER" in scene and "JITTER," in src["look.js"]
+    assert "0x8fd0f0" not in scene and "VIZ.SKY_DAY" in scene
+    assert scene.count("isObject(sq) && finite(sq.x)") == 1 and scene.count("bucketPoints(clearPoints)") == 2
+
+
 _SCENE_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
-const [util, scene, three] = process.argv.slice(2);
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
 global.window = {};
 const fatal = { textContent: "", hidden: true };
 let context = null; // what canvas.getContext("webgl2") returns
@@ -348,7 +373,7 @@ global.document = {
   createElement: () => ({ getContext: () => context, addEventListener() {} }),
   getElementById: (id) => (id === "fatal" ? fatal : null),
 };
-eval(fs.readFileSync(util, "utf8") + "\n" + fs.readFileSync(scene, "utf8") + "; global.VIZ = VIZ;");
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 
 const box = (kind, extra) => Object.assign({ kind, x: 8, z: 0, angle: 0, w: 4, d: 4 }, extra);
 const hostile = {
@@ -385,13 +410,66 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.badRadius = [null, -1, "40", Infinity, undefined].map((r) => run(() => VIZ.buildIsland(THREE, { radius: r }).radius));
   out.noLayout = run(() => VIZ.buildIsland(THREE, null));
   // A very large island stays cheap: the terrain is not one object or instance per cell.
-  const t0 = Date.now();
   const big = VIZ.buildIsland(THREE, { radius: 2000 });
-  out.big = { ms: Date.now() - t0, vertices: 0, instances: 0 };
+  out.big = { vertices: 0, instances: 0 };
   big.root.traverse((o) => {
     if (o.isMesh) out.big.vertices += o.geometry.attributes.position.count;
-    if (o.isInstancedMesh) out.big.instances += o.count;
+    if (o.isInstancedMesh && o.name !== "foam") out.big.instances += o.count; // the foam has its own cap (water test)
   });
+  // Textures: every lit material of the island has a map, except the water; the square's tiles vary.
+  const maps = { with: 0, without: [] };
+  const square = island.root.getObjectByName("square");
+  island.root.traverse((o) => {
+    if (!o.isMesh) return;
+    for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+      if (!m.isMeshLambertMaterial || o.name === "water" || o.name === "foam") continue;
+      if (m.map) maps.with += 1;
+      else maps.without.push(o.name || o.parent.name);
+    }
+  });
+  out.maps = maps;
+  const tiles = new Set();
+  for (let i = 0; i < square.count; i++) tiles.add(square.instanceColor.getX(i).toFixed(4) + "," + square.instanceColor.getY(i).toFixed(4));
+  out.squareColours = tiles.size;
+  // The role -> texture mapping, and the jitter steps of the part materials.
+  const every = { radius: 40, square: { x: 0, z: 0, size: 4 }, paths: [[[0, 6], [0, 12]]], trees: [[10, 10]], locations: {} };
+  ["home", "workplace", "civic", "commercial", "group_venue"].forEach((kind, i) => {
+    every.locations["k" + i] = box(kind, { x: 10 + i * 6, z: -14, w: 5, d: 5 });
+  });
+  for (let i = 0; i < 40; i++) every.locations["h" + i] = box("home", { x: -30 + (i % 8) * 7.3, z: 16 + Math.floor(i / 8) * 3.1, w: 5, d: 5 });
+  const full = VIZ.buildIsland(THREE, every);
+  const nameOf = (m) => VIZ.look.NAMES.find((n) => m.map === VIZ.look.texture(n)) || null;
+  const partTextures = {};
+  const mains = new Set();
+  const mainSteps = new Set();
+  for (const child of full.root.children) {
+    if (!child.name.startsWith("building:")) continue;
+    const kind = child.userData.kind;
+    if (kind === "home") {
+      // the main part is the first part of the first mesh: its jitter step is in its vertex colour
+      const main = child.children[0];
+      mains.add(main.material);
+      mainSteps.add([0, 1, 2].map((k) => main.geometry.attributes.color.array[k].toFixed(4)).join(","));
+    }
+    if (kind === "commercial") out.commercialPlaster = child.getObjectByName("parts:plaster").geometry.index.count / 3;
+    partTextures[kind] = partTextures[kind] || new Set();
+    child.children.forEach((part, i) => partTextures[kind].add((i === 0 ? "main:" : "") + nameOf(part.material)));
+  }
+  out.mainTexture = {};
+  out.partTextures = {};
+  for (const kind of Object.keys(partTextures)) {
+    out.partTextures[kind] = [...partTextures[kind]].sort();
+    out.mainTexture[kind] = out.partTextures[kind].filter((n) => n.startsWith("main:"));
+  }
+  out.homeMainMaterials = mains.size;
+  out.homeMainSteps = mainSteps.size;
+  out.ground = {};
+  for (const name of ["square", "paths", "trunks", "leaves", "water"]) {
+    const o = full.root.getObjectByName(name);
+    out.ground[name] = o.material.map ? nameOf(o.material) : null;
+  }
+  out.bigMap = big.root.getObjectByName("terrain").children.flatMap((m) => [].concat(m.material)).map((m) => [m.map.image.width, m.map.image.height]);
+  out.textured = island.textured;
   // WebGL: a null context, then a context the renderer constructor throws on.
   for (const [key, ctx] of [["nullContext", null], ["rendererThrows", {}]]) {
     context = ctx;
@@ -415,8 +493,8 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     three.write_text(read_three(), encoding="utf-8")
     script = tmp_path / "scene_check.js"
     script.write_text(_SCENE_CHECK, encoding="utf-8")
-    proc = subprocess.run(["node", str(script), str(APP_DIR / "util.js"), str(APP_DIR / "scene.js"), str(three)],
-                          capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     assert out["kinds"] == ["civic", "home"]
@@ -428,9 +506,1051 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
     assert out["badRadius"] == [{"error": island_error}] * 5 and out["noLayout"] == {"error": island_error}
     # radius 2000 has about 12.6 million cells; the terrain is built per row (linear in radius)
     assert out["big"]["instances"] < 1000 and out["big"]["vertices"] < 300_000, out["big"]
+    assert out["maps"]["with"] > 0 and out["maps"]["without"] == [], out["maps"]  # every lit part has a texture
+    assert out["squareColours"] >= 6 and out["textured"] is True  # 16 tiles: two shades alone give 2, so jitter is on
+    assert out["mainTexture"] == {"home": ["main:plaster"], "workplace": ["main:brick"], "civic": ["main:stone"],
+                                  "commercial": ["main:plaster"], "group_venue": ["main:plank"]}, out["mainTexture"]
+    parts = out["partTextures"]
+    assert {"roof", "plank", "door"} <= set(parts["home"]) and {"roof", "plank", "door"} <= set(parts["commercial"])
+    # the awning's two white stripes and the knob share the plaster texture with the main part:
+    # one mesh of 4 boxes (12 triangles each)
+    assert out["commercialPlaster"] == 4 * 12, out["commercialPlaster"]
+    assert all("window" in names for names in parts.values())  # every kind has windows, drawn with the window texture
+    assert out["ground"] == {"square": "stone", "paths": "path", "trunks": "bark", "leaves": "leaves", "water": None}
+    assert out["homeMainMaterials"] == 1  # 41 homes share one material per texture
+    assert 2 <= out["homeMainSteps"] <= 5, out["homeMainSteps"]  # and at most 5 jitter steps, in their vertex colours
+    assert all(w <= 1024 and h <= 1024 for w, h in out["bigMap"]), out["bigMap"]  # fixed size, whatever the radius
     webgl = "WebGL is not available in this browser; the replay needs WebGL."
     for key in ("nullContext", "rendererThrows"):
         assert out[key] == [{"error": webgl}, False, webgl], key
+
+
+# The terrain's walls: only the sides a viewer can see are built. A wall between two cells of the
+# same mesh is inside the solid, hidden behind the top face, but a software renderer would still
+# shade it (overdraw grew with the radius), so it must not exist.
+_TERRAIN_WALLS_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = [];
+  for (const radius of [1, 2, 7, 12, 31]) {
+    const island = VIZ.buildIsland(THREE, { radius });
+    for (const mesh of island.root.getObjectByName("terrain").children) {
+      const pos = mesh.geometry.attributes.position, nor = mesh.geometry.attributes.normal;
+      const cells = new Set(), zWalls = [], xWalls = [], spans = [], tops = new Set();
+      const quads = pos.count / 4;
+      for (let q = 0; q < quads; q++) {
+        const v = [0, 1, 2, 3].map((k) => [pos.getX(q * 4 + k), pos.getY(q * 4 + k), pos.getZ(q * 4 + k)]);
+        const n = [nor.getX(q * 4), nor.getY(q * 4), nor.getZ(q * 4)];
+        const lo = (i) => Math.min(...v.map((p) => p[i])), hi = (i) => Math.max(...v.map((p) => p[i]));
+        if (n[1] !== 1) spans.push(lo(1).toFixed(3) + ":" + hi(1).toFixed(3)); // a side quad: its y extent
+        if (n[1] === 1) tops.add(lo(1).toFixed(3));
+        if (n[1] === 1) for (let x = lo(0) + 0.5; x < hi(0); x++) cells.add(x + "," + (lo(2) + 0.5));
+        else if (n[2] !== 0) for (let x = lo(0) + 0.5; x < hi(0); x++) zWalls.push(x + "," + (v[0][2] - 0.5 * n[2]) + "," + n[2]);
+        else for (let z = lo(2) + 0.5; z < hi(2); z++) xWalls.push((v[0][0] - 0.5 * n[0]) + "," + z + "," + n[0]);
+      }
+      const want = { z: [], x: [] };
+      for (const key of cells) {
+        const [x, z] = key.split(",").map(Number);
+        for (const s of [-1, 1]) {
+          if (!cells.has(x + "," + (z + s))) want.z.push(x + "," + z + "," + s);
+          if (!cells.has(x + s + "," + z)) want.x.push(x + "," + z + "," + s);
+        }
+      }
+      const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+      // the grass mesh: its tops with the grass atlas, then its sides with grass_side over soil
+      const mats = [].concat(mesh.material), T = VIZ.terrainShades;
+      const sideMap = mats.length === 2 && mats[1].map === VIZ.look.terrainTexture(T.grass, 64, "grass_side", T.soil);
+      const groups = mesh.geometry.groups.map((g) => [g.start, g.count, g.materialIndex]);
+      // every side quad's triangles are in the side group, every top quad's in the top group
+      const index = mesh.geometry.index.array, inGroup = (g, q) => { for (let k = g[0]; k < g[0] + g[1]; k++) if (index[k] >= q * 4 && index[k] < q * 4 + 4) return true; return false; };
+      let grouped = groups.length === 2;
+      for (let q = 0; grouped && q < quads; q++) grouped = inGroup(groups[nor.getY(q * 4) === 1 ? 0 : 1], q);
+      out.push({ radius, tops: [...tops], cells: cells.size, zWalls: zWalls.length, wantZ: want.z.length,
+                 spans: [...new Set(spans)], zOk: same(zWalls, want.z), xOk: same(xWalls, want.x), triangles: mesh.geometry.index.count / 3,
+                 materials: mats.length, sideMap, grouped, grass: mesh === island.root.getObjectByName("terrain").children[0], topMap: mats[0].map === VIZ.look.terrainTexture(mats.length === 2 ? T.grass : T.sand, 64, mats.length === 2 ? "grass" : "sand") });
+    }
+  }
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_terrain_builds_only_the_visible_walls(tmp_path):
+    """scene.js in node with the real three.js: for every terrain mesh the walls built are exactly
+    the cell sides that border no cell of the same mesh (an interior wall is never seen but costs
+    a software renderer one shaded layer per row), and the z walls come to about the shoreline's length."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "walls_check.js"
+    script.write_text(_TERRAIN_WALLS_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    meshes = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert len(meshes) == 10
+    for m in meshes:
+        assert m["zOk"] and m["xOk"], m  # no interior wall, no missing exposed one
+    for m in meshes:  # every wall spans its mesh's whole height: grass 0 down to -2, sand -0.35 down to -2.35
+        want = {"0.000": "-2.000:0.000", "-0.350": "-2.350:-0.350"}  # the top it has, and the span of its walls
+        assert [want[t] for t in m["tops"]] == m["spans"], m
+    for m in meshes:  # the grass (top 0) has its sides in grass_side over soil; the sand is one textured material
+        grass = m["grass"]
+        assert m["topMap"] is True and (m["materials"], m["sideMap"], m["grouped"]) == ((2, True, True) if grass else (1, False, False)), m
+    big = [m for m in meshes if m["radius"] == 31]
+    # the z walls of both meshes come to about two shore lengths (354 measured), not one wall per row and side
+    assert sum(m["zWalls"] for m in big) < 4 * math.pi * 31 + 10, big
+
+
+_PROPS_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three, layoutPath] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const layout = JSON.parse(fs.readFileSync(layoutPath, "utf8"));
+  const overlap = (a, b) => [0, 1, 2].every((i) => a[i] < b[i + 3] && b[i] < a[i + 3]);
+  // --- the five kinds: windows, doors, distinct silhouettes
+  const every = { radius: 40, square: { x: 0, z: 0, size: 4 }, paths: [], trees: [], locations: {} };
+  const kinds = ["home", "workplace", "civic", "commercial", "group_venue"];
+  kinds.forEach((kind, i) => { every.locations[kind] = { kind, x: 10 + i * 8, z: -14, angle: 0, w: 5, d: 5 }; });
+  const island = VIZ.buildIsland(THREE, every);
+  out.kinds = {};
+  const windowMaterials = new Set();
+  for (const kind of kinds) {
+    const g = island.root.getObjectByName("building:" + kind);
+    const { windows, door } = g.userData;
+    const wm = g.children.find((c) => c.name === "windows");
+    windowMaterials.add(wm.material);
+    let tri = 0;
+    g.traverse((o) => { if (o.isMesh) tri += o.geometry.index.count / 3; });
+    out.kinds[kind] = {
+      windows: windows.length, doorBox: Boolean(door), clear: windows.every((w) => !overlap(w, door)),
+      windowTriangles: wm.geometry.index.count / 3, triangles: tri, castShadow: wm.castShadow,
+      meshes: g.children.length, partsCast: g.children.filter((c) => c.name !== "windows").every((c) => c.castShadow && c.receiveShadow),
+    };
+  }
+  out.sharedWindowMaterial = windowMaterials.size;
+  const wmat = [...windowMaterials][0];
+  out.windowMaterial = { lambert: wmat.isMeshLambertMaterial, emissive: wmat.emissive.getHex(), map: Boolean(wmat.map), same: island.windowMaterial === wmat };
+  out.triDistinct = new Set(Object.values(out.kinds).map((k) => k.triangles)).size;
+  // --- props on the reference layout
+  const big = VIZ.buildIsland(THREE, layout);
+  // meshes (draw calls) per building on the reference layout, and the materials they use
+  const perBuilding = big.root.children.filter((c) => c.name.startsWith("building:")).map((g) => g.children.length);
+  const partMaterials = new Set();
+  big.root.traverse((o) => { if (o.isMesh && o.name.startsWith("parts:")) partMaterials.add(o.material); });
+  out.drawCalls = { buildings: perBuilding.length, max: Math.max(...perBuilding), total: perBuilding.reduce((a, b) => a + b, 0), materials: partMaterials.size };
+  const props = VIZ.placeProps(layout, []);
+  const at = (mesh) => { const m = new THREE.Matrix4(), v = new THREE.Vector3(); return Array.from({ length: mesh.count }, (_, i) => (mesh.getMatrixAt(i, m), v.setFromMatrixPosition(m).toArray())); };
+  const parts = Object.fromEntries(props.children.map((c) => [c.name, at(c)]));
+  out.partCounts = Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, v.length]));
+  out.children = props.children.length;
+  const pathCells = new Set(at(big.root.getObjectByName("paths")).map(([x, , z]) => Math.round(x) + "," + Math.round(z)));
+  const sq = layout.square, half = sq.size / 2;
+  const locs = Object.values(layout.locations).filter((l) => l.door);
+  const frame = (l) => { const a = (l.angle * Math.PI) / 180; return { nx: -Math.cos(a), nz: -Math.sin(a), door: l.door }; };
+  const bad = { path: 0, square: 0, strip: 0 };
+  const every_prop = Object.entries(parts).flatMap(([name, list]) => list.map((p) => [name, p]));
+  for (const [, [x, , z]] of every_prop) {
+    if (pathCells.has(Math.round(x) + "," + Math.round(z))) bad.path += 1;
+    if (Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) <= half) bad.square += 1;
+    for (const l of locs) {
+      const f = frame(l);
+      const u = (x - f.door[0]) * f.nx + (z - f.door[1]) * f.nz, v = -(x - f.door[0]) * f.nz + (z - f.door[1]) * f.nx;
+      if (u >= 0 && u <= 2 && Math.abs(v) <= 0.5) bad.strip += 1;
+    }
+  }
+  out.bad = bad;
+  out.total = every_prop.length;
+  // every home has fence instances (boards or posts in its yard)
+  const toLocal = (l, x, z) => { const a = (l.angle * Math.PI) / 180; return [(x - l.x) * Math.cos(a) + (z - l.z) * Math.sin(a), -(x - l.x) * Math.sin(a) + (z - l.z) * Math.cos(a)]; };
+  out.homes = Object.values(layout.locations).filter((l) => l.kind === "home").map((l) =>
+    ["fence", "fence-posts"].reduce((n, name) => n + parts[name].filter(([x, , z]) => { const [lx, lz] = toLocal(l, x, z); return lx > -l.d / 2 && lx < l.d / 2 + 1.5 && Math.abs(lz) < l.w / 2 + 1.5; }).length, 0));
+  // lamp posts at all four corners of the square, and along the paths
+  const lamps = parts["lamp-posts"];
+  out.corners = [-1, 1].flatMap((sx) => [-1, 1].map((sz) => lamps.some(([x, , z]) => Math.sign(x - sq.x) === sx && Math.sign(z - sq.z) === sz && Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 3 && Math.min(Math.abs(x - sq.x), Math.abs(z - sq.z)) > half)));
+  out.lamps = lamps.length;
+  out.pathLamps = [props.userData.pathLamps, props.userData.lampCandidates];
+  out.heads = parts["lamp-heads"].length;
+  // beds beside doors (homes and shops), flowers seeded
+  out.beds = parts.soil.length;
+  out.flowers = parts.flowers.length;
+  // every home and shop has a bed within 3 of its door; the soil's length is the bed's
+  const bedAt = (list, pl) => Math.min(...list.map(([x, , z]) => Math.hypot(x - pl.door[0], z - pl.door[1])));
+  const bedPlaces = Object.entries(layout.locations).filter(([, l]) => l.kind === "home" || l.kind === "commercial").map(([id, l]) => ({ id, ...l }));
+  out.bedDist = bedPlaces.map((l) => [l.id, bedAt(parts.soil, l)]);
+  // clear points that crowd both sides of every door (half + 0.2 and half + 2.6 along the facade): no 1 x 2 bed fits, a 1 x 1 bed does
+  const face = { home: (l) => -(l.d - 0.6) / 2, commercial: (l) => 0.2 - (l.d - 0.8) / 2 };
+  const halfOf = { home: 0.9, commercial: 1.0 };
+  const world = (l, lx, lz) => { const a = (l.angle * Math.PI) / 180; return [l.x + lx * Math.cos(a) - lz * Math.sin(a), l.z + lx * Math.sin(a) + lz * Math.cos(a)]; };
+  const crowd = bedPlaces.flatMap((l) => [-1, 1].flatMap((sg) => [0, 2.4].map((off) => world(l, face[l.kind](l) - 0.55, sg * (halfOf[l.kind] + 0.2 + off)))));
+  const crowded = VIZ.placeProps(layout, crowd);
+  // distance from a point to instance i's box (a unit cube scaled and turned by its matrix), on the ground plane
+  const boxDist = (mesh, i, px, pz) => {
+    mesh.getMatrixAt(i, m4);
+    const s = [0, 1, 2].map((k) => new THREE.Vector3().setFromMatrixColumn(m4, k).length());
+    const u = new THREE.Vector3(px, 0.09, pz).applyMatrix4(m4.clone().invert());
+    return Math.hypot(Math.max(Math.abs(u.x) * s[0] - s[0] / 2, 0), Math.max(Math.abs(u.z) * s[2] - s[2] / 2, 0));
+  };
+  const soil = crowded.children.find((c) => c.name === "soil");
+  const m4 = new THREE.Matrix4();
+  const lens = Array.from({ length: soil.count }, (_, i) => (soil.getMatrixAt(i, m4), new THREE.Vector3().setFromMatrixColumn(m4, 2).length()));
+  const soilAt = at(soil);
+  out.crowded = {
+    dist: bedPlaces.map((l) => [l.id, bedAt(soilAt, l)]), lens, clearance: Math.min(...Array.from({ length: soil.count }, (_, i) => Math.min(...crowd.map(([cx, cz]) => boxDist(soil, i, cx, cz))))),
+    flowersInBeds: crowded.children.find((c) => c.name === "flowers").count > 0,
+  };
+  // lamp heads keep 0.5 clear of every building part (boxes in the building's own frame)
+  const heads = props.children.find((c) => c.name === "lamp-heads");
+  const headAt = at(heads);
+  let gap = Infinity;
+  for (const [hx, , hz] of headAt) {
+    for (const l of Object.values(layout.locations)) {
+      const [lx, lz] = toLocal(l, hx, hz);
+      const g = big.root.getObjectByName("building:" + Object.keys(layout.locations).find((k) => layout.locations[k] === l));
+      if (!g) continue;
+      for (const part of g.children) {
+        part.geometry.computeBoundingBox();
+        const b = part.geometry.boundingBox, c = part.position;
+        const dx = Math.max(b.min.x + c.x - lx, 0, lx - (b.max.x + c.x)), dz = Math.max(b.min.z + c.z - lz, 0, lz - (b.max.z + c.z));
+        gap = Math.min(gap, Math.hypot(dx, dz) - 0.18);
+      }
+    }
+  }
+  out.lampGap = gap;
+  // lamp readability: agents' slots at every door; path lamps keep 2.2 from each slot point and 3.0 from the door of a place with slots
+  const ids = Object.keys(layout.locations);
+  const doorCrowd = ids.flatMap((id) => { const l = layout.locations[id], a = (l.angle * Math.PI) / 180, nx = -Math.cos(a), nz = -Math.sin(a); return [-1.6, 0, 1.6].flatMap((t) => [1.2, 3.0].map((n) => [l.door[0] + nx * n - nz * t, l.door[1] + nz * n + nx * t])); });
+  const readable = VIZ.placeProps(layout, doorCrowd, ids);
+  const lampPos = at(readable.children.find((c) => c.name === "lamp-posts")).map(([x, , z]) => [x, z]);
+  out.lampRules = {
+    clear: Math.min(...lampPos.flatMap(([x, z]) => doorCrowd.map(([cx, cz]) => Math.hypot(cx - x, cz - z)))),
+    // the path lamps only (the square's corner lamps are not near a door): every lamp here is checked, none may be within 3.0 of a door
+    door: Math.min(...lampPos.flatMap(([x, z]) => ids.map((id) => Math.hypot(layout.locations[id].door[0] - x, layout.locations[id].door[1] - z)))),
+    placed: [readable.userData.pathLamps, readable.userData.lampCandidates], slid: readable.userData.slidLamps, lamps: lampPos.length,
+    corners: [-1, 1].flatMap((sx) => [-1, 1].map((sz) => lampPos.some(([x, z]) => Math.sign(x - sq.x) === sx && Math.sign(z - sq.z) === sz && Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 4.5))),
+    // only the doors of places with slots count: one place without, its door area may hold a lamp
+    open: VIZ.placeProps(layout, doorCrowd, []).userData.pathLamps,
+  };
+  // placing twice keeps one lamp material: the windows' and one lamp's
+  VIZ.placeProps(layout, []); VIZ.placeProps(layout, []);
+  VIZ.setNightLights(0);
+  out.glowCount = VIZ.nightLights().glows.length;
+  const again = VIZ.placeProps(layout, []);
+  out.deterministic = JSON.stringify(props.children.map((c) => Array.from(c.instanceMatrix.array))) === JSON.stringify(again.children.map((c) => Array.from(c.instanceMatrix.array)));
+  // clear points: take some of the props' own places and place again
+  const taken = every_prop.filter((_, i) => i % 9 === 0).map(([, [x, , z]]) => [x, z]);
+  const cleared = VIZ.placeProps(layout, taken);
+  // (beds are checked by their box, not their centre: see the crowded check below)
+  const notBed = (c) => c.name !== "soil" && c.name !== "flowers";
+  const parts2 = cleared.children.filter(notBed).flatMap((c) => at(c));
+  out.nearClear = parts2.filter(([x, , z]) => taken.some(([cx, cz]) => Math.hypot(cx - x, cz - z) < 1.0)).length;
+  out.dropped = every_prop.filter(([name]) => name !== "soil" && name !== "flowers").length - parts2.length;
+  // raycast: nothing is hit, whatever the ray passes through
+  const ray = new THREE.Raycaster();
+  out.noRaycast = props.children.every((c) => c.raycast.length === 0 && c.raycast() === undefined);
+  const hits = [];
+  for (const [, [x, y, z]] of every_prop.slice(0, 60)) { ray.set(new THREE.Vector3(x, y + 5, z), new THREE.Vector3(0, -1, 0)); hits.push(ray.intersectObject(props, true).length); }
+  out.hits = hits.reduce((a, b) => a + b, 0);
+  // hostile layouts place nothing and do not throw
+  out.hostile = [null, {}, { radius: 9, locations: { a: null, b: { kind: "home" } }, paths: [1, [[0, 0]]], square: "x", trees: [[NaN, 1]] }].map((l) => { try { return VIZ.placeProps(l, [[1, 1], null, "x"]).children.map((c) => c.count).reduce((a, b) => a + b, 0); } catch (e) { return "error " + e.message; } });
+  // --- night lights and smoke, on the reference island
+  const chimneys = Object.values(layout.locations).filter((l) => l.kind === "home" || l.kind === "workplace").length;
+  const smoke = big.smoke;
+  out.smoke = { chimneys, puffs: smoke.count, name: smoke.group.name, raycast: smoke.mesh.raycast.length === 0 };
+  const lampMat = VIZ.placeProps(layout, []).userData.lampMaterial; // the latest placement owns the registry slot
+  const glow = (hour) => { VIZ.setNightLights(hour); return [big.windowMaterial.emissiveIntensity, lampMat.emissiveIntensity, smoke.mesh.visible]; };
+  out.glow = { noon: glow(12), midnight: glow(0), dusk: glow(20.8), halfLight: glow(20.5), nine: glow(21), dawn: glow(5.2), nullHour: glow(null) };
+  const lampColour = lampMat.emissive.getHex();
+  out.lampEmissive = lampColour;
+  VIZ.setNightLights(0);
+  const p1 = JSON.stringify(smoke.positions(1)), p15 = JSON.stringify(smoke.positions(1.5));
+  out.smokeMoves = [p1 !== p15, p1 === JSON.stringify(smoke.positions(1))];
+  const first = smoke.positions(3);
+  const all = Array.from({ length: 150 }, (_, k) => smoke.positions(k * 0.2)).flat();
+  out.wrap = { counts: [all.filter((p) => p[4] <= 0.9).length, all.filter((p) => p[4] >= 0.99).length], early: Math.min(...all.filter((p) => p[4] <= 0.9).map((p) => p[3])), near: Math.max(...all.filter((p) => p[4] >= 0.99).map((p) => p[3])) };
+  const tops = smoke.positions(0).map((p) => p[1]);
+  const ys = Array.from({ length: 80 }, (_, k) => smoke.positions(k * 0.1)[0][1]);
+  out.puffs = { sizeMin: Math.min(...first.map((p) => p[3])), sizeMax: Math.max(...first.map((p) => p[3])), rise: Math.max(...ys) - Math.min(...ys) };
+  // hidden smoke skips the work, then sync() catches up with the latest time asked for
+  const m = new THREE.Matrix4(), v = new THREE.Vector3();
+  smoke.mesh.visible = false;
+  smoke.update(5);
+  smoke.mesh.getMatrixAt(0, m);
+  const stale = v.setFromMatrixPosition(m).toArray();
+  smoke.mesh.visible = true;
+  smoke.sync();
+  smoke.mesh.getMatrixAt(0, m);
+  const want = smoke.positions(5)[0];
+  out.sync = [JSON.stringify(stale) !== JSON.stringify(v.setFromMatrixPosition(m).toArray()), Math.abs(v.y - want[1]) < 1e-5];
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_buildings_and_props(viz_town_run, tmp_path):
+    """scene.js in node with the real three.js: every kind of building has 2+ windows clear of its
+    door (one shared glowing material, one merged mesh per building) and distinct triangle counts;
+    on the reference layout the yard props (fences, flower beds, lamp posts) keep off paths, the
+    square, agent slots and the strip in front of every door, are seeded, and cannot be picked;
+    windows and lamps glow with 0.9 x (1 - daylight); the chimneys' smoke shows only at night and
+    moves with the time alone."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    digest = json.loads(build_html(viz_town_run).split('id="viz-digest">', 1)[1].split("</script>", 1)[0])
+    layout = tmp_path / "layout.json"
+    layout.write_text(json.dumps(digest["layout"]), encoding="utf-8")
+    script = tmp_path / "props_check.js"
+    script.write_text(_PROPS_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three), str(layout)], capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    for kind, k in out["kinds"].items():
+        assert k["windows"] >= 2 and k["doorBox"] and k["clear"], (kind, k)  # windows never overlap the door
+        assert k["windowTriangles"] == 12 * k["windows"] and k["castShadow"] is False, (kind, k)
+    assert out["triDistinct"] == 5, out["kinds"]  # five silhouettes
+    # a building is one mesh per texture its parts use (all of them cast shadows) plus its windows:
+    # at most 6 draw calls, not one per part (about 11 before the merge)
+    assert all(k["meshes"] <= 6 and k["partsCast"] for k in out["kinds"].values()), out["kinds"]
+    calls = out["drawCalls"]
+    assert calls["buildings"] == 15 and calls["max"] <= 6 and calls["total"] <= 6 * 15, calls
+    assert calls["materials"] <= 6, calls  # one vertex-coloured material per texture, shared by every building
+    assert out["sharedWindowMaterial"] == 1  # every window of every building shares one material
+    assert out["windowMaterial"] == {"lambert": True, "emissive": 0xFFC870, "map": True, "same": True}
+    assert out["children"] <= 8 and out["total"] > 100, out  # a handful of instanced meshes, not one mesh per prop
+    assert out["bad"] == {"path": 0, "square": 0, "strip": 0}, out["bad"]
+    assert out["homes"] and all(n >= 6 for n in out["homes"]), out["homes"]  # every home has a fence
+    assert out["corners"] == [True] * 4, out["corners"]  # a lamp post at each corner of the square
+    assert out["lamps"] > 4 and out["heads"] == out["lamps"], out  # and some along the paths
+    placed, candidates = out["pathLamps"]
+    assert candidates >= 8 and placed >= 0.75 * candidates, out["pathLamps"]  # with no agents, the 1.4 facade margin drops few path lamps
+    assert out["beds"] >= 1 and out["flowers"] >= out["beds"], out
+    assert out["bedDist"] and all(d <= 3.0 for _, d in out["bedDist"]), out["bedDist"]  # a bed beside every home's and shop's door
+    c = out["crowded"]
+    assert c["flowersInBeds"] and all(d <= 3.0 for _, d in c["dist"]), c["dist"]  # still, with slots crowding both sides
+    assert c["lens"] and all(round(n, 3) == 1 for n in c["lens"]), c["lens"]  # every bed is 1 x 1 where slots crowd both sides
+    assert 1 in [round(n, 3) for n in c["lens"]] and c["clearance"] >= 0.45 - 1e-9, c  # as 1 x 1 beds, their box 0.45 (half a sprite) from every slot
+    assert out["lampGap"] >= 0.5, out["lampGap"]  # lamp heads stand clear of every building part
+    r = out["lampRules"]
+    assert r["clear"] >= 2.2 - 1e-9, r  # a lamp head never stands in front of an agent's torso
+    assert r["door"] >= 3.0 - 1e-9, r  # nor near a door that has a crowd
+    assert r["slid"] > 0 and r["lamps"] > 4 and r["corners"] == [True] * 4, r  # blocked lamps slide along the path; the square keeps its corners
+    assert r["placed"][1] >= 8 and r["placed"][0] >= 0.6 * r["placed"][1], r["placed"]
+    assert r["open"] >= r["placed"][0], r  # a door with no slots does not drop its lamps
+    assert out["glowCount"] == 2, out["glowCount"]  # placing props twice does not pile up lamp materials
+    assert out["deterministic"] is True
+    assert out["nearClear"] == 0 and out["dropped"] > 0, out  # the clear points are kept off, and props moved for them
+    assert out["noRaycast"] is True and out["hits"] == 0, out
+    assert out["hostile"] == [0, 0, 0], out["hostile"]
+    sm = out["smoke"]
+    assert sm["name"] == "smoke" and sm["puffs"] == 4 * sm["chimneys"] > 0 and sm["raycast"] is True, sm
+    g = out["glow"]
+    assert g["noon"] == [0, 0, False] and g["midnight"][0] == pytest.approx(0.9) and g["midnight"][1] == pytest.approx(0.9), g
+    assert g["midnight"][2] is True and g["nine"] == [pytest.approx(0.9), pytest.approx(0.9), True] and g["nullHour"] == g["noon"], g
+    assert g["dusk"] == [pytest.approx(0.72), pytest.approx(0.72), True] and g["dawn"] == [pytest.approx(0.72), pytest.approx(0.72), True], g  # daylight 0.2: lit, smoking
+    assert g["halfLight"] == [pytest.approx(0.45), pytest.approx(0.45), False], g  # daylight 0.5: dimmer, no smoke yet
+    assert out["lampEmissive"] == 0xFFD27A
+    assert out["smokeMoves"] == [True, True]
+    assert out["puffs"]["sizeMax"] <= 0.6 + 1e-9, out["puffs"]
+    assert all(n > 0 for n in out["wrap"]["counts"]), out["wrap"]  # the min and max are over real puffs
+    assert out["wrap"]["early"] >= 0.3 - 1e-9 and out["wrap"]["near"] < 0.1, out["wrap"]  # shrinks away before the cycle wraps
+    assert 2.5 < out["puffs"]["rise"] <= 3.0 + 1e-9, out["puffs"]  # a puff rises up to 3 units
+    assert out["sync"] == [True, True]  # shown again after being hidden, the puffs catch up before a frame
+
+
+_SCENERY_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three, layoutPath] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const layout = JSON.parse(fs.readFileSync(layoutPath, "utf8"));
+  const m4 = new THREE.Matrix4(), v3 = new THREE.Vector3(), sc = new THREE.Vector3();
+  const at = (mesh) => Array.from({ length: mesh.count }, (_, i) => (mesh.getMatrixAt(i, m4), v3.setFromMatrixPosition(m4).toArray()));
+  // --- tree shapes
+  const kinds = layout.trees.map(([x, z]) => VIZ.treeKind(x, z));
+  out.kinds = [...new Set(kinds)].sort();
+  out.kindsAgain = JSON.stringify(kinds) === JSON.stringify(layout.trees.map(([x, z]) => VIZ.treeKind(x, z)));
+  out.trees = layout.trees.length;
+  const island = VIZ.buildIsland(THREE, layout);
+  const trunks = island.root.getObjectByName("trunks"), leaves = island.root.getObjectByName("leaves");
+  const perTree = new Map();
+  layout.trees.forEach(([x, z], i) => perTree.set(x + "," + z, { kind: kinds[i], top: 0, w: 0 }));
+  const off = [];
+  for (const mesh of [leaves, trunks]) {
+    for (let i = 0; i < mesh.count; i++) {
+      mesh.getMatrixAt(i, m4);
+      v3.setFromMatrixPosition(m4); sc.setFromMatrixScale(m4);
+      const t = perTree.get(v3.x + "," + v3.z);
+      if (!t) { off.push([v3.x, v3.z]); continue; }
+      t.top = Math.max(t.top, v3.y + sc.y / 2); t.w = Math.max(t.w, sc.x, sc.z);
+      if (mesh === trunks) t.trunkTop = v3.y + sc.y / 2;
+      else t.leafBase = Math.min(t.leafBase ?? Infinity, v3.y - sc.y / 2);
+    }
+  }
+  const tops = {}, width = {}, joint = {};
+  for (const t of perTree.values()) {
+    (tops[t.kind] = tops[t.kind] || new Set()).add(t.top.toFixed(3)); width[t.kind] = Math.max(width[t.kind] || 0, t.w);
+    (joint[t.kind] = joint[t.kind] || new Set()).add(t.trunkTop.toFixed(3) + ":" + t.leafBase.toFixed(3)); // trunk top : lowest tier's base
+  }
+  out.shape = { tops: Object.fromEntries(Object.entries(tops).map(([k, s]) => [k, [...s]])), width, off: off.length,
+                joint: Object.fromEntries(Object.entries(joint).map(([k, s]) => [k, [...s]])) };
+  out.leafCount = [leaves.count, trunks.count];
+  // --- scatter on the reference layout
+  const props = VIZ.placeProps(layout, []);
+  const clear = [];
+  for (const l of Object.values(layout.locations)) for (let k = 0; k < 6; k++) clear.push([l.door[0] + 1.2 * Math.cos(k), l.door[1] + 1.2 * Math.sin(k)]);
+  const a = VIZ.buildScatter(layout, clear, props), b = VIZ.buildScatter(layout, clear, props);
+  const dump = (g) => JSON.stringify(g.children.map((c) => [c.name, c.count, Array.from(c.instanceMatrix.array.slice(0, c.count * 16)), c.instanceColor ? Array.from(c.instanceColor.array.slice(0, c.count * 3)) : null]));
+  out.deterministic = dump(a) === dump(b);
+  out.names = a.children.map((c) => [c.name, c.count]);
+  out.group = [a.name, a.userData.count, a.children.every((c) => c.castShadow === false && c.receiveShadow === true && c.isInstancedMesh)];
+  const pts = a.children.flatMap((c) => at(c).map((p) => [c.name, p]));
+  const cell = (p) => [Math.round(p[0]), Math.round(p[2])];
+  const blocked = new Set();
+  const sq = layout.square, half = sq.size / 2;
+  for (let x = Math.floor(sq.x - half) - 1; x <= Math.ceil(sq.x + half) + 1; x++) for (let z = Math.floor(sq.z - half) - 1; z <= Math.ceil(sq.z + half) + 1; z++) if (Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) <= half + 0.5) blocked.add(x + "," + z);
+  at(island.root.getObjectByName("paths")).forEach((p) => blocked.add(Math.round(p[0]) + "," + Math.round(p[2])));
+  for (const l of Object.values(layout.locations)) {
+    const an = (l.angle * Math.PI) / 180, cs = Math.cos(an), sn = Math.sin(an);
+    for (let x = Math.floor(l.x - 8); x <= l.x + 8; x++) for (let z = Math.floor(l.z - 8); z <= l.z + 8; z++) {
+      const lx = (x - l.x) * cs + (z - l.z) * sn, lz = -(x - l.x) * sn + (z - l.z) * cs;
+      if (Math.abs(lx) <= l.d / 2 + 0.5 && Math.abs(lz) <= l.w / 2 + 0.5) blocked.add(x + "," + z);
+    }
+  }
+  // every cell a prop's box covers, found by walking over the box itself (not the app's bounds of it)
+  const cover = new Set();
+  let multi = 0;
+  const corner = new THREE.Vector3();
+  for (const mesh of props.children) {
+    for (let i = 0; i < mesh.count; i++) {
+      mesh.getMatrixAt(i, m4);
+      const mine = new Set();
+      for (let u = -0.5; u <= 0.5001; u += 0.1) for (let w = -0.5; w <= 0.5001; w += 0.1) {
+        corner.set(u, 0, w).applyMatrix4(m4);
+        mine.add(Math.round(corner.x) + "," + Math.round(corner.z));
+      }
+      if (mine.size > 1) multi++;
+      for (const k of mine) cover.add(k);
+    }
+  }
+  for (const k of cover) blocked.add(k);
+  out.multiCell = multi;
+  layout.trees.forEach(([x, z]) => blocked.add(Math.round(x) + "," + Math.round(z)));
+  const near = (cx, cz) => { for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) if (blocked.has(cx + dx + "," + (cz + dz))) return true; return false; };
+  out.bad = {
+    near: pts.filter(([, p]) => near(...cell(p))).length,
+    edge: pts.filter(([, p]) => { const [cx, cz] = cell(p); return cx * cx + cz * cz > (layout.radius - 3) ** 2; }).length,
+    clear: pts.filter(([, p]) => clear.some((c) => Math.hypot(c[0] - p[0], c[1] - p[2]) < 1.0)).length,
+  };
+  out.total = pts.length;
+  const flowers = a.children.find((c) => c.name === "flowers");
+  out.flowerColours = new Set(Array.from({ length: flowers.count }, (_, i) => [0, 1, 2].map((k) => flowers.instanceColor.array[i * 3 + k].toFixed(3)).join(","))).size;
+  const ray = new THREE.Raycaster();
+  let hits = 0;
+  for (const [, p] of pts.slice(0, 80)) { ray.set(new THREE.Vector3(p[0], p[1] + 5, p[2]), new THREE.Vector3(0, -1, 0)); hits += ray.intersectObject(a, true).length; }
+  out.hits = hits;
+  // --- the reference layout: about 1 per 6 eligible cells (grass inside radius - 3, 1 cell from anything in the way, 1.0 from a slot)
+  {
+    const R = layout.radius - 3;
+    let ok = 0;
+    for (let x = -R; x <= R; x++) for (let z = -R; z <= R; z++) {
+      if (x * x + z * z > R * R || near(x, z)) continue;
+      const px = x, pz = z;
+      if (clear.some((c) => Math.hypot(c[0] - px, c[1] - pz) < 1.0)) continue;
+      ok++;
+    }
+    out.reference = [a.userData.count, ok];
+  }
+  // flowers are 0.22 wide; tufts are clearly darker or lighter than the 0x67a649 grass
+  out.flowerSize = new THREE.Vector3().setFromMatrixScale((flowers.getMatrixAt(0, m4), m4)).x * flowers.geometry.parameters.width;
+  const tufts = a.children.find((c) => c.name === "grass-tufts");
+  out.tuftColours = [...new Set(Array.from({ length: tufts.count }, (_, i) => [0, 1, 2].map((k) => tufts.instanceColor.array[i * 3 + k].toFixed(3)).join(",")))];
+  // --- a plain island: about 1 per 6 eligible cells
+  const plain = { radius: 20, square: { x: 0, z: 0, size: 2 }, paths: [], trees: [], locations: {} };
+  let eligible = 0;
+  for (let x = -17; x <= 17; x++) for (let z = -17; z <= 17; z++) if (x * x + z * z <= 17 * 17 && !(Math.abs(x) <= 2 && Math.abs(z) <= 2)) eligible++;
+  out.plain = [VIZ.buildScatter(plain, []).userData.count, eligible];
+  // --- a huge island: capped and cheap (the cells drawn and checked, not the 12.6 million on it);
+  // a tiny one and hostile ones do not throw
+  const huge = VIZ.buildScatter({ radius: 2000, square: { x: 0, z: 0, size: 4 }, paths: [], trees: [], locations: {} }, []);
+  out.huge = [huge.userData.count, huge.children.reduce((n, c) => n + c.count, 0), huge.userData.candidates];
+  out.tiny = VIZ.buildScatter({ radius: 3 }, []).userData.count;
+  out.hostile = [null, {}, { radius: "x" }, { radius: 9, locations: { a: null }, paths: [1], square: "x", trees: [[NaN, 1]] }].map((l) => { try { return VIZ.buildScatter(l, [[1, 1], null, "x"]).userData.count; } catch (e) { return "error " + e.message; } });
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_trees_and_scatter(viz_town_run, tmp_path):
+    """scene.js in node with the real three.js: the reference layout has all three tree shapes
+    (seeded by cell, each within its tree's footprint and of its own height); the scenery scatter
+    is seeded, keeps 2 cells off paths, the square, buildings and props, 1.0 off agent slots and
+    out of the sand, is about 1 per 6 cells, capped at 2,000 on a huge island, and cannot be hit."""
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    digest = json.loads(build_html(viz_town_run).split('id="viz-digest">', 1)[1].split("</script>", 1)[0])
+    layout = tmp_path / "layout.json"
+    layout.write_text(json.dumps(digest["layout"]), encoding="utf-8")
+    script = tmp_path / "scenery_check.js"
+    script.write_text(_SCENERY_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three), str(layout)], capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["kinds"] == ["conifer", "round", "tall"] and out["kindsAgain"] is True, out["kinds"]
+    shape = out["shape"]
+    assert shape["off"] == 0 and out["leafCount"][1] == out["trees"], shape  # every part is on its tree
+    assert all(len(t) == 1 for t in shape["tops"].values()) and len({t[0] for t in shape["tops"].values()}) == 3, shape  # three heights
+    assert max(shape["width"].values()) <= 1.9 + 1e-9, shape  # no wider than a round tree used to be
+    # the conifer's trunk (1.4 tall) reaches into its lowest tier (base 1.35): no gap under the leaves
+    assert shape["joint"]["conifer"] == ["1.400:1.350"], shape["joint"]
+    for kind, joints in shape["joint"].items():  # and every shape's trunk meets its leaves
+        assert all(float(j.split(":")[0]) >= float(j.split(":")[1]) for j in joints), (kind, joints)
+    assert out["deterministic"] is True
+    assert [n for n, _ in out["names"]] == ["flowers", "grass-tufts", "rocks"] and all(c > 0 for _, c in out["names"]), out["names"]
+    assert out["group"][0] == "scatter" and out["group"][1] == out["total"] and out["group"][2] is True, out["group"]
+    assert out["bad"] == {"near": 0, "edge": 0, "clear": 0}, out["bad"]
+    assert out["flowerColours"] == 5, out["flowerColours"]
+    assert out["flowerSize"] == pytest.approx(0.22), out["flowerSize"]
+    srgb = lambda v: 1.055 * v ** (1 / 2.4) - 0.055 if v > 0.0031308 else 12.92 * v  # the instance colours are linear
+    lum = lambda c: 0.2126 * srgb(c[0]) + 0.7152 * srgb(c[1]) + 0.0722 * srgb(c[2])
+    grass = lum(tuple(((v / 255) / 12.92 if v / 255 <= 0.04045 else (((v / 255) + 0.055) / 1.055) ** 2.4) for v in (0x67, 0xA6, 0x49)))
+    tufts = [tuple(float(v) for v in c.split(",")) for c in out["tuftColours"]]
+    assert tufts and all(abs(lum(t) - grass) > 0.15 for t in tufts), (grass, out["tuftColours"])  # darker or lighter than the 0x67a649 grass, clearly
+    assert out["multiCell"] > 0, out["multiCell"]  # some props (fence boards, beds) cover more than their centre cell
+    count, eligible = out["reference"]
+    assert eligible / 8 <= count <= eligible / 5, out["reference"]  # about 1 per 6, on the reference layout
+    assert out["hits"] == 0
+    count, eligible = out["plain"]
+    assert eligible / 9 <= count <= eligible / 4, out["plain"]  # about 1 per 6
+    # the work is counted, not timed: at most 0.8 x 2,000 cells plus one per row (3,995 rows) are drawn
+    assert 0 < out["huge"][0] <= 2000 and out["huge"][1] == out["huge"][0] and out["huge"][2] <= 1600 + 3995, out["huge"]
+    assert out["tiny"] == 0 and out["hostile"][:3] == [0, 0, 0], (out["tiny"], out["hostile"])
+    assert isinstance(out["hostile"][3], int), out["hostile"]  # a valid radius with junk around it still scatters
+
+
+_SKY_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const lum = (hex) => {
+    const c = new THREE.Color(hex);
+    return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+  };
+  const hours = [null, NaN, "x", Infinity, ...Array.from({ length: 49 }, (_, i) => i / 2)];
+  out.exposure = hours.map((h) => VIZ.skyColours(h).exposure);
+  out.stars = [0, 12, 8, 17, 23, null].map((h) => VIZ.skyColours(h).stars);
+  out.duskStars = [18, 19, 20].map((h) => VIZ.skyColours(h).stars);
+  out.dawnStars = [6.5, 7].map((h) => VIZ.skyColours(h).stars);
+  // the sun's sweep stays inside the horizontal field of view whatever the aspect
+  const lateral = (d) => Math.atan2(d[0] * Math.SQRT1_2 - d[2] * Math.SQRT1_2, -d[0] * Math.SQRT1_2 - d[2] * Math.SQRT1_2);
+  out.sunReach = [0.5, 0.75, 1, 1.6, 2.5].map((aspect) => {
+    const half = Math.atan(Math.tan((22.5 * Math.PI) / 180) * aspect);
+    const worst = Math.max(...Array.from({ length: 29 }, (_, i) => Math.abs(lateral(VIZ.skyDiscs(i / 2 + 6, aspect).sun))));
+    return worst / half;
+  });
+  out.sunNoAspect = Math.max(...Array.from({ length: 29 }, (_, i) => Math.abs(lateral(VIZ.skyDiscs(i / 2 + 6).sun)))) > 0.69;
+  out.nullIsNoon = JSON.stringify(VIZ.skyColours(null)) === JSON.stringify(VIZ.skyColours(12));
+  const noon = VIZ.skyColours(12), night = VIZ.skyColours(0);
+  out.noonZenithBelowHorizon = lum(noon.zenith) < lum(noon.horizon);
+  out.nightBelowNoon = lum(night.horizon) < lum(noon.horizon);
+  out.starsMonotone = [8, 9, 10, 12, 15, 17].every((h) => VIZ.skyColours(h).stars === 0);
+  VIZ.state = { tick: 3, phase: 0.5 };
+  out.time = VIZ.playbackTime();
+  VIZ.state = {};
+  out.timeBad = VIZ.playbackTime();
+  // clouds: deterministic, +0.6 x per unit time, wrapping
+  const a = VIZ.makeClouds(THREE, 12), b = VIZ.makeClouds(THREE, 12);
+  out.count = a.centres(0).length;
+  out.deterministic = JSON.stringify(a.centres(7.5)) === JSON.stringify(b.centres(7.5));
+  const c0 = a.centres(4), c1 = a.centres(14);
+  out.shift = c0.map((p, i) => (((c1[i][0] - p[0]) % a.span) + a.span) % a.span);
+  out.sameYZ = c0.every((p, i) => p[1] === c1[i][1] && p[2] === c1[i][2]);
+  out.heights = c0.map((p) => p[1]);
+  out.inside = a.centres(1234.5).every((p) => Math.abs(p[0]) <= a.span / 2);
+  a.update(14);
+  out.matrixMoved = a.mesh.count > 0 && a.mesh.castShadow === false;
+  out.noRaycast = a.mesh.raycast !== THREE.InstancedMesh.prototype.raycast;
+  const big = VIZ.makeClouds(THREE, 2000);
+  out.bigSpan = big.span;
+  // density: clusters per unit of band length, on the smallest islands and on a huge one
+  out.density = [a.centres(0).length / a.span, big.centres(0).length / big.span];
+  // clouds keep clear of the island and its camera orbit, whatever the radius and the time; the
+  // zone grows with the radius (radius + 30, at least 170) and the band is 130 deep
+  out.zone = [3, 12, 40, 130, 200, 2000].map((r) => {
+    const c = VIZ.makeClouds(THREE, r);
+    let least = Infinity, most = 0;
+    for (let t = 0; t < 3000; t += 37) for (const p of c.centres(t)) { least = Math.min(least, Math.abs(p[2])); most = Math.max(most, Math.abs(p[2]), Math.abs(p[0])); }
+    return [r, least, c.zone, c.span, most, c.reach];
+  });
+  // the clouds' undersides stay above the camera zoomed all the way out at the default tilt
+  const L = VIZ.CAMERA_LIMITS;
+  out.cameraTop = L.zoomMax * Math.cos(L.polar);
+  out.floor = a.floor;
+  out.lowest = Math.min(...[3, 130, 2000].flatMap((r) => VIZ.makeClouds(THREE, r).centres(0).map((p) => p[1] - 12 / 6)));
+  // golden hour: warmer horizon (red over blue) and cloud tint at 07:00 and 19:00 than at noon
+  const rb = (hex) => ((hex >> 16) & 255) / Math.max(hex & 255, 1);
+  out.warm = [7, 19].map((h) => [rb(VIZ.skyColours(h).horizon), rb(VIZ.skyColours(h).cloud), rb(noon.horizon)]);
+  out.daylightFlat = [VIZ.daylight(7), VIZ.daylight(12), VIZ.daylight(19), VIZ.skyColours(19).exposure === VIZ.skyColours(12).exposure];
+  // stars: a good share 5-35 degrees up, none under the horizon, drawn at least 2 css px
+  const sky = VIZ.buildSky(THREE, 12);
+  const sp = sky.stars.geometry.attributes.position, deg = [];
+  for (let i = 0; i < sp.count; i++) deg.push((Math.asin(sp.getY(i) / Math.hypot(sp.getX(i), sp.getY(i), sp.getZ(i))) * 180) / Math.PI);
+  out.starField = { count: sp.count, low: deg.filter((d) => d >= 5 && d <= 35).length, min: Math.min(...deg), size: sky.stars.material.size, attenuation: sky.stars.material.sizeAttenuation };
+  // the discs: low enough for a camera tilted to the horizon, the sun sweeping across the view
+  const el = (v) => (Math.asin(v[1] / Math.hypot(...v)) * 180) / Math.PI;
+  const discs = [6, 8, 10, 13, 16, 20].map((h) => VIZ.skyDiscs(h));
+  out.discs = { sun: discs.map((d) => el(d.sun)), moon: discs.map((d) => el(d.moon)), distinctSun: new Set(discs.map((d) => d.sun.map((x) => x.toFixed(3)).join())).size };
+  // hidden clouds skip their updates and catch up when drawn again
+  const hid = VIZ.makeClouds(THREE, 12), m = new THREE.Matrix4();
+  const x0 = (c) => (c.mesh.getMatrixAt(0, m), m.elements[12]);
+  const before = x0(hid);
+  hid.mesh.visible = false;
+  hid.update(20);
+  out.hidden = [x0(hid) === before];
+  hid.mesh.visible = true;
+  hid.sync();
+  out.hidden.push(x0(hid) !== before, x0(hid) === x0((() => { const r = VIZ.makeClouds(THREE, 12); r.update(20); return r; })()));
+  // animate registry: runs only when time changed
+  let calls = 0;
+  VIZ.onAnimate(() => (calls += 1));
+  VIZ.animate(5); VIZ.animate(5); VIZ.animate(6);
+  out.calls = calls;
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_sky(tmp_path):
+    """The sky in node with the real three.js: skyColours is pure and bounded, the playback
+    time is tick plus phase, clouds are seeded and drift +0.6 x per unit time (wrapping), and
+    VIZ.animate only runs its groups when the time changed."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "sky_check.js"
+    script.write_text(_SKY_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert all(0.85 <= e <= 1.1 for e in out["exposure"]), out["exposure"]
+    assert out["stars"] == [1, 0, 0, 0, 1, 0]
+    assert out["duskStars"] == [0, 0, 0] and out["dawnStars"] == [0, 0], out  # no stars over the golden sky
+    assert all(0.1 < r <= 0.85 for r in out["sunReach"]) and out["sunNoAspect"], out["sunReach"]  # sweeps, but inside the view
+    assert out["nullIsNoon"] and out["noonZenithBelowHorizon"] and out["nightBelowNoon"] and out["starsMonotone"]
+    assert out["time"] == 3.5 and out["timeBad"] == 0
+    assert 10 <= out["count"] <= 16
+    assert out["deterministic"] and out["sameYZ"] and out["inside"] and out["matrixMoved"] and out["noRaycast"]
+    assert all(56 <= h <= 75 for h in out["heights"]), out["heights"]
+    assert out["lowest"] >= out["floor"] >= out["cameraTop"] + 3, out  # no camera at the default tilt reaches a cloud
+    assert all(s == pytest.approx(6.0) for s in out["shift"]), out["shift"]
+    small, huge = out["density"]
+    assert out["bigSpan"] > 1000 and huge == pytest.approx(small, rel=0.2), out["density"]  # a huge island does not spread the clouds thin
+    assert out["calls"] == 2
+    for r, least, zone, span, most, reach in out["zone"]:
+        assert least >= zone >= 150, (r, least, zone)  # no cluster ever drifts through the camera's orbit
+        assert zone == max(170, r + 30) and reach == zone + 130 and span == 2 * reach, (r, zone, reach, span)  # the zone scales with the radius
+        assert most <= reach + 1e-9, (r, most, reach)
+    assert all(h > 1.15 and c > 1.1 and noon_h < 1 for h, c, noon_h in out["warm"]), out["warm"]  # R > B at dusk and dawn; noon stays blue (B > R)
+    assert out["daylightFlat"] == [1, 1, 1, True]  # daylight() and exposure are untouched
+    st = out["starField"]
+    assert st["count"] == 600 and st["low"] >= 200 and st["min"] >= 2 and st["size"] >= 2 and st["attenuation"] is False, st
+    assert all(2 <= e <= 8 for e in out["discs"]["sun"]) and all(4 <= e <= 8 for e in out["discs"]["moon"]), out["discs"]
+    assert out["discs"]["distinctSun"] == 6
+    assert out["hidden"] == [True, True, True]
+
+
+def lum_hex(c):
+    return 0.2126 * (c >> 16 & 255) + 0.7152 * (c >> 8 & 255) + 0.0722 * (c & 255)
+
+
+_WATER_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const lum = (hex) => { const c = new THREE.Color(hex); return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b; };
+  const rb = (hex) => ((hex >> 16) & 255) / (hex & 255);
+  // waveHeight: pure, bounded
+  let worst = 0, same = true, moves = false;
+  for (let x = -40; x <= 40; x += 3.7) for (let z = -40; z <= 40; z += 4.1) for (let t = 0; t < 60; t += 1.3) {
+    const h = VIZ.waveHeight(x, z, t);
+    worst = Math.max(worst, Math.abs(h));
+    same = same && h === VIZ.waveHeight(x, z, t);
+    moves = moves || h !== VIZ.waveHeight(x, z, t + 0.5);
+  }
+  out.wave = { worst, same, moves, bad: [NaN, null, "x"].map((v) => VIZ.waveHeight(v, 1, 1)) };
+  const R = 14;
+  const big = VIZ.buildIsland(THREE, { radius: 2000 });
+  const layout = { radius: R, locations: {}, paths: [] };
+  const a = VIZ.buildIsland(THREE, layout), b = VIZ.buildIsland(THREE, layout);
+  const w = a.root.getObjectByName("water"), foam = a.root.getObjectByName("foam");
+  const m = w.material;
+  out.material = { phong: m.isMeshPhongMaterial, color: m.color.getHex(), specular: m.specular.getHex(), shininess: m.shininess,
+    opacity: m.opacity, vertexColors: m.vertexColors, receive: w.receiveShadow, cast: w.castShadow, vertices: w.geometry.attributes.position.count };
+  // shore band lighter than 20 out
+  const pos = w.geometry.attributes.position, col = w.geometry.attributes.color;
+  const band = [], far = [];
+  for (let i = 0; i < pos.count; i++) {
+    const r = Math.hypot(pos.getX(i), pos.getZ(i));
+    const l = 0.2126 * col.getX(i) + 0.7152 * col.getY(i) + 0.0722 * col.getZ(i);
+    if (r >= R - 1 && r <= R + 4) band.push(l);
+    else if (r >= R + 20) far.push(l);
+  }
+  const mean = (v) => v.reduce((p, c) => p + c, 0) / v.length;
+  out.band = [band.length, far.length, mean(band), mean(far)];
+  // the surface faces up
+  const nrm = w.geometry.attributes.normal;
+  out.up = Array.from({ length: nrm.count }, (_, i) => nrm.getY(i)).every((y) => y > 0.9);
+  // foam on the shoreline
+  const mat = new THREE.Matrix4(), p = new THREE.Vector3();
+  const spots = (f) => Array.from({ length: f.count }, (_, i) => (f.getMatrixAt(i, mat), p.setFromMatrixPosition(mat).toArray()));
+  const s = spots(foam);
+  out.foam = { instanced: foam.isInstancedMesh, count: foam.count, maxOff: Math.max(...s.map(([x, , z]) => Math.abs(Math.hypot(x, z) - R))) };
+  let shore = 0;
+  const half = (z) => (R * R - z * z < 0 ? -1 : Math.floor(Math.sqrt(R * R - z * z) + 1e-9));
+  for (let z = -R; z <= R; z++) for (let x = -R; x <= R; x++) {
+    if (Math.abs(x) > half(z)) continue;
+    if ([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => Math.abs(x + dx) > half(z + dz))) shore += 1;
+  }
+  out.shore = shore;
+  out.deterministic = JSON.stringify(s) === JSON.stringify(spots(b.root.getObjectByName("foam")));
+  // no cell of foam over land: every piece is outside the land cells
+  out.overLand = s.filter(([x, , z]) => Math.abs(Math.round(x)) <= half(Math.round(z)) && Math.abs(x - Math.round(x)) < 0.2 && Math.abs(z - Math.round(z)) < 0.2).length;
+  // raycasting ignores both
+  out.noRaycast = [w, foam].every((o) => o.raycast.length === 0 && o.raycast() === undefined);
+  const ray = new THREE.Raycaster(new THREE.Vector3(R + 0.5, 5, 0), new THREE.Vector3(0, -1, 0));
+  out.hits = ray.intersectObject(a.root, true).map((h) => h.object.name);
+  // animation: update(time) moves the vertices and foam; the same time is the same state
+  const y0 = pos.array.slice(), f0 = spots(foam);
+  a.water.update(7);
+  const y7 = pos.array.slice(), f7 = spots(foam);
+  out.moved = [y0.some((v, i) => v !== y7[i]), JSON.stringify(f0) !== JSON.stringify(f7)];
+  out.follows = Math.abs(pos.getY(100) - VIZ.waveHeight(pos.getX(100), pos.getZ(100), 7)) < 1e-5;
+  out.foamY = Math.max(...f7.map(([x, y, z]) => Math.abs(y - (-0.6 + VIZ.waveHeight(x, z, 7)))));
+  VIZ.quality = () => "low";
+  a.water.update(12); // low: back to the still sea (one pose), then no more work at all
+  out.lowStill = Array.from(pos.array).every((v, i) => v === y0[i]);
+  const posesLow = a.water.poses;
+  a.water.update(13); a.water.update(14);
+  out.lowNoWork = a.water.poses === posesLow;
+  delete VIZ.quality;
+  a.water.update(15);
+  out.movesAgain = a.water.poses === posesLow + 1;
+  // foam: a surf line against the sand, opaque, not tone mapped, 0.85-1.05 of a cell
+  out.foamLook = { toneMapped: foam.material.toneMapped, opacity: [], scale: [] };
+  for (const time of [0, 1, 2.5, 4, 7.3, 11]) {
+    a.water.update(time);
+    out.foamLook.opacity.push(foam.material.opacity);
+    for (let i = 0; i < foam.count; i += 7) { foam.getMatrixAt(i, mat); out.foamLook.scale.push(mat.elements[0]); }
+  }
+  const landCells = [];
+  for (let z = -R; z <= R; z++) for (let x = -half(z); x <= half(z); x++) landCells.push([x, z]);
+  const near = spots(foam).map(([x, , z]) => Math.min(...landCells.map(([lx, lz]) => Math.hypot(x - lx, z - lz))));
+  out.foamNear = [mean(near), Math.max(...near)];
+  // above the cap the pieces are spread evenly round the shore, not cut off
+  const bigFoam = big.root.getObjectByName("foam");
+  const bigSpots = spots(bigFoam);
+  const quarter = (p) => Math.floor(((Math.atan2(p[2], p[0]) + Math.PI) / (2 * Math.PI)) * 8) % 8;
+  out.bigAround = Array.from({ length: 8 }, (_, q) => bigSpots.filter((p) => quarter(p) === q).length);
+  const angles = bigSpots.map((p) => Math.atan2(p[2], p[0])).sort((u, v) => u - v);
+  const gaps = angles.map((a, i) => (i + 1 < angles.length ? angles[i + 1] - a : angles[0] + 2 * Math.PI - a)); // the last wraps round
+  out.bigSpread = { count: bigFoam.count, min: angles[0], max: angles[angles.length - 1], maxGap: Math.max(...gaps), meanGap: 2 * Math.PI / angles.length };
+  // colour follows the sky
+  const t = (h) => VIZ.waterTint(VIZ.skyColours(h));
+  out.sandShades = VIZ.terrainShades.sand;
+  out.tint = { noon: t(12), nightDark: lum(t(2)) < lum(t(12)), dusk: rb(t(19)) > rb(t(12)), dusk19: t(19), dusk19Blue: (t(19) & 255) - ((t(19) >> 16) & 255), night: t(2),
+    spec: [12, 19, 2].map((h) => VIZ.waterSpecular(VIZ.skyColours(h))), dawn: rb(t(7)) > rb(t(12)), nullHour: t(null) === t(12) };
+  a.water.tint(VIZ.skyColours(2));
+  out.painted = w.material.color.getHex() === t(2);
+  // a huge island stays cheap and capped
+  out.big = { vertices: big.root.getObjectByName("water").geometry.attributes.position.count, foam: big.root.getObjectByName("foam").count };
+  const tiny = VIZ.buildIsland(THREE, { radius: 3 });
+  out.tiny = [tiny.root.getObjectByName("foam").count > 0, Number.isFinite(tiny.root.getObjectByName("water").geometry.attributes.position.getY(5))];
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_water_and_foam(tmp_path):
+    """water.js in node with the real three.js: waveHeight is pure and within 0.08; the water is
+    glossy Phong with a lighter shore band and faces up; foam is one InstancedMesh on the real
+    land/water boundary cells (about 75% of them, seeded, repeatable, no raycast); both move
+    with the time but stay still at low; the colour follows the sky; huge islands stay capped."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "water_check.js"
+    script.write_text(_WATER_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["wave"]["worst"] <= 0.08 and out["wave"]["same"] and out["wave"]["moves"] and out["wave"]["bad"] == [0, 0, 0]
+    mat = out["material"]
+    assert mat["phong"] and mat["color"] == 0x2B7BB9 and mat["specular"] == 0x9FD4FF and mat["shininess"] == 90
+    assert mat["opacity"] == 0.9 and mat["vertexColors"] and mat["receive"] is True and mat["cast"] is False
+    assert mat["vertices"] < 20000
+    n_band, n_far, band, far = out["band"]
+    assert n_band > 50 and n_far > 50 and band > far * 1.3, out["band"]
+    assert out["up"] is True
+    foam = out["foam"]
+    assert foam["instanced"] and foam["maxOff"] <= 1.5, foam
+    assert 0.5 * out["shore"] <= foam["count"] <= 0.9 * out["shore"], (foam, out["shore"])
+    assert out["deterministic"] and out["overLand"] == 0 and out["noRaycast"]
+    assert not {"water", "foam"} & set(out["hits"]), out["hits"]
+    assert out["moved"] == [True, True] and out["follows"] and out["foamY"] < 0.1 and out["lowStill"]
+    tint = out["tint"]
+    assert tint["noon"] == 0x2B7BB9 and tint["nightDark"] and tint["dusk"] and tint["dawn"] and tint["nullHour"]
+    # dusk: still clearly blue water (not sand-coloured), a dusky blue-violet; the warmth is in the specular light
+    assert tint["dusk19Blue"] >= 40 and tint["dusk19"] == 0x3A5080, tint
+    assert tint["night"] & 255 > (tint["night"] >> 16) & 255 and lum_hex(tint["night"]) < lum_hex(tint["dusk19"]) < lum_hex(0x2B7BB9)
+    noon_spec, dusk_spec, night_spec = tint["spec"]
+    rb = lambda c: ((c >> 16) & 255) / (c & 255)
+    assert noon_spec == 0x9FD4FF and rb(dusk_spec) > 2 * rb(noon_spec) and rb(night_spec) == rb(noon_spec), tint["spec"]
+    # the 19:00 water is clearly bluer than every beach shade (scene.js SAND_SHADES): the water's blue
+    # exceeds its red by at least 40 while each sand shade's red exceeds its blue by more
+    assert out["sandShades"] and tint["dusk19Blue"] >= 40
+    water19 = tint["dusk19"]
+    for sand in out["sandShades"]:
+        assert (sand >> 16) - (sand & 255) > 40, hex(sand)  # the sand is red-dominant, the water blue-dominant
+        assert (sand >> 16) > (tint["dusk19"] >> 16) and (sand & 255) < (water19 & 255) + 40, hex(sand)  # warmer than the water
+    assert out["lowNoWork"] and out["movesAgain"]
+    look = out["foamLook"]
+    assert look["toneMapped"] is False and all(0.85 <= o <= 1.0 for o in look["opacity"]), look
+    assert all(0.85 <= v <= 1.05 for v in look["scale"]), (min(look["scale"]), max(look["scale"]))
+    assert out["foamNear"][0] < 0.85 and out["foamNear"][1] < 0.95, out["foamNear"]  # the surf line hugs the sand
+    assert min(out["bigAround"]) > 0.6 * 6000 / 8, out["bigAround"]  # capped foam spreads all the way round
+    spread = out["bigSpread"]
+    assert spread["count"] == 6000, spread  # the cap binds exactly
+    assert spread["min"] < -math.pi + 0.05 and spread["max"] > math.pi - 0.05, spread  # from one side of the shore to the other
+    assert spread["maxGap"] <= 2 * spread["meanGap"], spread  # no hole in the surf line
+    assert out["painted"]
+    # the work is counted, not timed: a radius-2000 sea stays under 20k vertices and 6,000 foam pieces
+    assert out["big"]["vertices"] < 20000 and out["big"]["foam"] <= 6000, out["big"]
+    assert out["tiny"] == [True, True]
+
+
+# look.js in node with the real three.js: the pure pixel-art generator.
+_LOOK_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, three] = process.argv.slice(2);
+global.window = {};
+eval([util, look].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+
+import(pathToFileURL(three).href).then((THREE) => {
+  VIZ.look.use(THREE);
+  const lum = (d, i) => 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+  const out = { names: VIZ.look.NAMES, faces: {}, hashes: {}, repeat: {} };
+  for (const name of VIZ.look.NAMES) {
+    const p = VIZ.look.pixels(name);
+    const d = p.data;
+    let min = 255, alpha = true, all = 0, edge = 0, nEdge = 0, centre = 0, nCentre = 0;
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const i = (y * 16 + x) * 4;
+        min = Math.min(min, d[i], d[i + 1], d[i + 2]);
+        alpha = alpha && d[i + 3] === 255;
+        const l = lum(d, i);
+        all += l;
+        const ring = Math.min(x, y, 15 - x, 15 - y);
+        if (ring <= 1) { edge += l; nEdge += 1; }
+        if (ring >= 4) { centre += l; nCentre += 1; }
+      }
+    }
+    out.faces[name] = { size: p.size, bytes: d.length, isU8: d instanceof Uint8Array, min, alpha, mean: all / 256, ratio: edge / nEdge / (centre / nCentre) };
+    out.hashes[name] = VIZ.look.hash(name);
+  }
+  out.stable = VIZ.look.pixels("brick").data.every((v, i) => v === VIZ.look.pixels("brick").data[i]);
+  out.hashStable = VIZ.look.hash("roof") === VIZ.look.hash("roof");
+  out.roof = VIZ.look.hash("roof");
+  // the sun and moon sprites: 16x16 RGBA discs, transparent outside the circle
+  out.sprites = {};
+  for (const name of VIZ.look.SPRITES) {
+    const d = VIZ.look.spritePixels(name).data, px = (x, y) => Array.from(d.slice((y * 16 + x) * 4, (y * 16 + x) * 4 + 4));
+    const lum = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    const all = [];
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) all.push([x, y, px(x, y)]);
+    const opaque = all.filter(([, , c]) => c[3] === 255), centre = px(7, 7);
+    const rim = all.filter(([x, y, c]) => c[3] > 0 && Math.hypot(x - 7.5, y - 7.5) > 5.3);
+    out.sprites[name] = {
+      hash: VIZ.look.spriteHash(name), stable: VIZ.look.spriteHash(name) === VIZ.look.spriteHash(name),
+      corners: [px(0, 0)[3], px(15, 0)[3], px(0, 15)[3], px(15, 15)[3]], centre: centre,
+      transparent: all.filter(([, , c]) => c[3] === 0).length, opaque: opaque.length,
+      minChannel: Math.min(...opaque.map(([, , c]) => Math.min(c[0], c[1], c[2]))),
+      rimBrighter: rim.some(([, , c]) => lum(c) > lum(centre) + 8),
+      darker: opaque.filter(([, , c]) => lum(c) < lum(centre) - 25).length,
+    };
+    const t = VIZ.look.spriteTexture(name);
+    out.sprites[name].texture = [t === VIZ.look.spriteTexture(name), t.magFilter === THREE.NearestFilter, t.minFilter === THREE.NearestFilter, t.generateMipmaps === false, t.colorSpace === THREE.SRGBColorSpace];
+  }
+  out.sprites.differ = VIZ.look.spriteHash("sun") !== VIZ.look.spriteHash("moon");
+  const js = [];
+  for (let x = 0; x < 10; x++) for (let z = 0; z < 10; z++) js.push(VIZ.look.jitter(x, 3, z));
+  out.jitter = { min: Math.min(...js), max: Math.max(...js), distinct: new Set(js).size, again: js.every((v, i) => v === VIZ.look.jitter(Math.floor(i / 10), 3, i % 10)) };
+  out.wild = [VIZ.look.jitter(-1e6, 0.5, 1e9), VIZ.look.jitter(0, 0, 0), VIZ.look.jitter(NaN, 1, 1)];
+  const terrain = VIZ.look.terrainPixels([0x6aa84f, 0x5d9b45], 4);
+  const gs = VIZ.look.pixels("grass_side").data;
+  const rowLum = (y) => { let t = 0; for (let x = 2; x < 14; x++) t += gs[(y * 16 + x) * 4 + 2]; return t / 12; };
+  // top of the face is the last row (flipY is false): the band's interior rows (the outermost
+  // rows are in the darkened edge ring) against the interior rows at the bottom of the face
+  const mean = (rows) => rows.reduce((t, y) => t + rowLum(y), 0) / rows.length;
+  out.grassSide = [mean([12, 13]), mean([2, 3, 4, 5, 6, 7, 8, 9])];
+  const tt = VIZ.look.terrainTexture([0x6aa84f], 4, "grass");
+  out.terrainCached = tt === VIZ.look.terrainTexture([0x6aa84f], 4, "grass");
+  out.terrainDistinct = [tt !== VIZ.look.terrainTexture([0x6aa84f, 0x5d9b45], 4, "grass"), tt !== VIZ.look.terrainTexture([0x6aa84f], 8, "grass")];
+  out.terrain = { size: terrain.size, bytes: terrain.data.length };
+  // grass_side over soil: the earth texels (below the band) take the soil colour, the band the cell's shade
+  const plainSide = VIZ.look.terrainPixels([0x6aa84f], 1, "grass_side").data, soilSide = VIZ.look.terrainPixels([0x6aa84f], 1, "grass_side", 0x8f6b46).data;
+  const mask = VIZ.look.pixels("grass_side").soil, rgbAt = (d, i) => [d[i * 4], d[i * 4 + 1], d[i * 4 + 2]];
+  out.soil = { earth: 0, band: 0, bandSame: true, earthBrown: true };
+  for (let i = 0; i < 256; i++) {
+    if (mask[i]) { out.soil.earth++; const [r, g, b] = rgbAt(soilSide, i); out.soil.earthBrown = out.soil.earthBrown && r > g && g > b; }
+    else { out.soil.band++; out.soil.bandSame = out.soil.bandSame && rgbAt(soilSide, i).join() === rgbAt(plainSide, i).join(); }
+  }
+  out.soil.topRowsBand = [15, 14, 13].every((y) => Array.from({ length: 16 }, (_, x) => mask[y * 16 + x]).every((v) => v === 0));
+  out.soil.otherMasks = VIZ.look.NAMES.filter((n) => n !== "grass_side").every((n) => VIZ.look.pixels(n).soil.every((v) => v === 0));
+  out.soilCached = VIZ.look.terrainTexture([0x6aa84f], 4, "grass_side", 0x8f6b46) !== VIZ.look.terrainTexture([0x6aa84f], 4, "grass_side");
+  // the terrain atlases of the real shades are pinned byte for byte (the same bytes as before the one-block-per-shade refactor)
+  out.terrainHashes = Object.fromEntries(Object.entries({ grass: [0x6fb04f, 0x67a649, 0x77b957], sand: [0xe6d49c, 0xdcc88d] }).map(([n, shades]) => [n, VIZ.look.fnv(VIZ.look.terrainPixels(shades, 64, n).data)]));
+  out.emptyShades = [[], null].map((s) => { try { VIZ.look.terrainPixels(s, 4); return "no error"; } catch (err) { return String(err.message); } });
+  const g = VIZ.look.texture("grass");
+  out.texture = {
+    cached: g === VIZ.look.texture("grass"), other: g !== VIZ.look.texture("sand"), mag: g.magFilter === THREE.NearestFilter,
+    min: g.minFilter === THREE.NearestMipmapLinearFilter, mips: g.generateMipmaps, wrap: g.wrapS === THREE.RepeatWrapping && g.wrapT === THREE.RepeatWrapping,
+    srgb: g.colorSpace === THREE.SRGBColorSpace,
+  };
+  console.log(JSON.stringify(out));
+});
+"""
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_look_textures(tmp_path):
+    """look.js in node: 13 near-white 16x16 patterns that multiply the existing colours, each
+    with darker edges (the baked corner shading), deterministic, with a seeded block jitter
+    in [0.94, 1.06], a terrain atlas of one pattern per cell, and cached nearest-filtered textures."""
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "look_check.js"
+    script.write_text(_LOOK_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    names = ["grass", "grass_side", "sand", "path", "stone", "plank", "plaster", "brick", "roof", "leaves", "bark", "window", "door"]
+    assert out["names"] == names
+    for name, f in out["faces"].items():
+        assert f["size"] == 16 and f["bytes"] == 1024 and f["isU8"] and f["alpha"], (name, f)
+        assert f["min"] >= 120 and f["mean"] >= 190, (name, f)  # near white: it multiplies the colour
+        assert f["ratio"] <= 0.9, (name, f)  # darker edge ring than centre
+    assert out["stable"] and out["hashStable"]
+    assert all(len(h) == 8 and re.fullmatch(r"[0-9a-f]{8}", h) for h in out["hashes"].values())
+    assert len(set(out["hashes"].values())) >= 11, out["hashes"]
+    assert out["roof"] == ROOF_TEXTURE_HASH
+    sun, moon = out["sprites"]["sun"], out["sprites"]["moon"]
+    assert out["sprites"]["differ"] and sun["hash"] == SUN_SPRITE_HASH and moon["hash"] == MOON_SPRITE_HASH
+    for sprite in (sun, moon):
+        assert sprite["stable"] and sprite["corners"] == [0, 0, 0, 0] and sprite["centre"][3] == 255, sprite
+        assert sprite["transparent"] >= 40 and sprite["opaque"] >= 80, sprite  # a round disc, not a square
+        assert all(sprite["texture"]), sprite["texture"]
+    assert sun["centre"][0] > sun["centre"][2] + 80 and sun["rimBrighter"] is True, sun  # warm, with a lighter rim
+    assert moon["minChannel"] >= 120 and 2 <= moon["darker"] <= 6, moon  # pale, with a few crater texels
+    j = out["jitter"]
+    assert 0.94 <= j["min"] and j["max"] <= 1.06 and j["distinct"] >= 3 and j["again"], j
+    assert j["min"] <= 0.96 and j["max"] >= 1.04, j  # the grid spans the range, not one value
+    assert all(0.94 <= v <= 1.06 for v in out["wild"]), out["wild"]
+    assert out["terrain"] == {"size": 64, "bytes": 64 * 64 * 4}
+    assert out["terrainHashes"] == {"grass": "8bc193e1", "sand": "3f0a304d"}
+    assert out["hashes"]["grass_side"] == GRASS_SIDE_TEXTURE_HASH  # the soil marker does not change its pixels
+    soil = out["soil"]
+    assert soil["earth"] >= 150 and soil["band"] >= 48 and soil["bandSame"] and soil["earthBrown"], soil  # grass band over brown earth
+    assert soil["topRowsBand"] and soil["otherMasks"] and out["soilCached"] is True, soil
+    assert all("non-empty array" in m for m in out["emptyShades"]), out["emptyShades"]
+    assert all(out["texture"].values()), out["texture"]
+    top, bottom = out["grassSide"]
+    assert top > bottom + 20, out["grassSide"]  # the pale grass band is at the top of the face
+    assert out["terrainCached"] is True
+    assert out["terrainDistinct"] == [True, True]  # other shades, or another tile, are another texture
+
+
+# quality.js in node with the real three.js: the pure level logic (no renderer).
+_QUALITY_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, quality, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({}), getElementById: () => null };
+eval([util, look, scene, sky, water, quality].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+
+import(pathToFileURL(three).href).then((THREE) => {
+  const hashes = ["#quality=high", "#Quality=LOW", "#x=1&quality=medium", "#quality=ultra", "#quality=", "", "#qualityx=high"];
+  const names = [null, "", "Google SwiftShader", "llvmpipe (LLVM 15)", "NVIDIA GeForce RTX 3060",
+    "WebKit WebGL", "webkit", "Mozilla", "GOOGLE INC.", "Apple GPU", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"];
+  console.log(JSON.stringify({
+    levels: VIZ.QUALITY_LEVELS,
+    parsed: hashes.map((h) => VIZ.parseQualityHash(h)),
+    defaults: names.map((n) => VIZ.defaultQuality(n)),
+    aces: THREE.ACESFilmicToneMapping,
+    // with no world (no WebGL: scene init reported it) the quality module's init does nothing
+    noWorld: (() => { try { VIZ.modules[VIZ.modules.length - 1](THREE, {}); return VIZ.quality(); } catch (err) { return String(err); } })(),
+  }));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_quality_logic(tmp_path):
+    """quality.js in node: `#quality=` is read case-insensitively among other hash params, junk
+    is ignored; the default is High only for a named hardware renderer, Medium for a software,
+    empty or missing one, or for a generic string a browser reports when it masks the real one."""
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "quality_check.js"
+    script.write_text(_QUALITY_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js", "quality.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["levels"] == ["low", "medium", "high"]
+    assert out["parsed"] == ["high", "low", "medium", None, None, None, None]
+    assert out["defaults"] == ["medium"] * 4 + ["high"] + ["medium"] * 5 + ["high"]
+    assert out["aces"] == ACES_FILMIC  # the value the browser test reads off the renderer
+    assert out["noWorld"] is None  # no throw, no level applied
 
 
 # agents.js in node with the real three.js (no browser, no WebGL): a fake 2D canvas, a scene
@@ -600,3 +1720,48 @@ def test_big_simultaneous_arrival_takes_dense_slots_in_linear_time(tmp_path):
     assert out["dense"] is True and out["order"] == [True, True, True]
     assert out["kept"] is True  # staying at tick 2: the same slots
     assert out["probes"] <= 2 * 2000, out["probes"]
+
+
+# VIZ.appearance is pure: it needs util.js and agents.js loaded, and nothing else.
+_APPEARANCE_CHECK = r"""
+const fs = require("fs");
+const [util, agentsJs] = process.argv.slice(2);
+global.window = { vizTest: {} };
+global.document = { createElement: () => ({}) };
+eval(fs.readFileSync(util, "utf8") + "\n" + fs.readFileSync(agentsJs, "utf8") + "; global.VIZ = VIZ;");
+const agents = Array.from({ length: 200 }, (_, a) => ({ id: "agent_" + a, name: "Agent " + a, household: a % 5, mood: 0 }));
+const looks = agents.map((g, a) => VIZ.appearance(g, a));
+const out = { keys: Object.keys(looks[0]).sort() };
+out.distinct = Object.fromEntries(out.keys.map((k) => [k, new Set(looks.map((l) => l[k])).size]));
+out.values = Object.fromEntries(["skin", "hair", "hairStyle", "extra", "trousers", "pattern"].map((k) => [k, [...new Set(looks.map((l) => l[k]))].sort()]));
+out.again = JSON.stringify(looks) === JSON.stringify(agents.map((g, a) => VIZ.appearance(g, a)));
+// only id and index count: household, mood and name change nothing
+out.independent = agents.every((g, a) => JSON.stringify(VIZ.appearance(Object.assign({}, g, { household: 9, mood: 0.7, name: "Someone else" }), a)) === JSON.stringify(looks[a]));
+// the index only stands in for a missing id
+out.byIndex = [VIZ.appearance({}, 3), VIZ.appearance({ id: "" }, 3), VIZ.appearance(null, 3), VIZ.appearance({}, 4)].map((l) => JSON.stringify(l));
+out.idWins = JSON.stringify(VIZ.appearance({ id: "same" }, 1)) === JSON.stringify(VIZ.appearance({ id: "same" }, 99));
+out.hostile = [undefined, 5, "x", [], { id: 7 }].map((g) => { try { return Object.keys(VIZ.appearance(g, 0)).length; } catch (e) { return "error " + e.message; } });
+console.log(JSON.stringify(out));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_people_appearance(tmp_path):
+    """VIZ.appearance in node: pure and seeded by the agent's id (the index stands in for a missing
+    id), so household, mood and name never change a look; 200 agents vary in every field."""
+    script = tmp_path / "appearance_check.js"
+    script.write_text(_APPEARANCE_CHECK, encoding="utf-8")
+    proc = subprocess.run(["node", str(script), str(APP_DIR / "util.js"), str(APP_DIR / "agents.js")], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["keys"] == sorted(["skin", "hair", "hairStyle", "eyes", "mouth", "extra", "trousers", "pattern", "shoes"]), out["keys"]
+    d = out["distinct"]
+    assert all(n >= 4 for k, n in d.items() if k != "extra") and d["extra"] >= 2, d
+    v = out["values"]
+    assert len(v["skin"]) == 6 and len(v["hair"]) == 8 and len(v["trousers"]) == 6, v  # every tone and colour is used
+    assert v["hairStyle"] == sorted(["short", "long", "bun", "spiky", "bald", "cap"]), v["hairStyle"]
+    assert v["extra"] == sorted(["none", "glasses", "beard", "freckles"]), v["extra"]
+    assert v["pattern"] == sorted(["plain", "stripes", "collar", "buttons"]), v["pattern"]
+    assert out["again"] is True and out["independent"] is True and out["idWins"] is True
+    assert len(set(out["byIndex"])) >= 2 and out["byIndex"][0] == out["byIndex"][1] == out["byIndex"][2], out["byIndex"]  # no id: seeded by the index
+    assert out["hostile"] == [9] * 5, out["hostile"]

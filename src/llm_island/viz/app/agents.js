@@ -37,6 +37,59 @@
     return typeof v === "number" && Number.isFinite(v);
   }
 
+  // --- people ------------------------------------------------------------------------------
+
+  const SKIN_TONES = ["#f6d3b3", "#f0c79a", "#e0a878", "#c58c5e", "#9a6a43", "#6b4429"];
+  const HAIR_COLOURS = ["#1f1a17", "#43291a", "#6b4226", "#8e3b1f", "#c4622d", "#e0b45a", "#9a9aa0", "#d8d4cc"];
+  const HAIR_STYLES = ["short", "long", "bun", "spiky", "bald", "cap"];
+  const EYE_COLOURS = ["#1b1f24", "#5a3a22", "#2f5fa8", "#2f7a4a"];
+  const MOUTHS = ["smile", "flat", "open", "smirk"];
+  const EXTRAS = ["none", "glasses", "beard", "freckles"];
+  const TROUSER_COLOURS = ["#3b3f4a", "#2c4a6e", "#5a4632", "#6f6a5c", "#4a5a3a", "#7a3f4a"];
+  const PATTERNS = ["plain", "stripes", "collar", "buttons"];
+  const SHOE_COLOURS = ["#2a2420", "#6b4a2e", "#e8e4da", "#a63d2f"];
+
+  // A 32-bit hash of the agent's id (its index stands in when it has none), mixed per field.
+  function appearanceSeed(agent, a) {
+    let h = 0x811c9dc5;
+    const id = agent && typeof agent === "object" && typeof agent.id === "string" && agent.id !== "" ? agent.id : null;
+    const text = id === null ? "#" + (Number.isInteger(a) ? a : 0) : id;
+    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+    return h >>> 0;
+  }
+
+  function mixed(seed, salt) {
+    let h = (seed ^ Math.imul(salt + 1, 0x9e3779b1)) | 0;
+    h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  // How an agent looks: {skin, hair, hairStyle, eyes, mouth, extra, trousers, pattern, shoes}.
+  // Pure, and from the id (or the index) alone: never from the household, mood or name, so the
+  // shirt's colour stays the one datum a person's clothes carry.
+  VIZ.appearance = function (agent, a) {
+    const seed = appearanceSeed(agent, a);
+    const pick = (list, salt) => list[Math.min(Math.floor(mixed(seed, salt) * list.length), list.length - 1)];
+    return {
+      skin: pick(SKIN_TONES, 0),
+      hair: pick(HAIR_COLOURS, 1),
+      hairStyle: pick(HAIR_STYLES, 2),
+      eyes: pick(EYE_COLOURS, 3),
+      mouth: pick(MOUTHS, 4),
+      extra: pick(EXTRAS, 5),
+      trousers: pick(TROUSER_COLOURS, 6),
+      pattern: pick(PATTERNS, 7),
+      shoes: pick(SHOE_COLOURS, 8),
+    };
+  };
+
+  // A darker shade of an 0xrrggbb colour, as "#rrggbb": every channel at 75%.
+  function darker(hex) {
+    const ch = (shift) => Math.round(((hex >> shift) & 255) * 0.75);
+    return "#" + ((ch(16) << 16) | (ch(8) << 8) | ch(0)).toString(16).padStart(6, "0");
+  }
+
   // --- slots -------------------------------------------------------------------------------
 
   // Ring i has radius 1.2 + 1.1 i and holds floor(pi / asin(0.55 / r)) slots (6, 13, 19, 25, ...):
@@ -111,6 +164,18 @@
       return [x, FEET_Y, z];
     };
 
+    // Where agents can stand: every slot of every place, as [x, z] (the places the run uses, with
+    // the rings laid out for them). Props and scatter keep clear of these.
+    VIZ.agentClearPoints = function () {
+      const points = [];
+      for (const [id, count] of slotCount) {
+        const frame = frames.get(id);
+        if (!frame) continue;
+        for (let k = 0; k < count; k++) points.push(slotIn(frame, k, count));
+      }
+      return points;
+    };
+
     // The way from the square to each door: its layout path (square edge ... door), or straight
     // from the square's centre when the layout has no path to that door.
     const square = layout.square && finite(layout.square.x) && finite(layout.square.z) ? [layout.square.x, layout.square.z] : [0, 0];
@@ -165,6 +230,21 @@
         slotIndex.push(index);
         before = index;
         beforeLoc = locs;
+      }
+    }
+
+    // Yard props (fences, flower beds, lamp posts), placed once the slots are known so none stands
+    // where an agent can.
+    if (world && world.root && typeof VIZ.placeProps === "function") {
+      const clearPoints = VIZ.agentClearPoints();
+      world.props = VIZ.placeProps(layout, clearPoints, Array.from(slotCount.keys()));
+      world.root.add(world.props);
+      // Scenery scatter (High only), clear of the same slots and of the props just placed.
+      if (typeof VIZ.buildScatter === "function" && world.optional) {
+        world.scatter = VIZ.buildScatter(layout, clearPoints, world.props);
+        world.root.add(world.scatter);
+        world.optional.set("scatter", { object: world.scatter, minLevel: "high" });
+        VIZ.setQuality(VIZ.quality());
       }
     }
 
@@ -305,16 +385,91 @@
         ctx.fillStyle = colour;
         ctx.fillRect(x, y, w, h);
       };
-      // The figure fills the lower 60% (feet at the bottom edge): legs, body and arms, head.
-      box("#3b3f4a", 42, 200, 18, 56);
-      box("#3b3f4a", 68, 200, 18, 56);
+      // The figure fills the lower 60% (feet at the bottom edge). Everything is drawn on a 2-unit
+      // grid in flat colours with a dark outline: chunky pixels, a different person per agent.
+      const look = VIZ.appearance(agent, a);
+      const rect = (colour, x, y, w, h) => {
+        ctx.fillStyle = colour;
+        ctx.fillRect(x, y, w, h);
+      };
+      const INK = "#1b1f24";
+      // hair behind the head: long hair falls past the shoulders
+      if (look.hairStyle === "long") box(look.hair, 38, 84, 52, 56);
+      // legs: trousers and shoes
+      box(look.trousers, 42, 200, 18, 56);
+      box(look.trousers, 68, 200, 18, 56);
+      rect(look.shoes, 42, 244, 18, 12);
+      rect(look.shoes, 68, 244, 18, 12);
+      // shirt and sleeves in the household colour; a pattern is only a darker shade of it
       box(body, 34, 128, 60, 76);
       box(body, 14, 132, 16, 58);
       box(body, 98, 132, 16, 58);
-      box("#f0c79a", 42, 82, 44, 42);
-      ctx.fillStyle = "#1b1f24";
-      ctx.fillRect(52, 98, 6, 6);
-      ctx.fillRect(70, 98, 6, 6);
+      const shade = darker(hh);
+      if (look.pattern === "stripes") {
+        for (let y = 140; y < 200; y += 16) rect(shade, 37, y, 54, 6);
+      } else if (look.pattern === "collar") {
+        rect(shade, 37, 128, 54, 6);
+        rect(shade, 46, 134, 10, 8);
+        rect(shade, 72, 134, 10, 8);
+      } else if (look.pattern === "buttons") {
+        for (let y = 140; y < 200; y += 16) rect(shade, 61, y, 6, 6);
+      }
+      // hands
+      rect(look.skin, 14, 178, 16, 12);
+      rect(look.skin, 98, 178, 16, 12);
+      // head
+      box(look.skin, 42, 82, 44, 42);
+      if (look.extra === "beard") {
+        rect(look.hair, 42, 110, 44, 14);
+        rect(look.skin, 54, 112, 20, 2);
+      }
+      if (look.extra === "freckles") {
+        // a darker shade of this face's own skin, so they show on every skin tone
+        const freckle = darker(parseInt(look.skin.slice(1), 16));
+        for (const [fx, fy] of [[48, 106], [52, 110], [56, 106], [68, 106], [72, 110], [76, 106]]) rect(freckle, fx, fy, 2, 2);
+      }
+      // eyes: a coloured pupil with a white glint
+      for (const ex of [52, 70]) {
+        rect(look.eyes, ex, 98, 6, 6);
+        rect("#ffffff", ex + 4, 98, 2, 2);
+      }
+      if (look.extra === "glasses") {
+        for (const ex of [48, 66]) {
+          rect(INK, ex, 94, 14, 2);
+          rect(INK, ex, 106, 14, 2);
+          rect(INK, ex, 94, 2, 14);
+          rect(INK, ex + 12, 94, 2, 14);
+        }
+        rect(INK, 62, 98, 4, 2);
+      }
+      // mouth
+      const mouth = look.extra === "beard" ? "#f2d9c4" : INK;
+      if (look.mouth === "smile") {
+        rect(mouth, 56, 114, 16, 2);
+        rect(mouth, 52, 112, 4, 2);
+        rect(mouth, 72, 112, 4, 2);
+      } else if (look.mouth === "flat") {
+        rect(mouth, 56, 114, 16, 2);
+      } else if (look.mouth === "open") {
+        rect(mouth, 58, 112, 12, 8);
+        rect("#d9483b", 60, 116, 8, 4);
+      } else {
+        rect(mouth, 56, 114, 12, 2);
+        rect(mouth, 68, 112, 6, 2);
+      }
+      // hair on top
+      if (look.hairStyle === "short" || look.hairStyle === "long" || look.hairStyle === "bun") {
+        box(look.hair, 40, 72, 48, 18);
+        rect(look.hair, 40, 88, 8, 14);
+        rect(look.hair, 80, 88, 8, 14);
+        if (look.hairStyle === "bun") box(look.hair, 56, 62, 16, 12);
+      } else if (look.hairStyle === "spiky") {
+        box(look.hair, 40, 76, 48, 14);
+        for (const [sx, sh] of [[42, 8], [52, 14], [62, 10], [72, 14], [80, 8]]) box(look.hair, sx, 76 - sh, 8, sh + 2);
+      } else if (look.hairStyle === "cap") {
+        box(look.hair, 40, 72, 48, 18);
+        box(look.hair, 40, 86, 60, 6);
+      }
       // The name above it, on a dark plate.
       const { lines, px } = nameLines(ctx, clipName(label(agent, a)));
       const lineH = px + 4;
@@ -336,7 +491,8 @@
     group.name = "agents";
     const sprites = agents.map((raw, a) => {
       const agent = raw && typeof raw === "object" ? raw : {};
-      const material = new THREE.SpriteMaterial({ map: agentTexture(agent, a), alphaTest: 0.5 });
+      // not tone mapped: the figure and its mood tint keep their exact colours
+      const material = new THREE.SpriteMaterial({ map: agentTexture(agent, a), alphaTest: 0.5, toneMapped: false });
       const sprite = new THREE.Sprite(material);
       sprite.name = "agent:" + (typeof agent.id === "string" ? agent.id : a);
       sprite.userData = { agent: a };
@@ -347,6 +503,29 @@
       return sprite;
     });
     world.scene.add(group);
+
+    // One soft dark disc under each agent (instance a follows agent a), at every quality level: it
+    // keeps a figure readable where there are no sun shadows. Scale 0 while hidden or unplaced.
+    // Transparent, no depth write, drawn before the sprites, never picked.
+    const groundTop = typeof VIZ.groundTops === "function" ? VIZ.groundTops(layout) : () => 0.03;
+    const blobGeometry = new THREE.CircleGeometry(0.45, 16);
+    blobGeometry.rotateX(-Math.PI / 2);
+    const blobs = new THREE.InstancedMesh(
+      blobGeometry,
+      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.28, depthWrite: false, toneMapped: false }),
+      Math.max(n, 1)
+    );
+    blobs.name = "blob-shadows";
+    blobs.count = n;
+    blobs.renderOrder = -1;
+    blobs.raycast = VIZ.noRaycast;
+    blobs.frustumCulled = false;
+    const blobAt = new Array(n).fill(null); // the [x, y, z] each blob was last set to, or null (scale 0)
+    let blobOn = 0;
+    const blobMatrix = new THREE.Matrix4();
+    for (let a = 0; a < n; a++) blobs.setMatrixAt(a, blobMatrix.makeScale(0, 0, 0));
+    world.scene.add(blobs);
+    world.blobs = blobs;
 
     // --- production accessors ----------------------------------------------------------------
 
@@ -457,14 +636,32 @@
     test.labelTextureSize = () => (sprites.length ? [sprites[0].material.map.image.width, sprites[0].material.map.image.height] : null);
     test.slotCacheSize = () => slotCache.size;
     test.slotProbes = () => slotProbes;
+    test.blobCount = () => blobOn;
+    test.appearance = (a) => VIZ.appearance(agents[a], a);
+    // A pixel of agent a's sprite texture, as "#rrggbb", at (x, y) in drawing units (0-127, 0-255).
+    test.texturePixel = (a, x, y) => {
+      const image = sprites[a].material.map.image;
+      const d = image.getContext("2d").getImageData(Math.floor(x * texScale), Math.floor(y * texScale), 1, 1).data;
+      return "#" + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, "0")).join("");
+    };
 
     // Each frame: place every sprite; on a tick change, re-tint. Ask for a render when anything moved.
     let tinted = null;
     VIZ.frameHooks.push((i, phase) => {
       let changed = false;
+      let blobsMoved = false;
       sprites.forEach((sprite, a) => {
         const p = VIZ.agentPositionAt(a, i, phase);
         const visible = p !== null;
+        const was = blobAt[a];
+        if (p === null ? was !== null : was === null || was[0] !== p[0] || was[2] !== p[2]) {
+          if (p === null) blobMatrix.makeScale(0, 0, 0);
+          else blobMatrix.makeTranslation(p[0], groundTop(p[0], p[2]), p[2]);
+          blobs.setMatrixAt(a, blobMatrix);
+          blobOn += (p === null ? 0 : 1) - (was === null ? 0 : 1);
+          blobAt[a] = p === null ? null : [p[0], p[1], p[2]];
+          blobsMoved = true;
+        }
         if (sprite.visible !== visible) {
           sprite.visible = visible;
           changed = true;
@@ -474,6 +671,10 @@
           changed = true;
         }
       });
+      if (blobsMoved) {
+        blobs.instanceMatrix.needsUpdate = true;
+        changed = true;
+      }
       if (tinted !== i) {
         tinted = i;
         sprites.forEach((sprite, a) => {

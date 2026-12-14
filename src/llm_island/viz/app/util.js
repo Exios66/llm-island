@@ -8,6 +8,10 @@ VIZ.frameHooks = VIZ.frameHooks || [];
 
 VIZ.FORBIDDEN_ATTRS = Object.freeze(["href", "src", "srcdoc", "style", "formaction"]);
 
+// The raycast of every piece of scenery (sky, water, props, scatter, smoke, blob shadows): it hits
+// nothing, so a pick can never land on scenery.
+VIZ.noRaycast = function () {};
+
 // Create an element. Text goes in through textContent only; attributes that can run code
 // or load a URL are refused (and so is any `on*` attribute).
 VIZ.el = function (tag, opts, text) {

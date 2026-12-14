@@ -12,6 +12,12 @@ from pathlib import Path
 
 import pytest
 import yaml
+from viz_constants import (
+    ACES_FILMIC,
+    MOON_SPRITE_HASH,
+    ROOF_TEXTURE_HASH,
+    SUN_SPRITE_HASH,
+)
 from viz_support import (
     assert_clean,
     browser_available,
@@ -131,6 +137,21 @@ A11Y_CHECK = """
 """.replace("__SCRUB__", _SCRUB)
 
 
+# True once the camera target is at the followed agent (a_ is replaced by its index).
+NEAR = ("const near = () => { const c = vizTest.cameraTarget(), w = vizTest.agentWorld(__A__);"
+        " return Math.hypot(c[0] - w[0], c[1] - w[1], c[2] - w[2]) < 0.05; };")
+
+# The quality control: a <select> labelled "Quality" in the footer controls, showing the level.
+QUALITY_CONTROL = """
+(() => {
+  const s = document.getElementById("quality-select");
+  if (!s) return null;
+  const label = s.labels.length === 1 ? s.labels[0].firstChild.textContent.trim() : null;
+  return { label, value: s.value, options: [...s.options].map((o) => o.value), inControls: Boolean(s.closest("footer#controls")) };
+})()
+"""
+
+
 def _digest(html: Path) -> dict:
     text = html.read_text(encoding="utf-8")
     return json.loads(text.split('id="viz-digest">', 1)[1].split("</script>", 1)[0])
@@ -140,9 +161,9 @@ def _layout(html: Path) -> dict:
     return _digest(html)["layout"]
 
 
-def _run_steps(html: Path, named: list[tuple[str, dict]]) -> tuple[dict, dict]:
+def _run_steps(html: Path, named: list[tuple[str, dict]], quality: str = "low") -> tuple[dict, dict]:
     """`drive` with named steps: (the driver's report, {name: result})."""
-    out = drive(html, [step for _, step in named])
+    out = drive(html, [step for _, step in named], quality)
     return out, dict(zip((name for name, _ in named), out["results"], strict=True))
 
 
@@ -176,6 +197,11 @@ def test_browser_available_when_required():
     assert browser_available(), "VIZ_REQUIRE_BROWSER=1 but node + require('playwright') is not available"
 
 
+DPR_CHECK = """(() => { const c = document.querySelector('#stage canvas');
+  return { dpr: window.devicePixelRatio, cssW: c.clientWidth, cssH: c.clientHeight,
+           bufferW: c.width, bufferH: c.height }; })()"""
+
+
 @needs_browser
 @pytest.mark.browser_smoke
 def test_page_loads_clean(viz_town_run, tmp_path):
@@ -197,9 +223,26 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": SKY_CHECK},
                        {"do": "eval", "js": KEY_CHECK},
                        {"do": "eval", "js": A11Y_CHECK},
-                       {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden, typeof VIZ.openPanel]"}])  # fmt: skip
+                       {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden, typeof VIZ.openPanel]"},
+                       {"do": "eval", "js": "vizTest.look()"},
+                       {"do": "eval", "js": QUALITY_CONTROL},
+                       {"do": "eval", "js": "vizTest.textureHash('roof')"},
+                       {"do": "eval", "js": "[VIZ.look.spriteHash('sun'), VIZ.look.spriteHash('moon')]"},
+                       {"do": "eval", "js": DPR_CHECK},
+                       {"do": "eval", "js": f"(async () => {{ vizTest.setTick(10); {_AWAIT_FRAMES} {_AWAIT_FRAMES} return true; }})()"},
+                       {"do": "click", "js": "vizTest.agentScreen(3)"},
+                       {"do": "eval", "js": "vizTest.panelAgent()"}], dpr=2)  # fmt: skip
     assert_clean(out)
     r = out["results"]
+    # the one smoke check at device pixel ratio 2 (the other browser tests run at 1): the drawing
+    # buffer is twice the canvas's CSS size, so a DPR-dependent bug still shows up in fast
+    assert r[-4]["dpr"] == 2 and r[-4]["bufferW"] == 2 * r[-4]["cssW"] and r[-4]["bufferH"] == 2 * r[-4]["cssH"] > 0
+    assert r[-1] == 3  # and a click on an agent's screen position (CSS px) picks it at dpr 2
+    # opened at #quality=low (the driver's default): no shadows, no scatter
+    assert r[15] == {"quality": "low", "shadows": False, "textured": True, "scatterCount": 0}
+    assert r[16] == {"label": "Quality", "value": "low", "options": ["low", "medium", "high"], "inControls": True}
+    assert r[17] == ROOF_TEXTURE_HASH  # the generated pixels are the same in the browser as in node
+    assert r[-5] == [SUN_SPRITE_HASH, MOON_SPRITE_HASH]
     assert r[0] is True
     assert r[1] == "170" and r[2] > 1000 and "completed" in r[3]
     assert r[4] < r[5]  # night is darker than noon (the sky follows setSky)
@@ -251,6 +294,92 @@ def test_page_loads_clean(viz_town_run, tmp_path):
             here = ", ".join(agents[a]["name"] for a, x in enumerate(row["loc"]) if x == loc_id)
             assert f"At {layout['locations'][loc_id]['name']}: {here}." in a11y[key], (loc_id, a11y[key])
         assert "more." not in a11y[key]
+
+
+# One quality switch while playing, then two frames drawn at the new level: what it reports.
+_SWITCH = """
+(async () => {
+  const ok = VIZ.setQuality(__LEVEL__);
+  __FRAMES__
+  const sun = VIZ.world.lights.sun;
+  return [ok, vizTest.look().shadows, VIZ.world.renderer.shadowMap.enabled, sun.shadow.mapSize.x,
+          VIZ.quality(), document.getElementById("quality-select").value];
+})()
+""".replace("__FRAMES__", _FRAMES)
+
+
+@needs_browser
+def test_quality_switch(viz_town_run, tmp_path):
+    """VIZ.setQuality switches shadows and the sun's shadow map in place, while playing, and keeps
+    the control in step; an unknown level changes nothing; the control switches it too."""
+    html = write_html(viz_town_run, tmp_path / "town.html")
+    switches = [(f"to_{level}", _eval(_SWITCH.replace("__LEVEL__", json.dumps(level))))
+                for level in ("high", "medium", "low", "ultra")]  # fmt: skip
+    out, r = _run_steps(html, [
+        ("ready", {"do": "wait_ready"}),
+        ("play", _eval("vizTest.play(); VIZ.state.playing")),
+        *switches,
+        ("pause", _eval("vizTest.pause(); VIZ.state.playing")),
+        ("select", {"do": "select", "selector": "#quality-select", "value": "high"}),
+        ("chosen", _eval(f"(async () => {{ {_FRAMES} return [VIZ.quality(), vizTest.look().shadows, VIZ.world.renderer.shadowMap.enabled]; }})()")),
+    ])  # fmt: skip
+    assert_clean(out)
+    assert r["play"] is True and r["pause"] is False
+    assert r["to_high"] == [True, True, True, 2048, "high", "high"]
+    assert r["to_medium"] == [True, True, True, 1024, "medium", "medium"]
+    assert r["to_low"][:3] == [True, False, False] and r["to_low"][4:] == ["low", "low"]
+    assert r["to_ultra"][:3] == [False, False, False] and r["to_ultra"][4:] == ["low", "low"]  # refused: still low
+    assert r["select"] == ["high"]
+    assert r["chosen"] == ["high", True, True]
+
+
+# At tick index __TICK__ (one with a rule sign, a vote and a conversation): the renderer's tone
+# mapping, and the toneMapped flag of every sprite (by kind: agent, vote glyph, sign board) and of
+# every ring, pile and tone-arc mesh drawn.
+TONE_CHECK = """
+(async () => {
+  vizTest.setTick(__TICK__);
+  __FRAMES__
+  const sprites = [], marks = [];
+  VIZ.world.scene.traverse((o) => {
+    if (o.isSprite) {
+      const kind = /^(agent|vote):/.test(o.name) ? o.name.split(":")[0] : /^signs?(-more)?:/.test(o.parent.name) ? "board" : o.name;
+      sprites.push([kind, o.material.toneMapped]);
+    }
+    if (o.isMesh && (/^(target-ring|about-ring|pile):/.test(o.name) || (o.name === "arcs" && o.count > 0))) {
+      marks.push([o.name.split(":")[0], o.material.toneMapped]);
+    }
+  });
+  return { look: vizTest.look(), toneMapping: VIZ.world.renderer.toneMapping, sprites, marks };
+})()
+""".replace("__FRAMES__", _FRAMES)
+
+
+@needs_browser
+def test_quality_hash_and_sprites_not_tone_mapped(viz_town_run, tmp_path):
+    """Opened at #quality=high: High is used, with shadows. The scene is tone mapped (ACES
+    filmic), but agent sprites, sign boards, vote glyphs, rings, piles and tone arcs are not, so
+    their colours are exactly as logged."""
+    html = write_html(viz_town_run, tmp_path / "town.html")
+    digest = _digest(html)
+    # a tick that shows every kind checked: a rule sign, a vote glyph and a conversation's arcs
+    i = next((i for i, row in enumerate(digest["ticks"])
+              if _signs(digest, i) and any(v["t"] == row["t"] for v in digest["votes"])
+              and any(c["t"] == row["t"] for c in digest["conversations"])), None)  # fmt: skip
+    assert i is not None, "the town run has no tick with a rule sign, a vote and a conversation"
+    check = TONE_CHECK.replace("__TICK__", str(i))
+    out, r = _run_steps(html, [("ready", {"do": "wait_ready"}), ("tone", _eval(check))], quality="high")
+    assert_clean(out)
+    tone = r["tone"]
+    assert tone["look"]["quality"] == "high" and tone["look"]["shadows"] is True
+    assert tone["toneMapping"] == ACES_FILMIC
+    kinds = Counter(kind for kind, _ in tone["sprites"])
+    assert kinds["agent"] == len(digest["agents"]) and kinds["vote"] >= 1 and kinds["board"] >= 1, kinds
+    assert set(kinds) == {"agent", "vote", "board", "sun-disc", "moon-disc"}, kinds  # no sprite of another, unchecked kind (the sky discs are unlit scenery)
+    assert all(flag is False for _, flag in tone["sprites"]), tone["sprites"]
+    meshes = Counter(kind for kind, _ in tone["marks"])
+    assert meshes["pile"] >= 1 and meshes["arcs"] == 1, meshes
+    assert all(flag is False for _, flag in tone["marks"]), tone["marks"]
 
 
 @needs_browser
@@ -307,6 +436,16 @@ def test_budget_run_last_tick_partial(tmp_path, smoke_dict):
     assert r["stopped"] == [n - 1, False, 1, "Play"]  # playing past the last tick pauses there
 
 
+# The draw calls of one frame of the reference town at the default camera (at Low, the test
+# default), and the meshes of each building.
+DRAW_CALLS = """(() => {
+  const w = VIZ.world;
+  VIZ.orbit.update(); w.dirty = true; VIZ.render();
+  const buildings = w.root.children.filter((c) => c.name.startsWith("building:")).map((g) => g.children.filter((c) => c.isMesh).length);
+  return { calls: w.renderer.info.render.calls, buildings };
+})()"""
+
+
 @needs_browser
 def test_five_building_kinds_distinct(viz_town_run, tmp_path):
     html = write_html(viz_town_run, tmp_path / "town.html")
@@ -314,8 +453,14 @@ def test_five_building_kinds_distinct(viz_town_run, tmp_path):
     assert set(present) == KINDS  # the reference town has every kind
     out = drive(html, [{"do": "wait_ready"},
                        {"do": "eval", "js": "JSON.stringify(vizTest.buildingKinds())"},
-                       {"do": "eval", "js": "JSON.stringify(vizTest.buildingKinds().map((k) => [k, vizTest.kindSignature(k)]))"}])  # fmt: skip
+                       {"do": "eval", "js": "JSON.stringify(vizTest.buildingKinds().map((k) => [k, vizTest.kindSignature(k)]))"},
+                       {"do": "eval", "js": DRAW_CALLS}])  # fmt: skip
     assert_clean(out)
+    # a building's parts are merged per texture: at most 6 meshes each (11.5 on average when every
+    # part was a mesh), and the whole frame about 112 calls (204 then)
+    calls = out["results"][3]
+    assert len(calls["buildings"]) == 15 and max(calls["buildings"]) <= 6, calls
+    assert calls["calls"] <= 130, calls
     assert sorted(json.loads(out["results"][1])) == present
     signatures = dict(json.loads(out["results"][2]))
     assert set(signatures) == KINDS
@@ -396,6 +541,182 @@ TICKS_CHECK = """
     out[t] = { lum: frame ? vizTest.skyLuminance() : null,
                tints: Array.from({ length: vizTest.agentCount() }, (_, a) => [VIZ.agentTint(a), colour(a)]) };
   }
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
+# The animated sky at a night tick and a noon tick (after two frames each), the drift between
+# them, two paused reads of the clouds, and the clouds' quality switch low -> medium -> low.
+ANIMATED_SKY_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const out = {};
+  out.quality = [VIZ.quality()];
+  out.lowClouds = vizTest.sky().cloudsVisible;
+  VIZ.setQuality("medium"); await frames(); out.quality.push(VIZ.quality()); out.mediumClouds = vizTest.sky().cloudsVisible;
+  // the sky at the DEFAULT camera: a band above the horizon, the whole island in view, and the
+  // sun by day or some stars by night inside the viewport
+  const view = () => {
+    const cam = VIZ.world.camera, V = cam.position.constructor, o = VIZ.world.sky.objects, v = new V();
+    VIZ.orbit.update(); cam.updateMatrixWorld();
+    const inside = (p) => { v.copy(p).project(cam); return Math.abs(v.x) < 1 && Math.abs(v.y) < 1 && v.z < 1; };
+    // the stars and discs are placed in the sky group, which follows the camera (a skybox)
+    const insideSky = (p) => inside(new V().copy(p).add(cam.position));
+    const pos = o.stars.geometry.attributes.position, p = new V();
+    let stars = 0;
+    for (let i = 0; i < pos.count; i++) if (insideSky(p.fromBufferAttribute(pos, i))) stars += 1;
+    const r = VIZ.world.layout.radius;
+    let island = true;
+    for (let k = 0; k < 16; k++) for (const y of [0, 12]) island = island && inside(p.set(Math.cos(k * Math.PI / 8) * r, y, Math.sin(k * Math.PI / 8) * r));
+    const c = cam.position, len = Math.hypot(c.x, c.z);
+    v.set(c.x - (c.x / len) * 1000, c.y, c.z - (c.z / len) * 1000).project(cam); // the horizon, straight ahead
+    return { stars, island, horizon: (1 - v.y) / 2, sun: o.sun.visible && insideSky(o.sun.position), moon: o.moon.visible && insideSky(o.moon.position) };
+  };
+  out.defaultOrbit = [VIZ.orbit.polar, VIZ.world.camera.fov];
+  // clouds after low -> tick change -> medium: the first frame draws them at the new time's position
+  // (the offset of cell 0 from its cluster centre is the same at every time)
+  const clouds = VIZ.world.sky.objects.clouds;
+  const offset = () => vizTest.sky().cloudX - clouds.centres(VIZ.playbackTime())[0][0];
+  // hidden by hand, so the level switch (which re-runs the animation) is not involved: only the
+  // sync() that render() makes before drawing can bring the shown clouds to the new time
+  vizTest.setTick(__NOON__); await frames(); const offA = offset(), tA = VIZ.playbackTime();
+  clouds.mesh.visible = false; vizTest.setTick(__NOON__ + 5); await frames();
+  clouds.mesh.visible = true; VIZ.requestRender(); await new Promise((r) => requestAnimationFrame(r));
+  out.cloudSync = [offA, offset(), tA, VIZ.playbackTime()];
+  const sunAt = (h) => { VIZ.setSky(h); return VIZ.world.sky.objects.sun.position.clone(); };
+  out.sunClamp = [sunAt(6), sunAt(20)].map((v) => { const c = VIZ.world.camera.position.clone(); VIZ.orbit.update(); VIZ.world.camera.updateMatrixWorld(); v.add(VIZ.world.camera.position).project(VIZ.world.camera); return v.x; });
+  VIZ.setSky(12);
+  vizTest.setTick(__NIGHT__); await frames(); out.night = vizTest.sky(); out.nightView = view();
+  vizTest.setTick(__NOON__); await frames(); out.noon = vizTest.sky(); out.noonView = view();
+  await frames(); out.noonAgain = vizTest.sky().cloudX;
+  VIZ.setQuality("low"); await frames(); out.backLow = vizTest.sky().cloudsVisible;
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
+# The water and foam: still at low (also across a tick change), moving at medium only when the
+# time changes, unchanged while paused, and tinted by the sky (dark at night).
+WATER_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const read = () => JSON.stringify(vizTest.water().heights) + JSON.stringify(vizTest.water().foam);
+  const out = {};
+  VIZ.setQuality("low"); vizTest.setTick(__NOON__); await frames();
+  const low = read(), poses = vizTest.water().poses;
+  vizTest.setTick(__NOON__ + 1); await frames();
+  out.lowStill = read() === low && vizTest.water().poses === poses; // and no vertex work at all
+  VIZ.setQuality("medium"); await frames();
+  const first = read();
+  out.mediumMoves = first !== low; // switching on the waves at once, without a tick change
+  await frames();
+  out.pausedStill = read() === first;
+  vizTest.setTick(__NOON__ + 2); await frames();
+  out.tickMoves = read() !== first;
+  const noon = vizTest.water();
+  vizTest.setTick(__NIGHT__); await frames();
+  const night = vizTest.water();
+  out.noonColour = noon.colour; out.nightColour = night.colour;
+  out.raycast = noon.raycast; out.names = noon.names; out.count = noon.count; out.visible = noon.visible;
+  VIZ.setQuality("low"); await frames();
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
+# Windows, lamps and smoke: the glow follows the daylight (0 at noon, 0.9 at night), the smoke shows
+# at night and from medium up, and catches up after being hidden; the yard props keep off the
+# agents' slots and cannot be picked.
+BUILDINGS_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const out = {};
+  const M = VIZ.world.drawn.matrix.constructor;
+  VIZ.setQuality("medium");
+  vizTest.setTick(__NOON__); await frames();
+  out.noon = vizTest.nightLights();
+  vizTest.setTick(__NIGHT__); await frames();
+  out.night = vizTest.nightLights();
+  const smoke = VIZ.world.smoke, m = new M();
+  const y0 = () => { smoke.mesh.getMatrixAt(0, m); return m.elements[13]; };
+  out.shown = [smoke.group.visible, smoke.mesh.visible, VIZ.world.optional.get("smoke").minLevel];
+  // hidden by hand while the time moves, then shown: only render()'s sync() can bring it to the new time
+  smoke.group.visible = false; vizTest.setTick(__NIGHT2__); await frames();
+  const stale = y0();
+  smoke.group.visible = true; VIZ.requestRender(); await new Promise((r) => requestAnimationFrame(r));
+  out.smokeSync = [stale, y0(), smoke.positions(VIZ.playbackTime())[0][1]];
+  VIZ.setQuality("low"); await frames();
+  out.low = vizTest.nightLights();
+  vizTest.setTick(__NOON__); await frames();
+  const props = VIZ.world.props, clear = VIZ.agentClearPoints();
+  // a bed beside the door of every home and shop, with the real agent slots in the way
+  const soil = props.children.find((c) => c.name === "soil"), spots = Array.from({ length: soil.count }, (_, i) => (soil.getMatrixAt(i, m), [m.elements[12], m.elements[14]]));
+  out.beds = Object.entries(VIZ.digest.layout.locations).filter(([, l]) => l.kind === "home" || l.kind === "commercial")
+    .map(([id, l]) => [id, Math.min(...spots.map((p) => Math.hypot(p[0] - l.door[0], p[1] - l.door[1])))]);
+  // from each slot to the nearest bed's box (a unit cube scaled and turned by the instance matrix)
+  const boxDist = (i, px, pz) => {
+    soil.getMatrixAt(i, m);
+    const e = m.elements, s = [0, 4, 8].map((k) => Math.hypot(e[k], e[k + 1], e[k + 2])), inv = m.clone().invert().elements;
+    const ux = inv[0] * px + inv[8] * pz + inv[12] + inv[4] * 0.09, uz = inv[2] * px + inv[10] * pz + inv[14] + inv[6] * 0.09;
+    return Math.hypot(Math.max(Math.abs(ux) * s[0] - s[0] / 2, 0), Math.max(Math.abs(uz) * s[2] - s[2] / 2, 0));
+  };
+  out.bedClear = Math.min(...Array.from({ length: soil.count }, (_, i) => Math.min(...clear.map((c) => boxDist(i, c[0], c[1])))));
+  const points2 = props.children.filter((c) => c.name !== "soil" && c.name !== "flowers").flatMap((c) => Array.from({ length: c.count }, (_, i) => (c.getMatrixAt(i, m), [m.elements[12], m.elements[14]])));
+  // lamps: 2.2 from every slot point, and 3.0 from the door of every place an agent ever stands at
+  const lampPosts = props.children.find((c) => c.name === "lamp-posts");
+  const lampAt = Array.from({ length: lampPosts.count }, (_, i) => (lampPosts.getMatrixAt(i, m), [m.elements[12], m.elements[14]]));
+  const used = new Set(VIZ.digest.ticks.flatMap((t) => Array.isArray(t.loc) ? t.loc : []).filter((id) => typeof id === "string"));
+  const usedDoors = Object.entries(VIZ.digest.layout.locations).filter(([id, l]) => used.has(id) && Array.isArray(l.door)).map(([, l]) => l.door);
+  out.lamps = {
+    count: lampAt.length, doors: usedDoors.length,
+    clear: Math.min(...lampAt.flatMap((p) => clear.map((c) => Math.hypot(c[0] - p[0], c[1] - p[1])))),
+    door: Math.min(...lampAt.flatMap((p) => usedDoors.map((d) => Math.hypot(d[0] - p[0], d[1] - p[1])))),
+  };
+  out.props = {
+    names: props.children.map((c) => c.name), counts: props.children.map((c) => c.count), inScene: props.parent === VIZ.world.root,
+    visibleAtLow: props.visible && props.children.every((c) => c.visible),
+    clear: clear.length, near: points2.filter((p) => clear.some((c) => Math.hypot(c[0] - p[0], c[1] - p[1]) < 1.0)).length,
+    raycast: props.children.concat([smoke.mesh]).every((c) => c.raycast.length === 0 && c.raycast() === undefined),
+  };
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
+SCENERY_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const out = {};
+  const placed = () => Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentWorld(a)).filter((p) => p).length;
+  VIZ.setQuality("low");
+  vizTest.setTick(__BUSY__); await frames();
+  const blobs = VIZ.world.blobs, scatter = VIZ.world.optional.get("scatter");
+  out.busy = [vizTest.blobCount(), placed()];
+  vizTest.setTick(0); await frames();
+  out.first = [vizTest.blobCount(), placed()];
+  vizTest.setTick(__BUSY__); await frames();
+  out.low = [vizTest.look().scatterCount, vizTest.look().quality];
+  VIZ.setQuality("high"); await frames();
+  const high = vizTest.look();
+  out.high = [high.scatterCount, high.quality, scatter.minLevel, scatter.object.children.reduce((n, c) => n + c.count, 0), vizTest.blobCount()];
+  out.blob = {
+    depthWrite: blobs.material.depthWrite, opacity: blobs.material.opacity, transparent: blobs.material.transparent, colour: blobs.material.color.getHex(),
+    order: blobs.renderOrder, raycast: blobs.raycast.length === 0 && blobs.raycast() === undefined, inScene: Boolean(blobs.parent), visible: blobs.visible,
+    spriteOrder: VIZ.world.scene.getObjectByName("agents").children[0].renderOrder, count: blobs.count,
+  };
+  out.scatter = {
+    raycast: scatter.object.children.every((c) => c.raycast.length === 0 && c.raycast() === undefined),
+    shadows: scatter.object.children.map((c) => [c.castShadow, c.receiveShadow]),
+    inScene: scatter.object.parent === VIZ.world.root,
+  };
+  // each blob sits under its agent
+  const M = blobs.instanceMatrix.constructor, m = new (VIZ.world.drawn.matrix.constructor)();
+  const under = [];
+  for (let a = 0; a < vizTest.agentCount(); a++) {
+    const p = vizTest.agentWorld(a);
+    blobs.getMatrixAt(a, m);
+    under.push(p ? [Math.hypot(m.elements[12] - p[0], m.elements[14] - p[2]) < 1e-6, m.elements[13] >= 0.03 - 1e-9 && m.elements[13] < 0.2, m.elements[0] > 0] : [m.elements[0] === 0]);
+  }
+  out.under = under;
+  VIZ.setQuality("low"); await frames();
+  out.backLow = [vizTest.look().scatterCount, vizTest.blobCount()];
   return JSON.stringify(out);
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
@@ -495,6 +816,28 @@ def _extra_evidence(ev: Path, busy: int) -> list[tuple[str, dict]]:
     ]  # fmt: skip
 
 
+# People: seeded looks; the shirt keeps the household colour. Pixels are read from each sprite's
+# canvas in drawing units (x 0-127, y 0-255); the shirt's body is x 34-94, y 128-204.
+PEOPLE_CHECK = """
+(() => {
+  const out = { looks: [], shirt: [], head: [], freckle: [] };
+  for (let a = 0; a < vizTest.agentCount(); a++) {
+    out.looks.push(vizTest.appearance(a));
+    out.freckle.push(vizTest.texturePixel(a, 49, 107)); // inside the first freckle, when there are freckles
+    const shirt = [];
+    for (let y = 134; y <= 198; y += 4) for (let x = 38; x <= 90; x += 4) shirt.push(vizTest.texturePixel(a, x, y));
+    out.shirt.push(shirt);
+    const head = [];
+    for (let y = 60; y <= 124; y += 2) for (let x = 36; x <= 92; x += 2) head.push(vizTest.texturePixel(a, x, y));
+    out.head.push(head.join(""));
+  }
+  return JSON.stringify(out);
+})()
+"""
+
+HOUSEHOLD_COLOURS = [0xD9483B, 0x2F7FD6, 0x3AA55D, 0xE39B2D, 0x8E5BD1, 0x1FB3B3, 0xD6589F, 0x7A8F2A, 0xA4642F, 0x4A5BD6, 0xC9B324, 0x2E8F77]
+
+
 @pytest.fixture(scope="module")
 def agents_page(viz_town_run, tmp_path_factory):
     """One Chromium launch on the reference town for the agent, slot, sky and playback checks."""
@@ -505,6 +848,7 @@ def agents_page(viz_town_run, tmp_path_factory):
     t_move = next(t for t in range(1, len(ticks)) if ticks[t]["loc"] != ticks[t - 1]["loc"])
     busy = max(range(len(ticks)), key=lambda t: (max(Counter(ticks[t]["loc"]).values()), -t))
     night = next(i for i, r in enumerate(ticks) if r["hour"] is not None and (r["hour"] >= 21 or r["hour"] < 5))
+    night2 = next(i for i, r in enumerate(ticks) if i > night and r["hour"] is not None and (r["hour"] >= 21 or r["hour"] < 5))
     noon = next(i for i, r in enumerate(ticks) if r["hour"] == 13)
     first_mood = min(m[0] for m in digest["mood"])
     first = next(i for i, r in enumerate(ticks) if r["t"] >= first_mood)
@@ -537,6 +881,11 @@ def agents_page(viz_town_run, tmp_path_factory):
         ("stable", _eval("JSON.stringify(VIZ.digest.ticks.map((_, i) => Array.from({ length: vizTest.agentCount() },"
                          " (_, a) => VIZ.agentPositionAt(a, i, 1))))")),
         ("toward", _eval(TOWARD_CHECK)),
+        ("sky", _eval(ANIMATED_SKY_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
+        ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
+        ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
+        ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
+        ("people", _eval(PEOPLE_CHECK)),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "t_move": t_move, "first": first, "mixed": mixed, "night": night,
@@ -717,6 +1066,101 @@ def test_sky_follows_tick_clock(agents_page):
 
 
 @needs_browser
+@pytest.mark.browser_smoke
+def test_animated_sky(agents_page):
+    assert_clean(agents_page["out"])
+    sky = json.loads(agents_page["r"]["sky"])
+    night, noon = sky["night"], sky["noon"]
+    assert night["starsOpacity"] > 0.5 and night["starsVisible"]
+    assert night["sunVisible"] is False and night["moonVisible"] is True
+    assert noon["starsOpacity"] == 0 and noon["sunVisible"] is True and noon["moonVisible"] is False
+    assert noon["cloudX"] == sky["noonAgain"]  # paused: nothing drifts
+    assert night["cloudX"] != noon["cloudX"]  # a different tick is a different playback time
+    assert sky["quality"] == ["low", "medium"] and sky["lowClouds"] is False and noon["cloudsVisible"] is True
+    assert sky["mediumClouds"] is True and sky["backLow"] is False  # the optional group follows the level
+    # the default camera: the horizon 10-22% down from the top, the whole island in view, and the
+    # sun by day, the moon and some stars by night, inside the viewport
+    for key in ("nightView", "noonView"):
+        assert sky[key]["island"] is True and 0.10 <= sky[key]["horizon"] <= 0.22, sky[key]
+    assert sky["nightView"]["stars"] >= 5 and sky["nightView"]["moon"] is True, sky["nightView"]
+    assert sky["noonView"]["sun"] is True and sky["noonView"]["moon"] is False, sky["noonView"]
+    assert sky["defaultOrbit"][0] == pytest.approx(1.31) and sky["defaultOrbit"][1] == 45
+    off_before, off_after, t_before, t_after = sky["cloudSync"]
+    assert t_after > t_before and off_after == pytest.approx(off_before, abs=1e-6)  # the first frame shows the new time
+    assert all(abs(x) < 1 for x in sky["sunClamp"]), sky["sunClamp"]  # the sun's whole sweep is inside the view
+    assert 10 <= noon["cloudCount"]
+    assert noon["raycast"] is True  # sky scenery is excluded from picking
+
+
+@needs_browser
+@pytest.mark.browser_smoke
+def test_dome_matches_fog_seam(agents_page):
+    """Fog mixes in after tone mapping, so fully fogged terrain is exactly the fog colour. The
+    dome therefore is not tone mapped either, replaces the raw background, and its horizon
+    vertices are exactly the fog colour: no seam where far terrain meets the sky."""
+    assert_clean(agents_page["out"])
+    noon = json.loads(agents_page["r"]["sky"])["noon"]
+    assert noon["domeToneMapped"] is False and noon["background"] is None
+    assert noon["bottom"] == pytest.approx(noon["fog"], abs=1e-6)
+
+
+# The sky on a big island, seen from as far as the camera can get: zoomed all the way out and
+# panned to the corner of the pan limit, looking back across the island (the dome's far side is
+# then furthest away). The clear colour is set to the page's background first, so a dome cut by
+# the far plane would show the page through it; then the canvas's centre column is read back over
+# the top sixth of the view (the sky above the horizon, which is about 18% down). setSky also clears to the horizon colour (a fallback for any gap).
+BIG_SKY_CHECK = """
+(async () => {
+  __FRAMES__ __FRAMES__
+  const out = {}, w = VIZ.world, o = VIZ.orbit, gl = w.renderer.getContext();
+  VIZ.setSky(12);
+  const C = w.renderer.getClearColor(new w.sky.colour.constructor());
+  out.clear = C.getHex() === w.sky.colour.getHex();
+  out.radius = w.layout.radius;
+  o.distance = 1e6; o.target.set(1e6, 0, 1e6); o.pan(0, 0); o.update();
+  out.camera = [o.distance, o.target.x, o.target.z, w.camera.position.length()];
+  w.renderer.setClearColor(0x10161c); // the page's own background
+  w.dirty = true; VIZ.render();
+  const px = new Uint8Array(4), column = [];
+  for (let k = 1; k <= 10; k++) {
+    gl.readPixels(gl.drawingBufferWidth >> 1, Math.round(gl.drawingBufferHeight * (1 - k / 60)), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    column.push(Array.from(px.slice(0, 3)));
+  }
+  out.column = column;
+  out.follows = w.sky.objects.group.position.distanceTo(w.camera.position);
+  VIZ.setSky(12);
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
+
+@needs_browser
+def test_sky_covers_big_island_at_max_zoom(viz_town_run, tmp_path):
+    """Important 1 of the final review: on a big island (radius 130) the camera can sit about 2R
+    + 200 from the origin. The dome, stars and discs follow the camera (a skybox), so the far plane
+    never cuts them: zoomed out and panned to a corner, the upper sky down the centre of the view
+    is the dome, never the page background showing through a hole."""
+    html = write_html(viz_town_run, tmp_path / "town.html")
+    digest = _digest(html)
+    digest["layout"]["radius"] = 130.0  # the same town on a much bigger island
+    big = tmp_path / "big.html"
+    big.write_text(html.read_text(encoding="utf-8"), encoding="utf-8")
+    _rewrite_digest(big, digest)
+    out, r = _run_steps(big, [("ready", {"do": "wait_ready"}), ("sky", _eval(BIG_SKY_CHECK))])
+    assert_clean(out)
+    sky = json.loads(r["sky"])
+    assert sky["radius"] == 130 and sky["clear"] is True, sky
+    distance, tx, tz, from_origin = sky["camera"]
+    assert distance == 200 and tx == pytest.approx(156) and tz == pytest.approx(156), sky["camera"]
+    assert from_origin > 400, sky["camera"]  # the old dome's far side (radius 900) was then past the far plane (1200)
+    assert sky["follows"] == pytest.approx(0, abs=1e-6)
+    page = (0x10, 0x16, 0x1C)
+    for rgb in sky["column"]:
+        assert sum(abs(a - b) for a, b in zip(rgb, page, strict=True)) > 60, sky["column"]  # sky, not the page
+
+
+@needs_browser
+@pytest.mark.browser_smoke
 def test_mood_tint(agents_page):
     """No esm_affect record yet: no tint. Positive mood tints warm (red over blue), negative cool."""
     assert_clean(agents_page["out"])
@@ -769,8 +1213,10 @@ def test_zero_tick_run_page(tmp_path):
         ("calls", _eval("vizTest.setTick(3); vizTest.play(); [vizTest.tick(), VIZ.state.playing, vizTest.agentWorld(0), vizTest.agentScreen(0)]")),
         ("toggle", _eval("(() => { const b = document.getElementById('overlay-toggle'); b.click();"
                          " return [b.hidden, b.disabled, b.title, b.getAttribute('aria-label'), b.getAttribute('aria-pressed')]; })()")),
+        ("look", _eval("[vizTest.look().quality, document.getElementById('quality-select').disabled]")),
     ])  # fmt: skip
     assert_clean(out)
+    assert r["look"] == ["low", False]  # the quality control works without ticks
     # no graph snapshot logged: the overlay toggle is shown but disabled, and says why
     hidden, disabled, title, label, pressed = r["toggle"]
     assert hidden is False and disabled is True and pressed == "false"
@@ -1728,16 +2174,28 @@ def panel_page(viz_town_run, tmp_path_factory):
     t_walk = next(i for i in range(1, len(ticks)) if ticks[i]["t"] > digest["graph"][0]["from_t"] and ticks[i]["loc"] != ticks[i - 1]["loc"])
     counts = Counter(ticks[t_move - 1]["loc"])
     single = [a for a, loc in enumerate(ticks[t_move - 1]["loc"]) if a != follow_a and loc and counts[loc] == 1]
+    # The crowd checks keep the old steeper view (polar 0.9): from the new, flatter default (1.31) trees
+    # and houses hide the back of a crowd, and they test picking, not the framing.
     crowd_steps = []
     for a in crowd:
         crowd_steps += [
-            (f"crowd_prep_{a}", _eval(f"(async () => {{ VIZ.closePanel(); vizTest.setTick({crowd_i}); {_FRAMES} return true; }})()")),
+            (f"crowd_prep_{a}", _eval(f"(async () => {{ VIZ.closePanel(); VIZ.orbit.polar = 0.9; vizTest.setTick({crowd_i}); {_FRAMES} return true; }})()")),
             (f"crowd_mid_click_{a}", {"do": "click", "js": f"vizTest.agentScreen({a})"}),
             (f"crowd_mid_{a}", _eval("vizTest.panelAgent()")),
             (f"crowd_click_{a}", {"do": "click", "js": _PLATE.replace("__A__", str(a))}),
             (f"crowd_{a}", _eval("vizTest.panelAgent()")),
             (f"crowd_esc_{a}", {"do": "key", "key": "Escape"}),
             (f"crowd_closed_{a}", _eval("[vizTest.panelAgent(), getComputedStyle(document.getElementById('panel')).display]")),
+        ]  # fmt: skip
+    crowd_steps.append(("crowd_camera_back", _eval(f"(async () => {{ VIZ.orbit.polar = 1.31; VIZ.closePanel(); vizTest.setTick({crowd_i}); {_FRAMES} return true; }})()")))
+    # and at the default camera (polar 1.31) a name plate still opens its agent, for at least one of the
+    # tick's placed agents (the crowd's own are behind their house from there, so the whole tick is tried)
+    placed = [a for a, loc in enumerate(ticks[crowd_i]["loc"]) if loc]
+    for a in placed:
+        crowd_steps += [
+            (f"crowd_default_click_{a}", {"do": "click", "js": _PLATE.replace("__A__", str(a))}),
+            (f"crowd_default_{a}", _eval("vizTest.panelAgent()")),
+            (f"crowd_default_esc_{a}", {"do": "key", "key": "Escape"}),
         ]  # fmt: skip
     ev = evidence_dir(tmp)
     toggle = "document.getElementById('overlay-toggle')"
@@ -1756,8 +2214,10 @@ def panel_page(viz_town_run, tmp_path_factory):
         # follow: on, then the agent walks to its next place
         ("follow_on", _eval(f"(async () => {{ vizTest.setTick({t_move - 1}); VIZ.openPanel({follow_a}); document.getElementById('follow').click(); {_FRAMES}"
                             " return [document.getElementById('follow').getAttribute('aria-pressed'), vizTest.followAgent()]; })()")),
+        # the camera eases by wall-clock time: poll until it has reached the agent
+        ("follow_settle", _eval(f"(async () => {{ {_UNTIL} {NEAR} return await until(near, 8000); }})()".replace("__A__", str(follow_a)))),
         ("follow_move", _eval(f"(() => {{ const before = vizTest.cameraTarget(); vizTest.setTick({t_move}); return [before, vizTest.agentWorld({follow_a})]; }})()")),
-        ("follow_wait", {"do": "wait", "ms": 1500}),
+        ("follow_wait", _eval(f"(async () => {{ {_UNTIL} {NEAR} return await until(near, 8000); }})()".replace("__A__", str(follow_a)))),
         ("followed", _eval(f"[vizTest.cameraTarget(), vizTest.agentWorld({follow_a}), vizTest.followAgent()]")),
         # an orbit key ends it, and the camera then stays where it is
         ("key_focus", _eval("document.querySelector('#stage canvas').focus(); document.activeElement.tagName")),
@@ -1853,6 +2313,8 @@ def test_crowd_agents_are_clickable(panel_page):
     assert set(middles) <= set(crowd) and len(set(middles)) >= 3, middles
     for a in crowd:
         assert r[f"crowd_closed_{a}"] == [None, "none"]  # Escape closed it
+    placed = [a for a, loc in enumerate(panel_page["digest"]["ticks"][panel_page["crowd_i"]]["loc"]) if loc]
+    assert any(r[f"crowd_default_{a}"] == a for a in placed), [r[f"crowd_default_{a}"] for a in placed]  # at the default camera too
 
 
 @needs_browser
@@ -1885,6 +2347,7 @@ def test_panel_is_time_faithful(panel_page):
 def test_follow_moves_camera(panel_page):
     assert_clean(panel_page["out"])
     r, a = panel_page["r"], panel_page["follow_a"]
+    assert r["follow_settle"] is True and r["follow_wait"] is True, "camera did not settle in 8 s"
     assert r["follow_on"] == ["true", a]
     before, there = r["follow_move"]
     assert math.dist(before, there) > 4  # the agent walks somewhere else
@@ -2142,3 +2605,81 @@ def test_overlay_colour_and_opacity(viz_town_run, tmp_path):
         else:
             assert by_pair[key] == pytest.approx(expected[name], abs=1e-6), name
     assert r["meshes"] == [[True, 10, False, True], [True, 11, False, True]]  # under-stroke, then colour, over the scenery
+
+
+@needs_browser
+def test_windows_lamps_and_smoke_follow_the_hour(agents_page):
+    assert_clean(agents_page["out"])
+    b = json.loads(agents_page["r"]["buildings"])
+    assert b["noon"] == {"daylight": 1, "glows": [0, 0], "smoke": False}, b["noon"]  # windows and lamp heads dark by day
+    assert b["night"]["daylight"] == 0 and all(g > 0.6 for g in b["night"]["glows"]) and len(b["night"]["glows"]) == 2, b["night"]
+    assert b["night"]["smoke"] is True and b["shown"] == [True, True, "medium"], b
+    stale, caught_up, wanted = b["smokeSync"]
+    assert caught_up == pytest.approx(wanted, abs=1e-4) and stale != pytest.approx(wanted, abs=1e-4), b["smokeSync"]
+    assert b["low"]["smoke"] is False and all(g > 0.6 for g in b["low"]["glows"])  # no smoke at low, the lights still glow
+    p = b["props"]
+    assert p["inScene"] and p["visibleAtLow"], p  # props are shown at every level
+    assert len(p["names"]) <= 8 and sum(p["counts"]) > 100, p  # a few instanced meshes
+    assert p["clear"] > 0 and p["near"] == 0, p  # nothing within 1.0 of an agent's slot (beds are checked by their box, 0.45 below)
+    lp = b["lamps"]
+    assert lp["count"] > 4 and lp["doors"] > 0, lp
+    assert lp["clear"] >= 2.2 - 1e-9 and lp["door"] >= 3.0 - 1e-9, lp  # no lamp head stands over an agent crowd or at a busy door
+    assert b["beds"] and all(d <= 3.0 for _, d in b["beds"]), b["beds"]  # a bed beside every home's and shop's door
+    assert b["bedClear"] >= 0.45 - 1e-9, b["bedClear"]  # and no agent (a sprite 0.9 wide) stands in one
+    assert p["raycast"] is True, p  # props and smoke cannot be picked
+
+
+@needs_browser
+def test_people_vary_and_shirts_keep_the_household_colour(agents_page):
+    assert_clean(agents_page["out"])
+    people = json.loads(agents_page["r"]["people"])
+    agents = agents_page["digest"]["agents"]
+    looks = people["looks"]
+    assert len(looks) == len(agents) >= 6
+    assert len({json.dumps(look, sort_keys=True) for look in looks}) >= len(agents) - 1, looks  # people look different
+    assert len(set(people["head"])) >= len(agents) - 1, "heads are drawn differently"  # in the pixels too
+    for a, agent in enumerate(agents):
+        household = HOUSEHOLD_COLOURS[agent["household"] % 12] if isinstance(agent.get("household"), int) and agent["household"] >= 0 else 0x9A9A9A
+        want = (household >> 16 & 255, household >> 8 & 255, household & 255)
+        px = [tuple(int(c[i : i + 2], 16) for i in (1, 3, 5)) for c in people["shirt"][a]]
+        main = sum(1 for p in px if p == want)
+        # the household colour is the shirt's main colour: at least 40% of the samples (a striped
+        # shirt's stripes cover about a quarter of the sample rows, buttons a seventh of its columns)
+        assert main >= 0.4 * len(px), (a, want, main, len(px))
+        assert all(p == want or all(p[k] <= want[k] for k in range(3)) for p in px), (a, want, set(px))  # a pattern is a darker shade of it only
+    # freckles are a darker shade (75%) of each face's own skin, so they show on every skin tone
+    freckled = [a for a, look in enumerate(looks) if look["extra"] == "freckles"]
+    assert freckled, looks  # the reference town has someone with freckles
+    for a in freckled:
+        skin = _hex(looks[a]["skin"][1:])
+        got = _hex(people["freckle"][a][1:])
+        assert all(abs(g - round(c * 0.75)) <= 2 for g, c in zip(got, skin, strict=True)), (a, looks[a]["skin"], people["freckle"][a])
+
+
+@needs_browser
+def test_scatter_and_blob_shadows(agents_page):
+    assert_clean(agents_page["out"])
+    s = json.loads(agents_page["r"]["scenery"])
+    assert s["busy"][0] == s["busy"][1] > 0 and s["first"][0] == s["first"][1], s  # one blob per placed agent
+    assert s["low"] == [0, "low"], s["low"]  # no scatter at low
+    count, quality, minimum, total, blobs = s["high"]
+    assert count > 0 and count == total and quality == "high" and minimum == "high" and blobs == s["busy"][0], s["high"]
+    b = s["blob"]
+    assert b["depthWrite"] is False and b["transparent"] is True and b["opacity"] == pytest.approx(0.28) and b["colour"] == 0, b
+    assert b["order"] < b["spriteOrder"] and b["raycast"] and b["inScene"] and b["visible"], b  # drawn before the sprites, never picked
+    assert b["count"] == agents_page["r"]["counts"][0], b
+    assert s["scatter"]["raycast"] is True and s["scatter"]["inScene"] is True, s["scatter"]
+    assert all(sh == [False, True] for sh in s["scatter"]["shadows"]), s["scatter"]
+    assert all(u == [True] * 3 or u == [True] for u in s["under"]), s["under"]  # each blob follows its agent; hidden ones scale to 0
+    assert s["backLow"] == [0, s["busy"][0]], s["backLow"]
+
+
+@needs_browser
+def test_water_and_foam_move_with_playback_time(agents_page):
+    assert_clean(agents_page["out"])
+    w = json.loads(agents_page["r"]["water"])
+    assert w["lowStill"] and w["mediumMoves"] and w["pausedStill"] and w["tickMoves"], w
+    assert w["raycast"] is True and w["names"] == ["water", "foam"] and w["count"] > 20 and w["visible"] == [True, True]
+    assert w["noonColour"] == 0x2B7BB9
+    lum = lambda c: 0.2126 * (c >> 16 & 255) + 0.7152 * (c >> 8 & 255) + 0.0722 * (c & 255)
+    assert lum(w["nightColour"]) < lum(w["noonColour"]), w

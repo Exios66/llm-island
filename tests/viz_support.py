@@ -39,13 +39,15 @@ needs_browser = pytest.mark.skipif(
 )
 
 
-def drive(html: Path, steps: list[dict]) -> dict:
-    """Open `html` in headless Chromium, run `steps` in order and return the driver's report:
-    `{results, consoleErrors, pageErrors, dialogs, blockedRequests}` (one result per step)."""
+def drive(html: Path, steps: list[dict], quality: str = "low", dpr: float = 1) -> dict:
+    """Open `html#quality=<quality>` in headless Chromium, run `steps` in order and return the
+    driver's report: `{results, consoleErrors, pageErrors, dialogs, blockedRequests}` (one result
+    per step). Browser tests open at Low unless a scenario asks for another level, at device
+    pixel ratio 1 (SwiftShader is fill-bound: 2 costs 4x) unless one asks for `dpr`."""
     node = shutil.which("node") or "node"
     steps_file = Path(html).with_name(Path(html).name + ".steps.json")
     steps_file.write_text(json.dumps(steps), encoding="utf-8")
-    proc = subprocess.run([node, str(DRIVER), str(html), str(steps_file)], cwd=ROOT, capture_output=True,
+    proc = subprocess.run([node, str(DRIVER), str(html), str(steps_file), quality, str(dpr)], cwd=ROOT, capture_output=True,
                           text=True, timeout=DRIVE_TIMEOUT_S, check=False)  # fmt: skip
     assert proc.returncode == 0, f"viz_drive.js exited {proc.returncode}\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
     return json.loads(proc.stdout)

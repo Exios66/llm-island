@@ -497,13 +497,13 @@
     // Each tie is a ribbon of constant screen width facing the camera: a dark under-stroke
     // (UNDER_PX wide, UNDER_ALPHA) so it reads over grass and roofs, and on it the coloured stroke
     // (STROKE_PX wide): red for a negative mean, green for a positive one, opacity |mean| / 100.
-    // Both are drawn over the scenery (no depth test). They are rebuilt when the tick, the phase,
-    // the camera or the canvas height changes.
+    // Both are drawn over the scenery (no depth test, no tone mapping). They are rebuilt when the
+    // tick, the phase, the camera or the canvas height changes.
     function ribbon(name, order) {
       const geometry = new THREE.BufferGeometry();
       const mesh = new THREE.Mesh(
         geometry,
-        new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide })
+        new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide, toneMapped: false })
       );
       mesh.name = name;
       mesh.renderOrder = order;
