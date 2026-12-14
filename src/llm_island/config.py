@@ -691,15 +691,18 @@ def _order(x: Any) -> tuple[str, str]:
     return type(x).__name__, _json(_canonical(x))
 
 
+_TAG = "\ud800"  # starts every tag key: a lone surrogate, which no accepted user value holds
+
+
 def _canonical(value: Any) -> Any:
     """`value` as plain JSON data that does not depend on order or on PYTHONHASHSEED.
 
     Mappings with text keys stay JSON objects (their keys are sorted when written). Anything JSON
     would conflate or could not order is tagged: a mapping with other keys becomes
-    `{"<mapping>": [[key, value], ...]}`, a set `{"<set>": [...]}`, both sorted by (type name,
-    canonical JSON); any other non-JSON value `{"<type name>": str(value)}`.
+    `{TAG + "mapping": [[key, value], ...]}`, a set `{TAG + "set": [...]}`, both sorted by
+    `_order`; any other non-JSON value `{TAG + type name: str(value)}`. TAG is a lone surrogate,
+    which user values may not contain (`_lone_surrogate`), so no user mapping looks like a tag.
     """
-
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, (list, tuple)):
@@ -707,20 +710,34 @@ def _canonical(value: Any) -> Any:
     if isinstance(value, dict):
         if all(isinstance(k, str) for k in value):
             return {k: _canonical(v) for k, v in value.items()}
-        return {"<mapping>": [[_canonical(k), _canonical(value[k])] for k in sorted(value, key=_order)]}
+        return {f"{_TAG}mapping": [[_canonical(k), _canonical(value[k])] for k in sorted(value, key=_order)]}
     if isinstance(value, (set, frozenset)):
-        return {"<set>": [_canonical(v) for v in sorted(value, key=_order)]}
-    return {f"<{type(value).__name__}>": str(value)}
+        return {f"{_TAG}set": [_canonical(v) for v in sorted(value, key=_order)]}
+    return {f"{_TAG}{type(value).__name__}": str(value)}
+
+
+def _lone_surrogate(value: Any) -> str | None:
+    """The first lone surrogate in `value` (texts, mapping keys, set members, and the text of
+    any other value), or None."""
+    if isinstance(value, dict):
+        items: Any = [x for kv in value.items() for x in kv]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+    else:
+        text = value if isinstance(value, str) else str(value)
+        return next((c for c in text if "\ud800" <= c <= "\udfff"), None)
+    return next((found for x in items if (found := _lone_surrogate(x)) is not None), None)
 
 
 def _digest(value: Any, where: str) -> str:
-    """SHA-256 (hex) of `value` as canonical JSON (`_canonical`; sorted keys, no spaces, UTF-8)."""
-    try:
-        data = _json(_canonical(value)).encode()
-    except UnicodeEncodeError as e:
+    """SHA-256 (hex) of `value` as canonical JSON (`_canonical`; sorted keys, no spaces, UTF-8,
+    the tags' lone surrogates written as `surrogatepass` does). A lone surrogate in the value
+    itself cannot be written as UTF-8 (a name, the logs) and is a ConfigError."""
+    found = _lone_surrogate(value)
+    if found is not None:
         raise ConfigError(f"{where}: value {_shown(str(value))} contains a lone surrogate "
-                          f"({e.object[e.start]!r}), which cannot be written as UTF-8") from e
-    return hashlib.sha256(data).hexdigest()
+                          f"({found!r}), which cannot be written as UTF-8")
+    return hashlib.sha256(_json(_canonical(value)).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _sorted_repr(value: Any) -> str:

@@ -696,3 +696,18 @@ def test_a_set_values_full_value_name_is_printed_sorted(smoke_dict, value, label
     (cond,) = expand_conditions(build(smoke_dict))
     assert cond.label == label
     assert shortened_lines([cond]) == [f"{cond.name} -> {label}"]
+
+
+def test_a_mapping_shaped_like_a_tag_does_not_collide_with_a_set(smoke_dict):
+    # A set is digested as a tagged mapping; a user mapping of that shape (the tag's old spelling,
+    # "<set>") must not share its digest. The tag key now holds a lone surrogate, which user
+    # values cannot (they are refused), so no user value can be shaped like a tag.
+    smoke_dict["factors"] = {FREE: [{"s", "t"}, {"<set>": ["s", "t"]}]}
+    first, second = (c.name for c in expand_conditions(build(smoke_dict)))
+    assert first != second
+
+
+def test_a_mapping_key_with_a_lone_surrogate_is_refused(smoke_dict):
+    smoke_dict["factors"] = {FREE: [{"\ud800set": ["s", "t"]}]}
+    with pytest.raises(ConfigError, match="lone surrogate"):
+        expand_conditions(build(smoke_dict))
