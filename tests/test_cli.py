@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -588,3 +589,26 @@ def test_validate_rejects_repeated_condition_names(tmp_path, smoke_dict):
         assert r.exit_code == 2, r.output
         assert "factors: condition name(s) ['days=2'] given more than once" in r.output
     assert not (tmp_path / "runs").exists()
+
+
+def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_logged(tmp_path, smoke_dict):
+    # A custom shock's text in a condition name gave a file name too long (OSError mid-run); a
+    # mapping put ':' and quotes in it (invalid on Windows).
+    shock = {"type": "custom", "day": 1, "tick": 0, "params": {"text": "A long notice. " * 20}}
+    smoke_dict.update(days=1, shocks=[], factors={"shocks": [[], [shock]], "conversation": [{"max_turns": 1}]})
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    r = CliRunner().invoke(main, ["validate", str(path)])
+    assert r.exit_code == 0, r.output
+    names = [c.name for c in expand_conditions(load_config(path))]
+    assert r.output.endswith(f"2 condition(s): {', '.join(names)}\n")
+    assert re.fullmatch(r"conversation=[0-9a-f]{8},shocks=\[\]", names[0])  # factors in key order
+    assert re.fullmatch(r"conversation=[0-9a-f]{8},shocks=[0-9a-f]{8}", names[1])
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(out), "--condition", names[1]])
+    assert r.exit_code == 0, r.output
+    run_dir = out / smoke_dict["name"] / names[1] / "seed_1"
+    assert r.output.split() == [str(run_dir)]
+    start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
+    assert start["condition"] == names[1]
+    assert start["factor_values"] == {"shocks": [shock], "conversation": {"max_turns": 1}}

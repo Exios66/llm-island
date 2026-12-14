@@ -397,18 +397,20 @@ def test_safe_experiment_names_stay_valid(smoke_dict, name):
 
 
 FREE = "shocks[0].params.quantity"  # free-form until the shocks are dry-applied: any value expands
+NORMS = "structure.groups[0].norms"  # a free-text field
 
 
 @pytest.mark.parametrize("factors, name", [
     ({"days": [2, 2]}, "days=2"),
     ({"logic": ["minimal", "esa", "minimal"]}, "logic=minimal"),
     ({"days": [2, "2"]}, "days=2"),  # different values that print alike
+    ({FREE: [{"a": 1, "b": 2}, {"b": 2, "a": 1}]}, None),  # equal mappings, shortened alike
 ])
 def test_repeated_condition_names_are_config_errors(smoke_dict, factors, name):
     # Both conditions would run into one directory, the second overwriting the first.
     smoke_dict["factors"] = factors
-    with pytest.raises(ConfigError, match=rf"^factors: condition name\(s\) {re.escape(repr([name]))} given "
-                                          r"more than once"):
+    shown = re.escape(repr([name])) if name else r"\['quantity=[0-9a-f]{8}'\]"
+    with pytest.raises(ConfigError, match=rf"^factors: condition name\(s\) {shown} given more than once"):
         expand_conditions(build(smoke_dict))
 
 
@@ -418,3 +420,70 @@ def test_condition_names_differing_only_in_case_are_config_errors(smoke_dict):
     with pytest.raises(ConfigError, match=r"^factors: condition names 'quantity=Calm' and 'quantity=calm' "
                                           r"differ only in letter case"):
         expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("values", [
+    ["minimal", "esa"], [2, 3], ["budget cuts", "kök"], ["x" * 64, ""], [[1, 2], 0.5], ["a..b", " lead"],
+], ids=lambda v: str(v)[:20])
+def test_safe_condition_names_are_unchanged(smoke_dict, values):
+    # Names that already make portable directory names keep exactly the form `key=str(value)`.
+    smoke_dict["factors"] = {FREE: values}
+    assert [c.name for c in expand_conditions(build(smoke_dict))] == [f"quantity={v}" for v in values]
+
+
+@pytest.mark.parametrize("value", [
+    "x" * 65, "meta/llama", "a\\b", "a:b", 'say "hi"', "why?", "tab\there", "dot.", "space ", "ö" * 33,
+    {"max_turns": 2}, [{"type": "custom", "day": 1}],
+], ids=lambda v: str(v)[:12])
+def test_unsafe_factor_values_are_shortened_to_a_digest(smoke_dict, value):
+    smoke_dict["factors"] = {FREE: [value, "plain"]}
+    unsafe, plain = expand_conditions(build(smoke_dict))
+    assert re.fullmatch(r"quantity=[0-9a-f]{8}", unsafe.name), unsafe.name
+    assert plain.name == "quantity=plain"
+    assert unsafe.factor_values == {FREE: value}  # the full value, logged in run_start
+
+
+def test_shortened_names_are_stable_and_come_from_the_whole_value(smoke_dict):
+    smoke_dict["factors"] = {"conversation": [{"max_turns": 2}, {"max_turns": 4}]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    # sha256 of the value as canonical JSON (sorted keys, no spaces), first 8 hex digits
+    assert names == ["conversation=1471eaaf", "conversation=9156c083"]
+
+
+def test_slash_in_a_model_profile_name_does_not_nest_directories(smoke_dict):
+    smoke_dict["models"]["meta/llama"] = {"backend": "mock"}
+    smoke_dict["factors"] = {"model": ["mock", "meta/llama"]}
+    assert [c.name for c in expand_conditions(build(smoke_dict))] == ["model=mock", "model=135e6dc2"]
+
+
+def test_different_unsafe_values_never_share_a_name(smoke_dict):
+    # "a/16989" and "a/112890" share the first 8 hex digits of their digest (ef557233); the
+    # names take as many more digits as it needs to tell them apart. A literal value equal to a
+    # digest is told apart too, and other digests keep their 8 digits.
+    smoke_dict["factors"] = {FREE: ["a/16989", "a/112890", "ef557233", "c/d"]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    assert names[:3] == ["quantity=ef55723307b6", "quantity=ef557233a4d7", "quantity=ef557233"]
+    assert re.fullmatch(r"quantity=[0-9a-f]{8}", names[3])
+
+
+def test_literal_value_equal_to_a_digest_is_told_apart(smoke_dict):
+    smoke_dict["factors"] = {"conversation": [{"max_turns": 2}]}
+    (digest,) = [c.name.split("=")[1] for c in expand_conditions(build(smoke_dict))]
+    smoke_dict["factors"] = {FREE: [{"max_turns": 2}, digest]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    assert names[1] == f"quantity={digest}" and names[0].startswith(f"quantity={digest}") and len(names[0]) > len(names[1])
+
+
+def test_condition_name_longer_than_a_file_name_is_config_error(smoke_dict):
+    long = "y" * 60  # each part stays short enough to keep; four together are too long
+    smoke_dict["factors"] = {NORMS: [long], "structure.groups[0].name": [long],
+                             "structure.workplaces[0].name": [long], "structure.groups[0].kind": [long]}
+    with pytest.raises(ConfigError, match=r"^factors: condition name 'norms=y+.*\(\d+ characters\) is longer "
+                                          r"than 255 bytes"):
+        expand_conditions(build(smoke_dict))
+
+
+def test_literal_value_differing_from_a_digest_only_in_case_is_told_apart(smoke_dict):
+    smoke_dict["factors"] = {FREE: ["a/16989", "EF55723307B6"[:8]]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    assert names == ["quantity=ef55723307b6", "quantity=EF557233"]
