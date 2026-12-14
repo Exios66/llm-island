@@ -224,8 +224,12 @@ def viz(run_dir: str, out: str | None) -> None:
 
 @main.command()
 @click.argument("path", type=click.Path(exists=True))
-def analyze(path: str) -> None:
-    """Compute metrics for a run directory, or summarise every run of an experiment directory."""
+@click.option("--force", is_flag=True,
+              help="Experiment directory: recompute every run, even one whose metrics/summary.json is "
+                   "current (a run directory is always recomputed).")
+def analyze(path: str, force: bool) -> None:
+    """Compute metrics for a run directory, or summarise every run of an experiment directory
+    (reusing each run's metrics/summary.json while the run's files are unchanged)."""
     from llm_island.analysis.summary import (
         experiment_warnings,
         summarize_experiment,
@@ -248,7 +252,7 @@ def analyze(path: str) -> None:
         return
     if not any(p.rglob("events.jsonl")):
         _fail(f"{p} is neither a run directory nor an experiment directory (no events.jsonl found)")
-    df = summarize_experiment(p, force=True)
+    df = summarize_experiment(p, force=force)
     click.echo(f"{p / 'summary.csv'} ({len(df)} rows)")
     for line in experiment_warnings(df):
         click.echo(line, err=True)

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sys
+from collections.abc import Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -69,6 +72,29 @@ def parse_record(raw: bytes) -> dict:
     return value
 
 
+# Where `read_jsonl` also records each last line it skips as cut short, inside `cut_short_lines`.
+_CUT_SHORT: ContextVar[list[tuple[Path, int, str]] | None] = ContextVar("_CUT_SHORT", default=None)
+
+
+def cut_short_warning(path: Path | str, line: int, reason: str) -> str:
+    """The `warning:` line `read_jsonl` prints for a last line it skips as cut short."""
+    return (f"warning: {path} line {line}: the last line is {reason}; skipped as cut short "
+            "(the run was killed or is still writing)")
+
+
+@contextlib.contextmanager
+def cut_short_lines() -> Iterator[list[tuple[Path, int, str]]]:
+    """Inside the block, each last line `read_jsonl` skips as cut short is also appended to the
+    list yielded, as (path, line number, reason), so a cached summary can print the same
+    warnings again (`summary.summarize_experiment`)."""
+    lines: list[tuple[Path, int, str]] = []
+    token = _CUT_SHORT.set(lines)
+    try:
+        yield lines
+    finally:
+        _CUT_SHORT.reset(token)
+
+
 def read_jsonl(path: Path) -> list[dict]:
     """The records of a JSONL run log, in order; [] if the file does not exist. Blank lines are
     ignored.
@@ -93,8 +119,10 @@ def read_jsonl(path: Path) -> list[dict]:
             except ValueError as e:
                 bad = (no, e)
     if bad is not None:
-        print(f"warning: {path} line {bad[0]}: the last line is {bad[1]}; skipped as cut short "
-              "(the run was killed or is still writing)", file=sys.stderr)  # fmt: skip
+        print(cut_short_warning(path, bad[0], str(bad[1])), file=sys.stderr)
+        sink = _CUT_SHORT.get()
+        if sink is not None:
+            sink.append((path, bad[0], str(bad[1])))
     return records
 
 

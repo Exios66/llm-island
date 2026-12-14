@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import uuid
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import yaml
 from llm_island.sim.logging import run_end
 
 from . import dynamics as dyn
-from .load import RunData, load_run
+from .load import RunData, cut_short_lines, cut_short_warning, load_run
 from .network import network_metrics
 
 # Bump when summary.json's content changes, so cached summaries are recomputed.
@@ -32,6 +33,19 @@ RUN_COLUMNS = ("run_end_reason", "ticks_completed", "config_sha", "error")
 # every run of a condition is written from the same condition config.
 PER_RUN_CONFIG_KEYS = ("seeds",)
 LISTED_RUNS = 3  # runs named per reason in the "did not complete" warning
+# The tables `summarize_run` writes to metrics/<name>.csv, in the order it writes them.
+METRIC_TABLES = ("network", "blame", "ostracism", "contagion", "conflict_support", "rumour_reach",
+                 "belief_convergence", "resource_behaviour", "trajectories")
+# The run files a summary depends on: those `load_run` reads, and personas.json and
+# config.resolved.yaml too (unread today, but a summary should not outlive an edit of them),
+# plus every graph snapshot (GRAPH_SNAPSHOTS). Their sizes and mtimes are kept in summary.json.
+INPUT_FILES = ("events.jsonl", "measures.jsonl", "tone.jsonl", "resources.jsonl", "assignment.json",
+               "structure.json", "personas.json", "config.resolved.yaml")
+GRAPH_SNAPSHOTS = "graph/day_*.json"
+# summary.json's key for what decides whether it can be reused (not part of the summary itself):
+# `inputs` (`input_fingerprint`), `headline_keys` (the headline's order, which sort_keys loses)
+# and `warnings` (the cut-short lines skipped while reading, printed again on reuse).
+CACHE_KEY = "cache"
 
 
 def _clean(v):
@@ -86,6 +100,23 @@ def _read_cached_summary(path: Path) -> dict | None:
     return cached if isinstance(cached, dict) else None
 
 
+def input_fingerprint(run_dir: str | Path) -> dict[str, list[int] | None]:
+    """[size, mtime in ns] of each of the run's INPUT_FILES and graph snapshots, by path relative
+    to the run directory (POSIX); None for a file that is missing or cannot be stat'ed. A file
+    edited, replaced, touched, added or removed changes it."""
+    run_dir = Path(run_dir)
+    snapshots = sorted(p.relative_to(run_dir).as_posix() for p in run_dir.glob(GRAPH_SNAPSHOTS))
+    out: dict[str, list[int] | None] = {}
+    for name in (*INPUT_FILES, *snapshots):
+        try:
+            st = (run_dir / name).stat()
+        except OSError:
+            out[name] = None
+        else:
+            out[name] = [st.st_size, st.st_mtime_ns]
+    return out
+
+
 def _mean_or_none(s: pd.Series) -> float | None:
     s = s.dropna()
     return float(s.mean()) if len(s) else None
@@ -128,7 +159,9 @@ def _shock_outcomes(run: RunData) -> list[dict]:
 
 def summarize_run(run_dir: str | Path) -> dict:
     run_dir = Path(run_dir)
-    run = load_run(run_dir)
+    inputs = input_fingerprint(run_dir)  # before reading: a file changed meanwhile shows next time
+    with cut_short_lines() as cut_short:
+        run = load_run(run_dir)
     out_dir = run_dir / "metrics"
     out_dir.mkdir(exist_ok=True)
 
@@ -148,11 +181,11 @@ def summarize_run(run_dir: str | Path) -> dict:
 
     blame_df = pd.DataFrame([{"agent_id": a, "blame_count": c} for a, c in blame["per_agent"].items()],
                             columns=["agent_id", "blame_count"])
-    for name, df in (("network", net), ("blame", blame_df), ("ostracism", ost),
-                     ("contagion", pd.DataFrame([cont])), ("conflict_support", rates),
-                     ("rumour_reach", rum), ("belief_convergence", belief),
-                     ("resource_behaviour", res), ("trajectories", traj)):
-        df.to_csv(out_dir / f"{name}.csv", index=False)
+    tables = {"network": net, "blame": blame_df, "ostracism": ost, "contagion": pd.DataFrame([cont]),
+              "conflict_support": rates, "rumour_reach": rum, "belief_convergence": belief,
+              "resource_behaviour": res, "trajectories": traj}
+    for name in METRIC_TABLES:
+        tables[name].to_csv(out_dir / f"{name}.csv", index=False)
 
     headline: dict = {}
     if not net.empty:
@@ -185,6 +218,9 @@ def summarize_run(run_dir: str | Path) -> dict:
                "excluded_agents": sorted(run.excluded_agents), "contagion": cont,
                "headline": headline}
     summary = _clean(summary)
+    summary[CACHE_KEY] = {
+        "inputs": inputs, "headline_keys": list(summary["headline"]),
+        "warnings": [[path.relative_to(run_dir).as_posix(), line, reason] for path, line, reason in cut_short]}
     # `_clean` nulls every NaN and inf, so a non-finite number here is a bug: fail, not write it.
     _write_text_atomic(out_dir / "summary.json",
                        json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
@@ -232,7 +268,10 @@ def run_status(run_dir: str | Path) -> dict:
 
 def _run_start(events: Path) -> dict:
     """The first `run_start` record of an events.jsonl; lines that do not parse are passed over
-    (summarising the run reports them), and {} if there is none or the file cannot be read."""
+    (summarising the run reports them), and {} if there is none or the file cannot be read.
+
+    The run logs it on its first line, where the scan stops: only the file's first buffer is read.
+    """
     try:
         with events.open("rb") as fh:
             for raw in fh:
@@ -247,14 +286,40 @@ def _run_start(events: Path) -> dict:
     return {}
 
 
+def _is_warning(w) -> bool:
+    return (isinstance(w, list) and len(w) == 3 and isinstance(w[0], str) and isinstance(w[2], str)
+            and isinstance(w[1], int) and not isinstance(w[1], bool))
+
+
+def _reusable(cached: dict, run_dir: Path) -> bool:
+    """Whether a summary.json read back may stand for the run as its files are now: written by
+    this ANALYZER_VERSION for the same input files (`input_fingerprint`), with every metrics
+    table still there."""
+    headline, cache = cached.get("headline"), cached.get(CACHE_KEY)
+    if cached.get("analyzer_version") != ANALYZER_VERSION or not isinstance(headline, dict):
+        return False
+    if not isinstance(cache, dict) or cache.get("inputs") != input_fingerprint(run_dir):
+        return False
+    keys, warnings = cache.get("headline_keys"), cache.get("warnings")
+    if not (isinstance(keys, list) and len(keys) == len(headline) and set(keys) == set(headline)
+            and isinstance(warnings, list) and all(_is_warning(w) for w in warnings)):
+        return False
+    return all((run_dir / "metrics" / f"{name}.csv").is_file() for name in METRIC_TABLES)
+
+
 def _cached_or_new_summary(run_dir: Path, force: bool) -> dict:
+    """The run's cached summary when `_reusable` (its cut-short warnings printed again, as
+    reading the files would, and its headline in the order `summarize_run` returns it), else
+    `summarize_run`."""
     ev = run_dir / "events.jsonl"
     sj = run_dir / "metrics" / "summary.json"
     if not force and sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime:
         cached = _read_cached_summary(sj)
-        if (cached is not None and cached.get("analyzer_version") == ANALYZER_VERSION
-                and isinstance(cached.get("headline"), dict)):
-            return cached
+        if cached is not None and _reusable(cached, run_dir):
+            cache = cached[CACHE_KEY]
+            for name, line, reason in cache["warnings"]:
+                print(cut_short_warning(run_dir / name, line, reason), file=sys.stderr)
+            return {**cached, "headline": {k: cached["headline"][k] for k in cache["headline_keys"]}}
     return summarize_run(run_dir)
 
 
@@ -267,9 +332,12 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     `ticks_completed` and `config_sha` (`run_status`) and `error`. They are sorted by
     experiment, condition, seed, run.
 
-    A run's `metrics/summary.json` is reused unless it is missing, unreadable, older than the
-    run's `events.jsonl`, written by another `ANALYZER_VERSION`, or `force` is set; then the
-    run is summarised again. A run that cannot be summarised (a log line that does not parse,
+    A run's `metrics/summary.json` is reused unless `force` is set, or it is missing, unreadable,
+    older than the run's `events.jsonl`, written by another `ANALYZER_VERSION`, or written for
+    other input files (one of INPUT_FILES or a graph snapshot added, removed or changed in size
+    or mtime since: `input_fingerprint`; a summary.json without that record, as written before
+    it existed, counts as stale), or a metrics table is missing; then the run is summarised again.
+    Reused or not, the row is the same. A run that cannot be summarised (a log line that does not parse,
     say) still gets a row: its condition and seed as far as known, empty headline values and
     the exception in `error` ("<type>: <message>"; empty for the other runs). The other runs
     are summarised as usual and summary.csv is always written.
