@@ -22,6 +22,7 @@ from llm_island.chaos import (
 from llm_island.config import (
     ConfigError,
     ExperimentConfig,
+    config_warnings,
     expand_conditions,
     load_config,
     models_config,
@@ -60,6 +61,12 @@ def _unique_seeds(ctx: click.Context, param: click.Parameter, value: tuple[int, 
     if problem:
         raise click.BadParameter(problem)
     return value
+
+
+def _warn(cfg: ExperimentConfig, conds) -> None:
+    """`config_warnings` of `cfg`'s conditions `conds`, on stderr: they never stop a run."""
+    for message in config_warnings(cfg, conds):
+        click.echo(f"warning: {message}", err=True)
 
 
 def _load(path: str) -> ExperimentConfig:
@@ -151,6 +158,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
         for c in conds:
             validate_run_config(c.config)
+        _warn(cfg, conds)
         if dry_run:
             for line in shortened_lines(conds):
                 click.echo(f"  {line}", err=True)  # stdout holds the JSON
@@ -347,6 +355,7 @@ def validate(config: str) -> None:
             validate_run_config(c.config)
     except ConfigError as e:
         _fail(str(e))
+    _warn(cfg, conds)
     click.echo(f"{config}: OK, {len(conds)} condition(s): {', '.join(c.name for c in conds)}")
     for line in shortened_lines(conds):
         click.echo(f"  {line}")

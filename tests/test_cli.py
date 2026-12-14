@@ -608,8 +608,8 @@ def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_lo
     r = CliRunner().invoke(main, ["validate", str(path)])
     assert r.exit_code == 0, r.output
     names = [c.name for c in expand_conditions(load_config(path))]
-    assert r.output.splitlines()[0].endswith(f"2 condition(s): {', '.join(names)}")
-    assert r.output.splitlines()[1:] == [  # each shortened value, clipped
+    assert r.stdout.splitlines()[0].endswith(f"2 condition(s): {', '.join(names)}")
+    assert r.stdout.splitlines()[1:] == [  # each shortened value, clipped
         f"  {names[0].split(',')[0]} -> conversation={{'max_turns': 1}}",
         f"  {names[1].split(',')[1]} -> shocks=[{{'day': 1, 'params': {{'text': 'A long notice. A long... (372 characters)"]
     assert re.fullmatch(r"conversation=[0-9a-f]{8},shocks=\[\]", names[0])  # factors in key order
@@ -618,7 +618,7 @@ def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_lo
     r = CliRunner().invoke(main, ["run", str(path), "--out", str(out), "--condition", names[1]])
     assert r.exit_code == 0, r.output
     run_dir = out / smoke_dict["name"] / names[1] / "seed_1"
-    assert r.output.split() == [str(run_dir)]
+    assert r.stdout.split() == [str(run_dir)]
     start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
     assert start["condition"] == names[1]
     assert start["factor_values"] == {"shocks": [shock], "conversation": {"max_turns": 1}}
@@ -731,6 +731,7 @@ def test_audit_still_refuses_a_saved_config_whose_models_are_broken(tmp_path, ed
 def _long_mock_config(tmp_path, days=1) -> Path:
     raw = yaml.safe_load((CONFIGS / "smoke_mock.yaml").read_text())
     raw["days"], raw["shocks"], raw["seeds"] = days, [], [1, 2]
+    raw["measurement"]["attitude_probes"] = []  # pre_post without a shock: a warning on stderr
     path = tmp_path / "c.yaml"
     path.write_text(yaml.safe_dump(raw))
     return path
@@ -1298,3 +1299,82 @@ def test_skip_check_and_config_sha_share_one_function(tmp_path, monkeypatch):
     seen.clear()
     runner.plan_runs(load_config(path), out, seeds=[1], skip_completed=True)
     assert len(seen) == 2  # the current config and the saved one
+
+
+# --- warnings about configs that run but measure or time things wrongly ------------------------
+
+
+def _warned_config(tmp_path, **edits) -> Path:
+    """Two seeds, one day, a pre_post instrument and no shock, and a clock that wraps."""
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg.update(seeds=[1, 2], ticks_per_day=4, tick_minutes=480, measurement={"individual": {"swls": "pre_post"}})
+    cfg.update(edits)
+    path = tmp_path / "warned.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+def _invoke(*args):
+    return CliRunner().invoke(main, list(map(str, args)))
+
+
+def _warning_lines(path: Path) -> str:
+    from llm_island.config import config_warnings
+
+    lines = "".join(f"warning: {w}\n" for w in config_warnings(load_config(path)))
+    assert lines.count("warning: ") == 2  # the clock and the pre_post instrument
+    return lines
+
+
+def test_validate_prints_warnings_on_stderr_and_exits_0(tmp_path):
+    path = _warned_config(tmp_path)
+    r = _invoke("validate", path)
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"{path}: OK, 1 condition(s): default\n"  # as without warnings
+    assert r.stderr == _warning_lines(path)
+
+
+def test_validate_prints_no_warnings_for_a_clean_config():
+    r = _invoke("validate", CONFIGS / "smoke_mock.yaml")
+    assert r.exit_code == 0 and r.stderr == ""
+
+
+def test_run_prints_warnings_once_before_any_run_starts(tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    real = runner.run_single_checked
+
+    def announced(*args, **kwargs):
+        print("run starts", file=sys.stderr)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "run_single_checked", announced)
+    path, out = _warned_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    assert r.stderr == _warning_lines(path) + "run starts\nrun starts\n"
+    assert r.stdout == "".join(f"{d}\n" for d in _run_dirs(out))
+
+
+def test_dry_run_prints_warnings_once_and_its_json_unchanged(tmp_path):
+    from llm_island.sim.runner import estimate_calls
+
+    path, out = _warned_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out, "--dry-run")
+    assert r.exit_code == 0, r.output
+    cfg = load_config(path)
+    expected = {"default": estimate_calls(cfg, out_dir=out), "experiment": estimate_calls(cfg, out_dir=out)}
+    assert r.stdout == json.dumps(expected, indent=2, sort_keys=True) + "\n"
+    warnings = _warning_lines(path)
+    assert r.stderr == warnings
+    assert not out.exists()
+
+
+def test_run_warns_only_about_the_selected_conditions(tmp_path):
+    path = _warned_config(tmp_path, ticks_per_day=2, factors={"days": [1, 2]})
+    r = _run(path, "--out", tmp_path / "runs", "--dry-run", "--condition", "days=2")
+    assert r.exit_code == 0, r.output
+    assert [x for x in r.stderr.splitlines() if x.startswith("warning: ")] == [
+        ("warning: measurement.individual.swls: pre_post, but there is no shock, so there is no pre "
+         "measurement: it is measured once, at the end of the last day (day 2) (condition days=2)")]
