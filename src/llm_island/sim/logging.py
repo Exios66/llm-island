@@ -109,7 +109,7 @@ def run_end(run_dir: Path) -> dict | None:
     try:
         with path.open("rb") as fh:
             tail, pos = b"", fh.seek(0, 2)
-            while pos > 0 and b"\n" not in tail.rstrip(b"\n"):
+            while pos > 0 and b"\n" not in tail.rstrip():  # rstrip(): all trailing whitespace
                 step = min(65536, pos)
                 pos -= step
                 fh.seek(pos)
@@ -117,7 +117,7 @@ def run_end(run_dir: Path) -> dict | None:
     except OSError:
         return None
     try:
-        record = json.loads(tail.rstrip(b"\n").rsplit(b"\n", 1)[-1])
+        record = json.loads(tail.rstrip().rsplit(b"\n", 1)[-1])
     except ValueError:
         return None
     return record if isinstance(record, dict) and record.get("type") == "run_end" else None

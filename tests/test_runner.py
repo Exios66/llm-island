@@ -1099,3 +1099,13 @@ def test_run_end_reads_only_a_complete_last_record(tmp_path):
     assert run_end(tmp_path) is None
     events.write_text("")
     assert run_end(tmp_path) is None
+
+
+@pytest.mark.parametrize("trail", ["\r\n\r\n", "\n \n", "\n\t \r\n"])
+def test_run_end_ignores_trailing_whitespace(tmp_path, trail):
+    end = {"type": "run_end", "reason": "completed", "ticks_completed": 2}
+    tick = json.dumps({"type": "tick"})
+    (tmp_path / "events.jsonl").write_text(tick + "\n" + json.dumps(end) + trail, newline="")
+    assert run_end(tmp_path) == end
+    (tmp_path / "events.jsonl").write_text(json.dumps(end) + trail, newline="")  # one line only
+    assert run_end(tmp_path) == end
