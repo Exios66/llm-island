@@ -520,3 +520,53 @@ def test_condition_names_equal_under_canonical_caseless_matching_are_config_erro
     smoke_dict["factors"] = {FREE: [a, b]}
     with pytest.raises(ConfigError, match=r"differ only in letter case or Unicode normalization"):
         expand_conditions(build(smoke_dict))
+
+
+_NAMES_SCRIPT = """
+import json, sys, yaml
+from llm_island.config import ExperimentConfig, expand_conditions
+d = yaml.safe_load(open(sys.argv[1]))
+d["factors"] = {"shocks[0].params.quantity": [{"x", "y", "z", "w"}, {3: "a", "b": 2, (1, 2): 0}, {"q": {"s", "t", "u"}}]}
+print(json.dumps([c.name for c in expand_conditions(ExperimentConfig.model_validate(d))]))
+"""
+
+
+def test_shortened_names_do_not_depend_on_the_hash_seed(smoke_path):
+    # Sets and mappings with keys of mixed types have no order of their own: the digest must
+    # not follow iteration order, which changes with PYTHONHASHSEED.
+    import os
+    import subprocess
+    import sys
+
+    names = set()
+    for seed in ("0", "1", "2"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        out = subprocess.run([sys.executable, "-c", _NAMES_SCRIPT, str(smoke_path)], env=env,
+                             capture_output=True, text=True, check=True).stdout
+        names.add(out)
+    assert len(names) == 1, names
+
+
+def test_mapping_key_order_does_not_change_a_shortened_name(smoke_dict):
+    def name(value):
+        smoke_dict["factors"] = {FREE: [value]}
+        return expand_conditions(build(smoke_dict))[0].name
+
+    assert name({1: "a", "b": 2}) == name({"b": 2, 1: "a"})
+    assert name({"b": 2, "a": 1}) == name({"a": 1, "b": 2})
+
+
+@pytest.mark.parametrize("a, b", [({1: "a"}, {"1": "a"}), ({True: 0}, {1: 0}), ({"s", "t"}, ["s", "t"])],
+                         ids=["int-vs-str-key", "bool-vs-int-key", "set-vs-list"])
+def test_values_json_would_conflate_get_different_names(smoke_dict, a, b):
+    smoke_dict["factors"] = {FREE: [a, b]}
+    first, second = (c.name for c in expand_conditions(build(smoke_dict)))
+    assert first != second
+
+
+@pytest.mark.parametrize("value", ["\ud800", "a\udfffb", {"k": "\ud800"}, ["\udc00"]], ids=repr)
+def test_lone_surrogate_in_a_factor_value_is_config_error(smoke_dict, value):
+    # It cannot be written as UTF-8 (a file name, the logs): refuse it, do not crash.
+    smoke_dict["factors"] = {FREE: [value, "x"]}
+    with pytest.raises(ConfigError, match=r"^factors\.shocks\[0\]\.params\.quantity: .*lone surrogate"):
+        expand_conditions(build(smoke_dict))

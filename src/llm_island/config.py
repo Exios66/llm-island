@@ -647,34 +647,77 @@ MAX_VALUE_BYTES = 64  # a longer factor value is shortened in condition names
 MIN_DIGEST, DIGEST_STEP = 8, 4  # hex digits of a shortened value: 8, more only to tell two apart
 
 
-def _digest(value: Any) -> str:
-    """SHA-256 (hex) of `value` as canonical JSON: sorted keys, no spaces, UTF-8."""
+def _json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _canonical(value: Any) -> Any:
+    """`value` as plain JSON data that does not depend on order or on PYTHONHASHSEED.
+
+    Mappings with text keys stay JSON objects (their keys are sorted when written). Anything JSON
+    would conflate or could not order is tagged: a mapping with other keys becomes
+    `{"<mapping>": [[key, value], ...]}`, a set `{"<set>": [...]}`, both sorted by (type name,
+    canonical JSON); any other non-JSON value `{"<type name>": str(value)}`.
+    """
+
+    def order(x: Any) -> tuple[str, str]:
+        return type(x).__name__, _json(_canonical(x))
+
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_canonical(v) for v in value]
+    if isinstance(value, dict):
+        if all(isinstance(k, str) for k in value):
+            return {k: _canonical(v) for k, v in value.items()}
+        return {"<mapping>": [[_canonical(k), _canonical(value[k])] for k in sorted(value, key=order)]}
+    if isinstance(value, (set, frozenset)):
+        return {"<set>": [_canonical(v) for v in sorted(value, key=order)]}
+    return {f"<{type(value).__name__}>": str(value)}
+
+
+def _digest(value: Any, where: str) -> str:
+    """SHA-256 (hex) of `value` as canonical JSON (`_canonical`; sorted keys, no spaces, UTF-8)."""
     try:
-        text = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-    except TypeError:  # keys that cannot be sorted together (e.g. 1 and "a")
-        text = repr(value)
-    return hashlib.sha256(text.encode()).hexdigest()
+        data = _json(_canonical(value)).encode()
+    except UnicodeEncodeError as e:
+        raise ConfigError(f"{where}: value {_shown(str(value))} contains a lone surrogate "
+                          f"({e.object[e.start]!r}), which cannot be written as UTF-8") from e
+    return hashlib.sha256(data).hexdigest()
 
 
-def _value_texts(key: str, values: list) -> list[str]:
+def _plain(value: Any) -> bool:
+    """A scalar, or a list of plain values: `str()` of it is stable (unlike a set's, whose order
+    follows PYTHONHASHSEED)."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return True
+    return isinstance(value, (list, tuple)) and all(_plain(v) for v in value)
+
+
+def _value_texts(path: str, key: str, values: list) -> list[str]:
     """How each value of one factor (field `key`) appears in condition names.
 
-    `str(value)` when `key=<that>` is a portable directory name (dir_name_problem) and the text
-    is at most MAX_VALUE_BYTES of UTF-8, so the names that worked before stay as they were.
-    Any other value is shortened to the first 8 hex digits of its digest, or more where 8 would
-    give two different values (or a kept value) the same text: different values never share one.
+    `str(value)` when the value is plain (a scalar or a list of them), `key=str(value)` is a
+    portable directory name (dir_name_problem) and `str(value)` itself is at most
+    MAX_VALUE_BYTES bytes of UTF-8: such names are as they were before values were shortened.
+    Any other value (a mapping or set, or an unsafe or long text) is shortened to the first 8
+    hex digits of its digest, or more where 8 would give two different values (or a kept value)
+    the same text: different values never share one.
     """
     texts: list[str | None] = []
     for v in values:
         text = str(v)
-        safe = len(text.encode()) <= MAX_VALUE_BYTES and dir_name_problem(f"{key}={text}") is None
+        # (a lone surrogate is not printable, so it fails dir_name_problem before the encode)
+        safe = (_plain(v) and dir_name_problem(f"{key}={text}") is None
+                and len(text.encode()) <= MAX_VALUE_BYTES)
         texts.append(text if safe else None)
     kept = {_folded(t) for t in texts if t is not None}  # as macOS and Windows compare names
-    digests = {_digest(v) for v, t in zip(values, texts) if t is None}
+    where = f"factors.{path}"
+    digests = {_digest(v, where) for v, t in zip(values, texts) if t is None}
     out = []
     for v, text in zip(values, texts):
         if text is None:
-            full, n = _digest(v), MIN_DIGEST
+            full, n = _digest(v, where), MIN_DIGEST
             while n < len(full) and (full[:n] in kept
                                      or any(d != full and d[:n] == full[:n] for d in digests)):
                 n += DIGEST_STEP
@@ -733,7 +776,7 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
         paths[path], given[path], parsed[path] = vals, key, segs
     base = cfg.model_dump(mode="python")
     base["factors"] = {}
-    parts = [[f"{parsed[p][-1][0]}={t}" for t in _value_texts(parsed[p][-1][0], vals)]
+    parts = [[f"{parsed[p][-1][0]}={t}" for t in _value_texts(given[p], parsed[p][-1][0], vals)]
              for p, vals in paths.items()]
     combos = list(zip(itertools.product(*paths.values()), itertools.product(*parts)))
     _check_names([",".join(named) for _, named in combos])
