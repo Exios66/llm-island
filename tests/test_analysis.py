@@ -498,40 +498,37 @@ def test_summary_records_analyzer_version(smoke_run):
     assert summarize_run(run_dir)["analyzer_version"] == ANALYZER_VERSION
 
 
+def _summarised_run(tmp_path):
+    """A one-line run summarised once (a sound cache), and its summary.json as a dict."""
+    run = tmp_path / "exp" / "c" / "seed_1"
+    run.mkdir(parents=True)
+    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    summarize_run(run)
+    sj = run / "metrics" / "summary.json"
+    return sj, json.loads(sj.read_text())
+
+
 @pytest.mark.parametrize("version", [None, -1])
 def test_summary_from_another_analyzer_is_recomputed(tmp_path, version):
-    import os
-
-    run = tmp_path / "exp" / "c" / "seed_1"
-    run.mkdir(parents=True)
-    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
-    (run / "metrics").mkdir()
-    stale = {"headline": {"blame_gini": 0.99}}
-    if version is not None:
+    sj, stale = _summarised_run(tmp_path)  # sound but for its version
+    stale["headline"]["blame_gini"] = 0.99
+    if version is None:
+        del stale["analyzer_version"]
+    else:
         stale["analyzer_version"] = version
-    sj = run / "metrics" / "summary.json"
     sj.write_text(json.dumps(stale))
-    later = (run / "events.jsonl").stat().st_mtime + 100
-    os.utime(sj, (later, later))  # newer than the run's events
     df = summarize_experiment(tmp_path / "exp")
     assert df["blame_gini"].tolist() == [0.0]
-    assert "analyzer_version" in json.loads(sj.read_text())
+    assert json.loads(sj.read_text())["analyzer_version"] == ANALYZER_VERSION
 
 
-@pytest.mark.parametrize("text", ['{"analyzer_version": 4, "headl', "[]", "",
-                                  json.dumps({"analyzer_version": ANALYZER_VERSION})],
+@pytest.mark.parametrize("text", ['{"analyzer_version": 4, "headl', "[]", "", "no_headline"],
                          ids=["truncated", "non_object_root", "empty", "no_headline"])
 def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
-    import os
-
-    run = tmp_path / "exp" / "c" / "seed_1"
-    run.mkdir(parents=True)
-    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
-    (run / "metrics").mkdir()
-    sj = run / "metrics" / "summary.json"
+    sj, cached = _summarised_run(tmp_path)
+    if text == "no_headline":
+        text = json.dumps({k: v for k, v in cached.items() if k != "headline"})
     sj.write_text(text)  # e.g. an interrupted earlier write
-    later = (run / "events.jsonl").stat().st_mtime + 100
-    os.utime(sj, (later, later))  # newer than the run's events, so it would be reused
     df = summarize_experiment(tmp_path / "exp")
     assert df["seed"].tolist() == [1] and df["blame_gini"].tolist() == [0.0]
     assert isinstance(json.loads(sj.read_text()), dict)
@@ -540,14 +537,9 @@ def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
 @pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "1e400"])
 def test_cached_summary_with_non_finite_number_is_recomputed(tmp_path, raw):
     # summarize_run writes non-finite values as null, so a cache holding one was not written by it.
-    run = tmp_path / "exp" / "c" / "seed_1"
-    run.mkdir(parents=True)
-    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
-    (run / "metrics").mkdir()
-    sj = run / "metrics" / "summary.json"
-    sj.write_text(f'{{"analyzer_version": {ANALYZER_VERSION}, "headline": {{"blame_gini": {raw}}}}}')
-    later = (run / "events.jsonl").stat().st_mtime + 100
-    os.utime(sj, (later, later))  # newer than the run's events, so it would be reused
+    sj, cached = _summarised_run(tmp_path)
+    cached["headline"]["blame_gini"] = "@"
+    sj.write_text(json.dumps(cached).replace('"@"', raw))
     df = summarize_experiment(tmp_path / "exp")
     assert df["blame_gini"].tolist() == [0.0]
     assert json.loads(sj.read_text())["headline"]["blame_gini"] == 0.0
@@ -1116,6 +1108,20 @@ def test_summary_with_a_malformed_fingerprint_is_recomputed(cached_exp, change):
     assert calls == [run_dir] and df["error"].tolist() == [""]
     summarize_experiment(exp)
     assert calls == [run_dir]  # the recompute wrote a sound cache
+
+
+def test_summary_cache_survives_an_events_log_dated_in_the_future(cached_exp):
+    """Clock skew (a log copied from a machine whose clock runs ahead): the fingerprint holds
+    events.jsonl's size and mtime, so the summary is reused, not recomputed on every call."""
+    exp, run_dir, calls = cached_exp
+    ev = run_dir / "events.jsonl"
+    future = ev.stat().st_mtime_ns + 3600 * 10**9
+    os.utime(ev, ns=(future, future))
+    summarize_experiment(exp)
+    assert calls == [run_dir]  # changed: summarised once
+    summarize_experiment(exp)
+    summarize_experiment(exp)
+    assert calls == [run_dir]
 
 
 def test_a_reuse_check_that_raises_means_recompute(cached_exp, monkeypatch):

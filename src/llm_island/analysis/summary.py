@@ -328,9 +328,8 @@ def _reused_summary(run_dir: Path) -> dict | None:
     """The run's cached summary when `_reusable`, its headline in the order `summarize_run`
     returns it; else None. Anything that goes wrong while checking means None (recompute)."""
     try:
-        ev = run_dir / "events.jsonl"
         sj = run_dir / "metrics" / "summary.json"
-        if not (sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime):
+        if not sj.exists():
             return None
         cached = _read_cached_summary(sj)
         if cached is None or not _reusable(cached, run_dir):
