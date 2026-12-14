@@ -778,11 +778,22 @@ def test_runtime_retry_takes_its_fields(smoke_dict):
     ({"retry_after_max_s": "soon"}, "runtime.retry.retry_after_max_s: "),
     ({"cap_s": float("inf")}, "runtime.retry.cap_s: expected a finite number"),
     ({"atempts": 3}, "runtime.retry.atempts: Extra inputs are not permitted"),
+    ({"attempts": 101}, "runtime.retry.attempts: must be <= 100, got 101"),
+    ({"attempts": 100000000}, "runtime.retry.attempts: must be <= 100"),
+    ({"base_s": 86400.5, "cap_s": 90000}, "runtime.retry.base_s: must be a finite number > 0 and <= 86400"),
+    ({"cap_s": 86401}, "runtime.retry.cap_s: must be <= 86400, got 86401.0"),
+    ({"retry_after_max_s": 1e9}, "runtime.retry.retry_after_max_s: must be a finite number >= 0 and <= 86400"),
 ])
 def test_runtime_retry_bad_values_are_config_errors_naming_the_field(smoke_dict, retry, error):
     smoke_dict["runtime"] = {"retry": retry}
     with pytest.raises(ConfigError, match=re.escape(error)):
         build(smoke_dict)
+
+
+def test_runtime_retry_upper_bounds_are_allowed(smoke_dict):
+    smoke_dict["runtime"] = {"retry": {"attempts": 100, "base_s": 86400, "cap_s": 86400, "retry_after_max_s": 86400}}
+    retry = build(smoke_dict).runtime.retry
+    assert (retry.attempts, retry.base_s, retry.cap_s, retry.retry_after_max_s) == (100, 86400, 86400, 86400)
 
 
 def test_runtime_retry_is_written_with_the_resolved_config(smoke_dict):

@@ -415,13 +415,19 @@ class Budget(_Strict):
     max_llm_calls: int | None = None
 
 
+MAX_RETRY_ATTEMPTS = 100
+MAX_RETRY_SECONDS = 86400  # a day: the most any one retry wait setting may be
+
+
 class RetryPolicy(_Strict):
     """How a provider client (`anthropic`, `openai_compatible`) retries transient errors.
 
     A call is tried up to `attempts` times in all. Before retry k (0-based) it waits
     min(`cap_s`, `base_s` * 2**k) times a jitter in [0.5, 1), or longer when the provider asked
     for longer (Retry-After), but never more than `retry_after_max_s` for that. The defaults wait
-    2+4+8+16+32+60+60 s at most, about 3 minutes (2.3 on average), before the call fails.
+    2+4+8+16+32+60+60 s at most, about 3 minutes (2.3 on average), before the call fails; with
+    Retry-After a call can stall up to (attempts - 1) x max(cap_s, retry_after_max_s), 35 minutes
+    by default. `attempts` is at most 100 and each seconds field at most 86400 (a day).
     """
 
     attempts: int = 8
@@ -431,16 +437,18 @@ class RetryPolicy(_Strict):
 
     @field_validator("attempts")
     @classmethod
-    def _at_least_one(cls, value: int) -> int:
+    def _attempts_in_range(cls, value: int) -> int:
         if value < 1:
             raise ValueError(f"must be >= 1, got {value}")
+        if value > MAX_RETRY_ATTEMPTS:
+            raise ValueError(f"must be <= {MAX_RETRY_ATTEMPTS}, got {value}")
         return value
 
     @field_validator("base_s")
     @classmethod
     def _positive(cls, value: float) -> float:
-        if not (math.isfinite(value) and value > 0):
-            raise ValueError(f"must be a finite number > 0, got {value!r}")
+        if not (math.isfinite(value) and 0 < value <= MAX_RETRY_SECONDS):
+            raise ValueError(f"must be a finite number > 0 and <= {MAX_RETRY_SECONDS}, got {value!r}")
         return value
 
     @field_validator("cap_s")
@@ -449,13 +457,15 @@ class RetryPolicy(_Strict):
         base = info.data.get("base_s")  # absent if base_s itself was refused
         if base is not None and not value >= base:
             raise ValueError(f"must be >= base_s ({base}), got {value!r}")
+        if not value <= MAX_RETRY_SECONDS:
+            raise ValueError(f"must be <= {MAX_RETRY_SECONDS}, got {value!r}")
         return value
 
     @field_validator("retry_after_max_s")
     @classmethod
     def _non_negative(cls, value: float) -> float:
-        if not (math.isfinite(value) and value >= 0):
-            raise ValueError(f"must be a finite number >= 0, got {value!r}")
+        if not (math.isfinite(value) and 0 <= value <= MAX_RETRY_SECONDS):
+            raise ValueError(f"must be a finite number >= 0 and <= {MAX_RETRY_SECONDS}, got {value!r}")
         return value
 
 

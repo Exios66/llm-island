@@ -842,3 +842,16 @@ def test_stop_retries_releases_concurrent_calls_of_a_logged_provider_client(smok
                 f.result(timeout=5)
         assert time.perf_counter() - t0 < 2
     assert len(calls) == 2
+
+
+def test_a_successful_call_builds_no_backoff_delays(monkeypatch):
+    from llm_island.llm import providers
+
+    def refuse(*a, **k):
+        raise AssertionError("backoff_delays built for a call that did not fail")
+
+    monkeypatch.setattr(providers, "backoff_delays", refuse)
+    assert providers._with_backoff(lambda: "ok", "p", sleep=lambda s: pytest.fail("slept")) == "ok"
+    fn, _ = _flaky([_Status(400)])
+    with pytest.raises(_Status):  # a non-retryable failure needs no delays either
+        providers._with_backoff(fn, "p", sleep=lambda s: pytest.fail("slept"))
