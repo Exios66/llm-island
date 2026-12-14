@@ -312,7 +312,7 @@ def test_rule_outcome_is_logged_and_told_at_the_first_place_holding_a_member(smo
 def _pending_at_end(evs):
     """The rules a log leaves pending, as `rules_pending` records them: every proposed rule with no
     adopted or rejected event, with the proposer's yes and each accepted vote since (the last
-    vote of an agent counts), in id order."""
+    vote of an agent counts), in the order proposed."""
     rules = {}
     for e in evs:
         if e["type"] == "rule" and e["event"] == "proposed":
@@ -322,7 +322,7 @@ def _pending_at_end(evs):
             del rules[e["rule_id"]]
         elif e["type"] == "action" and e["kind"] == "vote" and e["ok"] and e["rule_id"] in rules:
             rules[e["rule_id"]]["votes"][e["agent_id"]] = e["intent"]["vote"]
-    return [{**r, "votes": dict(sorted(r["votes"].items()))} for _, r in sorted(rules.items())]
+    return [{**r, "votes": dict(sorted(r["votes"].items()))} for r in rules.values()]  # proposal order
 
 
 def _one_day(smoke_dict):
@@ -346,7 +346,10 @@ def test_rules_still_pending_are_logged_just_before_run_end(smoke_dict, tmp_path
     assert len(expected) >= 2 and all(r["status"] == "pending" for r in expected)
     assert pending == {"type": "rules_pending", "day": last_tick["day"], "tick": last_tick["tick"],
                        "rules": expected}  # fmt: skip
-    assert [r["rule_id"] for r in pending["rules"]] == sorted(r["rule_id"] for r in pending["rules"])
+    ids = [r["rule_id"] for r in pending["rules"]]
+    proposed = [e["rule_id"] for e in events_of(run_dir, "rule") if e["event"] == "proposed"]
+    assert ids == [rid for rid in proposed if rid in ids]  # the order proposed, which is
+    assert ids == sorted(ids, key=lambda rid: int(rid[1:]))  # numeric id order (r99 before r100)
     assert len(events_of(run_dir, "rules_pending")) == 1
 
 

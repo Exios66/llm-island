@@ -169,8 +169,8 @@ class GameMaster:
 
     def log_pending_rules(self) -> None:
         """At the end of a run that completed or ran out of budget, just before its `run_end`: one
-        `rules_pending` event listing every rule still pending (`_rule_record`, in id order, that
-        is the order they were proposed), stamped with the day and tick of the last tick started.
+        `rules_pending` event listing every rule still pending (`_rule_record`, in the order they
+        were proposed: r00, r01, ..., numeric id order, so r99 before r100), stamped with the day and tick of the last tick started.
         Nothing is written when no rule is pending."""
         pending = [r for r in self.world.resources.rules if r.status == "pending"]
         if not pending or self.last_tick is None:
