@@ -401,7 +401,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   const out = {};
   const island = VIZ.buildIsland(THREE, hostile);
   out.kinds = Object.keys(island.built).sort();
-  out.buildings = island.root.children.filter((c) => c.name.startsWith("building:")).map((c) => c.name).sort();
+  out.buildings = Object.keys(island.root.getObjectByName("buildings").userData.places).sort().map((id) => "building:" + id);
   out.paths = island.root.getObjectByName("paths").count;
   out.trunks = island.root.getObjectByName("trunks").count;
   out.square = Boolean(island.root.getObjectByName("square"));
@@ -442,18 +442,21 @@ import(pathToFileURL(three).href).then((THREE) => {
   const partTextures = {};
   const mains = new Set();
   const mainSteps = new Set();
-  for (const child of full.root.children) {
-    if (!child.name.startsWith("building:")) continue;
-    const kind = child.userData.kind;
+  const merged = full.root.getObjectByName("buildings");
+  const meshOf = (texture) => merged.getObjectByName("buildings:" + texture);
+  for (const place of Object.values(merged.userData.places)) {
+    const kind = place.kind;
     if (kind === "home") {
-      // the main part is the first part of the first mesh: its jitter step is in its vertex colour
-      const main = child.children[0];
+      // the main part is the building's first part in its main texture's mesh: its jitter step is in its vertex colour
+      const main = meshOf(place.main), at = place.parts[place.main][2] * 3;
       mains.add(main.material);
-      mainSteps.add([0, 1, 2].map((k) => main.geometry.attributes.color.array[k].toFixed(4)).join(","));
+      mainSteps.add([0, 1, 2].map((k) => main.geometry.attributes.color.array[at + k].toFixed(4)).join(","));
     }
-    if (kind === "commercial") out.commercialPlaster = child.getObjectByName("parts:plaster").geometry.index.count / 3;
+    if (kind === "commercial") out.commercialPlaster = place.parts.plaster[1];
     partTextures[kind] = partTextures[kind] || new Set();
-    child.children.forEach((part, i) => partTextures[kind].add((i === 0 ? "main:" : "") + nameOf(part.material)));
+    partTextures[kind].add("main:" + nameOf(meshOf(place.main).material));
+    for (const texture of Object.keys(place.parts)) if (texture !== place.main) partTextures[kind].add(nameOf(meshOf(texture).material));
+    if (place.windowRange) partTextures[kind].add(nameOf(merged.getObjectByName("windows").material));
   }
   out.mainTexture = {};
   out.partTextures = {};
@@ -609,6 +612,181 @@ def test_terrain_builds_only_the_visible_walls(tmp_path):
     assert sum(m["zWalls"] for m in big) < 4 * math.pi * 31 + 10, big
 
 
+_MERGE_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  // a town of `homes` households on rings round the square, with one of each other kind: 16
+  // buildings 4 x 4 a ring, rings 9 apart from 18 out, so no two footprints meet
+  const town = (homes) => {
+    const radius = 20 + 2 * Math.sqrt(homes) * 4, locations = {};
+    const kinds = ["workplace", "civic", "commercial", "group_venue"];
+    const n = homes + kinds.length;
+    for (let i = 0; i < n; i++) {
+      const ring = 18 + 9 * Math.floor(i / 16), a = ((i % 16) + 0.5 * Math.floor(i / 16)) * (360 / 16), r = (a * Math.PI) / 180;
+      const x = Math.cos(r) * ring, z = Math.sin(r) * ring;
+      locations["p" + String(i).padStart(3, "0")] = { kind: i < kinds.length ? kinds[i] : "home", x, z, angle: a, w: 4, d: 4, door: [x - Math.cos(r) * 2, z - Math.sin(r) * 2] };
+    }
+    return { radius, square: { x: 0, z: 0, size: 6 }, paths: [], trees: [], locations };
+  };
+  const out = {};
+  const look = (homes) => {
+    const island = VIZ.buildIsland(THREE, town(homes));
+    const group = island.root.getObjectByName("buildings");
+    const places = group.userData.places;
+    // draw objects: every mesh (instanced or not) the buildings add to the island
+    let draws = 0;
+    group.traverse((o) => { if (o.isMesh) draws += 1; });
+    let triangles = 0;
+    group.traverse((o) => { if (o.isMesh) triangles += o.geometry.index.count / 3; });
+    // picking: a ray straight down onto the middle of each building lands on that building
+    const ray = new THREE.Raycaster();
+    let named = 0;
+    for (const [id, p] of Object.entries(places)) {
+      ray.set(new THREE.Vector3(p.x, 40, p.z), new THREE.Vector3(0, -1, 0));
+      const hit = ray.intersectObject(island.root, true).find((h) => h.object.parent === group);
+      if (hit && VIZ.buildingAt(hit) === id) named += 1;
+    }
+    // world-space vertices: each building's first part (its main body) lands on its box turned into its frame
+    let worst = 0;
+    const frame = new THREE.Object3D(), v = new THREE.Vector3();
+    for (const p of Object.values(places)) {
+      const mesh = group.getObjectByName("buildings:" + p.main), [, , vertex] = p.parts[p.main], b = p.boxes[0];
+      frame.position.set(p.x, 0, p.z); frame.rotation.set(0, (-p.angle * Math.PI) / 180, 0); frame.updateMatrix();
+      const inv = frame.matrix.clone().invert(), pos = mesh.geometry.attributes.position;
+      for (let k = 0; k < 24; k++) {
+        v.fromBufferAttribute(pos, vertex + k).applyMatrix4(inv);
+        worst = Math.max(worst, Math.min(Math.abs(v.x - b[0]), Math.abs(v.x - b[3])), Math.min(Math.abs(v.y - b[1]), Math.abs(v.y - b[4])), Math.min(Math.abs(v.z - b[2]), Math.abs(v.z - b[5])));
+      }
+    }
+    // the closest two buildings' centres (a 4 x 4 footprint reaches 2.83 from its centre)
+    const at = Object.values(places);
+    let apart = Infinity;
+    for (let i = 0; i < at.length; i++) for (let j = 0; j < i; j++) apart = Math.min(apart, Math.hypot(at[i].x - at[j].x, at[i].z - at[j].z));
+    return { island, group, out: { buildings: Object.keys(places).length, draws, triangles, named, worst, apart,
+      cast: group.children.filter((c) => c.name !== "windows").every((c) => c.castShadow && c.receiveShadow), smoke: island.smoke.count } };
+  };
+  const small = look(10);
+  // building again disposes the last island's merged building meshes and its materials
+  let disposed = 0;
+  for (const mesh of small.group.children) mesh.geometry.addEventListener("dispose", () => (disposed += 1));
+  const materials = new Set(small.group.children.map((c) => c.material));
+  for (const name of ["trunks", "paths"]) materials.add(small.island.root.getObjectByName(name).material);
+  const freed = new Set();
+  for (const m of materials) m.addEventListener("dispose", () => freed.add(m));
+  const large = look(60);
+  out.small = small.out;
+  out.large = large.out;
+  out.disposed = [disposed, small.group.children.length];
+  out.materials = [freed.size, materials.size, [...large.group.children].every((c) => !materials.has(c.material))];
+  out.missHit = VIZ.buildingAt({ object: large.island.root.getObjectByName("trunks") || new THREE.Object3D(), faceIndex: 0 });
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_building_draw_calls_stay_flat(tmp_path):
+    """scene.js in node with the real three.js: the buildings of a 10-household and a 60-household
+    town are the same handful of merged meshes (one per texture plus the windows), so the draw
+    calls do not grow with the town; a raycast onto any building still names it (each merged
+    mesh maps its triangles to buildings), every part keeps its place in its building's frame, the
+    merged parts cast and receive shadows, and a rebuild disposes the last island's meshes and
+    materials."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "merge_check.js"
+    script.write_text(_MERGE_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    small, large = out["small"], out["large"]
+    assert small["buildings"] == 14 and large["buildings"] == 64, out
+    assert large["triangles"] > 3 * small["triangles"], out  # the large town really draws more
+    assert large["draws"] - small["draws"] <= 1 and large["draws"] <= 7, out  # but not with more draw calls
+    for town in (small, large):
+        assert town["named"] == town["buildings"], town  # picking still identifies each building
+        assert town["worst"] < 1e-4 and town["cast"] is True, town
+    assert large["smoke"] > small["smoke"] > 0, out  # chimney smoke stays per chimney
+    assert out["disposed"][0] == out["disposed"][1] > 0, out["disposed"]
+    assert out["materials"][0] == out["materials"][1] >= 8 and out["materials"][2] is True, out["materials"]
+    assert small["apart"] >= 6 and large["apart"] >= 6, out  # no two footprints overlap
+    assert out["missHit"] is None
+
+
+_SMALL_LAMPS_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three, layoutsPath] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const layouts = JSON.parse(fs.readFileSync(layoutsPath, "utf8"));
+  layouts.none = { radius: 20, square: { x: 0, z: 0, size: 6 }, paths: [], trees: [], locations: {} };
+  for (const [name, layout] of Object.entries(layouts)) {
+    VIZ.buildIsland(THREE, layout);
+    // agents' slots crowd every door, and every place has slots
+    const ids = Object.keys(layout.locations);
+    const crowd = ids.flatMap((id) => { const l = layout.locations[id], a = (l.angle * Math.PI) / 180, nx = -Math.cos(a), nz = -Math.sin(a); return [-1.6, 0, 1.6].flatMap((t) => [1.2, 3.0].map((n) => [l.door[0] + nx * n - nz * t, l.door[1] + nz * n + nx * t])); });
+    const u = VIZ.placeProps(layout, crowd, ids).userData;
+    const L = u.lamps, first = L.length - u.pathLamps;
+    let spacing = Infinity;
+    for (let i = first; i < L.length; i++) for (let j = 0; j < L.length; j++) if (j !== i) spacing = Math.min(spacing, Math.hypot(L[i][0] - L[j][0], L[i][1] - L[j][1]));
+    const path = L.slice(first);
+    out[name] = {
+      lamps: L.length, path: u.pathLamps, fallback: u.fallbackLamp, spacing, candidates: u.lampCandidates,
+      clear: Math.min(Infinity, ...path.flatMap(([x, z]) => crowd.map(([cx, cz]) => Math.hypot(cx - x, cz - z)))),
+      door: Math.min(Infinity, ...path.flatMap(([x, z]) => ids.map((id) => Math.hypot(layout.locations[id].door[0] - x, layout.locations[id].door[1] - z)))),
+    };
+  }
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_small_islands_keep_a_path_lamp(tmp_path):
+    """scene.js in node: on the smallest towns, whose short paths' lamp spots all fall near the
+    square's corner lamps, the 6.0 spacing does not take every path lamp. With agents' slots at
+    every door, a town of 1 or 2 households (0-2 workplaces) keeps at least one path lamp under the
+    full spacing rule; with no household the spacing would leave none, so the first spot it turned
+    down is placed after all (still clear of slots and busy doors). An island with no paths keeps
+    only its four corner lamps."""
+    from viz_support import RESOURCES, synthetic
+
+    from llm_island.viz.layout import build_layout
+
+    layouts = {f"{h}h{w}w": build_layout(synthetic(h, w), RESOURCES, ["town_square"]) for h in (0, 1, 2) for w in (0, 1, 2)}
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    (tmp_path / "layouts.json").write_text(json.dumps(layouts), encoding="utf-8")
+    script = tmp_path / "small_lamps_check.js"
+    script.write_text(_SMALL_LAMPS_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three), str(tmp_path / "layouts.json")], capture_output=True, text=True,
+                          timeout=60, check=False)  # fmt: skip
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    for h in (1, 2):
+        for w in (0, 1, 2):
+            town = out[f"{h}h{w}w"]
+            assert town["path"] >= 1 and town["fallback"] is False and town["spacing"] >= 6.0 - 1e-9, (h, w, town)
+    for w in (0, 1, 2):
+        town = out[f"0h{w}w"]
+        assert town["candidates"] > 0 and town["path"] == 1 and town["fallback"] is True and town["lamps"] == 5, (w, town)
+        assert town["clear"] >= 2.2 - 1e-9 and town["door"] >= 3.0 - 1e-9, (w, town)  # the fallback keeps the other rules
+    assert out["none"]["lamps"] == 4 and out["none"]["path"] == 0 and out["none"]["fallback"] is False, out["none"]
+
+
 _PROPS_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
@@ -626,31 +804,30 @@ import(pathToFileURL(three).href).then((THREE) => {
   kinds.forEach((kind, i) => { every.locations[kind] = { kind, x: 10 + i * 8, z: -14, angle: 0, w: 5, d: 5 }; });
   const island = VIZ.buildIsland(THREE, every);
   out.kinds = {};
-  const windowMaterials = new Set();
+  const merged = island.root.getObjectByName("buildings");
+  const wm = merged.getObjectByName("windows");
   for (const kind of kinds) {
-    const g = island.root.getObjectByName("building:" + kind);
-    const { windows, door } = g.userData;
-    const wm = g.children.find((c) => c.name === "windows");
-    windowMaterials.add(wm.material);
-    let tri = 0;
-    g.traverse((o) => { if (o.isMesh) tri += o.geometry.index.count / 3; });
+    const place = merged.userData.places[kind];
+    const { windows, door } = place;
+    // the building's triangles in the merged meshes, counted from its ranges
+    const tri = Object.values(place.parts).reduce((n, r) => n + r[1], 0) + place.windowRange[1];
     out.kinds[kind] = {
       windows: windows.length, doorBox: Boolean(door), clear: windows.every((w) => !overlap(w, door)),
-      windowTriangles: wm.geometry.index.count / 3, triangles: tri, castShadow: wm.castShadow,
-      meshes: g.children.length, partsCast: g.children.filter((c) => c.name !== "windows").every((c) => c.castShadow && c.receiveShadow),
+      windowTriangles: place.windowRange[1], triangles: place.triangles, counted: tri, castShadow: wm.castShadow, textures: Object.keys(place.parts).length,
     };
   }
-  out.sharedWindowMaterial = windowMaterials.size;
-  const wmat = [...windowMaterials][0];
+  out.merged = { meshes: merged.children.length, partsCast: merged.children.filter((c) => c.name !== "windows").every((c) => c.castShadow && c.receiveShadow),
+                 windowMeshes: merged.children.filter((c) => c.name === "windows").length, receive: wm.receiveShadow };
+  out.sharedWindowMaterial = new Set(merged.children.filter((c) => c.material.emissiveMap).map((c) => c.material)).size;
+  const wmat = wm.material;
   out.windowMaterial = { lambert: wmat.isMeshLambertMaterial, emissive: wmat.emissive.getHex(), map: Boolean(wmat.map), same: island.windowMaterial === wmat };
   out.triDistinct = new Set(Object.values(out.kinds).map((k) => k.triangles)).size;
   // --- props on the reference layout
   const big = VIZ.buildIsland(THREE, layout);
-  // meshes (draw calls) per building on the reference layout, and the materials they use
-  const perBuilding = big.root.children.filter((c) => c.name.startsWith("building:")).map((g) => g.children.length);
-  const partMaterials = new Set();
-  big.root.traverse((o) => { if (o.isMesh && o.name.startsWith("parts:")) partMaterials.add(o.material); });
-  out.drawCalls = { buildings: perBuilding.length, max: Math.max(...perBuilding), total: perBuilding.reduce((a, b) => a + b, 0), materials: partMaterials.size };
+  // the buildings' meshes (draw calls) on the reference layout, and the materials they use
+  const bigBuildings = big.root.getObjectByName("buildings");
+  const partMaterials = new Set(bigBuildings.children.filter((c) => c.name.startsWith("buildings:")).map((c) => c.material));
+  out.drawCalls = { buildings: Object.keys(bigBuildings.userData.places).length, meshes: bigBuildings.children.length, materials: partMaterials.size };
   const props = VIZ.placeProps(layout, []);
   const at = (mesh) => { const m = new THREE.Matrix4(), v = new THREE.Vector3(); return Array.from({ length: mesh.count }, (_, i) => (mesh.getMatrixAt(i, m), v.setFromMatrixPosition(m).toArray())); };
   const parts = Object.fromEntries(props.children.map((c) => [c.name, at(c)]));
@@ -681,7 +858,13 @@ import(pathToFileURL(three).href).then((THREE) => {
   const lamps = parts["lamp-posts"];
   out.corners = [-1, 1].flatMap((sx) => [-1, 1].map((sz) => lamps.some(([x, , z]) => Math.sign(x - sq.x) === sx && Math.sign(z - sq.z) === sz && Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 3 && Math.min(Math.abs(x - sq.x), Math.abs(z - sq.z)) > half)));
   out.lamps = lamps.length;
-  out.pathLamps = [props.userData.pathLamps, props.userData.lampCandidates];
+  out.pathLamps = [props.userData.pathLamps, props.userData.lampCandidates, props.userData.spacedLamps];
+  // the corner lamps come first; each path lamp's nearest other lamp (any lamp)
+  const lampSpacing = (u) => { const L = u.lamps, first = L.length - u.pathLamps; let least = Infinity;
+    for (let i = first; i < L.length; i++) for (let j = 0; j < L.length; j++) if (j !== i) least = Math.min(least, Math.hypot(L[i][0] - L[j][0], L[i][1] - L[j][1]));
+    return least; };
+  out.lampSpacing = lampSpacing(props.userData);
+  out.cornerFirst = props.userData.lamps.slice(0, 4).every(([x, z]) => Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 3);
   out.heads = parts["lamp-heads"].length;
   // beds beside doors (homes and shops), flowers seeded
   out.beds = parts.soil.length;
@@ -716,14 +899,12 @@ import(pathToFileURL(three).href).then((THREE) => {
   const headAt = at(heads);
   let gap = Infinity;
   for (const [hx, , hz] of headAt) {
-    for (const l of Object.values(layout.locations)) {
+    for (const [id, l] of Object.entries(layout.locations)) {
+      const place = bigBuildings.userData.places[id];
+      if (!place) continue;
       const [lx, lz] = toLocal(l, hx, hz);
-      const g = big.root.getObjectByName("building:" + Object.keys(layout.locations).find((k) => layout.locations[k] === l));
-      if (!g) continue;
-      for (const part of g.children) {
-        part.geometry.computeBoundingBox();
-        const b = part.geometry.boundingBox, c = part.position;
-        const dx = Math.max(b.min.x + c.x - lx, 0, lx - (b.max.x + c.x)), dz = Math.max(b.min.z + c.z - lz, 0, lz - (b.max.z + c.z));
+      for (const b of place.boxes.concat(place.windows)) {
+        const dx = Math.max(b[0] - lx, 0, lx - b[3]), dz = Math.max(b[2] - lz, 0, lz - b[5]);
         gap = Math.min(gap, Math.hypot(dx, dz) - 0.18);
       }
     }
@@ -739,6 +920,7 @@ import(pathToFileURL(three).href).then((THREE) => {
     // the path lamps only (the square's corner lamps are not near a door): every lamp here is checked, none may be within 3.0 of a door
     door: Math.min(...lampPos.flatMap(([x, z]) => ids.map((id) => Math.hypot(layout.locations[id].door[0] - x, layout.locations[id].door[1] - z)))),
     placed: [readable.userData.pathLamps, readable.userData.lampCandidates], slid: readable.userData.slidLamps, lamps: lampPos.length,
+    spacing: lampSpacing(readable.userData), spaced: readable.userData.spacedLamps,
     corners: [-1, 1].flatMap((sx) => [-1, 1].map((sz) => lampPos.some(([x, z]) => Math.sign(x - sq.x) === sx && Math.sign(z - sq.z) === sz && Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 4.5))),
     // only the doors of places with slots count: one place without, its door area may hold a lamp
     open: VIZ.placeProps(layout, doorCrowd, []).userData.pathLamps,
@@ -802,8 +984,8 @@ import(pathToFileURL(three).href).then((THREE) => {
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
 def test_buildings_and_props(viz_town_run, tmp_path):
     """scene.js in node with the real three.js: every kind of building has 2+ windows clear of its
-    door (one shared glowing material, one merged mesh per building) and distinct triangle counts;
-    on the reference layout the yard props (fences, flower beds, lamp posts) keep off paths, the
+    door (one shared glowing material, every window of every building in one merged mesh) and
+    distinct triangle counts; on the reference layout the yard props (fences, flower beds, lamp posts) keep off paths, the
     square, agent slots and the strip in front of every door, are seeded, and cannot be picked;
     windows and lamps glow with 0.9 x (1 - daylight); the chimneys' smoke shows only at night and
     moves with the time alone."""
@@ -824,11 +1006,13 @@ def test_buildings_and_props(viz_town_run, tmp_path):
         assert k["windows"] >= 2 and k["doorBox"] and k["clear"], (kind, k)  # windows never overlap the door
         assert k["windowTriangles"] == 12 * k["windows"] and k["castShadow"] is False, (kind, k)
     assert out["triDistinct"] == 5, out["kinds"]  # five silhouettes
-    # a building is one mesh per texture its parts use (all of them cast shadows) plus its windows:
-    # at most 6 draw calls, not one per part (about 11 before the merge)
-    assert all(k["meshes"] <= 6 and k["partsCast"] for k in out["kinds"].values()), out["kinds"]
+    assert all(k["triangles"] == k["counted"] and k["textures"] <= 5 for k in out["kinds"].values()), out["kinds"]
+    # every building's parts in one mesh per texture (all of them cast and receive shadows) and every
+    # window in one mesh (receives only): a few draw calls for all the buildings, not ~6 per building
+    m = out["merged"]
+    assert m["meshes"] <= 7 and m["partsCast"] and m["windowMeshes"] == 1 and m["receive"] is True, m
     calls = out["drawCalls"]
-    assert calls["buildings"] == 15 and calls["max"] <= 6 and calls["total"] <= 6 * 15, calls
+    assert calls["buildings"] == 15 and calls["meshes"] <= 7, calls
     assert calls["materials"] <= 6, calls  # one vertex-coloured material per texture, shared by every building
     assert out["sharedWindowMaterial"] == 1  # every window of every building shares one material
     assert out["windowMaterial"] == {"lambert": True, "emissive": 0xFFC870, "map": True, "same": True}
@@ -837,8 +1021,13 @@ def test_buildings_and_props(viz_town_run, tmp_path):
     assert out["homes"] and all(n >= 6 for n in out["homes"]), out["homes"]  # every home has a fence
     assert out["corners"] == [True] * 4, out["corners"]  # a lamp post at each corner of the square
     assert out["lamps"] > 4 and out["heads"] == out["lamps"], out  # and some along the paths
-    placed, candidates = out["pathLamps"]
-    assert candidates >= 8 and placed >= 0.75 * candidates, out["pathLamps"]  # with no agents, the 1.4 facade margin drops few path lamps
+    placed, candidates, spaced = out["pathLamps"]
+    # with no agents, the 1.4 facade margin drops few path lamps; the 6.0 spacing drops many where
+    # paths meet (here 18 of 31 path lamps stay, 11 are spaced out; the reference run with its
+    # agents' slots went from 33 lamps, 22 within 16 of the square, to 18, 8 near the square)
+    assert candidates >= 24 and placed + spaced >= 0.75 * candidates, out["pathLamps"]
+    assert spaced >= 0.3 * candidates and 8 <= placed <= 0.6 * candidates, out["pathLamps"]
+    assert out["lampSpacing"] >= 6.0 - 1e-9 and out["cornerFirst"] is True, out  # no path lamp within 6 of another lamp
     assert out["beds"] >= 1 and out["flowers"] >= out["beds"], out
     assert out["bedDist"] and all(d <= 3.0 for _, d in out["bedDist"]), out["bedDist"]  # a bed beside every home's and shop's door
     c = out["crowded"]
@@ -850,7 +1039,8 @@ def test_buildings_and_props(viz_town_run, tmp_path):
     assert r["clear"] >= 2.2 - 1e-9, r  # a lamp head never stands in front of an agent's torso
     assert r["door"] >= 3.0 - 1e-9, r  # nor near a door that has a crowd
     assert r["slid"] > 0 and r["lamps"] > 4 and r["corners"] == [True] * 4, r  # blocked lamps slide along the path; the square keeps its corners
-    assert r["placed"][1] >= 8 and r["placed"][0] >= 0.6 * r["placed"][1], r["placed"]
+    assert r["placed"][1] >= 24 and r["placed"][0] >= 8, r["placed"]
+    assert r["spacing"] >= 6.0 - 1e-9 and r["spaced"] > 0, r  # the spacing holds whatever slid
     assert r["open"] >= r["placed"][0], r  # a door with no slots does not drop its lamps
     assert out["glowCount"] == 2, out["glowCount"]  # placing props twice does not pile up lamp materials
     assert out["deterministic"] is True
@@ -1135,7 +1325,54 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.hidden = [x0(hid) === before];
   hid.mesh.visible = true;
   hid.sync();
-  out.hidden.push(x0(hid) !== before, x0(hid) === x0((() => { const r = VIZ.makeClouds(THREE, 12); r.update(20); return r; })()));
+  out.hidden.push(x0(hid) !== before, x0(hid) === x0((() => { const r = VIZ.makeClouds(THREE, 12); r.update(20); r.sync(); return r; })()));
+  // the default view of a mid-size to huge island (radius 87 up: zoomed all the way out at the
+  // default tilt): whole cubes, after the fade, whose box centre projects inside the frame (about
+  // the page's stage in a 1280 x 800 viewport, less its bars), and how many shrank or went
+  out.defaultView = [87, 140, 400].map((r) => {
+    const view = VIZ.defaultOrbit(r), cam = new THREE.PerspectiveCamera(45, 1280 / 668, 0.5, 1200);
+    const s = Math.sin(view.polar) * view.distance;
+    cam.position.set(s * Math.cos(view.azimuth), Math.cos(view.polar) * view.distance, s * Math.sin(view.azimuth));
+    cam.lookAt(0, 0, 0); cam.updateMatrixWorld();
+    const c = VIZ.makeClouds(THREE, r), cm = new THREE.Matrix4(), p = new THREE.Vector3();
+    c.sync(cam.position);
+    let whole = 0, faded = 0;
+    for (let i = 0; i < c.mesh.count; i++) {
+      c.mesh.getMatrixAt(i, cm);
+      if (cm.elements[0] < 12) { faded += 1; continue; }
+      p.setFromMatrixPosition(cm).project(cam);
+      if (Math.abs(p.x) < 1 && Math.abs(p.y) < 1 && p.z < 1) whole += 1;
+    }
+    return { r, distance: view.distance, whole, faded, count: c.mesh.count };
+  });
+  // update() only records the time: the matrices move at the next sync(), once
+  const once = VIZ.makeClouds(THREE, 12), x00 = x0(once);
+  let applied = 0;
+  const upload = once.mesh.instanceMatrix;
+  const version = upload.version;
+  once.update(30);
+  out.updateOnly = [x0(once) === x00, upload.version === version];
+  once.sync(new THREE.Vector3(0, 30, 0));
+  applied += upload.version - version;
+  out.updateOnly.push(x0(once) !== x00, applied === 1);
+  // the cubes near the camera shrink away: none is drawn within the gap, all are full size far off
+  const fc = VIZ.makeClouds(THREE, 12), fm = new THREE.Matrix4();
+  const sizes = () => Array.from({ length: fc.mesh.count }, (_, i) => (fc.mesh.getMatrixAt(i, fm), fm.elements[0]));
+  out.fadeStart = sizes().every((s) => s === 12);
+  fc.mesh.getMatrixAt(0, fm);
+  const inCloud = new THREE.Vector3().setFromMatrixPosition(fm);
+  fc.sync(inCloud);
+  const near = sizes();
+  out.fade = { first: near[0], smaller: near.filter((s) => s < 12).length, full: near.filter((s) => s === 12).length, gap: fc.gap };
+  fc.sync(new THREE.Vector3(0, 30, 0));
+  out.fadeFar = sizes().every((s) => s === 12);
+  // hidden: the camera move is kept, and applied when the clouds are drawn again
+  fc.mesh.visible = false;
+  fc.sync(inCloud);
+  out.fadeHidden = [sizes().every((s) => s === 12)];
+  fc.mesh.visible = true;
+  fc.sync();
+  out.fadeHidden.push(sizes()[0] === 0);
   // animate registry: runs only when time changed
   let calls = 0;
   VIZ.onAnimate(() => (calls += 1));
@@ -1175,6 +1412,15 @@ def test_sky(tmp_path):
     small, huge = out["density"]
     assert out["bigSpan"] > 1000 and huge == pytest.approx(small, rel=0.2), out["density"]  # a huge island does not spread the clouds thin
     assert out["calls"] == 2
+    # a camera inside a cloud: that cube is gone and its neighbours shrink, the far ones stay whole
+    assert out["fadeStart"] is True and out["fadeFar"] is True and out["fadeHidden"] == [True, True], out
+    assert out["updateOnly"] == [True, True, True, True], out["updateOnly"]  # time and camera together: one recompute
+    # a mid-size or huge island's default view is zoomed all the way out, near the band: a few cubes
+    # shrink, but plenty of whole ones stay in the frame (53 of 130 at radius 87 and 140, 99 at 400)
+    for view in out["defaultView"]:
+        assert view["distance"] == 200 and view["whole"] >= 30 and view["whole"] >= 4 * view["faded"], view
+    fade = out["fade"]
+    assert fade["first"] == 0 and fade["smaller"] >= 2 and fade["full"] >= 10 and fade["gap"] == 30, fade
     for r, least, zone, span, most, reach in out["zone"]:
         assert least >= zone >= 150, (r, least, zone)  # no cluster ever drifts through the camera's orbit
         assert zone == max(170, r + 30) and reach == zone + 130 and span == 2 * reach, (r, zone, reach, span)  # the zone scales with the radius

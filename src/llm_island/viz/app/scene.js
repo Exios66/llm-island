@@ -10,6 +10,9 @@
   const DEFAULT_POLAR = 1.31; // 75 degrees from vertical: the horizon about 17% down from the top, the sky a band above it
   // The camera's reach, for scenery that must keep out of its way (the clouds in sky.js).
   VIZ.CAMERA_LIMITS = Object.freeze({ zoomMax: ZOOM_MAX, polar: DEFAULT_POLAR });
+  // The camera a page opens with on an island of `radius`: aimed at the centre from 2.3 x the
+  // radius (within the zoom limits), at the default tilt, from the south-east.
+  VIZ.defaultOrbit = (radius) => ({ target: [0, 0, 0], distance: Math.min(Math.max(radius * 2.3, ZOOM_MIN), ZOOM_MAX), polar: DEFAULT_POLAR, azimuth: Math.PI / 4 });
   const DRAG_SLOP = 5; // CSS px a pointer must move from where it went down before it drags the camera
   const SUN_REACH = 110; // the sun light is placed at most this far from the origin (see setSky)
 
@@ -228,26 +231,24 @@
     },
   };
 
-  function triangleCount(object) {
-    let n = 0;
-    object.traverse((o) => {
-      if (!o.isMesh) return;
-      const g = o.geometry;
-      n += (g.index ? g.index.count : g.attributes.position.count) / 3;
-    });
-    return n;
-  }
-
   // One building per location. A location of a kind this viewer does not know, or without a
   // finite position, angle and positive width and depth, is skipped: nothing is drawn at a
-  // made-up size or place. A building is a group of a few meshes: its parts merged into one mesh
-  // per texture (each part's colour, with its jitter step, in the vertex colours), so a building
-  // costs one draw call per texture it uses (at most 5) plus one for its windows, which keep their
-  // own mesh and the glowing material every window shares.
+  // made-up size or place. Every building's parts are merged, in world space, into one mesh per
+  // texture for the whole island (each part's colour, with its jitter step, in the vertex colours),
+  // and every window into one mesh with the glowing material all windows share: the buildings cost
+  // a handful of draw calls (one per texture, at most 6, plus the windows) however many there are.
+  // Group "buildings" holds them; its userData.places has a record per building: {id, kind, x, z,
+  // angle, main (its main part's texture), parts (texture -> [first triangle, triangles, first
+  // vertex] in that mesh), windowRange, windows and door (boxes [x0, y0, z0, x1, y1, z1] in the
+  // building's frame), boxes (every part's box there), triangles}. Each merged mesh's
+  // userData.placeStarts / placeIds map a triangle to its building (VIZ.buildingAt).
   function buildBuildings(root, layout, partColour, partMaterial, partGeometry, windowMaterial) {
-    const built = {}; // kind -> {group, colour}
+    const built = {}; // kind -> {id, colour, triangles}: the first building of each kind
+    const places = {};
     const smokeSources = []; // world positions of the chimney tops
-    const chimneys = [];
+    const byTexture = new Map(); // texture -> the parts of every building that use it
+    const windows = [];
+    const frame = new THREE.Object3D();
     const locations = isObject(layout.locations) ? layout.locations : {};
     for (const id of Object.keys(locations).sort()) {
       const loc = locations[id];
@@ -255,59 +256,102 @@
       if (!positive(loc.w) || !positive(loc.d)) continue;
       const kind = loc.kind;
       if (typeof kind !== "string" || !Object.hasOwn(BUILDERS, kind) || !Object.hasOwn(PALETTES, kind)) continue;
-      const builder = BUILDERS[kind];
       const palette = PALETTES[kind];
-      const w = loc.w;
-      const d = loc.d;
-      const group = new THREE.Group();
-      group.name = "building:" + id;
-      group.userData = { locationId: id, kind };
-      const windows = [];
-      const byTexture = new Map(); // texture -> the parts that use it: {geometry, at, colour}
-      group.userData.windows = []; // boxes [x0, y0, z0, x1, y1, z1] in the building's frame
-      group.userData.door = null;
-      for (const [role, sx, sy, sz, cx, cy, cz, tag] of builder(w, d, ROLES)) {
+      // the building's frame: +x away from the island's centre (rotation.y = -angle)
+      frame.position.set(loc.x, 0, loc.z);
+      frame.rotation.set(0, -THREE.MathUtils.degToRad(loc.angle), 0);
+      frame.updateMatrix();
+      const matrix = frame.matrix.clone();
+      const place = { id, kind, x: loc.x, z: loc.z, angle: loc.angle, main: null, parts: {}, windowRange: null, windows: [], door: null, boxes: [], triangles: 0 };
+      for (const [role, sx, sy, sz, cx, cy, cz, tag] of BUILDERS[kind](loc.w, loc.d, ROLES)) {
         const box = [cx - sx / 2, cy - sy / 2, cz - sz / 2, cx + sx / 2, cy + sy / 2, cz + sz / 2];
-        if (tag === "doorframe") group.userData.door = [box[0], box[1], box[2], box[3], box[4], box[5]];
-        if (tag === "chimney") chimneys.push(new THREE.Vector3(cx, cy + sy / 2, cz));
+        if (tag === "doorframe") place.door = box.slice();
+        if (tag === "chimney") smokeSources.push(new THREE.Vector3(cx, cy + sy / 2, cz).applyMatrix4(matrix));
         if (role === "window") {
-          windows.push({ geometry: new THREE.BoxGeometry(sx, sy, sz), at: [cx, cy, cz] });
-          group.userData.windows.push([box[0], box[1], box[2], box[3], box[4], box[5]]);
+          windows.push({ geometry: new THREE.BoxGeometry(sx, sy, sz), at: [cx, cy, cz], matrix, place });
+          place.windows.push(box);
           continue;
         }
+        place.boxes.push(box);
         const texture = role === "main" ? MAIN_TEXTURE[kind] : ROLE_TEXTURE[role];
+        if (role === "main" && place.main === null) place.main = texture;
         const colour = role === "awning" ? AWNING_COLOUR : role === "knob" ? KNOB_COLOUR : palette[role];
         // a seeded lightness per part, in a few steps (as when each step had a material of its own)
         const bucket = jitterStep(VIZ.look.jitter(loc.x + cx, cy, loc.z + cz));
         if (!byTexture.has(texture)) byTexture.set(texture, []);
-        byTexture.get(texture).push({ geometry: partGeometry(sx, sy, sz, !UNTILED.has(texture)), at: [cx, cy, cz], colour: partColour(colour, bucket) });
+        byTexture.get(texture).push({ geometry: partGeometry(sx, sy, sz, !UNTILED.has(texture)), at: [cx, cy, cz], colour: partColour(colour, bucket), matrix, place });
       }
-      for (const [texture, parts] of byTexture) {
-        // the building's parts of one texture in one mesh; every part casts and receives shadows
-        const mesh = new THREE.Mesh(mergeParts(parts), partMaterial(texture));
-        mesh.name = "parts:" + texture;
-        mesh.castShadow = mesh.receiveShadow = true;
-        group.add(mesh);
-      }
-      if (windows.length) {
-        // every window of a building in one mesh, with the material all windows share
-        const mesh = new THREE.Mesh(mergeParts(windows), windowMaterial);
-        for (const w of windows) w.geometry.dispose();
-        mesh.name = "windows";
-        mesh.receiveShadow = true;
-        group.add(mesh);
-      }
-      group.position.set(loc.x, 0, loc.z);
-      group.rotation.y = -THREE.MathUtils.degToRad(loc.angle);
-      group.updateMatrix();
-      for (const top of chimneys.splice(0)) smokeSources.push(top.applyMatrix4(group.matrix));
-      root.add(group);
-      if (!built[kind]) built[kind] = { group, colour: palette.main };
+      places[id] = place;
+      if (!built[kind]) built[kind] = { id, colour: palette.main, place };
     }
-    return { built, smokeSources };
+    const group = new THREE.Group();
+    group.name = "buildings";
+    group.userData.places = places;
+    // A merged mesh of `parts` (in building order); `range(place, first, triangles, vertex)` records
+    // where a building's parts landed in it.
+    const merged = (name, parts, material, range) => {
+      const mesh = new THREE.Mesh(mergeParts(parts), material);
+      mesh.name = name;
+      const starts = [];
+      const ids = [];
+      let tri = 0;
+      let vertex = 0;
+      for (let k = 0; k < parts.length; ) {
+        const place = parts[k].place;
+        const first = tri;
+        const firstVertex = vertex;
+        for (; k < parts.length && parts[k].place === place; k++) {
+          tri += parts[k].geometry.index.count / 3;
+          vertex += parts[k].geometry.attributes.position.count;
+        }
+        starts.push(first);
+        ids.push(place.id);
+        range(place, first, tri - first, firstVertex);
+        place.triangles += tri - first;
+      }
+      mesh.userData.placeStarts = starts;
+      mesh.userData.placeIds = ids;
+      group.add(mesh);
+      return mesh;
+    };
+    for (const [texture, parts] of byTexture) {
+      // every part casts and receives shadows
+      const mesh = merged("buildings:" + texture, parts, partMaterial(texture), (place, first, n, vertex) => {
+        place.parts[texture] = [first, n, vertex];
+      });
+      mesh.castShadow = mesh.receiveShadow = true;
+    }
+    if (windows.length) {
+      const mesh = merged("windows", windows, windowMaterial, (place, first, n) => {
+        place.windowRange = [first, n];
+      });
+      mesh.receiveShadow = true;
+      for (const w of windows) w.geometry.dispose();
+    }
+    root.add(group);
+    for (const b of Object.values(built)) b.triangles = b.place.triangles;
+    return { built, smokeSources, group };
   }
 
-  // Indexed geometries (boxes), each moved by `at` = [x, y, z], merged into one geometry: position,
+  // The id of the building a raycast hit on a merged building mesh landed on, or null (a hit on
+  // anything else). The building whose first triangle is the last at or before the hit's.
+  VIZ.buildingAt = function (hit) {
+    const data = hit && hit.object && hit.object.userData;
+    if (!data || !Array.isArray(data.placeStarts) || !finite(hit.faceIndex)) return null;
+    const starts = data.placeStarts;
+    let lo = 0;
+    let hi = starts.length - 1;
+    if (hi < 0 || hit.faceIndex < starts[0]) return null;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= hit.faceIndex) lo = mid;
+      else hi = mid - 1;
+    }
+    return data.placeIds[lo];
+  };
+
+  // Indexed geometries (boxes), each moved by `at` = [x, y, z] and then, when it has one, by its
+  // `matrix` (a building's frame: normals turned with it), merged into one geometry: position,
   // normal, uv, index, and a vertex colour when every part has a `colour` (a THREE.Color). Only
   // core three: no BufferGeometryUtils.
   function mergeParts(parts) {
@@ -323,17 +367,23 @@
     const coloured = parts.length > 0 && parts.every((p) => p.colour);
     const color = coloured ? new Float32Array(vertices * 3) : null;
     const index = new Uint32Array(indices);
+    const p = new THREE.Vector3();
+    const turn = new THREE.Matrix3();
     let v = 0;
     let n = 0;
-    for (const { geometry, at, colour } of parts) {
+    for (const { geometry, at, colour, matrix } of parts) {
       const pos = geometry.attributes.position;
+      const nor = geometry.attributes.normal;
+      if (matrix) turn.getNormalMatrix(matrix);
       for (let i = 0; i < pos.count; i++) {
-        position[(v + i) * 3] = pos.getX(i) + at[0];
-        position[(v + i) * 3 + 1] = pos.getY(i) + at[1];
-        position[(v + i) * 3 + 2] = pos.getZ(i) + at[2];
+        p.set(pos.getX(i) + at[0], pos.getY(i) + at[1], pos.getZ(i) + at[2]);
+        if (matrix) p.applyMatrix4(matrix);
+        position.set([p.x, p.y, p.z], (v + i) * 3);
+        p.set(nor.getX(i), nor.getY(i), nor.getZ(i));
+        if (matrix) p.applyMatrix3(turn).normalize();
+        normal.set([p.x, p.y, p.z], (v + i) * 3);
         if (color) color.set([colour.r, colour.g, colour.b], (v + i) * 3);
       }
-      normal.set(geometry.attributes.normal.array, v * 3);
       uv.set(geometry.attributes.uv.array, v * 2);
       for (const i of geometry.index.array) index[n++] = v + i;
       v += pos.count;
@@ -352,6 +402,7 @@
   // VIZ.setSky calls VIZ.setNightLights with the hour. The state is that of the island built last.
 
   const night = { daylight: 1, glows: new Set(), smoke: null, lamp: null };
+  let liveIsland = null; // the island built last (buildIsland): {buildings group, materials}
 
   function applyNight() {
     for (const m of night.glows) m.emissiveIntensity = 0.9 * (1 - night.daylight);
@@ -452,6 +503,7 @@
   const ENTRY_HALF = { home: 0.9, workplace: 1.6, civic: 1.1, commercial: 1.0, group_venue: 1.6 };
   const BED_FACE = { home: (w, d) => -(d - 0.6) / 2, commercial: (w, d) => 0.2 - (d - 0.8) / 2 };
   const LAMP_EVERY = 8;
+  const LAMP_SPACING = 6; // a path lamp stands at least this far from every other lamp: street lighting, not a fence of posts
   const CLEAR_RADIUS = 1.0;
   const BED_CLEAR = 0.45; // a flower bed's box stays this far from a slot point: half the sprite's width
   const LAMP_CLEAR = 2.2; // a lamp stands this far from every slot point: its head would cover an agent's torso and name plate
@@ -618,20 +670,61 @@
       }
     }
 
-    // Lamp posts: every 8th path cell (beside the path) and one at each corner of the square. A lamp
+    // Lamp posts: one at each corner of the square, then every 8th path cell (beside the path). A lamp
     // keeps LAMP_CLEAR from every slot point (its head would cover agents from the oblique camera) and,
-    // on a path, LAMP_DOOR from the door of any place with slots. A blocked candidate slides along the
-    // path (one cell either way, then two) before it is dropped.
+    // on a path, LAMP_DOOR from the door of any place with slots and LAMP_SPACING from every lamp
+    // already placed (where paths meet, as round the square, their lamps would crowd). A blocked
+    // candidate slides along the path (one cell either way, then two) before it is dropped.
+    // On a small island every path is short and its one candidate can fall within LAMP_SPACING of a
+    // corner lamp at every slide: when the spacing alone would leave the island with no path lamp,
+    // the first spot it turned down (in path order) is placed after all, so a town of one or two
+    // households keeps a path lamp. Only an island where no spot passes the other rules (no paths,
+    // as with no places at all, or every spot blocked) keeps just the corner lamps.
+    // The placed lamps sit in LAMP_SPACING x LAMP_SPACING buckets: the spacing check reads the 3 x 3
+    // buckets around a spot, not every lamp, so a big island's lamps cost linear time.
     const doors = places.filter((pl) => slotted === undefined || (slotted !== null && typeof slotted[Symbol.iterator] === "function" && new Set(slotted).has(pl.id))).map((pl) => pl.door);
     const lamps = [];
+    const lampGrid = new Map(); // "floor(x / LAMP_SPACING),floor(z / LAMP_SPACING)" -> the lamps there
+    const cellOf = (v) => Math.floor(v / LAMP_SPACING);
+    const addLamp = (x, z) => {
+      lamps.push([x, z]);
+      const key = cellOf(x) + "," + cellOf(z);
+      if (!lampGrid.has(key)) lampGrid.set(key, []);
+      lampGrid.get(key).push([x, z]);
+    };
+    const crowds = (x, z) => {
+      const cx = cellOf(x);
+      const cz = cellOf(z);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const list = lampGrid.get(cx + dx + "," + (cz + dz));
+          if (list && list.some((l) => Math.hypot(l[0] - x, l[1] - z) < LAMP_SPACING)) return true;
+        }
+      }
+      return false;
+    };
+    let firstSpaced = null; // the first spot turned down for its spacing alone
     let lampCandidates = 0;
     let pathLamps = 0;
     let slidLamps = 0;
+    let spacedLamps = 0; // path candidates dropped (after sliding) for standing within LAMP_SPACING of a lamp
+    // The square's corner lamps first: the path lamps keep their spacing from them too.
+    if (square) {
+      const h = square.size / 2;
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          // the nearest free spot to the corner outside the square (a path may leave through it)
+          const spot = CORNER_SPOTS.find(([ox, oz]) => !blocked(square.x + sx * (h + ox), square.z + sz * (h + oz), null, LAMP_CLEAR, LAMP_MARGIN));
+          if (spot) addLamp(square.x + sx * (h + spot[0]), square.z + sz * (h + spot[1]));
+        }
+      }
+    }
     for (const line of pathLines(lay)) {
       const cells = line.filter(([x, z]) => !(square && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= square.size / 2) && Math.hypot(x, z) <= radius - 1);
       for (let i0 = LAMP_EVERY / 2; i0 < cells.length; i0 += LAMP_EVERY) {
         lampCandidates++;
         let found = false;
+        let crowded = false;
         for (const shift of [0, -1, 1, -2, 2]) {
           const i = i0 + shift;
           if (i < 0 || i >= cells.length) continue;
@@ -645,8 +738,17 @@
           for (const sgn of [flip, -flip]) {
             const lx = x + sgn * nx * 1.3;
             const lz = z + sgn * nz * 1.3;
+            // the spacing first (cheap): a crowded spot only needs the other rules while it could
+            // still mark this candidate as spaced out, or be the island's fallback lamp
+            const near = crowds(lx, lz);
+            if (near && crowded && firstSpaced) continue;
             if (blocked(lx, lz, null, LAMP_CLEAR, LAMP_MARGIN) || doors.some((d) => Math.hypot(d[0] - lx, d[1] - lz) < LAMP_DOOR)) continue;
-            lamps.push([lx, lz]);
+            if (near) {
+              crowded = true;
+              if (!firstSpaced) firstSpaced = { at: [lx, lz], slid: shift !== 0 };
+              continue;
+            }
+            addLamp(lx, lz);
             pathLamps++;
             if (shift !== 0) slidLamps++;
             found = true;
@@ -654,17 +756,15 @@
           }
           if (found) break;
         }
+        if (!found && crowded) spacedLamps++;
       }
     }
-    if (square) {
-      const h = square.size / 2;
-      for (const sx of [-1, 1]) {
-        for (const sz of [-1, 1]) {
-          // the nearest free spot to the corner outside the square (a path may leave through it)
-          const spot = CORNER_SPOTS.find(([ox, oz]) => !blocked(square.x + sx * (h + ox), square.z + sz * (h + oz), null, LAMP_CLEAR, LAMP_MARGIN));
-          if (spot) lamps.push([square.x + sx * (h + spot[0]), square.z + sz * (h + spot[1])]);
-        }
-      }
+    const fallbackLamp = pathLamps === 0 && firstSpaced !== null;
+    if (fallbackLamp) {
+      addLamp(firstSpaced.at[0], firstSpaced.at[1]);
+      pathLamps++;
+      spacedLamps--;
+      if (firstSpaced.slid) slidLamps++;
     }
 
     // Meshes: one InstancedMesh per prop part; none can be picked.
@@ -706,7 +806,7 @@
     night.lamp = lampMaterial;
     night.glows.add(lampMaterial);
     applyNight();
-    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), pathLamps, lampCandidates, slidLamps, lampMaterial, heads };
+    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), pathLamps, lampCandidates, slidLamps, spacedLamps, fallbackLamp, lampMaterial, heads };
     return group;
   };
 
@@ -1143,7 +1243,16 @@
     const windowMaterial = new THREE.MeshLambertMaterial({
       color: PALETTES.home.window, map: windowTexture, emissive: WINDOW_GLOW, emissiveMap: windowTexture, emissiveIntensity: 0,
     });
-    const { built, smokeSources } = buildBuildings(root, lay, partColour, partMaterial, partGeometry, windowMaterial);
+    const { built, smokeSources, group: buildings } = buildBuildings(root, lay, partColour, partMaterial, partGeometry, windowMaterial);
+    for (const g of geometries.values()) g.dispose(); // the part boxes live on in the merged meshes only
+    // One live island: building one again frees the last one's merged building geometry and the
+    // materials it made (part, window and instanced-block materials; the textures are look.js's
+    // shared cache and stay).
+    if (liveIsland) {
+      for (const mesh of liveIsland.buildings.children) mesh.geometry.dispose();
+      for (const material of liveIsland.materials) material.dispose();
+    }
+    liveIsland = { buildings, materials: [...materials.values(), windowMaterial, ...lits.values()] };
     const smoke = makeSmoke(smokeSources);
     root.add(smoke.group);
     night.glows = new Set([windowMaterial]);
@@ -1199,11 +1308,12 @@
   // --- orbit camera ------------------------------------------------------------------------
 
   function makeOrbit(camera, element, radius) {
+    const start = VIZ.defaultOrbit(radius);
     const orbit = {
-      target: new THREE.Vector3(0, 0, 0),
-      distance: Math.min(Math.max(radius * 2.3, ZOOM_MIN), ZOOM_MAX),
-      azimuth: Math.PI / 4,
-      polar: DEFAULT_POLAR,
+      target: new THREE.Vector3(...start.target),
+      distance: start.distance,
+      azimuth: start.azimuth,
+      polar: start.polar,
       update() {
         orbit.distance = Math.min(Math.max(orbit.distance, ZOOM_MIN), ZOOM_MAX);
         orbit.polar = Math.min(Math.max(orbit.polar, 0.12), 1.45);
@@ -1425,7 +1535,7 @@
     VIZ.animate(VIZ.playbackTime()); // clouds drift with playback time, never the wall clock
     if (world.sky.objects) {
       world.sky.objects.group.position.copy(camera.position); // the dome, discs and stars follow the camera
-      world.sky.objects.clouds.sync(); // shown again after low: catch up before the upload
+      world.sky.objects.clouds.sync(camera.position); // shown again after low: catch up, and fade the cubes near the camera, before the upload
     }
     world.smoke.sync(); // and the smoke, shown again after low or by night
     renderer.render(scene, camera);
@@ -1488,7 +1598,7 @@
     test.kindSignature = (kind) => {
       const b = world && world.built[kind];
       if (!b) return null;
-      return { triangles: triangleCount(b.group), color: "#" + b.colour.toString(16).padStart(6, "0") };
+      return { triangles: b.triangles, color: "#" + b.colour.toString(16).padStart(6, "0") };
     };
 
     const stage = document.getElementById("stage");

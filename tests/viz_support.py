@@ -67,3 +67,22 @@ def assert_clean(out: dict) -> None:
     """No console errors, page errors, dialogs or requests other than file:, blob: and data:."""
     for key in ("consoleErrors", "pageErrors", "dialogs", "blockedRequests"):
         assert out[key] == [], f"{key}: {out[key]}"
+
+
+# Shared synthetic-layout inputs for the layout and build tests.
+RESOURCES = [
+    {"id": "food", "name": "food", "scope": "town", "scope_id": None},
+    {"id": "club_fund", "name": "club_fund", "scope": "group", "scope_id": "g00"},
+]
+
+
+def synthetic(n_households: int = 60, n_workplaces: int = 6) -> dict:
+    """A structure with `n_households` empty households, `n_workplaces` workplaces and one group."""
+    return {
+        "households": [{"id": f"h{i:02d}", "home_id": f"home_h{i:02d}", "member_ids": []} for i in range(n_households)],
+        "workplaces": [
+            {"id": f"w{i:02d}", "name": f"Work {i}", "location_id": f"work_w{i:02d}", "member_ids": []}
+            for i in range(n_workplaces)
+        ],
+        "groups": [{"id": "g00", "venue_id": "park"}],
+    }

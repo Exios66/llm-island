@@ -437,12 +437,12 @@ def test_budget_run_last_tick_partial(tmp_path, smoke_dict):
 
 
 # The draw calls of one frame of the reference town at the default camera (at Low, the test
-# default), and the meshes of each building.
+# default), the buildings and the meshes all of them are drawn with.
 DRAW_CALLS = """(() => {
   const w = VIZ.world;
   VIZ.orbit.update(); w.dirty = true; VIZ.render();
-  const buildings = w.root.children.filter((c) => c.name.startsWith("building:")).map((g) => g.children.filter((c) => c.isMesh).length);
-  return { calls: w.renderer.info.render.calls, buildings };
+  const group = w.root.getObjectByName("buildings");
+  return { calls: w.renderer.info.render.calls, buildings: Object.keys(group.userData.places).length, meshes: group.children.filter((c) => c.isMesh).length };
 })()"""
 
 
@@ -456,11 +456,12 @@ def test_five_building_kinds_distinct(viz_town_run, tmp_path):
                        {"do": "eval", "js": "JSON.stringify(vizTest.buildingKinds().map((k) => [k, vizTest.kindSignature(k)]))"},
                        {"do": "eval", "js": DRAW_CALLS}])  # fmt: skip
     assert_clean(out)
-    # a building's parts are merged per texture: at most 6 meshes each (11.5 on average when every
-    # part was a mesh), and the whole frame about 112 calls (204 then)
+    # every building's parts are merged per texture across the town, and every window into one
+    # mesh: 7 meshes for all 15 buildings (about 6 each when each building was merged on its own,
+    # 11.5 each when every part was a mesh), and the whole frame 40 calls (113, and 204 before that)
     calls = out["results"][3]
-    assert len(calls["buildings"]) == 15 and max(calls["buildings"]) <= 6, calls
-    assert calls["calls"] <= 130, calls
+    assert calls["buildings"] == 15 and calls["meshes"] <= 7, calls
+    assert calls["calls"] <= 50, calls
     assert sorted(json.loads(out["results"][1])) == present
     signatures = dict(json.loads(out["results"][2]))
     assert set(signatures) == KINDS
@@ -594,6 +595,61 @@ ANIMATED_SKY_CHECK = """
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
 
+# Clouds and the camera at Medium, noon: at the default view every cube is whole; then at every
+# extreme of the orbit (zoomed all the way out, each polar limit and the tilts between where the
+# camera reaches the band, 32 azimuths, the target at the pan corners, edges and centre) the cloud
+# matrices synced for that camera position; then the camera where the most cubes were faded, drawn
+# by render() itself (its sync); the camera and Low are restored. A cube's distance is to its drawn box.
+CLOUDS_NEAR_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const o = VIZ.orbit, w = VIZ.world, cam = w.camera, clouds = w.sky.objects.clouds, mesh = clouds.mesh;
+  const saved = [o.target.clone(), o.distance, o.polar, o.azimuth];
+  const m = new cam.matrix.constructor();
+  const scan = () => {
+    const c = cam.position;
+    let nearest = Infinity, gone = 0, shrunk = 0;
+    for (let i = 0; i < mesh.count; i++) {
+      mesh.getMatrixAt(i, m);
+      const e = m.elements; // no rotation: the diagonal is the drawn size
+      if (e[0] === 0) { gone += 1; continue; }
+      if (e[0] < 12) shrunk += 1;
+      nearest = Math.min(nearest, Math.hypot(Math.max(Math.abs(c.x - e[12]) - e[0] / 2, 0), Math.max(Math.abs(c.y - e[13]) - e[5] / 2, 0), Math.max(Math.abs(c.z - e[14]) - e[10] / 2, 0)));
+    }
+    return { nearest, gone, shrunk, count: mesh.count };
+  };
+  VIZ.setQuality("medium"); vizTest.setTick(__NOON__); await frames();
+  // the orbit the scan below sees, against the page's opening one
+  const want = VIZ.defaultOrbit(VIZ.digest.layout.radius);
+  const orbitNow = { target: o.target.toArray(), distance: o.distance, polar: o.polar, azimuth: o.azimuth };
+  const out = { gap: clouds.gap, visible: mesh.visible, orbit: [orbitNow, want], atDefault: scan() };
+  const lim = 1.2 * VIZ.digest.layout.radius, pans = [-lim, 0, lim].flatMap((x) => [-lim, 0, lim].map((z) => [x, z]));
+  let nearest = Infinity, cases = 0, faded = 0, worst = null;
+  for (const polar of [0.12, 1.0, 1.15, 1.2, 1.25, 1.31, 1.45]) {
+    for (let k = 0; k < 32; k++) {
+      for (const [x, z] of pans) {
+        o.target.set(x, 0, z); o.distance = 200; o.polar = polar; o.azimuth = (k * Math.PI) / 16; o.update();
+        clouds.sync(cam.position);
+        const s = scan();
+        cases += 1; nearest = Math.min(nearest, s.nearest);
+        if (s.gone + s.shrunk > 0) faded += 1;
+        if (!worst || s.gone > worst.gone) worst = { gone: s.gone, polar, azimuth: o.azimuth, x, z };
+      }
+    }
+  }
+  out.sweep = { cases, nearest, faded, worst, distance: o.distance };
+  // render() fades them itself, before it draws
+  o.target.set(worst.x, 0, worst.z); o.polar = worst.polar; o.azimuth = worst.azimuth; o.update();
+  clouds.sync({ x: 0, y: 30, z: 0 }); // a far camera position first: every cube whole again
+  out.whole = scan().gone;
+  w.dirty = true; VIZ.render();
+  out.rendered = scan();
+  o.target.copy(saved[0]); o.distance = saved[1]; o.polar = saved[2]; o.azimuth = saved[3]; o.update();
+  VIZ.setQuality("low"); await frames();
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
 # The water and foam: still at low (also across a tick change), moving at medium only when the
 # time changes, unchanged while paused, and tinted by the sky (dark at night).
 WATER_CHECK = """
@@ -665,8 +721,11 @@ BUILDINGS_CHECK = """
   const lampAt = Array.from({ length: lampPosts.count }, (_, i) => (lampPosts.getMatrixAt(i, m), [m.elements[12], m.elements[14]]));
   const used = new Set(VIZ.digest.ticks.flatMap((t) => Array.isArray(t.loc) ? t.loc : []).filter((id) => typeof id === "string"));
   const usedDoors = Object.entries(VIZ.digest.layout.locations).filter(([id, l]) => used.has(id) && Array.isArray(l.door)).map(([, l]) => l.door);
+  const placed = props.userData, firstPath = placed.lamps.length - placed.pathLamps;
   out.lamps = {
-    count: lampAt.length, doors: usedDoors.length,
+    count: lampAt.length, doors: usedDoors.length, pathLamps: placed.pathLamps, spaced: placed.spacedLamps,
+    // each path lamp's nearest other lamp (the square's corner lamps come first)
+    spacing: Math.min(...lampAt.slice(firstPath).map((p, i) => Math.min(...lampAt.filter((_, j) => j !== firstPath + i).map((q) => Math.hypot(q[0] - p[0], q[1] - p[1]))))),
     clear: Math.min(...lampAt.flatMap((p) => clear.map((c) => Math.hypot(c[0] - p[0], c[1] - p[1])))),
     door: Math.min(...lampAt.flatMap((p) => usedDoors.map((d) => Math.hypot(d[0] - p[0], d[1] - p[1])))),
   };
@@ -882,6 +941,7 @@ def agents_page(viz_town_run, tmp_path_factory):
                          " (_, a) => VIZ.agentPositionAt(a, i, 1))))")),
         ("toward", _eval(TOWARD_CHECK)),
         ("sky", _eval(ANIMATED_SKY_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
+        ("clouds_near", _eval(CLOUDS_NEAR_CHECK.replace("__NOON__", str(noon)))),
         ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
         ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
         ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
@@ -1090,6 +1150,29 @@ def test_animated_sky(agents_page):
     assert all(abs(x) < 1 for x in sky["sunClamp"]), sky["sunClamp"]  # the sun's whole sweep is inside the view
     assert 10 <= noon["cloudCount"]
     assert noon["raycast"] is True  # sky scenery is excluded from picking
+
+
+@needs_browser
+def test_clouds_keep_away_from_the_camera(agents_page):
+    """No cloud cube is drawn within the gap (30) of the camera anywhere the orbit can put it:
+    zoomed all the way out at either polar limit or a tilt that reaches the band, at every pan
+    corner; the cubes there shrink away instead. render() fades them itself, and the default view
+    keeps every cube whole."""
+    assert_clean(agents_page["out"])
+    c = json.loads(agents_page["r"]["clouds_near"])
+    assert c["visible"] is True and c["gap"] == 30
+    now, want = c["orbit"]
+    assert now["target"] == want["target"] and now["distance"] == pytest.approx(want["distance"]), c["orbit"]  # the scan is at the default view
+    assert now["polar"] == pytest.approx(want["polar"]) and now["azimuth"] == pytest.approx(want["azimuth"]), c["orbit"]
+    d = c["atDefault"]
+    assert d["count"] >= 10 and d["gone"] == 0 and d["shrunk"] == 0, d  # clouds still show, whole, from the default view
+    sweep = c["sweep"]
+    assert sweep["cases"] == 7 * 32 * 9 and sweep["distance"] == 200, sweep
+    assert sweep["nearest"] >= 30 - 1e-6, sweep  # no drawn cube within the gap of any extreme camera
+    assert sweep["faded"] > 0 and sweep["worst"]["gone"] > 0, sweep  # the sweep did reach the band
+    assert c["whole"] == 0, c
+    r = c["rendered"]
+    assert r["gone"] == sweep["worst"]["gone"] and r["nearest"] >= 30 - 1e-6, (r, sweep["worst"])
 
 
 @needs_browser
@@ -2623,6 +2706,7 @@ def test_windows_lamps_and_smoke_follow_the_hour(agents_page):
     assert p["clear"] > 0 and p["near"] == 0, p  # nothing within 1.0 of an agent's slot (beds are checked by their box, 0.45 below)
     lp = b["lamps"]
     assert lp["count"] > 4 and lp["doors"] > 0, lp
+    assert lp["pathLamps"] >= 4 and lp["spaced"] > 0 and lp["spacing"] >= 6.0 - 1e-9, lp  # street lighting, not a fence of posts
     assert lp["clear"] >= 2.2 - 1e-9 and lp["door"] >= 3.0 - 1e-9, lp  # no lamp head stands over an agent crowd or at a busy door
     assert b["beds"] and all(d <= 3.0 for _, d in b["beds"]), b["beds"]  # a bed beside every home's and shop's door
     assert b["bedClear"] >= 0.45 - 1e-9, b["bedClear"]  # and no agent (a sprite 0.9 wide) stands in one
