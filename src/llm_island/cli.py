@@ -119,14 +119,15 @@ def personas(config: str, out: str) -> None:
     """Generate (and cache) the personas of CONFIG without running a simulation."""
     from llm_island.agents.persona import load_or_generate_personas
     from llm_island.llm.base import CallLog
-    from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client
+    from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
     from llm_island.sim.runner import _PERSONA_STREAM, _stream, persona_generator
 
     cfg = _load(config)
     exp_dir = Path(out) / cfg.name
     cache = Path(cfg.population.persona_cache) if cfg.population.persona_cache else exp_dir / "personas.json"
     try:
-        client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed, CallLog(None, None))
+        client = build_client_checked(cfg, cfg.instrument_model, cfg.population.persona_seed,
+                                      CallLog(None, None))  # fmt: skip
         exp_dir.mkdir(parents=True, exist_ok=True)  # only once the client is built
         ps = load_or_generate_personas(
             cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache,
@@ -182,7 +183,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     """Score a finished run with the LLM auditor."""
     from llm_island.audit.auditor import audit_run
     from llm_island.llm.base import CallLog
-    from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client
+    from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
     from llm_island.sim.logging import run_end
 
     rd = Path(run_dir)
@@ -209,7 +210,8 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         if profile not in cfg.models:
             raise ConfigError(f"--model: unknown model profile {profile!r}; known: {sorted(cfg.models)}")
         calls = rd / "audit" / "llm_calls.jsonl"
-        client = build_client(cfg, profile, 0, CallLog(calls, None))  # a setup error leaves audit/ alone
+        # A setup error leaves audit/ alone.
+        client = build_client_checked(cfg, profile, 0, CallLog(calls, None))
         (rd / "audit").mkdir(exist_ok=True)
         calls.unlink(missing_ok=True)
         tokens = cfg.models[profile].structured_max_tokens

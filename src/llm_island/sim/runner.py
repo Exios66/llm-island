@@ -31,9 +31,8 @@ from llm_island.config import (
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
 from llm_island.llm.registry import (
-    CLIENT_SETUP_ERRORS,
-    ClientSetupError,
     build_client,
+    build_client_checked,
     build_clients,
     run_profiles,
 )
@@ -370,8 +369,8 @@ def preflight_clients(configs) -> None:
     `api_key_env` variable would fail every run in turn, each after clearing its directory.
     Building each distinct (name, profile) here first raises that error (one of the registry's
     `CLIENT_SETUP_ERRORS`) while nothing is written; any other error from a client's constructor
-    is raised as a ClientSetupError that names the profile. The clients are thrown away:
-    building one makes no LLM call and logs nothing.
+    is raised as a ClientSetupError that names the profile (`build_client_checked`). The clients
+    are thrown away: building one makes no LLM call and logs nothing.
     """
     seen: set[tuple[str, str]] = set()
     for cfg in configs:
@@ -380,13 +379,7 @@ def preflight_clients(configs) -> None:
             if key in seen:
                 continue
             seen.add(key)
-            try:
-                build_client(cfg, name, 0, CallLog(None, None))
-            except CLIENT_SETUP_ERRORS:
-                raise
-            except Exception as exc:
-                raise ClientSetupError(f"model profile {name!r}: its client could not be built: "
-                                       f"{type(exc).__name__}: {exc}") from exc  # fmt: skip
+            build_client_checked(cfg, name, 0, CallLog(None, None))
 
 
 class ExperimentRuns(list):

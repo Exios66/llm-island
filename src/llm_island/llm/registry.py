@@ -15,8 +15,8 @@ from llm_island.llm.providers import (
     OpenAICompatibleClient,
 )
 
-__all__ = ["CLIENT_SETUP_ERRORS", "ClientSetupError", "MissingAPIKeyError", "build_client", "build_clients",
-           "run_profiles"]  # fmt: skip
+__all__ = ["CLIENT_SETUP_ERRORS", "ClientSetupError", "MissingAPIKeyError", "build_client",
+           "build_client_checked", "build_clients", "run_profiles"]  # fmt: skip
 
 # What building a client raises when the machine is not set up for a profile: its SDK is not
 # installed (ImportError), or a ClientSetupError, such as a MissingAPIKeyError for an unset or
@@ -39,6 +39,20 @@ def build_client(cfg: ExperimentConfig, name: str, seed: int, call_log: CallLog)
     else:
         client = OpenAICompatibleClient(name, profile)
     return call_log.wrap(client)
+
+
+def build_client_checked(cfg: ExperimentConfig, name: str, seed: int, call_log: CallLog) -> LLMClient:
+    """`build_client`, for the commands that build clients before they write anything (`run`'s
+    preflight, `personas`, `audit`): a `CLIENT_SETUP_ERRORS` error passes through, and any other
+    error from the constructor (an SDK's ValueError for a bad setting, say) is raised as a
+    ClientSetupError that names the profile. All of them map to exit code 2."""
+    try:
+        return build_client(cfg, name, seed, call_log)
+    except CLIENT_SETUP_ERRORS:
+        raise
+    except Exception as exc:
+        raise ClientSetupError(f"model profile {name!r}: its client could not be built: "
+                               f"{type(exc).__name__}: {exc}") from exc  # fmt: skip
 
 
 def run_profiles(cfg: ExperimentConfig) -> list[str]:

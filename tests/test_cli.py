@@ -518,3 +518,42 @@ def test_run_ignores_a_profile_no_run_uses(tmp_path, fake_anthropic):
     r = CliRunner().invoke(main, ["run", str(path), "--out", str(tmp_path / "runs")])
     assert r.exit_code == 0, r.output
     assert fake_anthropic == []
+
+
+@pytest.fixture
+def anthropic_raises_value_error(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    def bad(**kw):
+        raise ValueError("bad proxy config")
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=bad))
+
+
+def test_personas_any_client_constructor_error_is_a_setup_error_exit_2(tmp_path, anthropic_raises_value_error):
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["models"]["instruments"] = {"backend": "anthropic", "model": "m"}
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    r = CliRunner().invoke(main, ["personas", str(path), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and r.output.startswith("error: ")
+    assert "'instruments'" in r.output and "ValueError: bad proxy config" in r.output
+    assert not (tmp_path / "runs").exists()
+
+
+def test_audit_any_client_constructor_error_is_a_setup_error_exit_2(tmp_path, anthropic_raises_value_error):
+    run_dir = _mock_run(tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    resolved["models"]["team_b"] = {"backend": "anthropic", "model": "m"}
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    (run_dir / "audit").mkdir()
+    old = run_dir / "audit" / "llm_calls.jsonl"
+    old.write_text('{"old": true}\n')
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--model", "team_b"])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and r.output.startswith("error: ")
+    assert "'team_b'" in r.output and "ValueError: bad proxy config" in r.output
+    assert old.read_text() == '{"old": true}\n'

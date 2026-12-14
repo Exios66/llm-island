@@ -767,13 +767,14 @@ def test_run_experiment_preflight_raises_before_any_run_directory(smoke_dict, tm
 
 
 def test_preflight_wraps_any_constructor_error_naming_the_profile(smoke_dict, monkeypatch):
+    from llm_island.llm import registry
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, ClientSetupError
     from llm_island.sim import runner
 
     def bad(cfg, name, seed, log):
         raise ValueError("bad proxy config")
 
-    monkeypatch.setattr(runner, "build_client", bad)
+    monkeypatch.setattr(registry, "build_client", bad)
     with pytest.raises(ClientSetupError, match=r"model profile 'mock'.*ValueError: bad proxy config") as e:
         runner.preflight_clients([cfg_of(smoke_dict)])
     assert isinstance(e.value, CLIENT_SETUP_ERRORS) and isinstance(e.value.__cause__, ValueError)
@@ -781,11 +782,12 @@ def test_preflight_wraps_any_constructor_error_naming_the_profile(smoke_dict, mo
 
 def test_preflight_builds_each_distinct_profile_once(smoke_dict, monkeypatch):
     from llm_island.config import expand_conditions
+    from llm_island.llm import registry
     from llm_island.sim import runner
 
     built = []
-    real = runner.build_client
-    monkeypatch.setattr(runner, "build_client",
+    real = registry.build_client
+    monkeypatch.setattr(registry, "build_client",
                         lambda cfg, name, seed, log: built.append(name) or real(cfg, name, seed, log))
     smoke_dict["factors"] = {"days": [2, 3], "models.mock.temperature": [0.1, 0.2]}
     conds = expand_conditions(cfg_of(smoke_dict))
