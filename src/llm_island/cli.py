@@ -98,7 +98,12 @@ def _interrupted(exc: KeyboardInterrupt) -> None:
     from llm_island.sim.runner import Terminated, interrupt_error
 
     run_dir = getattr(exc, "run_dir", None)
-    where = f" during run {run_dir}; no further run was started" if run_dir is not None else ""
+    if run_dir is None:  # before any run (or between runs)
+        where = ""
+    elif getattr(exc, "run_started", False):  # its logs were reset; it logged run_end interrupted
+        where = f" during run {run_dir}; no further run was started"
+    else:  # its directory still holds whatever an earlier run left there
+        where = f" before run {run_dir} started logging; no further run was started"
     click.echo(f"{interrupt_error(exc)}{where}", err=True)
     sys.exit(EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT)
 

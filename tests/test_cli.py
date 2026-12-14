@@ -765,9 +765,27 @@ def test_run_ctrl_c_exits_130_naming_the_interrupted_run(tmp_path, monkeypatch):
     r = CliRunner().invoke(main, ["run", str(_long_mock_config(tmp_path)), "--out", str(out)])
     run_dir = out / "smoke_mock" / "default" / "seed_1"
     assert r.exit_code == 130, r.output
-    assert r.stdout == "" and r.stderr.startswith("interrupted (SIGINT)") and str(run_dir) in r.stderr
+    assert r.stdout == "" and r.stderr == f"interrupted (SIGINT) during run {run_dir}; no further run was started\n"
     end = _events(run_dir)[-1]
     assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGINT)"
+    assert not (out / "smoke_mock" / "default" / "seed_2").exists()
+
+
+def test_run_ctrl_c_before_a_run_starts_logging_says_so_and_leaves_its_old_logs(tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    def interrupted(run_dir):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "RunLogger", interrupted)
+    out = tmp_path / "runs"
+    run_dir = out / "smoke_mock" / "default" / "seed_1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "events.jsonl").write_text("an earlier run's log\n")
+    r = CliRunner().invoke(main, ["run", str(_long_mock_config(tmp_path)), "--out", str(out)])
+    assert r.exit_code == 130, r.output
+    assert r.stderr == f"interrupted (SIGINT) before run {run_dir} started logging; no further run was started\n"
+    assert (run_dir / "events.jsonl").read_text() == "an earlier run's log\n"
     assert not (out / "smoke_mock" / "default" / "seed_2").exists()
 
 

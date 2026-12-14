@@ -757,12 +757,45 @@ def test_an_interrupt_logs_an_interrupted_run_end_and_stops_the_experiment(smoke
     with pytest.raises(exc) as info:
         run_experiment(cfg_of(smoke_dict), tmp_path)
     run_dir = tmp_path / "smoke" / "default" / "seed_1"
-    assert info.value.run_dir == run_dir  # for the CLI's message
+    assert info.value.run_dir == run_dir and info.value.run_started is True  # for the CLI's message
     end = events_of(run_dir)[-1]
     ticks = len(events_of(run_dir, "tick"))
     assert ticks >= 1 and end == {"type": "run_end", "reason": "interrupted", "ticks_completed": ticks - 1,
                                   "error": error}
     assert run_end(run_dir) == end
+    assert not (tmp_path / "smoke" / "default" / "seed_2").exists()
+
+
+@pytest.mark.parametrize("step_interrupts", [False, True], ids=["after-the-last-tick", "second-ctrl-c"])
+def test_an_interrupt_while_closing_the_game_master_still_leaves_a_run_end(smoke_dict, tmp_path, monkeypatch,
+                                                                         step_interrupts):
+    """run_end is written and the logger closed before the game master's pool is shut down, so a
+    (second) Ctrl-C while it waits for calls in flight loses no run_end; the interrupt that escapes
+    still names the run."""
+    from llm_island.sim.game_master import GameMaster
+
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    real_step = GameMaster.step
+
+    def step(self, tick):
+        if step_interrupts and tick == 2:
+            raise KeyboardInterrupt
+        return real_step(self, tick)
+
+    def close(self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(GameMaster, "step", step)
+    monkeypatch.setattr(GameMaster, "close", close)
+    with pytest.raises(KeyboardInterrupt) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    assert info.value.run_dir == run_dir and info.value.run_started is True
+    expected = ({"type": "run_end", "reason": "interrupted", "ticks_completed": 2, "error": "interrupted (SIGINT)"}
+                if step_interrupts else {"type": "run_end", "reason": "completed", "ticks_completed": 8})
+    assert events_of(run_dir)[-1] == expected
     assert not (tmp_path / "smoke" / "default" / "seed_2").exists()
 
 
