@@ -906,4 +906,15 @@ def test_analyze_run_of_a_completed_run_is_quiet_and_a_garbage_line_is_an_error(
     events.write_text("{oops\n" + events.read_text())
     r = CliRunner().invoke(main, ["analyze", str(run_dir)])
     assert r.exit_code == 1 and r.stdout == ""
-    assert r.stderr == f"error: {events} line 1: not valid JSON (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))\n"
+    assert r.stderr == (f"error: ValueError: {events} line 1: not valid JSON "
+                        "(Expecting property name enclosed in double quotes: line 1 column 2 (char 1))\n")
+
+
+def test_analyze_run_with_a_record_of_an_odd_shape_is_an_error_not_a_traceback(tmp_path):
+    from conftest import write_run
+
+    run_dir = write_run(tmp_path / "run", end=_COMPLETED,
+                        measures='{"type": "measure", "instrument": "swls", "scores": [1, 2]}\n')
+    r = CliRunner().invoke(main, ["analyze", str(run_dir)])
+    assert r.exit_code == 1 and r.stdout == ""
+    assert r.stderr == "error: AttributeError: 'list' object has no attribute 'items'\n"

@@ -237,8 +237,8 @@ def analyze(path: str) -> None:
     if (p / "events.jsonl").exists():
         try:
             summary = summarize_run(p)
-        except (OSError, ValueError) as e:  # e.g. a line in the middle of a log that does not parse
-            click.echo(f"error: {e}", err=True)
+        except Exception as e:  # noqa: BLE001 - a bad log line, a record of an odd shape: as summary.csv's error
+            click.echo(f"error: {type(e).__name__}: {e}", err=True)
             sys.exit(EXIT_RUN_FAILED)
         problem = _end_problem(run_end(p))
         if problem:
