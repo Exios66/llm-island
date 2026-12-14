@@ -45,9 +45,79 @@ def _stock_set(shock: dict) -> set:
     return set()
 
 
+_RECORD_KEYS = ("resource", "max_take_per_agent_per_day", "proposer_id")  # fixed at the proposal
+_LISTING_REASONS = ("completed", "budget_exhausted")  # run_end reasons a rules_pending goes with
+
+
+def _pending_rules(events: list[dict]) -> tuple[list[str], int]:
+    """Problems with the run's `rules_pending` event(s), and how many rules were checked: each
+    listed rule, and each pending rule a completed or budget_exhausted run failed to list.
+
+    Each listed rule is pending, was proposed (a `rule` event "proposed" before the listing, with
+    the same resource, cap and proposer), and has no "adopted" or "rejected" event. The event is
+    logged at most once, as the line just before run_end, stamped with the day and tick of the
+    last `tick` event. A run whose run_end has reason completed or budget_exhausted lists every
+    rule it left pending (proposed, never resolved). The converse is not required: a rules_pending
+    may precede a run_end with reason error (closing the data logs failed after it) or interrupted
+    (Ctrl-C right after it), so an error or interrupted run is not checked for unlisted rules.
+    """
+    found: list[str] = []
+    proposed: dict = {}  # rule id -> (position, its "proposed" event)
+    resolved: dict = {}  # rule id -> "adopted"/"rejected"
+    for i, e in enumerate(events):
+        if e.get("type") == "rule" and isinstance(e.get("rule_id"), str):
+            if e.get("event") == "proposed":
+                proposed.setdefault(e["rule_id"], (i, e))
+            elif e.get("event") in ("adopted", "rejected"):
+                resolved.setdefault(e["rule_id"], e["event"])
+    at = [i for i, e in enumerate(events) if e.get("type") == "rules_pending"]
+    if len(at) > 1:
+        found.append(f"rules_pending logged {len(at)} times")
+    checked = 0
+    for i in at:
+        e = events[i]
+        nxt = events[i + 1] if i + 1 < len(events) else {}
+        if nxt.get("type") != "run_end":
+            found.append(f"rules_pending (event {i + 1} of the log) is not just before run_end")
+        ticks = [t for t in events[:i] if t.get("type") == "tick"]
+        last = (ticks[-1].get("day"), ticks[-1].get("tick")) if ticks else (None, None)
+        if (e.get("day"), e.get("tick")) != last:
+            found.append(f"rules_pending at day {e.get('day')!r} tick {e.get('tick')!r}, but the last "
+                         f"tick started was day {last[0]!r} tick {last[1]!r}")  # fmt: skip
+        rules = e.get("rules")
+        if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
+            found.append(f"rules_pending without a list of rule records: {snippet(json.dumps(rules))}")
+            continue
+        before = {rid: p for rid, (pos, p) in proposed.items() if pos < i}
+        for r in rules:
+            checked += 1
+            key = r.get("rule_id") if isinstance(r.get("rule_id"), str) else None
+            rid = snippet(str(r.get("rule_id")))
+            if r.get("status") != "pending":
+                found.append(f"rules_pending lists {rid!r} with status {r.get('status')!r}, not 'pending'")
+            if key not in before:
+                found.append(f"rules_pending lists {rid!r}, which was never proposed")
+            elif any(r.get(k) != before[key].get(k) for k in _RECORD_KEYS):
+                found.append(f"rules_pending lists {rid!r} unlike its proposal: "
+                             f"{snippet(json.dumps(r, sort_keys=True))}")  # fmt: skip
+            if key in resolved:
+                found.append(f"rules_pending lists {rid!r}, which was already {resolved[key]}")
+    end = events[-1] if events and events[-1].get("type") == "run_end" else {}
+    if end.get("reason") in _LISTING_REASONS:
+        listed = {r.get("rule_id") for i in at if isinstance(events[i].get("rules"), list)
+                  for r in events[i]["rules"] if isinstance(r, dict) and isinstance(r.get("rule_id"), str)}  # fmt: skip
+        missing = sorted(set(proposed) - set(resolved) - listed)
+        checked += len(missing)
+        if missing:
+            found.append(f"rule(s) {missing} still pending at run_end {end['reason']!r} but not listed "
+                         f"in rules_pending")  # fmt: skip
+    return found, checked
+
+
 @invariant("resources")
 def check_resources(ctx: RunContext) -> list[Violation]:
-    """Stocks stay non-negative, adopted caps hold, and stock is conserved day to day.
+    """Stocks stay non-negative, adopted caps hold, stock is conserved day to day, and the rules
+    a run leaves pending are logged as such.
 
     - Every `state` record's quantity is >= 0.
     - Non-forced takes: an agent's total non-forced take of a resource on a day, up to and
@@ -66,15 +136,17 @@ def check_resources(ctx: RunContext) -> list[Violation]:
       product. Days on which a shock set the resource's stock or parameters
       (resource_scarcity, custom set_param) are skipped.
 
-    A run without any resource record has nothing to check and is unexercised.
+    - Pending rules: the `rules_pending` event, as `_pending_rules` checks it.
+
+    A run without any resource record or pending rule to check is unexercised.
     """
     if ctx.run_dir is None:
         return not_exercised(ctx, "resources")
     records = read_records(ctx.run_dir / "resources.jsonl")
-    if not records:
-        return not_exercised(ctx, "resources")  # no resource, or the run ended before day 1 did
     events = read_records(ctx.run_dir / "events.jsonl")
-    found = []
+    found, pending_checks = _pending_rules(events)
+    if not records and not found and not pending_checks:
+        return not_exercised(ctx, "resources")  # no resource, or the run ended before day 1 did
     states = [r for r in records if r.get("type") == "state"]
     for r in states:
         q = as_number(r.get("quantity"))
@@ -146,4 +218,5 @@ def check_resources(ctx: RunContext) -> list[Violation]:
             prev = row
     tally(ctx, "resources.cap_checks", cap_checks)
     tally(ctx, "resources.conservation_checks", conservation_checks)
+    tally(ctx, "resources.pending_rule_checks", pending_checks)
     return capped("resources", found)

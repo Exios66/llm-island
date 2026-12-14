@@ -360,7 +360,7 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 |---|---|
 | `config.resolved.yaml` | The condition's fully resolved config (used by `audit`) |
 | `personas.json`, `assignment.json`, `structure.json` | Personas; agent -> model/logic/slice; households, workplaces, groups |
-| `events.jsonl` | `run_start`, `tick` (everyone's location), `decision`, `action`, `narration`, `conversation`, `shock` (with `targets`/`controls`), `rule`, `reflection` (ESA end-of-day journal), `parse_failure`, `run_end` (with `reason`: `completed`, `budget_exhausted`, `error` or `interrupted`, and `ticks_completed`; plus `error: "<type>: <message>"` for `error`, and `error: "interrupted (SIGINT)"` or `"interrupted (SIGTERM)"` for `interrupted`) |
+| `events.jsonl` | `run_start`, `tick` (everyone's location), `decision`, `action`, `narration`, `conversation`, `shock` (with `targets`/`controls`), `rule` (`event` `proposed`, `adopted` or `rejected`, with the rule's `rule_id`, `resource`, `max_take_per_agent_per_day`, `proposer_id`, `votes` and `status`), `reflection` (ESA end-of-day journal), `parse_failure`, `rules_pending` (once, just before `run_end`, when a run that `completed` or ran out of budget leaves a rule pending: `day` and `tick` of the last tick started and `rules`, each recorded as in a `rule` event with status `pending`, in the order proposed (`r00`, `r01`, ..., numeric, so `r99` before `r100`); not written when no rule is pending, nor when the run fails or is interrupted before it ends. It is written only on the way to `completed` or `budget_exhausted`, but if closing the data logs then fails, or a Ctrl-C arrives, the `run_end` after it says `error` or `interrupted`), `run_end` (with `reason`: `completed`, `budget_exhausted`, `error` or `interrupted`, and `ticks_completed`; plus `error: "<type>: <message>"` for `error`, and `error: "interrupted (SIGINT)"` or `"interrupted (SIGTERM)"` for `interrupted`) |
 | `measures.jsonl` | Every questionnaire response with item answers and scores; attitude-probe records |
 | `tone.jsonl` | Per-utterance tone label, valence and flags (blame, gossip, exclusion, support offer, rumour ids) |
 | `resources.jsonl` | Ledger of takes/contributions and daily resource state |
@@ -384,10 +384,13 @@ write the new `config.resolved.yaml` and the rest. So a run that dies after that
 deleting those files, has a `run_end` with reason `error` and never leaves old and new files side
 by side. Other files in the directory, and the shared persona cache, are kept.
 
-A run closes `measures.jsonl`, `tone.jsonl` and `resources.jsonl` (and flushes `events.jsonl`)
-before it writes `run_end`: if that fails (a full disk), `run_end` has reason `error` with that
-error, the same text `run` lists for the failed run. `events.jsonl` is closed last; if only that
-fails, `run` prints a `warning:` naming the run and the run's result stands.
+A run that completed or ran out of budget first writes its `rules_pending` event, if it has one;
+if that fails (a full disk), the run ends with reason `error` and that error instead. The run then
+closes `measures.jsonl`, `tone.jsonl` and `resources.jsonl` (and flushes `events.jsonl`) before it
+writes `run_end`: if that fails, `run_end` has reason `error` with that error, the same text `run`
+lists for the failed run (so a `rules_pending` can precede a `run_end` with reason `error`).
+`events.jsonl` is closed last; if only that fails, `run` prints a `warning:` naming the run and the
+run's result stands.
 
 ### Viewer
 
@@ -525,6 +528,31 @@ experiment that stops partway anyway can be resumed with `run --skip-completed`.
 - **Rules.** Proposed caps on a shared resource become known to those present when they are
   proposed or resolved, and then to anyone who shares a place with someone who knows; they are not
   spread by what is said in conversation.
+- **Rule voting.** Only a current member of a resource's scope (everyone for `town`, else the
+  members of that household, workplace or group) may propose a cap on it or vote on a rule about
+  it. Each member is offered `propose_rule` with a cap of 2 per person per day (`PROPOSED_CAP`); an
+  intent naming another finite cap >= 0 is applied as given. Proposing the same cap again is
+  allowed and makes a new rule: ids are `r00`, `r01`, ... in the order proposed. The proposer
+  counts as a yes until they vote again. A member who knows of a pending rule may vote, and vote
+  again while it is pending, which replaces their earlier vote (the options offer a vote only to
+  members not yet in its tally, so never to the proposer; an intent outside the options may still
+  vote). Refusals are checked in this order. A proposal: `invalid_amount` (no cap),
+  `unknown_resource`, `not_eligible` (not a current member), `invalid_amount` (a cap that is not
+  finite or is below 0). A vote: `unknown_rule` (no rule id, or a rule the voter has not heard of,
+  which covers one that does not exist), `missing_vote` (no yes or no), `not_eligible`,
+  `not_pending` (the rule was already adopted or rejected). Once a tick, after conversations, each
+  pending rule is checked against the members of its resource's scope *at that moment*: only their
+  votes count, for the quorum and for the tally, and the rule resolves once at least
+  ceil(members / 2) of them have voted. It is then adopted if yes > no and rejected otherwise, so a
+  tie is rejected. The places are gone through in id order, so the outcome is logged (`rule` event)
+  and announced at the first place, by id, that holds a current member, and only those present
+  there are told (and learn of the rule); while a resource has no member, its rules stay pending.
+  The cap of the rule adopted last on a resource (in adoption order, not proposal order) binds from
+  the next tick, whether or not the agent knows of it (agents are told only the caps they know of):
+  a take that would bring an agent's total of that resource for the day, forced takes included,
+  above the cap is refused `over_cap`; the forced take of a `betrayal` shock ignores it. A rule
+  still pending when the run ends is listed in a `rules_pending` event (see [Outputs](#outputs)).
+  The design spec's "simple majority of voters" was the plan; this is the behaviour.
 - **Taking.** `take` options are offered openly and as secret takes. Taking has no private payoff
   (nobody eats or spends what they take), so resource behaviour is symbolic.
 

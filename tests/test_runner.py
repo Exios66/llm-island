@@ -289,6 +289,114 @@ def test_vote_on_unknown_proposal_refused(smoke_dict, tmp_path):
     assert gm.world.resources.rules[0].votes == {"a00": True}
 
 
+def test_rule_outcome_is_logged_and_told_at_the_first_place_holding_a_member(smoke_dict, tmp_path):
+    """Resolution goes through the places in id order: the first one holding a current member
+    logs the outcome, and only those present there are told."""
+    _no_schedules(smoke_dict)
+    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    agents = gm.world.agents
+    for aid, agent in agents.items():
+        agent.location_id = "cafe" if aid in ("a04", "a05") else "park"
+    res = gm.world.resources
+    rule = res.propose_rule("a00", "food", 2)  # proposed at the park
+    for voter in ("a01", "a02"):
+        res.vote(voter, rule.id, True)  # 3 of 6 town members: quorum
+    gm._resolve_rules(5, 1)
+    logger.close()
+    (ev,) = events_of(tmp_path / "run", "rule")
+    assert (ev["event"], ev["location_id"], ev["tick"]) == ("adopted", "cafe", 5)
+    told = {aid for aid, a in agents.items() if any("(rule r00) was adopted" in o for o in a.pending_observations)}
+    assert told == {"a04", "a05"}
+
+
+def _pending_at_end(evs):
+    """The rules a log leaves pending, as `rules_pending` records them: every proposed rule with no
+    adopted or rejected event, with the proposer's yes and each accepted vote since (the last
+    vote of an agent counts), in the order proposed."""
+    rules = {}
+    for e in evs:
+        if e["type"] == "rule" and e["event"] == "proposed":
+            rules[e["rule_id"]] = {k: e[k] for k in ("rule_id", "resource", "max_take_per_agent_per_day",
+                                                      "proposer_id", "votes", "status")}  # fmt: skip
+        elif e["type"] == "rule":
+            del rules[e["rule_id"]]
+        elif e["type"] == "action" and e["kind"] == "vote" and e["ok"] and e["rule_id"] in rules:
+            rules[e["rule_id"]]["votes"][e["agent_id"]] = e["intent"]["vote"]
+    return [{**r, "votes": dict(sorted(r["votes"].items()))} for r in rules.values()]  # proposal order
+
+
+def _one_day(smoke_dict):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    return smoke_dict
+
+
+@pytest.mark.parametrize("budget", [None, 120], ids=["completed", "budget_exhausted"])
+def test_rules_still_pending_are_logged_just_before_run_end(smoke_dict, tmp_path, budget):
+    smoke_dict = _one_day(smoke_dict)
+    smoke_dict["budget"] = {"max_llm_calls": budget}
+    run_dir, error = run_single_checked(cfg_of(smoke_dict), "default", 1, tmp_path)
+    evs = events_of(run_dir)
+    end, pending = evs[-1], evs[-2]
+    assert error is None and end["reason"] == ("completed" if budget is None else "budget_exhausted")
+    last_tick = events_of(run_dir, "tick")[-1]  # the last tick the run started
+    if budget is not None:
+        assert last_tick["tick"] == end["ticks_completed"] < 7  # ran out part-way through it
+    expected = _pending_at_end(evs)
+    assert len(expected) >= 2 and all(r["status"] == "pending" for r in expected)
+    assert pending == {"type": "rules_pending", "day": last_tick["day"], "tick": last_tick["tick"],
+                       "rules": expected}  # fmt: skip
+    ids = [r["rule_id"] for r in pending["rules"]]
+    proposed = [e["rule_id"] for e in events_of(run_dir, "rule") if e["event"] == "proposed"]
+    assert ids == [rid for rid in proposed if rid in ids]  # the order proposed, which is
+    assert ids == sorted(ids, key=lambda rid: int(rid[1:]))  # numeric id order (r99 before r100)
+    assert len(events_of(run_dir, "rules_pending")) == 1
+
+
+def test_no_rules_pending_event_without_a_pending_rule(smoke_dict, tmp_path):
+    smoke_dict = _one_day(smoke_dict)
+    smoke_dict["resources"] = []  # nothing to propose a rule on
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert events_of(run_dir, "rule") == [] and events_of(run_dir, "rules_pending") == []
+    assert events_of(run_dir)[-1]["reason"] == "completed"
+
+
+@pytest.mark.parametrize("exc", [None, KeyboardInterrupt], ids=["error", "interrupted"])
+def test_no_rules_pending_event_when_the_run_fails_or_is_interrupted(smoke_dict, tmp_path, monkeypatch, exc):
+    smoke_dict = _one_day(smoke_dict)
+    _failing_clients(monkeypatch, fail_seeds={1}, n=20, exc=exc)
+    if exc is None:
+        run_dir, _ = run_single_checked(cfg_of(smoke_dict), "default", 1, tmp_path)
+    else:
+        with pytest.raises(exc):
+            run_single_checked(cfg_of(smoke_dict), "default", 1, tmp_path)
+        run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    evs = events_of(run_dir)
+    assert evs[-1]["reason"] == ("error" if exc is None else "interrupted")
+    assert _pending_at_end(evs)  # a rule was pending when it stopped
+    assert events_of(run_dir, "rules_pending") == []
+
+
+@pytest.mark.parametrize("budget", [None, 120], ids=["completed", "budget_exhausted"])
+def test_a_failure_writing_rules_pending_ends_the_run_in_error(smoke_dict, tmp_path, monkeypatch, budget):
+    smoke_dict = _one_day(smoke_dict)
+    smoke_dict["budget"] = {"max_llm_calls": budget}
+    real = RunLogger.event
+
+    def event(self, record):
+        if record.get("type") == "rules_pending":
+            raise OSError(28, "No space left on device")
+        return real(self, record)
+
+    monkeypatch.setattr(RunLogger, "event", event)
+    run_dir, error = run_single_checked(cfg_of(smoke_dict), "default", 1, tmp_path)
+    end = events_of(run_dir)[-1]
+    assert error == "OSError: [Errno 28] No space left on device"
+    assert end["type"] == "run_end" and end["reason"] == "error" and end["error"] == error
+    assert end["ticks_completed"] == (8 if budget is None else len(events_of(run_dir, "tick")) - 1)
+    assert run_end(run_dir) == end and events_of(run_dir, "rules_pending") == []
+
+
 def test_parse_failure_marker_not_narrated(smoke_dict, tmp_path):
     gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
     gm.world.agents["a00"].client = Garbage()
