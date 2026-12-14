@@ -1037,13 +1037,21 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.noRaycast = a.mesh.raycast !== THREE.InstancedMesh.prototype.raycast;
   const big = VIZ.makeClouds(THREE, 2000);
   out.bigSpan = big.span;
-  // clouds keep clear of the island and its camera orbit, whatever the radius and the time
-  out.zone = [3, 12, 2000].map((r) => {
+  // density: clusters per unit of band length, on the smallest islands and on a huge one
+  out.density = [a.centres(0).length / a.span, big.centres(0).length / big.span];
+  // clouds keep clear of the island and its camera orbit, whatever the radius and the time; the
+  // zone grows with the radius (radius + 30, at least 170) and the band is 130 deep
+  out.zone = [3, 12, 40, 130, 200, 2000].map((r) => {
     const c = VIZ.makeClouds(THREE, r);
-    let least = Infinity;
-    for (let t = 0; t < 3000; t += 37) for (const p of c.centres(t)) least = Math.min(least, Math.hypot(p[0], p[2]));
-    return [least, c.zone, c.span];
+    let least = Infinity, most = 0;
+    for (let t = 0; t < 3000; t += 37) for (const p of c.centres(t)) { least = Math.min(least, Math.abs(p[2])); most = Math.max(most, Math.abs(p[2]), Math.abs(p[0])); }
+    return [r, least, c.zone, c.span, most, c.reach];
   });
+  // the clouds' undersides stay above the camera zoomed all the way out at the default tilt
+  const L = VIZ.CAMERA_LIMITS;
+  out.cameraTop = L.zoomMax * Math.cos(L.polar);
+  out.floor = a.floor;
+  out.lowest = Math.min(...[3, 130, 2000].flatMap((r) => VIZ.makeClouds(THREE, r).centres(0).map((p) => p[1] - 12 / 6)));
   // golden hour: warmer horizon (red over blue) and cloud tint at 07:00 and 19:00 than at noon
   const rb = (hex) => ((hex >> 16) & 255) / Math.max(hex & 255, 1);
   out.warm = [7, 19].map((h) => [rb(VIZ.skyColours(h).horizon), rb(VIZ.skyColours(h).cloud), rb(noon.horizon)]);
@@ -1100,13 +1108,16 @@ def test_sky(tmp_path):
     assert out["time"] == 3.5 and out["timeBad"] == 0
     assert 10 <= out["count"] <= 16
     assert out["deterministic"] and out["sameYZ"] and out["inside"] and out["matrixMoved"] and out["noRaycast"]
-    assert all(45 <= h <= 60 for h in out["heights"]), out["heights"]
+    assert all(56 <= h <= 75 for h in out["heights"]), out["heights"]
+    assert out["lowest"] >= out["floor"] >= out["cameraTop"] + 3, out  # no camera at the default tilt reaches a cloud
     assert all(s == pytest.approx(6.0) for s in out["shift"]), out["shift"]
-    assert out["bigSpan"] <= 1000  # a huge island does not spread the clouds thin
+    small, huge = out["density"]
+    assert out["bigSpan"] > 1000 and huge == pytest.approx(small, rel=0.2), out["density"]  # a huge island does not spread the clouds thin
     assert out["calls"] == 2
-    for least, zone, span in out["zone"]:
-        assert least >= zone >= 150, (least, zone)  # no cluster ever drifts through the camera's orbit
-        assert span <= 1000
+    for r, least, zone, span, most, reach in out["zone"]:
+        assert least >= zone >= 150, (r, least, zone)  # no cluster ever drifts through the camera's orbit
+        assert zone == max(170, r + 30) and reach == zone + 130 and span == 2 * reach, (r, zone, reach, span)  # the zone scales with the radius
+        assert most <= reach + 1e-9, (r, most, reach)
     assert all(h > 1.15 and c > 1.1 and noon_h < 1 for h, c, noon_h in out["warm"]), out["warm"]  # R > B at dusk and dawn; noon stays blue (B > R)
     assert out["daylightFlat"] == [1, 1, 1, True]  # daylight() and exposure are untouched
     st = out["starField"]

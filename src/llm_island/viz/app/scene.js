@@ -7,6 +7,9 @@
   const ISLAND_MESSAGE = "The island cannot be drawn: the run's layout has no valid radius.";
   const ZOOM_MIN = 15;
   const ZOOM_MAX = 200;
+  const DEFAULT_POLAR = 1.31; // 75 degrees from vertical: the horizon about 17% down from the top, the sky a band above it
+  // The camera's reach, for scenery that must keep out of its way (the clouds in sky.js).
+  VIZ.CAMERA_LIMITS = Object.freeze({ zoomMax: ZOOM_MAX, polar: DEFAULT_POLAR });
   const DRAG_SLOP = 5; // CSS px a pointer must move from where it went down before it drags the camera
   const SUN_REACH = 110; // the sun light is placed at most this far from the origin (see setSky)
 
@@ -1145,7 +1148,7 @@
       target: new THREE.Vector3(0, 0, 0),
       distance: Math.min(Math.max(radius * 2.3, ZOOM_MIN), ZOOM_MAX),
       azimuth: Math.PI / 4,
-      polar: 1.31, // 75 degrees from vertical: the horizon about 17% down from the top, the sky a band above it
+      polar: DEFAULT_POLAR,
       update() {
         orbit.distance = Math.min(Math.max(orbit.distance, ZOOM_MIN), ZOOM_MAX);
         orbit.polar = Math.min(Math.max(orbit.polar, 0.12), 1.45);

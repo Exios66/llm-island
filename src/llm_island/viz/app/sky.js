@@ -21,10 +21,16 @@
   const ZENITH_GOLD = 0x6a5aa0; // and a little rose-violet higher up
   const CLOUD_GOLD = 0xffae88;
   const CLOUD_CELL = 12; // a cloud is a flat cluster of CLOUD_CELL x (CLOUD_CELL / 3) x CLOUD_CELL cubes
-  // Clouds drift along x at |z| >= CLOUD_ZONE: never within 150 of the island's centre, so none
-  // passes through the default orbit (the camera sits about 70 out) or fills the view.
-  const CLOUD_ZONE = 170;
-  const CLOUD_REACH = 300; // and no further than this from the centre, in x and z
+  // Clouds drift along x in two bands, zone <= |z| <= zone + CLOUD_DEPTH, where zone =
+  // max(MIN_CLOUD_ZONE, radius + CLOUD_MARGIN): off the island whatever its size, so no cloud
+  // covers the homes. Each band reaches as far along x as it lies out in z, and the number
+  // of clusters grows with that length, so a big island's clouds are as dense as a small one's.
+  const MIN_CLOUD_ZONE = 170;
+  const CLOUD_MARGIN = 30;
+  const CLOUD_DEPTH = 130;
+  const BASE_SPAN = 2 * (MIN_CLOUD_ZONE + CLOUD_DEPTH); // the x span of the smallest islands' bands (600)
+  const CLOUD_RISE = 15; // cluster centres are CLOUD_FLOOR + CLOUD_CELL / 6 + [0, CLOUD_RISE) up
+  const CLOUD_CLEARANCE = 4; // the clouds' undersides stay this far above the highest default camera
   const DOME_RADIUS = 900;
   const SKY_DISC_DISTANCE = 850; // the sun and moon discs sit on the dome, a little inside it
   const CLOUD_SPEED = 0.6; // x units per unit of playback time (one tick)
@@ -119,19 +125,28 @@
     };
   };
 
-  // Seeded flat voxel clouds in one InstancedMesh. centres(time) is each cluster's centre;
-  // clusters drift along +x and wrap over `span`.
+  // The height the clouds' undersides keep above: the camera zoomed all the way out at the default
+  // tilt (about 52) plus CLOUD_CLEARANCE, so that camera never sits inside a cloud.
+  function cloudFloor() {
+    const limits = VIZ.CAMERA_LIMITS || { zoomMax: 200, polar: 1.31 };
+    return Math.ceil(limits.zoomMax * Math.cos(limits.polar) + CLOUD_CLEARANCE);
+  }
+
+  // Seeded flat voxel clouds in one InstancedMesh for an island of `radius`. centres(time) is each
+  // cluster's centre; clusters drift along +x and wrap over `span`.
   VIZ.makeClouds = function (three, radius) {
-    // the clouds' range is the same for every island: far enough out to clear the camera's orbit
-    const ext = CLOUD_REACH;
+    const zone = Math.max(MIN_CLOUD_ZONE, (finite(radius) && radius > 0 ? radius : 0) + CLOUD_MARGIN);
+    const reach = zone + CLOUD_DEPTH; // the furthest a cluster centre is from the island's centre, in x and z
+    const ext = reach;
     const span = 2 * ext;
+    const floor = cloudFloor();
     const rnd = (i, k) => cellHash(i * 31 + k, 7919 + k * 13);
-    const count = 10 + Math.floor(rnd(0, 1) * 7);
+    const count = Math.round((10 + Math.floor(rnd(0, 1) * 7)) * (span / BASE_SPAN));
     const clusters = [];
     const cells = [];
     for (let i = 0; i < count; i++) {
       const side = rnd(i, 4) < 0.5 ? -1 : 1;
-      const c = { x: (rnd(i, 2) - 0.5) * span, y: 45 + rnd(i, 3) * 15, z: side * (CLOUD_ZONE + rnd(i, 7) * (CLOUD_REACH - CLOUD_ZONE)) };
+      const c = { x: (rnd(i, 2) - 0.5) * span, y: floor + CLOUD_CELL / 6 + rnd(i, 3) * CLOUD_RISE, z: side * (zone + rnd(i, 7) * CLOUD_DEPTH) };
       const nx = 3 + Math.floor(rnd(i, 5) * 3);
       const nz = 2 + Math.floor(rnd(i, 6) * 2);
       c.cells = [];
@@ -184,7 +199,7 @@
       if (mesh.visible && applied !== wanted) apply(wanted);
     };
     apply(0);
-    return { mesh, centres, update, sync, span, zone: CLOUD_ZONE };
+    return { mesh, centres, update, sync, span, zone, reach, floor };
   };
 
   // The sky objects: an inside-out vertex-coloured dome (replacing scene.background), sun and
