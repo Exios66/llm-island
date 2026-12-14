@@ -947,3 +947,354 @@ def test_analyze_experiment_reuses_cached_summaries_unless_forced(tmp_path, monk
     calls.clear()
     r = CliRunner().invoke(main, ["analyze", str(exp / "default" / "seed_1")])  # a run: always recomputed
     assert r.exit_code == 0 and calls == ["seed_1"], r.output
+
+
+# --- run --skip-completed ---------------------------------------------------------------------
+
+
+def _two_seed_config(tmp_path, **edits) -> Path:
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["seeds"] = [1, 2]
+    cfg.update(edits)
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+def _run(*args):
+    return CliRunner().invoke(main, ["run", *map(str, args)])
+
+
+def _run_dirs(out: Path) -> tuple[Path, Path]:
+    return out / "t" / "default" / "seed_1", out / "t" / "default" / "seed_2"
+
+
+def test_skip_completed_leaves_a_completed_run_untouched_and_reruns_an_interrupted_one(tmp_path):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, cut = _run_dirs(out)
+    _set_run_end(cut, {"type": "run_end", "reason": "interrupted", "ticks_completed": 2,
+                       "error": "interrupted (SIGINT)"})  # fmt: skip
+    before = _snapshot(done)
+    time.sleep(0.01)  # a rewrite would show in the mtimes
+    r = _run(path, "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(cut)]
+    assert r.stderr == "skipped 1 completed run(s)\n"
+    assert _snapshot(done) == before
+    assert json.loads((cut / "events.jsonl").read_text().splitlines()[-1])["reason"] == "completed"
+    r = _run(path, "--out", out, "--skip-completed")  # now both completed: nothing runs
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", f"skipped (completed): {cut}"]
+    assert r.stderr == "skipped 2 completed run(s)\n"
+    assert _snapshot(done) == before
+
+
+@pytest.mark.parametrize("damage", ["interrupted", "budget_exhausted", "error", "no run_end", "cut short",
+                                    "no events", "no directory"])
+def test_skip_completed_reruns_a_run_that_did_not_complete(tmp_path, damage):
+    import shutil
+
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    if damage in ("interrupted", "budget_exhausted", "error"):
+        _set_run_end(other, {"type": "run_end", "reason": damage, "ticks_completed": 1,
+                             "error": "boom" if damage == "error" else None})  # fmt: skip
+    elif damage == "no run_end":
+        _set_run_end(other, None)
+    elif damage == "cut short":
+        _set_run_end(other, {"type": "run_end", "reason": "completed", "ticks_completed": 8}, cut=True)
+    elif damage == "no events":
+        (other / "events.jsonl").unlink()
+    else:
+        shutil.rmtree(other)
+    r = _run(path, "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(other)]
+    assert r.stderr == "skipped 1 completed run(s)\n"
+    assert json.loads((other / "events.jsonl").read_text().splitlines()[-1])["reason"] == "completed"
+
+
+@pytest.mark.parametrize("edit", [{"days": 2}, {"conversation": {"max_turns": 3}},
+                                  {"models": {"agents": {"backend": "mock", "temperature": 0.2},
+                                              "instruments": {"backend": "mock"}}}],
+                         ids=["days", "conversation", "model-profile"])
+def test_skip_completed_reruns_a_completed_run_whose_config_changed(tmp_path, edit):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, _ = _run_dirs(out)
+    edited = _two_seed_config(tmp_path, **edit)  # the same run directories, another config
+    old_config = (done / "config.resolved.yaml").read_text()
+    r = _run(edited, "--out", out, "--skip-completed", "--seed", "1")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [str(done)]
+    assert r.stderr == f"note: {done} completed with a different config; running it again\n"
+    assert (done / "config.resolved.yaml").read_text() != old_config
+
+
+@pytest.mark.parametrize("runtime", [{"concurrency": 4}, {"retry": {"attempts": 3, "retry_after_max_s": 10}},
+                                     {"concurrency": 2, "retry": {"base_s": 1.0, "cap_s": 1.0}}],
+                         ids=["concurrency", "retry", "both"])
+def test_skip_completed_skips_a_completed_run_whose_runtime_settings_differ(tmp_path, runtime):
+    """runtime (concurrency, retry) changes only wall time and llm_calls line order, never what
+    a completed run wrote, so it is left out of the comparison."""
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    before = _snapshot(out / "t" / "default")
+    r = _run(_two_seed_config(tmp_path, runtime=runtime), "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", f"skipped (completed): {other}"]
+    assert r.stderr == "skipped 2 completed run(s)\n"
+    assert _snapshot(out / "t" / "default") == before
+
+
+@pytest.mark.parametrize("drop", ["retry", "runtime"])
+def test_skip_completed_skips_a_run_saved_before_runtime_retry_existed(tmp_path, drop):
+    """A saved config lacking a field added since (here runtime.retry, or the whole runtime block)
+    is read with today's defaults, so a run made before the update is still skipped."""
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out, "--seed", "1").exit_code == 0
+    done, _ = _run_dirs(out)
+    saved = yaml.safe_load((done / "config.resolved.yaml").read_text())
+    if drop == "retry":
+        del saved["runtime"]["retry"]
+    else:
+        del saved["runtime"]
+    (done / "config.resolved.yaml").write_text(yaml.safe_dump(saved, sort_keys=True))
+    before = _snapshot(done)
+    r = _run(path, "--out", out, "--skip-completed", "--seed", "1")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}"]
+    assert _snapshot(done) == before
+
+
+@pytest.mark.parametrize("damage", ["missing", "not yaml", "not a mapping", "no longer valid", "unknown key"])
+def test_skip_completed_reruns_a_completed_run_whose_saved_config_cannot_be_used(tmp_path, damage):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out, "--seed", "1").exit_code == 0
+    done, _ = _run_dirs(out)
+    saved_path = done / "config.resolved.yaml"
+    saved = yaml.safe_load(saved_path.read_text())
+    if damage == "missing":
+        saved_path.unlink()
+    elif damage == "not yaml":
+        saved_path.write_text("days: [unclosed\n")
+    elif damage == "not a mapping":
+        saved_path.write_text("- 1\n- 2\n")
+    else:
+        saved.update(days=0) if damage == "no longer valid" else saved.update(dayz=1)
+        saved_path.write_text(yaml.safe_dump(saved, sort_keys=True))
+    r = _run(path, "--out", out, "--skip-completed", "--seed", "1")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [str(done)]
+    assert r.stderr == (f"note: {done} completed but its config.resolved.yaml is missing, unreadable or no "
+                        "longer valid; running it again\n")
+    assert yaml.safe_load(saved_path.read_text())["days"] == 1
+
+
+def test_skip_completed_ignores_the_seeds_list(tmp_path):
+    """`seeds` is left out of the comparison: adding a seed to the config does not rerun finished seeds."""
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    before = _snapshot(out / "t" / "default")
+    more = _two_seed_config(tmp_path, seeds=[1, 2, 3])
+    r = _run(more, "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output
+    third = out / "t" / "default" / "seed_3"
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", f"skipped (completed): {other}", str(third)]
+    assert {k: v for k, v in _snapshot(out / "t" / "default").items() if not k.startswith("seed_3")} == before
+
+
+def test_without_skip_completed_a_completed_run_is_run_again(tmp_path):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    before = _snapshot(done)
+    time.sleep(0.01)
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [str(done), str(other)] and r.stderr == ""
+    after = _snapshot(done)
+    assert after.keys() == before.keys()
+    assert all(after[k][1] != before[k][1] for k in ("events.jsonl", "config.resolved.yaml"))
+
+
+def _completed_as(run_dir: Path, cfg: dict) -> None:
+    """Make `run_dir` (a completed run) look like a completed run of `cfg`: its saved config is
+    the one a run of `cfg` would write."""
+    from llm_island.config import ExperimentConfig
+
+    (run_dir / "config.resolved.yaml").write_text(
+        yaml.safe_dump(ExperimentConfig.model_validate(cfg).model_dump(mode="json"), sort_keys=True))
+
+
+def test_skip_completed_builds_no_client_when_every_run_is_skipped(tmp_path, no_anthropic, monkeypatch):
+    monkeypatch.delenv("TEAM_B_KEY", raising=False)
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    remote = yaml.safe_load(path.read_text())
+    remote["models"]["agents"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+    remote_path = tmp_path / "remote.yaml"
+    remote_path.write_text(yaml.safe_dump(remote))
+    done, other = _run_dirs(out)
+    _completed_as(done, remote)
+    _completed_as(other, remote)
+    before = _snapshot(out)
+    r = _run(remote_path, "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output  # no SDK and no key needed: nothing runs
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", f"skipped (completed): {other}"]
+    assert r.stderr == "skipped 2 completed run(s)\n"
+    assert _snapshot(out) == before
+    r = _run(remote_path, "--out", out, "--skip-completed", "--dry-run")
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["experiment"]["runs"] == 0
+    # A run that would execute still needs its client, checked before anything is touched.
+    _set_run_end(other, {"type": "run_end", "reason": "interrupted", "ticks_completed": 0})
+    before = _snapshot(out)
+    r = _run(remote_path, "--out", out, "--skip-completed")
+    assert r.exit_code == 2 and "anthropic SDK is required" in r.output
+    assert _snapshot(out) == before
+    r = _run(remote_path, "--out", out)  # without the flag: the preflight covers every run, as before
+    assert r.exit_code == 2 and _snapshot(out) == before
+
+
+def test_dry_run_skip_completed_estimates_only_the_runs_that_would_execute(tmp_path):
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["seeds"] = [1, 2]
+    cfg["factors"] = {"days": [1, 2]}
+    path = tmp_path / "f.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "runs"
+    full = json.loads(_run(path, "--out", out, "--dry-run").stdout)
+    assert _run(path, "--out", out, "--condition", "days=1").exit_code == 0
+    assert _run(path, "--out", out, "--condition", "days=2", "--seed", "1").exit_code == 0
+    before = _snapshot(out)
+    r = _run(path, "--out", out, "--dry-run", "--skip-completed")
+    assert r.exit_code == 0, r.output
+    est = json.loads(r.stdout)
+    exp = out / "t"
+    assert r.stderr == (f"skipped (completed): {exp / 'days=1' / 'seed_1'}\n"
+                        f"skipped (completed): {exp / 'days=1' / 'seed_2'}\n"
+                        f"skipped (completed): {exp / 'days=2' / 'seed_1'}\n"
+                        "skipped 3 completed run(s)\n")  # fmt: skip
+    assert est["days=1"]["runs"] == est["days=1"]["total"] == 0
+    assert est["days=2"]["runs"] == 1 and est["experiment"]["runs"] == 1
+    per_run = {k: v // 2 for k, v in full["days=2"].items() if k not in ("personas", "total")}
+    assert {k: v for k, v in est["days=2"].items() if k not in ("personas", "total")} == per_run
+    assert est["experiment"]["total"] == est["days=2"]["total"]
+    assert _snapshot(out) == before  # a dry run writes nothing
+    plain = json.loads(_run(path, "--out", out, "--dry-run").stdout)
+    assert plain == full  # without the flag, the estimate is as before
+
+
+# --- one notion of "the same config": --skip-completed and analyze's config_sha ----------------
+
+
+def _analyze_stderr(exp: Path) -> str:
+    r = CliRunner().invoke(main, ["analyze", str(exp)])
+    assert r.exit_code == 0, r.output
+    return r.stderr
+
+
+def _shas(exp: Path) -> list[str]:
+    import csv
+
+    with (exp / "summary.csv").open() as fh:
+        return [row["config_sha"] for row in csv.DictReader(fh)]
+
+
+def test_analyze_does_not_call_runs_kept_after_a_runtime_only_change_stale(tmp_path):
+    """Reviewer's repro 1: seed_2 resumed with runtime.concurrency 2 (seed_1 kept by
+    --skip-completed): one config for analyze too, as for the skip check."""
+    out = tmp_path / "runs"
+    assert _run(_two_seed_config(tmp_path), "--out", out, "--seed", "1").exit_code == 0
+    r = _run(_two_seed_config(tmp_path, runtime={"concurrency": 2, "retry": {"attempts": 3}}), "--out", out,
+             "--skip-completed")
+    assert r.exit_code == 0 and r.stderr == "skipped 1 completed run(s)\n", r.output
+    assert _analyze_stderr(out / "t") == ""
+    first, second = _shas(out / "t")
+    assert first == second and re.fullmatch(r"[0-9a-f]{12}", first)
+
+
+def test_analyze_does_not_call_a_run_saved_before_runtime_retry_stale(tmp_path):
+    """Reviewer's repro 2: seed_1's config.resolved.yaml was written before runtime.retry
+    existed; it is read with today's defaults, so it is the same config as seed_2's."""
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, _ = _run_dirs(out)
+    saved = yaml.safe_load((done / "config.resolved.yaml").read_text())
+    del saved["runtime"]["retry"]
+    (done / "config.resolved.yaml").write_text(yaml.safe_dump(saved, sort_keys=True))
+    assert _analyze_stderr(out / "t") == ""
+    assert len(set(_shas(out / "t"))) == 1
+
+
+def test_analyze_still_warns_about_a_real_config_edit(tmp_path):
+    out = tmp_path / "runs"
+    assert _run(_two_seed_config(tmp_path), "--out", out, "--seed", "1").exit_code == 0
+    r = _run(_two_seed_config(tmp_path, days=2), "--out", out, "--seed", "2", "--skip-completed")
+    assert r.exit_code == 0, r.output
+    stderr = _analyze_stderr(out / "t")
+    first, second = _shas(out / "t")
+    assert first != second
+    assert stderr.startswith("warning: condition default has runs from 2 different configs (config_sha ")
+    assert first in stderr and second in stderr and stderr.endswith("); rerun or move the stale runs\n")
+
+
+def test_config_sha_fallbacks(tmp_path):
+    """Missing or not YAML: empty. Parses but no longer validates: the digest of the file as
+    written without `seeds` (as before), so stale detection between such runs still works."""
+    import hashlib
+
+    from llm_island.analysis.summary import config_sha
+
+    out = tmp_path / "runs"
+    assert _run(_two_seed_config(tmp_path), "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    valid = config_sha(done)
+    assert valid == config_sha(other) and re.fullmatch(r"[0-9a-f]{12}", valid)
+    (other / "config.resolved.yaml").write_text("{unclosed")
+    assert config_sha(other) == ""
+    (other / "config.resolved.yaml").unlink()
+    assert config_sha(other) == ""
+    saved = yaml.safe_load((done / "config.resolved.yaml").read_text())
+    for invalid in ({**saved, "days": 0}, {**saved, "dayz": 1}, {"name": "t", "seeds": [1], "days": 1}):
+        (other / "config.resolved.yaml").write_text(yaml.safe_dump(invalid, sort_keys=True))
+        written = json.dumps({k: v for k, v in invalid.items() if k != "seeds"}, sort_keys=True,
+                             separators=(",", ":"))  # fmt: skip
+        assert config_sha(other) == hashlib.sha256(written.encode()).hexdigest()[:12] != valid
+    as_seeds = {"name": "t", "seeds": [2], "days": 1}
+    (done / "config.resolved.yaml").write_text(yaml.safe_dump(as_seeds))
+    assert config_sha(done) == config_sha(other)  # seeds still left out
+    (done / "config.resolved.yaml").write_text(yaml.safe_dump({**as_seeds, "runtime": {"concurrency": 2}}))
+    assert config_sha(done) != config_sha(other)  # as written: runtime is part of it
+
+
+def test_skip_check_and_config_sha_share_one_function(tmp_path, monkeypatch):
+    """The skip check and config_sha are one notion of the same config: both call
+    config.config_identity, so they cannot drift apart."""
+    from llm_island import config as config_module
+    from llm_island.analysis import summary
+    from llm_island.sim import runner
+
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out, "--seed", "1").exit_code == 0
+    done, _ = _run_dirs(out)
+    seen = []
+    real = config_module.config_identity
+
+    def spy(data):
+        seen.append(1)
+        return real(data)
+
+    monkeypatch.setattr(config_module, "config_identity", spy)
+    summary.config_sha(done)
+    assert seen
+    seen.clear()
+    runner.plan_runs(load_config(path), out, seeds=[1], skip_completed=True)
+    assert len(seen) == 2  # the current config and the saved one

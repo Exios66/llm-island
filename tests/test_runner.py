@@ -1595,3 +1595,61 @@ def test_api_seeds_are_checked_like_the_configs(tmp_path, smoke_dict, call, seed
         else:
             estimate_calls(cfg, out_dir=tmp_path / "runs", seeds=seeds)
     assert not (tmp_path / "runs").exists()
+
+
+# --- an interrupted concurrent run does not wait out its retries ------------------------------
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGINT delivered with os.kill")
+def test_ctrl_c_during_a_concurrent_runs_retry_waits_stops_promptly(smoke_dict, tmp_path, monkeypatch):
+    """With runtime.concurrency > 1 the decisions' provider calls wait to retry on worker threads
+    (here a 429 asking for 300 s). Ctrl-C reaches the main thread; GameMaster.close() makes those
+    waits give up, so the run logs its interrupted run_end and returns at once instead of after
+    the retries (up to (attempts-1) x retry_after_max_s)."""
+    import signal
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    from llm_island.sim.runner import run_single_checked
+
+    class RateLimitError(Exception):
+        def __init__(self):
+            super().__init__("Error code: 429")
+            self.status_code = 429
+            self.response = SimpleNamespace(status_code=429, headers={"retry-after": "300"})
+
+    waiting = threading.Event()
+    calls = []
+
+    def create(**kw):
+        calls.append(1)
+        if len(calls) >= 2:
+            waiting.set()  # two decisions are under way on the pool
+        raise RateLimitError()
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(
+        Anthropic=lambda **kw: SimpleNamespace(messages=SimpleNamespace(create=create))))
+    smoke_dict["models"]["remote"] = {"backend": "anthropic", "model": "m"}
+    for s in smoke_dict["population"]["mix"]:
+        s["model"] = "remote"
+    smoke_dict["runtime"] = {"concurrency": 2}
+    cfg = cfg_of(smoke_dict)
+    sent = {}
+
+    def interrupt():
+        if waiting.wait(30):
+            time.sleep(0.2)  # the workers are in their 300 s waits
+            sent["at"] = time.perf_counter()
+            os.kill(os.getpid(), signal.SIGINT)
+
+    timer = threading.Thread(target=interrupt, daemon=True)
+    timer.start()
+    with pytest.raises(KeyboardInterrupt):
+        run_single_checked(cfg, "default", 1, tmp_path)
+    elapsed = time.perf_counter() - sent["at"]
+    timer.join(5)
+    assert elapsed < 2, elapsed
+    end = run_end(tmp_path / "smoke" / "default" / "seed_1")
+    assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGINT)"
+    assert [t for t in threading.enumerate() if t.name.startswith("llm")] == []  # the pool is gone

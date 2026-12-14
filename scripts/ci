@@ -222,12 +222,19 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 # its spread. PR #55 (analysis identical across processes): against staging 03141c7 in the same hour
 # (5 runs each, alternating), test_analysis.py went from 3.3 to 4.6 s (medians; its new test runs
 # three analysing processes at once, 1.1-1.4 s), so its entry carries the same rise (3.1 to 4.4);
-# test_runner.py moved by less than its spread.
+# test_runner.py moved by less than its spread. PR #56 (retry policy, run --skip-completed): against
+# staging b616293 in the same hour (9 runs each, alternating in threes), test_cli.py went from 8.9 to
+# 9.9 s (medians; its --skip-completed tests run small experiments twice), so its entry carries the
+# same rise (9.9 to 10.9); test_llm.py, test_config.py and test_chaos_model.py moved by less than their spread.
+# After its review (config_sha as the skip check, retry waits that stop): against staging b616293 in
+# the same hour (6 runs each, alternating in threes), test_cli.py went from 8.6 to 10.1 s and
+# test_runner.py from 3.7 to 4.3 s (medians), so those entries carry the same rises (9.9 to 11.5,
+# 3.3 to 3.9); test_llm.py rose 0.15 s.
 FILE_SECONDS = {
-    "tests/test_chaos_runner.py": 14.2, "tests/test_viz_browser.py": 11.5, "tests/test_cli.py": 9.9,
+    "tests/test_chaos_runner.py": 14.2, "tests/test_viz_browser.py": 11.5, "tests/test_cli.py": 11.5,
     "tests/test_chaos.py": 8.5, "tests/test_ci_script.py": 7.3, "tests/test_check_pr_body.py": 5.6,
     "tests/test_viz_build.py": 5.5, "tests/test_chaos_invariants.py": 4.7, "tests/test_viz_digest.py": 4.5,
-    "tests/test_chaos_stats.py": 4.2, "tests/test_runner.py": 3.3, "tests/test_persona_memory.py": 1.7,
+    "tests/test_chaos_stats.py": 4.2, "tests/test_runner.py": 3.9, "tests/test_persona_memory.py": 1.7,
     "tests/test_viz_layout.py": 1.6, "tests/test_analysis.py": 4.4, "tests/test_chaos_scenario.py": 1.4,
     "tests/test_audit.py": 1.2, "tests/test_chaos_model.py": 0.7, "tests/test_config.py": 0.1,
     "tests/test_conversation.py": 0.1, "tests/test_instruments.py": 0.1, "tests/test_llm.py": 0.1,

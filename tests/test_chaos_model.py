@@ -4,11 +4,15 @@ import threading
 import pytest
 
 from llm_island.chaos import CANARY_RE, MODES
-from llm_island.chaos.model import ChaosLLM, ChaosPermanentError, ChaosTransientError
+from llm_island.chaos.model import (
+    CHAOS_RETRY,
+    ChaosLLM,
+    ChaosPermanentError,
+    ChaosTransientError,
+)
 from llm_island.config import ChaosSettings, ConfigError, ExperimentConfig
 from llm_island.llm.base import CallLog, _extract_object
 from llm_island.llm.mock import MockLLM
-from llm_island.llm.providers import ATTEMPTS
 from llm_island.llm.registry import build_client
 
 PROMPT = "Options:\n- option: {\"kind\":\"rest\"}\n- option: {\"kind\":\"take\"}\n"
@@ -282,7 +286,27 @@ def test_transient_retried_then_gives_up(monkeypatch):
     seen = _spy_attempts(chaos, monkeypatch)
     with pytest.raises(ChaosTransientError):
         chaos.complete("p", purpose="intent")
-    assert seen == list(range(ATTEMPTS))  # retried, never permanent
+    assert seen == list(range(CHAOS_RETRY.attempts))  # retried, never permanent
+
+
+def test_chaos_retry_is_pinned_to_the_legacy_five_attempts_whatever_the_config(smoke_dict, monkeypatch):
+    """Chaos scenario outcomes depend on how many injected transient errors a call absorbs, so
+    the chaos backend keeps the five attempts provider clients had before runtime.retry, never
+    the provider default (8) or the config's runtime.retry, and never sleeps."""
+    import time
+
+    from llm_island.config import RetryPolicy
+
+    assert CHAOS_RETRY == RetryPolicy(attempts=5)
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("a chaos retry slept"))
+    for runtime in ({}, {"retry": {"attempts": 2}}, {"retry": {"attempts": 12}}):
+        smoke_dict["models"]["c"] = {"backend": "chaos", "chaos": {"rate": 1.0, "modes": {"provider_error": 1}}}
+        smoke_dict["runtime"] = runtime
+        cfg = ExperimentConfig.model_validate(smoke_dict)
+        client = build_client(cfg, "c", 7, CallLog(None, None))
+        with pytest.raises(ChaosTransientError) as e:
+            client.complete("p", purpose="intent")
+        assert len(e.value.retried_errors) == 4  # five attempts: four absorbed, the fifth raised
 
 
 def test_transient_retried_then_ok():
@@ -335,9 +359,9 @@ def test_registry_builds_chaos(smoke_dict, tmp_path):
 def _absorbed_prompt(chaos, purpose="intent"):
     """A prompt whose call draws provider_error at least once and then succeeds."""
     for p in _prompts(200):
-        draws = [chaos.mode_for(purpose, p, a) for a in range(ATTEMPTS)]
+        draws = [chaos.mode_for(purpose, p, a) for a in range(CHAOS_RETRY.attempts)]
         k = next((a for a, m in enumerate(draws) if m != "provider_error"), None)
-        if k:  # 1..ATTEMPTS-1 failures, then an answer
+        if k:  # 1..CHAOS_RETRY.attempts-1 failures, then an answer
             return p, k
     pytest.fail("no prompt with an absorbed transient error")
 
@@ -371,9 +395,9 @@ def test_failed_call_reports_the_errors_it_absorbed(tmp_path):
     with pytest.raises(ChaosTransientError) as e:
         CallLog(path, None).wrap(chaos).complete("p", purpose="intent")
     transient = "ChaosTransientError: chaos: transient provider error"
-    assert e.value.retried_errors == (transient,) * (ATTEMPTS - 1)
+    assert e.value.retried_errors == (transient,) * (CHAOS_RETRY.attempts - 1)
     [rec] = [json.loads(line) for line in path.read_text().splitlines()]
-    assert rec["error"] == transient and rec["retried_errors"] == [transient] * (ATTEMPTS - 1)
+    assert rec["error"] == transient and rec["retried_errors"] == [transient] * (CHAOS_RETRY.attempts - 1)
 
 
 def test_permanent_error_after_transient_ones_reports_them():

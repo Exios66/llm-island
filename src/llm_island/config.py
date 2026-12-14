@@ -415,15 +415,72 @@ class Budget(_Strict):
     max_llm_calls: int | None = None
 
 
+MAX_RETRY_ATTEMPTS = 100
+MAX_RETRY_SECONDS = 86400  # a day: the most any one retry wait setting may be
+
+
+class RetryPolicy(_Strict):
+    """How a provider client (`anthropic`, `openai_compatible`) retries transient errors.
+
+    A call is tried up to `attempts` times in all. Before retry k (0-based) it waits
+    min(`cap_s`, `base_s` * 2**k) times a jitter in [0.5, 1), or longer when the provider asked
+    for longer (Retry-After), but never more than `retry_after_max_s` for that. The defaults wait
+    2+4+8+16+32+60+60 s at most, about 3 minutes (2.3 on average), before the call fails; with
+    Retry-After a call can stall up to (attempts - 1) x max(cap_s, retry_after_max_s), 35 minutes
+    by default. `attempts` is at most 100 and each seconds field at most 86400 (a day).
+    """
+
+    attempts: int = 8
+    base_s: float = 2.0
+    cap_s: float = 60.0
+    retry_after_max_s: float = 300.0
+
+    @field_validator("attempts")
+    @classmethod
+    def _attempts_in_range(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError(f"must be >= 1, got {value}")
+        if value > MAX_RETRY_ATTEMPTS:
+            raise ValueError(f"must be <= {MAX_RETRY_ATTEMPTS}, got {value}")
+        return value
+
+    @field_validator("base_s")
+    @classmethod
+    def _positive(cls, value: float) -> float:
+        if not (math.isfinite(value) and 0 < value <= MAX_RETRY_SECONDS):
+            raise ValueError(f"must be a finite number > 0 and <= {MAX_RETRY_SECONDS}, got {value!r}")
+        return value
+
+    @field_validator("cap_s")
+    @classmethod
+    def _not_below_base(cls, value: float, info: ValidationInfo) -> float:
+        base = info.data.get("base_s")  # absent if base_s itself was refused
+        if base is not None and not value >= base:
+            raise ValueError(f"must be >= base_s ({base}), got {value!r}")
+        if not value <= MAX_RETRY_SECONDS:
+            raise ValueError(f"must be <= {MAX_RETRY_SECONDS}, got {value!r}")
+        return value
+
+    @field_validator("retry_after_max_s")
+    @classmethod
+    def _non_negative(cls, value: float) -> float:
+        if not (math.isfinite(value) and 0 <= value <= MAX_RETRY_SECONDS):
+            raise ValueError(f"must be a finite number >= 0 and <= {MAX_RETRY_SECONDS}, got {value!r}")
+        return value
+
+
 class RuntimeConfig(_Strict):
     """How a run executes; never changes what is simulated.
 
     `concurrency` > 1 runs the independent LLM calls of a step (agents' decisions,
     per-location narrations, questionnaires) on that many threads; results are applied
     and logged in the sequential order, so events and measures are unchanged.
+
+    `retry` is the provider clients' retry policy (`RetryPolicy`).
     """
 
     concurrency: int = 1
+    retry: RetryPolicy = RetryPolicy()
 
     @model_validator(mode="after")
     def _check(self) -> RuntimeConfig:
@@ -593,6 +650,74 @@ def load_config(path: str | Path) -> ExperimentConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"config {path} must be a YAML mapping")
     return ExperimentConfig.model_validate(raw)
+
+
+# --- the same config ---------------------------------------------------------
+
+# Left out when two runs' configs are compared (`config_identity`): `seeds` (one config, many
+# runs; `--seed` replaces the seeds run) and `runtime` (concurrency and retry change only the wall
+# time and the line order of llm_calls.jsonl, never what a completed run wrote).
+IDENTITY_IGNORED_KEYS = ("seeds", "runtime")
+# What was left out before configs were read with today's defaults: the fallback for a saved
+# config that no longer validates.
+WRITTEN_IGNORED_KEYS = ("seeds",)
+
+
+@dataclass(frozen=True)
+class ConfigIdentity:
+    """Which config a run was made with: `digest` (SHA-256 hex) and whether it was `valid`."""
+
+    digest: str
+    valid: bool
+
+
+def _json_digest(data: dict, ignored: tuple[str, ...]) -> str:
+    text = json.dumps({k: v for k, v in data.items() if k not in ignored}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def resolved_config_yaml(cfg: ExperimentConfig) -> str:
+    """The text of the config.resolved.yaml a run of `cfg` writes."""
+    return yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True)
+
+
+def config_identity(data: Any) -> ConfigIdentity | None:
+    """The one notion of "the same config", for `run --skip-completed` and analyze's `config_sha`.
+
+    `data` is a config as read from a config.resolved.yaml. If it validates (as `load_config`
+    validates), its resolved form, every field added since it was written taking today's default,
+    is digested as sorted-key compact JSON (1, 1.0 and true stay distinct) without
+    `IDENTITY_IGNORED_KEYS`; `valid` is True. If it no longer validates, the mapping as written is
+    digested without `seeds` only, so runs saved with different such configs still differ;
+    `valid` is False. None if `data` is not a mapping or cannot be written as JSON.
+    """
+    if not isinstance(data, dict):
+        return None
+    try:
+        cfg = ExperimentConfig.model_validate(data)
+    except (ConfigError, ValueError, TypeError, RecursionError):
+        try:
+            return ConfigIdentity(_json_digest(data, WRITTEN_IGNORED_KEYS), False)
+        except (ValueError, TypeError, RecursionError):
+            return None
+    return ConfigIdentity(_json_digest(cfg.model_dump(mode="json"), IDENTITY_IGNORED_KEYS), True)
+
+
+def current_config_identity(cfg: ExperimentConfig) -> ConfigIdentity:
+    """`config_identity` of the config.resolved.yaml a run of `cfg` would write, read back."""
+    identity = config_identity(yaml.safe_load(resolved_config_yaml(cfg)))
+    assert identity is not None and identity.valid, "a run's own config must validate"
+    return identity
+
+
+def saved_config_identity(run_dir: str | Path) -> ConfigIdentity | None:
+    """`config_identity` of the run's config.resolved.yaml; None if it is missing or unreadable
+    (not YAML, or not a mapping)."""
+    try:
+        data = yaml.safe_load((Path(run_dir) / "config.resolved.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return None
+    return config_identity(data)
 
 
 # --- factorial expansion -----------------------------------------------------

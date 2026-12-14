@@ -171,3 +171,4 @@ def run_end(run_dir: Path) -> dict | None:
     except ValueError:
         return None
     return record if isinstance(record, dict) and record.get("type") == "run_end" else None
+
