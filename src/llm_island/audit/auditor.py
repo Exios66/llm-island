@@ -50,6 +50,31 @@ def band_for(score: float | None) -> str | None:
     return None
 
 
+def run_end(run_dir: Path) -> dict | None:
+    """The run's `run_end` event: the last line of its events.jsonl, if that is one.
+
+    None when there is no such file, or its last line is not a complete `run_end` record (the
+    run is still going, or was killed, possibly mid-write, which leaves a last line that does not
+    parse). Reads only the end of the file.
+    """
+    path = Path(run_dir) / "events.jsonl"
+    try:
+        with path.open("rb") as fh:
+            tail, pos = b"", fh.seek(0, 2)
+            while pos > 0 and b"\n" not in tail.rstrip(b"\n"):
+                step = min(65536, pos)
+                pos -= step
+                fh.seek(pos)
+                tail = fh.read(step) + tail
+    except OSError:
+        return None
+    try:
+        record = json.loads(tail.rstrip(b"\n").rsplit(b"\n", 1)[-1])
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) and record.get("type") == "run_end" else None
+
+
 def _names(run_dir: Path) -> dict[str, str]:
     try:
         return {p["id"]: p["name"] for p in json.loads((run_dir / "personas.json").read_text())}

@@ -176,9 +176,11 @@ def analyze(path: str) -> None:
 @click.argument("run_dir", type=click.Path(exists=True, file_okay=False))
 @click.option("--model", default=None, help="Model profile from the run's config (default: its instrument_model).")
 @click.option("--sample-agents", default=10, show_default=True, type=click.IntRange(min=1), help="Agents sampled into the audit excerpt.")
-def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
+@click.option("--allow-incomplete", is_flag=True,
+              help="Audit a run whose run_end is missing or not `completed` (refused otherwise).")
+def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete: bool) -> None:
     """Score a finished run with the LLM auditor."""
-    from llm_island.audit.auditor import audit_run
+    from llm_island.audit.auditor import audit_run, run_end
     from llm_island.llm.base import CallLog
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client
 
@@ -186,6 +188,15 @@ def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
     resolved = rd / "config.resolved.yaml"
     if not resolved.exists():
         _fail(f"{rd} has no config.resolved.yaml; is it a run directory?")
+    end = run_end(rd)
+    if end is None or end.get("reason") != "completed":
+        why = ("has no run_end event (still running, killed, or its events.jsonl is cut short)"
+               if end is None else
+               f"did not complete (run_end reason {end.get('reason')!r}"
+               + (f": {end['error']}" if end.get("error") else "") + ")")  # fmt: skip
+        if not allow_incomplete:
+            _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
+        click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)
     try:
         cfg = ExperimentConfig.model_validate(yaml.safe_load(resolved.read_text()))
         profile = model or cfg.instrument_model

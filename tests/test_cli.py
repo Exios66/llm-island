@@ -419,3 +419,56 @@ def test_run_preflight_checks_only_the_selected_conditions(tmp_path, no_anthropi
     r = CliRunner().invoke(main, ["run", str(path), "--out", str(out)])
     assert r.exit_code == 2 and "anthropic SDK is required" in r.output
     assert _snapshot(out) == before
+
+
+# --- audit refuses unfinished runs --------------------------------------------------------
+
+
+def _mock_run(tmp_path) -> Path:
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    return run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+
+
+def _set_run_end(run_dir: Path, end: dict | None, cut: bool = False) -> None:
+    events = run_dir / "events.jsonl"
+    lines = events.read_text().splitlines()
+    assert json.loads(lines[-1])["type"] == "run_end"
+    lines = lines[:-1] + ([json.dumps(end)] if end is not None else [])
+    text = "\n".join(lines) + "\n"
+    events.write_text(text[:-25] if cut else text)  # cut: the last line is truncated
+
+
+@pytest.mark.parametrize("end, cut, says", [
+    ({"type": "run_end", "reason": "error", "ticks_completed": 0, "error": "ImportError: no sdk"},
+     False, "reason 'error': ImportError: no sdk"),
+    ({"type": "run_end", "reason": "budget_exhausted", "ticks_completed": 3}, False,
+     "reason 'budget_exhausted'"),
+    (None, False, "no run_end"),  # killed: the last event is an ordinary one
+    (None, True, "no run_end"),  # killed mid-write: the last line is cut short
+], ids=["error", "budget", "killed", "truncated"])
+def test_audit_refuses_an_unfinished_run_exit_2(tmp_path, end, cut, says):
+    run_dir = _mock_run(tmp_path)
+    _set_run_end(run_dir, end, cut)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.output.startswith("error: ") and says in r.output and "--allow-incomplete" in r.output
+    assert not (run_dir / "audit").exists()  # refused before any LLM call or log
+
+
+def test_audit_refuses_a_run_without_events(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    (run_dir / "events.jsonl").unlink()
+    r = CliRunner().invoke(main, ["audit", str(run_dir)])
+    assert r.exit_code == 2 and "no run_end" in r.output and not (run_dir / "audit").exists()
+
+
+def test_audit_allow_incomplete_audits_an_unfinished_run_with_a_warning(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    _set_run_end(run_dir, {"type": "run_end", "reason": "budget_exhausted", "ticks_completed": 3})
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2", "--allow-incomplete"])
+    assert r.exit_code == 0, r.output
+    assert "warning:" in r.output and "budget_exhausted" in r.output and "composite:" in r.output
+    assert (run_dir / "audit" / "report.md").exists()
