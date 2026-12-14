@@ -20,7 +20,6 @@ from pathlib import Path
 
 import numpy as np
 import yaml
-from scipy.stats import qmc
 
 from llm_island.config import PopulationConfig, check_planted_traits
 from llm_island.llm.base import LLMClient, complete_json
@@ -92,6 +91,10 @@ class Persona:
 
 def sample_traits(n: int, seed: int) -> np.ndarray:
     """Scrambled Sobol sample, shape (n, 10), mapped to [-1, 1] and rounded to 4 decimals."""
+    # Imported here, not at the top: scipy.stats costs about 0.5 s to import, and most importers of
+    # this module (the viewer, a run whose persona cache is warm) never sample traits.
+    from scipy.stats import qmc
+
     sampler = qmc.Sobol(d=len(TRAIT_AXES), scramble=True, seed=seed)
     with warnings.catch_warnings():
         # scipy warns when n is not a power of two; the sample is still usable here.

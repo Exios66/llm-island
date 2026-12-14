@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 
@@ -49,6 +51,17 @@ def test_sample_traits_shape_range_and_seeded(recwarn):
     assert np.array_equal(a, sample_traits(10, 3))
     assert not np.array_equal(a, sample_traits(10, 4))
     assert len(recwarn) == 0  # non-power-of-two size must not leak scipy warning
+
+
+def test_the_viewer_and_the_runners_import_without_scipy_stats():
+    """scipy.stats (about 0.5 s) is imported only when traits are sampled, so the viewer and a
+    run whose persona cache is warm do not pay for it."""
+    code = (
+        "import sys, llm_island.viz.build, llm_island.sim.runner, llm_island.chaos.runner;"
+        "print('scipy.stats' in sys.modules)"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"
 
 
 def test_generate_personas_with_mock():
