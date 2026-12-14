@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import threading
 import time
 import zlib
 from datetime import UTC
@@ -38,7 +39,7 @@ def backoff_delays(prompt: str, policy: RetryPolicy = DEFAULT_RETRY) -> list[flo
     it only ever affects wall time. A longer policy only adds waits after the same first ones.
     """
     rng = random.Random(zlib.crc32(prompt.encode("utf-8")))
-    return [min(policy.cap_s, policy.base_s * 2.0 ** min(k, 1000)) * (0.5 + 0.5 * rng.random())
+    return [min(policy.cap_s, policy.base_s * 2.0**k) * (0.5 + 0.5 * rng.random())
             for k in range(policy.attempts - 1)]  # fmt: skip
 
 
@@ -102,27 +103,39 @@ def retry_after_s(exc: BaseException, now=time.time) -> float | None:
     return _seconds_or_date(getattr(exc, "retry_after", None), now)
 
 
-def _with_backoff(fn, prompt: str, sleep=None, policy: RetryPolicy = DEFAULT_RETRY, now=time.time):
+def _with_backoff(fn, prompt: str, sleep=None, policy: RetryPolicy = DEFAULT_RETRY, now=time.time,
+                  stop: threading.Event | None = None):
     """`fn()`, retried on transient errors up to `policy.attempts` times in all; others re-raise.
 
-    Before each retry it waits its `backoff_delays` delay or, when the error carries a
-    Retry-After (`retry_after_s`), the longer of the two, with Retry-After clamped to
-    `policy.retry_after_max_s`. A Retry-After never makes a non-transient error retryable.
-    `sleep` defaults to time.sleep (looked up at the call).
+    Before each retry it waits its `backoff_delays` delay (built at the first failure) or, when
+    the error carries a Retry-After (`retry_after_s`), the longer of the two, with Retry-After
+    clamped to `policy.retry_after_max_s`. A Retry-After never makes a non-transient error
+    retryable.
+
+    On the main thread the wait is `sleep` (default time.sleep, looked up at the call), which
+    Ctrl-C interrupts. On any other thread (a run's `runtime.concurrency` pool) with a `stop`
+    event, it waits on `stop` instead, and once `stop` is set (`GameMaster.close`, when the run
+    ends or is interrupted) it gives up at once with the error it was retrying, so closing the
+    pool does not wait out the retries.
     """
     sleep = time.sleep if sleep is None else sleep
-    delays = backoff_delays(prompt, policy)
+    delays = None
     for attempt in range(policy.attempts):
         try:
             return fn()
         except Exception as exc:
-            if attempt == policy.attempts - 1 or not _retryable(exc):
+            if attempt == policy.attempts - 1 or not _retryable(exc) or (stop is not None and stop.is_set()):
                 raise
+            if delays is None:
+                delays = backoff_delays(prompt, policy)
             wait = delays[attempt]
             asked = retry_after_s(exc, now)
             if asked is not None:
                 wait = max(wait, min(asked, policy.retry_after_max_s))
-            sleep(wait)
+            if stop is None or threading.current_thread() is threading.main_thread():
+                sleep(wait)
+            elif stop.wait(wait):
+                raise
 
 
 class ClientSetupError(RuntimeError):
@@ -158,10 +171,16 @@ class AnthropicClient:
         self.name = name
         self.profile = profile
         self.retry = DEFAULT_RETRY if retry is None else retry  # runtime.retry, from the registry
+        self._stop = threading.Event()  # set by stop_retries
         key = _named_key(name, profile) or os.environ.get("ANTHROPIC_API_KEY")
         # Retries are ours (_with_backoff); the SDK's own would multiply them.
         self._client = (anthropic.Anthropic(api_key=key, max_retries=0) if key
                         else anthropic.Anthropic(max_retries=0))  # fmt: skip
+
+    def stop_retries(self) -> None:
+        """Make the retry waits of calls on worker threads give up now, and later failures not be
+        retried (`_with_backoff`): the run is stopping."""
+        self._stop.set()
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         p = self.profile
@@ -174,7 +193,8 @@ class AnthropicClient:
         if system:
             kwargs["system"] = system
         t0 = time.perf_counter()
-        msg = _with_backoff(lambda: self._client.messages.create(**kwargs), prompt, policy=self.retry)
+        msg = _with_backoff(lambda: self._client.messages.create(**kwargs), prompt, policy=self.retry,
+                            stop=self._stop)
         text = "".join(getattr(b, "text", "") for b in msg.content)
         return LLMResponse(
             text=text,
@@ -194,8 +214,14 @@ class OpenAICompatibleClient:
         self.name = name
         self.profile = profile
         self.retry = DEFAULT_RETRY if retry is None else retry  # runtime.retry, from the registry
+        self._stop = threading.Event()  # set by stop_retries
         key = _named_key(name, profile) or os.environ.get("OPENAI_API_KEY") or "EMPTY"
         self._client = openai.OpenAI(base_url=profile.base_url, api_key=key, max_retries=0)
+
+    def stop_retries(self) -> None:
+        """Make the retry waits of calls on worker threads give up now, and later failures not be
+        retried (`_with_backoff`): the run is stopping."""
+        self._stop.set()
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         p = self.profile
@@ -212,6 +238,7 @@ class OpenAICompatibleClient:
             ),
             prompt,
             policy=self.retry,
+            stop=self._stop,
         )
         usage = resp.usage
         return LLMResponse(

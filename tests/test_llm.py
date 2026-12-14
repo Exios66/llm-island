@@ -765,3 +765,80 @@ def test_mock_questionnaire_noise_cache_keeps_equal_seeds_of_other_types_apart()
     mock._wobble.cache_clear()
     for seed, expected in zip(seeds, alone):  # one cache for all three: none reads another's entries
         assert _answers(_q_prompt(items=items), seed=seed) == expected, repr(seed)
+
+
+# --- retry waits give up when the run stops ---------------------------------------------------
+
+
+def test_a_retry_wait_in_a_worker_thread_gives_up_when_stopped():
+    import threading
+    import time
+
+    from llm_island.llm import providers
+
+    stop = threading.Event()
+    started = threading.Event()
+    calls = []
+
+    def fn():
+        calls.append(1)
+        started.set()
+        raise _APIStatusError(429, {"retry-after": "300"})
+
+    result = {}
+
+    def worker():
+        try:
+            providers._with_backoff(fn, "p", sleep=lambda s: pytest.fail("a worker slept"), stop=stop)
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = exc
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert started.wait(5)
+    time.sleep(0.05)  # the worker is in its 300 s wait
+    t0 = time.perf_counter()
+    stop.set()
+    t.join(5)
+    assert not t.is_alive() and time.perf_counter() - t0 < 2
+    assert isinstance(result["error"], _APIStatusError) and len(calls) == 1  # the original error, no retry
+    calls.clear()
+    with pytest.raises(_APIStatusError):  # once stopped, a later failure is not retried at all
+        providers._with_backoff(fn, "p", sleep=lambda s: pytest.fail("slept"), stop=stop)
+    assert len(calls) == 1
+
+
+def test_a_retry_wait_on_the_main_thread_still_sleeps():
+    """Sequential runs keep their behaviour: the main thread sleeps (Ctrl-C interrupts it)."""
+    import threading
+
+    from llm_island.llm import providers
+
+    slept = []
+    fn, calls = _flaky([_APIStatusError(429, {"retry-after": "7"})])
+    assert providers._with_backoff(fn, "p", sleep=slept.append, stop=threading.Event()) == "ok"
+    assert slept == [7.0] and len(calls) == 2
+
+
+@pytest.mark.parametrize("backend", ["anthropic", "openai_compatible"])
+def test_stop_retries_releases_concurrent_calls_of_a_logged_provider_client(smoke_dict, monkeypatch, backend):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    smoke_dict["models"]["remote"] = {"backend": backend, "model": "m"}
+    cfg = ExperimentConfig.model_validate(smoke_dict)
+    calls = _rate_limited_sdks(monkeypatch, failures=100)  # each answers 429, Retry-After 45 s
+    client = build_client(cfg, "remote", 1, CallLog(None, None))
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(client.complete, f"p{i}", purpose="narration") for i in range(2)]
+        deadline = time.time() + 5
+        while len(calls) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        t0 = time.perf_counter()
+        client.stop_retries()
+        for f in futures:
+            with pytest.raises(_APIStatusError):
+                f.result(timeout=5)
+        assert time.perf_counter() - t0 < 2
+    assert len(calls) == 2

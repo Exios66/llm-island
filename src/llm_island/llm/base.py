@@ -61,6 +61,12 @@ class _LoggedClient:
         self._log = log
         self.name = inner.name
 
+    def stop_retries(self) -> None:
+        """The inner client's `stop_retries`, if it has one (provider clients)."""
+        stop = getattr(self._inner, "stop_retries", None)
+        if stop is not None:
+            stop()
+
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         log = self._log
         log.reserve()

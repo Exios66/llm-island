@@ -166,8 +166,13 @@ class GameMaster:
             self._end_of_day(tick, day)
 
     def close(self) -> None:
-        """Stop the worker threads (if any)."""
+        """Stop the worker threads (if any). Provider calls waiting to retry on them give up
+        first (`stop_retries`), so an interrupted concurrent run does not wait out Retry-After."""
         if self._pool is not None:
+            for client in self.clients.values():
+                stop = getattr(client, "stop_retries", None)
+                if stop is not None:
+                    stop()
             self._pool.shutdown(wait=True, cancel_futures=True)
             self._pool = None
 
