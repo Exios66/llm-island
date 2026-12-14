@@ -21,6 +21,7 @@ from llm_island.config import (
     ExperimentConfig,
     expand_conditions,
     load_config,
+    seeds_problem,
 )
 
 EXIT_USAGE = 2
@@ -44,6 +45,15 @@ def _bounded(most: float, why: str):
     return check
 
 
+def _unique_seeds(ctx: click.Context, param: click.Parameter, value: tuple[int, ...]) -> tuple[int, ...]:
+    """A click callback: repeated `--seed`s are refused (not merged), like repeated `seeds` in a
+    config, since both runs would write one directory; so is a seed a run cannot use."""
+    problem = seeds_problem(list(value))
+    if problem:
+        raise click.BadParameter(problem)
+    return value
+
+
 def _load(path: str) -> ExperimentConfig:
     try:
         return load_config(path)
@@ -60,7 +70,8 @@ def main() -> None:
 @main.command()
 @click.argument("config", type=click.Path(exists=True, dir_okay=False))
 @click.option("--out", default="runs", show_default=True, help="Output directory.")
-@click.option("--seed", "seeds", type=int, multiple=True, help="Run only these seeds (repeatable).")
+@click.option("--seed", "seeds", type=int, multiple=True, callback=_unique_seeds,
+              help="Run only these seeds (repeatable; each at most once).")
 @click.option("--condition", "conditions", multiple=True, help="Run only these conditions (repeatable).")
 @click.option("--dry-run", is_flag=True,
               help="Print the LLM-call estimate per condition and for the experiment; write nothing.")

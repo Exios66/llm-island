@@ -7,6 +7,7 @@ import itertools
 import math
 import numbers
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from types import UnionType
@@ -31,6 +32,24 @@ class ConfigError(ValueError):
 
 SCHEDULE_NAMES = ("daily", "twice_daily", "pre_post")
 FRACTION_TOLERANCE = 0.01
+MAX_SEED = 2**64 - 1  # numpy takes no negative seed; the bound keeps `seed_<n>` a short name
+
+
+def _repeated(values: list) -> list:
+    """The values that occur more than once in `values`, sorted (each listed once)."""
+    return sorted(v for v, n in Counter(values).items() if n > 1)
+
+
+def seeds_problem(seeds: list[int]) -> str | None:
+    """Why a list of run seeds cannot be run, or None. Each seed is one run directory
+    (`seed_<n>`), so a seed given twice would run, and be paid for, twice into one directory."""
+    for seed in seeds:
+        if not 0 <= seed <= MAX_SEED:
+            return f"seed {seed} is outside 0..{MAX_SEED}"
+    repeated = _repeated(seeds)
+    if repeated:
+        return f"seed(s) {repeated} given more than once; each seed is one run directory (seed_<n>)"
+    return None
 
 
 def _check_schedule(value: Any, where: str) -> None:
@@ -418,6 +437,9 @@ class ExperimentConfig(_Strict):
             _check_days(probe.schedule, self.days, f"measurement.attitude_probes[{probe.id}].schedule")
         if not self.seeds:
             raise ValueError("seeds must not be empty")
+        problem = seeds_problem(self.seeds)
+        if problem:
+            raise ValueError(f"seeds: {problem}")
         if self.instrument_model not in self.models:
             raise ValueError(f"instrument_model: unknown model profile {self.instrument_model!r}")
         for i, s in enumerate(self.population.mix):

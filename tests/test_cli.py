@@ -557,3 +557,23 @@ def test_audit_any_client_constructor_error_is_a_setup_error_exit_2(tmp_path, an
     assert r.output.count("\n") == 1 and r.output.startswith("error: ")
     assert "'team_b'" in r.output and "ValueError: bad proxy config" in r.output
     assert old.read_text() == '{"old": true}\n'
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_run_rejects_a_seed_given_twice(tmp_path, extra):
+    # Both runs would write the same seed_1 directory, and --dry-run would count it twice.
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(CONFIGS / "smoke_mock.yaml"), "--out", str(out),
+                                  "--seed", "1", "--seed", "2", "--seed", "1", *extra])
+    assert r.exit_code == 2, r.output
+    assert "--seed" in r.output and "seed(s) [1] given more than once" in r.output
+    assert not out.exists()
+
+
+def test_run_rejects_a_seed_outside_range(tmp_path):
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(CONFIGS / "smoke_mock.yaml"), "--out", str(out),
+                                  "--seed", "-1", "--dry-run"])
+    assert r.exit_code == 2, r.output
+    assert "seed -1 is outside 0.." in r.output
+    assert not out.exists()

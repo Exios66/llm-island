@@ -307,3 +307,32 @@ def test_non_finite_number_in_yaml_is_config_error(smoke_path, tmp_path):
     (tmp_path / "c.yaml").write_text(text)
     with pytest.raises(ConfigError, match=r"rumours\[0\]\.about: expected a finite number"):
         load_config(tmp_path / "c.yaml")
+
+
+# --- names and duplicates that become directories or keys -----------------------------------
+
+
+@pytest.mark.parametrize("seeds, shown", [([1, 1], "[1]"), ([3, 1, 2, 1, 3], "[1, 3]")])
+def test_duplicate_seeds_are_config_errors(smoke_dict, seeds, shown):
+    smoke_dict["seeds"] = seeds  # each would write (and pay for) the same seed_<n> directory twice
+    with pytest.raises(ConfigError, match=rf"^seeds: seed\(s\) {re.escape(shown)} given more than once"):
+        build(smoke_dict)
+
+
+def test_duplicate_seeds_set_by_a_factor_are_config_errors(smoke_dict):
+    smoke_dict["factors"] = {"seeds": [[1, 2], [4, 4]]}
+    with pytest.raises(ConfigError, match=r"seeds: seed\(s\) \[4\] given more than once"):
+        expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("seed", [-1, 2**64])
+def test_seed_outside_range_is_config_error(smoke_dict, seed):
+    # numpy refuses a negative seed mid-run; a huge one makes seed_<n> longer than a file name may be
+    smoke_dict["seeds"] = [1, seed]
+    with pytest.raises(ConfigError, match=rf"^seeds: seed {seed} is outside 0\.\.{2**64 - 1}"):
+        build(smoke_dict)
+
+
+def test_seed_range_bounds_are_valid(smoke_dict):
+    smoke_dict["seeds"] = [0, 2**64 - 1]
+    assert build(smoke_dict).seeds == [0, 2**64 - 1]

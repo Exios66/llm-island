@@ -87,7 +87,7 @@ and `run` exits with code 1.
 
 | Command | What it does |
 |---|---|
-| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. Before any run starts, it builds the client of every model profile the selected runs use, which are those of `population.mix` and `instrument_model`. Other profiles are never built by a run. If this finds a missing provider SDK, an `api_key_env` variable that is unset or empty, or any other error from a client's constructor, `run` prints `error: <message naming the profile or the SDK>` on stderr and exits with code 2, and no run directory is created or changed. A run that fails later (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
+| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds; a seed given twice is refused (exit 2), not merged, since both runs would write one directory. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. Before any run starts, it builds the client of every model profile the selected runs use, which are those of `population.mix` and `instrument_model`. Other profiles are never built by a run. If this finds a missing provider SDK, an `api_key_env` variable that is unset or empty, or any other error from a client's constructor, `run` prints `error: <message naming the profile or the SDK>` on stderr and exits with code 2, and no run directory is created or changed. A run that fails later (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). If the `instrument_model` client cannot be built (a missing SDK, an `api_key_env` variable that is unset or empty, or any other error from its constructor), it prints `error:` and exits with code 2, before writing anything. |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N] [--allow-incomplete]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. A run that stopped cleanly on its budget (`run_end` reason `budget_exhausted`) is audited, with a warning on stderr that it covers fewer days than planned. Any other run that did not finish is refused with `error:` and exit code 2 before any LLM call, since its logs are partial: the last line of `events.jsonl` is a `run_end` with reason `error` (or another reason that is not `completed`), or it is not a `run_end` at all (the run was killed or is still going, or that line is cut short). `--allow-incomplete` audits such a run anyway, with a warning on stderr. If the client of `PROFILE` cannot be built, it prints `error:` naming the profile or the SDK and exits with code 2, leaving `audit/` as it was. |
@@ -126,15 +126,16 @@ model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unk
 explicit schedule day after `days`, `ticks_per_day` or `tick_minutes` below 1, `start_hour` outside
 `0..23`, `max_participants` below 2, an unknown shock type or instrument, an unknown factor path, an
 empty factor value list, two factors that set the same path (`logic` and `population.mix[*].logic`) or a
-`[*]` factor over an empty list; the message names the field. (The free-form entries of
-`population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before any
+`[*]` factor over an empty list, or a seed given twice or outside `0..2**64-1`; the message names the
+field. (The free-form entries of `population.personas` are not checked for unknown keys; planted `id`s
+must be unique.) Before any
 LLM call, every shock is also dry-applied (in firing order) to the run's structure,
 built from `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys,
 malformed custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
 
 ```yaml
 name: scarcity_demo              # output directory name
-seeds: [1, 2, 3]                 # one run per seed per condition
+seeds: [1, 2, 3]                 # one run per seed per condition; each once, in 0..2**64-1
 days: 10
 ticks_per_day: 8                 # default 8
 start_hour: 7                    # default 7
