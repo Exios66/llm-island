@@ -218,17 +218,19 @@ Notes:
 - **Schedules** (instruments and probes): `daily` (last tick of each day), `twice_daily` (mid-day
   tick and last tick), `pre_post` (last tick of the day before the first shock, if any, and of the
   last day), or an explicit list of days (last tick of each listed day).
-- **Condition names** are `key=value` joined by commas (`logic=esa`), `key` being the last field of
-  the factor's path; with no `factors` the single condition is `default`. Each condition is one
-  directory, so two conditions with the same name (a factor that repeats a value, as in `days: [2, 2]`,
-  or values that print alike) or with names that differ only in letter case (one directory on macOS
-  and Windows) are a `ConfigError`. A value is written as is when `key=value` is a portable directory
-  name (see Directory names) of at most 64 bytes; any other value (a mapping or list, which brings `:`
-  and quotes, a `/`, a long text) is shortened to the first 8 hex digits of the SHA-256 of the value as
-  canonical JSON (sorted keys, no spaces), as in `shocks=3f9a0c12`, with more digits only where 8
-  would give two different values the same text. `llm-island validate` lists the names to pass to
-  `--condition`; the full values are logged in `run_start.factor_values`. A condition name longer than
-  255 bytes (many factors with long values) is a `ConfigError`.
+- **Condition names** are `key=value` joined by commas (`logic=esa`), `key` being the last field of the
+  factor's path; with no `factors` the single condition is `default`. Each condition is one directory,
+  so two conditions with the same name (a factor that repeats a value, as in `days: [2, 2]`, or values
+  that print alike) or with names that differ only in letter case or Unicode normalization (compared by
+  canonical caseless matching, so `Straße`/`STRASSE` and a precomposed `é`/`e` + U+0301 count as equal:
+  macOS or Windows may store such names as one directory) are a `ConfigError`. A value is written as is
+  when `key=value` is a portable directory name (see Directory names) of at most 64 bytes; any other
+  value (a mapping or list, which brings `:` and quotes, a `/`, a long text) is shortened to the first 8
+  hex digits of the SHA-256 of the value as canonical JSON (sorted keys, no spaces), as in
+  `shocks=3f9a0c12`, with more digits only where 8 would give two different values the same text.
+  `llm-island validate` lists the names to pass to `--condition`; the full values are logged in
+  `run_start.factor_values`. A condition name longer than 255 bytes (many factors with long values) is a
+  `ConfigError`.
 - **Directory names.** A run is written to `<out>/<name>/<condition>/seed_<n>`, so `name` must be one
   directory name that works on Linux, macOS and Windows alike, or it is a `ConfigError`: not empty, no
   `/` or `\`, no `..`, none of `<>:"|?*` or control characters, no trailing dot or space, not a Windows

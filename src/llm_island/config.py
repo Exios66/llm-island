@@ -684,12 +684,15 @@ def _value_texts(key: str, values: list) -> list[str]:
 
 
 def _folded(name: str) -> str:
-    return unicodedata.normalize("NFC", name).casefold()
+    """`name` for canonical caseless matching (Unicode D145: NFD, full case folding, NFD), the
+    strictest of the ways macOS and Windows compare names: two names equal here may be stored as
+    one directory (Straße and STRASSE, é and e + U+0301)."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
 def _check_names(names: list[str]) -> None:
     """Every condition is its own directory: no name twice (letter case and Unicode
-    normalization aside, as macOS and Windows compare names), none too long."""
+    normalization aside, see `_folded`), none too long."""
     repeated = _repeated(names)
     if repeated:
         raise ConfigError(f"factors: condition name(s) {repeated} given more than once (a factor repeats a "
@@ -699,7 +702,7 @@ def _check_names(names: list[str]) -> None:
         other = folded.setdefault(_folded(name), name)
         if other != name:
             raise ConfigError(f"factors: condition names {other!r} and {name!r} differ only in letter case "
-                              "(or Unicode normalization), so macOS and Windows would write them to one "
+                              "or Unicode normalization, so macOS and Windows may write them to one "
                               "directory")
     for name in names:
         if len(name.encode()) > MAX_NAME_BYTES:

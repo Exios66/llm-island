@@ -507,3 +507,16 @@ def test_every_windows_device_name_is_refused(name):
 @pytest.mark.parametrize("name", ["COM10", "LPT⁴", "CONIN", "console", "auxiliary", "nul_"])
 def test_names_that_only_look_like_device_names_are_kept(name):
     assert dir_name_problem(name) is None
+
+
+@pytest.mark.parametrize("a, b", [
+    ("caf\u00e9", "cafe\u0301"),  # precomposed e-acute vs e + combining acute: equal once normalized
+    ("Stra\u00dfe", "STRASSE"),  # full case folding: sharp s is ss
+    ("\u0390", "\u0399\u0308\u0301"),  # small vs capital iota with marks: equal only once NFD comes first
+    ("\u03b1\u0345\u0301", "\u03b1\u0301\u0345"),  # marks in either order: equal only if NFD precedes casefold
+])
+def test_condition_names_equal_under_canonical_caseless_matching_are_config_errors(smoke_dict, a, b):
+    # macOS and Windows may store such names as one directory; refuse them rather than guess.
+    smoke_dict["factors"] = {FREE: [a, b]}
+    with pytest.raises(ConfigError, match=r"differ only in letter case or Unicode normalization"):
+        expand_conditions(build(smoke_dict))
