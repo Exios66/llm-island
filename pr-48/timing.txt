@@ -1,0 +1,56 @@
+scripts/ci fast tier wall time, taskset -c 0,1 (2 cores), PYTHONPATH=src, alternating runs
+
+== Stage 1: staging 1a48756 vs H4 first cut 0f05ffc ==
+base fast 1: fast tier: 42.6 s ===== pytest process 1 of 2: exit 0, 37.1 s ===== pytest process 2 of 2: exit 0, 40.8 s  OK
+after fast 1: fast tier: 40.5 s ===== pytest process 1 of 2: exit 0, 39.9 s ===== pytest process 2 of 2: exit 0, 40.5 s  OK
+base browser 1: fast tier: 52.9 s ===== pytest process 1 of 2: exit 0, 50.8 s ===== pytest process 2 of 2: exit 0, 41.4 s  OK
+after browser 1: fast tier: 48.2 s ===== pytest process 1 of 2: exit 0, 48.1 s ===== pytest process 2 of 2: exit 0, 44.6 s  OK
+base fast 2: fast tier: 43.4 s ===== pytest process 1 of 2: exit 0, 37.6 s ===== pytest process 2 of 2: exit 0, 40.7 s  OK
+after fast 2: fast tier: 41.3 s ===== pytest process 1 of 2: exit 0, 38.9 s ===== pytest process 2 of 2: exit 0, 41.3 s  OK
+base browser 2: fast tier: 53.4 s ===== pytest process 1 of 2: exit 0, 51.4 s ===== pytest process 2 of 2: exit 0, 41.4 s  OK
+after browser 2: fast tier: 47.5 s ===== pytest process 1 of 2: exit 0, 47.4 s ===== pytest process 2 of 2: exit 0, 44.4 s  OK
+base fast 3: fast tier: 43.0 s ===== pytest process 1 of 2: exit 0, 37.0 s ===== pytest process 2 of 2: exit 0, 40.9 s  OK
+after fast 3: fast tier: 41.1 s ===== pytest process 1 of 2: exit 0, 39.5 s ===== pytest process 2 of 2: exit 0, 41.1 s  OK
+base browser 3: fast tier: 52.7 s ===== pytest process 1 of 2: exit 0, 51.0 s ===== pytest process 2 of 2: exit 0, 41.5 s  OK
+after browser 3: fast tier: 47.4 s ===== pytest process 1 of 2: exit 0, 47.4 s ===== pytest process 2 of 2: exit 0, 43.9 s  OK
+
+== Stage 2: review fixes (High frame step, re-scrub) ==
+1 pre smoke 9.20 | fast tier: 48.2 s OK
+1 r1 smoke 9.80 | fast tier: 50.1 s OK
+2 pre smoke 9.62 | fast tier: 47.8 s OK
+2 r1 smoke 10.25 | fast tier: 49.7 s OK
+3 pre smoke 9.64 | fast tier: 48.6 s OK
+3 r1 smoke 10.18 | fast tier: 50.4 s OK
+
+== Stage 3: f241f1c (before) vs 8c1e5ab (after, BROWSER_CONTENTION_S = 2.0) ==
+before browser 1: fast tier: 51.0 s procs 50.9 47.7  browser-in [1] rc=0
+after browser 1: fast tier: 49.2 s procs 49.1 48.3  browser-in [2] rc=0
+before fast 1: fast tier: 42.2 s procs 40.6 42.1  browser-in  rc=0
+after fast 1: fast tier: 44.3 s procs 42.6 44.2  browser-in  rc=0
+before browser 2: fast tier: 51.5 s procs 51.5 47.6  browser-in [1] rc=0
+after browser 2: fast tier: 51.4 s procs 51.3 51.2  browser-in [2] rc=0
+before fast 2: fast tier: 43.5 s procs 41.6 43.5  browser-in  rc=0
+after fast 2: fast tier: 44.8 s procs 43.1 44.8  browser-in  rc=0
+before browser 3: fast tier: 50.7 s procs 50.7 46.1  browser-in [1] rc=0
+after browser 3: fast tier: 48.0 s procs 47.7 47.9  browser-in [2] rc=0
+before fast 3: fast tier: 41.4 s procs 39.8 41.4  browser-in  rc=0
+after fast 3: fast tier: 41.2 s procs 39.6 41.2  browser-in  rc=0
+
+== Plain fast control (same file lists) ==
+before fast 1: fast tier: 42.3 s procs 40.6 42.2  rc=0
+headtmp fast 1: fast tier: 42.5 s procs 42.2 42.5  rc=0
+headhome fast 1: fast tier: 41.0 s procs 40.3 41.0  rc=0
+before fast 2: fast tier: 42.5 s procs 41.0 42.4  rc=0
+headtmp fast 2: fast tier: 42.1 s procs 41.9 42.1  rc=0
+headhome fast 2: fast tier: 41.3 s procs 39.8 41.3  rc=0
+before fast 3: fast tier: 40.3 s procs 40.2 40.3  rc=0
+headtmp fast 3: fast tier: 40.8 s procs 39.4 40.8  rc=0
+headhome fast 3: fast tier: 41.0 s procs 39.3 40.9  rc=0
+
+== Contention allowance 4.0 vs 2.0 (wall/process skew only; runs taken before the test pin moved to 2.0, so the new pin test failed in the 2.0 runs) ==
+a4 1: fast tier: 51.4 s procs 51.3 48.4  browser-in [2] OK
+a2 1: fast tier: 48.4 s procs 48.4 47.5  browser-in [2]
+a4 2: fast tier: 49.6 s procs 49.5 44.9  browser-in [2] OK
+a2 2: fast tier: 48.5 s procs 48.5 48.0  browser-in [2]
+a4 3: fast tier: 49.4 s procs 49.3 46.6  browser-in [2] OK
+a2 3: fast tier: 47.8 s procs 47.8 47.7  browser-in [2]
