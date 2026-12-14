@@ -452,6 +452,7 @@
   const ENTRY_HALF = { home: 0.9, workplace: 1.6, civic: 1.1, commercial: 1.0, group_venue: 1.6 };
   const BED_FACE = { home: (w, d) => -(d - 0.6) / 2, commercial: (w, d) => 0.2 - (d - 0.8) / 2 };
   const LAMP_EVERY = 8;
+  const LAMP_SPACING = 6; // a path lamp stands at least this far from every other lamp: street lighting, not a fence of posts
   const CLEAR_RADIUS = 1.0;
   const BED_CLEAR = 0.45; // a flower bed's box stays this far from a slot point: half the sprite's width
   const LAMP_CLEAR = 2.2; // a lamp stands this far from every slot point: its head would cover an agent's torso and name plate
@@ -618,20 +619,34 @@
       }
     }
 
-    // Lamp posts: every 8th path cell (beside the path) and one at each corner of the square. A lamp
+    // Lamp posts: one at each corner of the square, then every 8th path cell (beside the path). A lamp
     // keeps LAMP_CLEAR from every slot point (its head would cover agents from the oblique camera) and,
-    // on a path, LAMP_DOOR from the door of any place with slots. A blocked candidate slides along the
-    // path (one cell either way, then two) before it is dropped.
+    // on a path, LAMP_DOOR from the door of any place with slots and LAMP_SPACING from every lamp
+    // already placed (where paths meet, as round the square, their lamps would crowd). A blocked
+    // candidate slides along the path (one cell either way, then two) before it is dropped.
     const doors = places.filter((pl) => slotted === undefined || (slotted !== null && typeof slotted[Symbol.iterator] === "function" && new Set(slotted).has(pl.id))).map((pl) => pl.door);
     const lamps = [];
     let lampCandidates = 0;
     let pathLamps = 0;
     let slidLamps = 0;
+    let spacedLamps = 0; // path candidates dropped (after sliding) for standing within LAMP_SPACING of a lamp
+    // The square's corner lamps first: the path lamps keep their spacing from them too.
+    if (square) {
+      const h = square.size / 2;
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          // the nearest free spot to the corner outside the square (a path may leave through it)
+          const spot = CORNER_SPOTS.find(([ox, oz]) => !blocked(square.x + sx * (h + ox), square.z + sz * (h + oz), null, LAMP_CLEAR, LAMP_MARGIN));
+          if (spot) lamps.push([square.x + sx * (h + spot[0]), square.z + sz * (h + spot[1])]);
+        }
+      }
+    }
     for (const line of pathLines(lay)) {
       const cells = line.filter(([x, z]) => !(square && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= square.size / 2) && Math.hypot(x, z) <= radius - 1);
       for (let i0 = LAMP_EVERY / 2; i0 < cells.length; i0 += LAMP_EVERY) {
         lampCandidates++;
         let found = false;
+        let crowded = false;
         for (const shift of [0, -1, 1, -2, 2]) {
           const i = i0 + shift;
           if (i < 0 || i >= cells.length) continue;
@@ -646,6 +661,10 @@
             const lx = x + sgn * nx * 1.3;
             const lz = z + sgn * nz * 1.3;
             if (blocked(lx, lz, null, LAMP_CLEAR, LAMP_MARGIN) || doors.some((d) => Math.hypot(d[0] - lx, d[1] - lz) < LAMP_DOOR)) continue;
+            if (lamps.some((l) => Math.hypot(l[0] - lx, l[1] - lz) < LAMP_SPACING)) {
+              crowded = true;
+              continue;
+            }
             lamps.push([lx, lz]);
             pathLamps++;
             if (shift !== 0) slidLamps++;
@@ -654,16 +673,7 @@
           }
           if (found) break;
         }
-      }
-    }
-    if (square) {
-      const h = square.size / 2;
-      for (const sx of [-1, 1]) {
-        for (const sz of [-1, 1]) {
-          // the nearest free spot to the corner outside the square (a path may leave through it)
-          const spot = CORNER_SPOTS.find(([ox, oz]) => !blocked(square.x + sx * (h + ox), square.z + sz * (h + oz), null, LAMP_CLEAR, LAMP_MARGIN));
-          if (spot) lamps.push([square.x + sx * (h + spot[0]), square.z + sz * (h + spot[1])]);
-        }
+        if (!found && crowded) spacedLamps++;
       }
     }
 
@@ -706,7 +716,7 @@
     night.lamp = lampMaterial;
     night.glows.add(lampMaterial);
     applyNight();
-    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), pathLamps, lampCandidates, slidLamps, lampMaterial, heads };
+    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), pathLamps, lampCandidates, slidLamps, spacedLamps, lampMaterial, heads };
     return group;
   };
 

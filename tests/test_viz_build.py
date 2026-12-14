@@ -681,7 +681,13 @@ import(pathToFileURL(three).href).then((THREE) => {
   const lamps = parts["lamp-posts"];
   out.corners = [-1, 1].flatMap((sx) => [-1, 1].map((sz) => lamps.some(([x, , z]) => Math.sign(x - sq.x) === sx && Math.sign(z - sq.z) === sz && Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 3 && Math.min(Math.abs(x - sq.x), Math.abs(z - sq.z)) > half)));
   out.lamps = lamps.length;
-  out.pathLamps = [props.userData.pathLamps, props.userData.lampCandidates];
+  out.pathLamps = [props.userData.pathLamps, props.userData.lampCandidates, props.userData.spacedLamps];
+  // the corner lamps come first; each path lamp's nearest other lamp (any lamp)
+  const lampSpacing = (u) => { const L = u.lamps, first = L.length - u.pathLamps; let least = Infinity;
+    for (let i = first; i < L.length; i++) for (let j = 0; j < L.length; j++) if (j !== i) least = Math.min(least, Math.hypot(L[i][0] - L[j][0], L[i][1] - L[j][1]));
+    return least; };
+  out.lampSpacing = lampSpacing(props.userData);
+  out.cornerFirst = props.userData.lamps.slice(0, 4).every(([x, z]) => Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 3);
   out.heads = parts["lamp-heads"].length;
   // beds beside doors (homes and shops), flowers seeded
   out.beds = parts.soil.length;
@@ -739,6 +745,7 @@ import(pathToFileURL(three).href).then((THREE) => {
     // the path lamps only (the square's corner lamps are not near a door): every lamp here is checked, none may be within 3.0 of a door
     door: Math.min(...lampPos.flatMap(([x, z]) => ids.map((id) => Math.hypot(layout.locations[id].door[0] - x, layout.locations[id].door[1] - z)))),
     placed: [readable.userData.pathLamps, readable.userData.lampCandidates], slid: readable.userData.slidLamps, lamps: lampPos.length,
+    spacing: lampSpacing(readable.userData), spaced: readable.userData.spacedLamps,
     corners: [-1, 1].flatMap((sx) => [-1, 1].map((sz) => lampPos.some(([x, z]) => Math.sign(x - sq.x) === sx && Math.sign(z - sq.z) === sz && Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 4.5))),
     // only the doors of places with slots count: one place without, its door area may hold a lamp
     open: VIZ.placeProps(layout, doorCrowd, []).userData.pathLamps,
@@ -837,8 +844,13 @@ def test_buildings_and_props(viz_town_run, tmp_path):
     assert out["homes"] and all(n >= 6 for n in out["homes"]), out["homes"]  # every home has a fence
     assert out["corners"] == [True] * 4, out["corners"]  # a lamp post at each corner of the square
     assert out["lamps"] > 4 and out["heads"] == out["lamps"], out  # and some along the paths
-    placed, candidates = out["pathLamps"]
-    assert candidates >= 8 and placed >= 0.75 * candidates, out["pathLamps"]  # with no agents, the 1.4 facade margin drops few path lamps
+    placed, candidates, spaced = out["pathLamps"]
+    # with no agents, the 1.4 facade margin drops few path lamps; the 6.0 spacing drops many where
+    # paths meet (here 18 of 31 path lamps stay, 11 are spaced out; the reference run with its
+    # agents' slots went from 33 lamps, 22 within 16 of the square, to 18, 8 near the square)
+    assert candidates >= 24 and placed + spaced >= 0.75 * candidates, out["pathLamps"]
+    assert spaced >= 0.3 * candidates and 8 <= placed <= 0.6 * candidates, out["pathLamps"]
+    assert out["lampSpacing"] >= 6.0 - 1e-9 and out["cornerFirst"] is True, out  # no path lamp within 6 of another lamp
     assert out["beds"] >= 1 and out["flowers"] >= out["beds"], out
     assert out["bedDist"] and all(d <= 3.0 for _, d in out["bedDist"]), out["bedDist"]  # a bed beside every home's and shop's door
     c = out["crowded"]
@@ -850,7 +862,8 @@ def test_buildings_and_props(viz_town_run, tmp_path):
     assert r["clear"] >= 2.2 - 1e-9, r  # a lamp head never stands in front of an agent's torso
     assert r["door"] >= 3.0 - 1e-9, r  # nor near a door that has a crowd
     assert r["slid"] > 0 and r["lamps"] > 4 and r["corners"] == [True] * 4, r  # blocked lamps slide along the path; the square keeps its corners
-    assert r["placed"][1] >= 8 and r["placed"][0] >= 0.6 * r["placed"][1], r["placed"]
+    assert r["placed"][1] >= 24 and r["placed"][0] >= 8, r["placed"]
+    assert r["spacing"] >= 6.0 - 1e-9 and r["spaced"] > 0, r  # the spacing holds whatever slid
     assert r["open"] >= r["placed"][0], r  # a door with no slots does not drop its lamps
     assert out["glowCount"] == 2, out["glowCount"]  # placing props twice does not pile up lamp materials
     assert out["deterministic"] is True

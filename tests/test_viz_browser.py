@@ -717,8 +717,11 @@ BUILDINGS_CHECK = """
   const lampAt = Array.from({ length: lampPosts.count }, (_, i) => (lampPosts.getMatrixAt(i, m), [m.elements[12], m.elements[14]]));
   const used = new Set(VIZ.digest.ticks.flatMap((t) => Array.isArray(t.loc) ? t.loc : []).filter((id) => typeof id === "string"));
   const usedDoors = Object.entries(VIZ.digest.layout.locations).filter(([id, l]) => used.has(id) && Array.isArray(l.door)).map(([, l]) => l.door);
+  const placed = props.userData, firstPath = placed.lamps.length - placed.pathLamps;
   out.lamps = {
-    count: lampAt.length, doors: usedDoors.length,
+    count: lampAt.length, doors: usedDoors.length, pathLamps: placed.pathLamps, spaced: placed.spacedLamps,
+    // each path lamp's nearest other lamp (the square's corner lamps come first)
+    spacing: Math.min(...lampAt.slice(firstPath).map((p, i) => Math.min(...lampAt.filter((_, j) => j !== firstPath + i).map((q) => Math.hypot(q[0] - p[0], q[1] - p[1]))))),
     clear: Math.min(...lampAt.flatMap((p) => clear.map((c) => Math.hypot(c[0] - p[0], c[1] - p[1])))),
     door: Math.min(...lampAt.flatMap((p) => usedDoors.map((d) => Math.hypot(d[0] - p[0], d[1] - p[1])))),
   };
@@ -2696,6 +2699,7 @@ def test_windows_lamps_and_smoke_follow_the_hour(agents_page):
     assert p["clear"] > 0 and p["near"] == 0, p  # nothing within 1.0 of an agent's slot (beds are checked by their box, 0.45 below)
     lp = b["lamps"]
     assert lp["count"] > 4 and lp["doors"] > 0, lp
+    assert lp["pathLamps"] >= 4 and lp["spaced"] > 0 and lp["spacing"] >= 6.0 - 1e-9, lp  # street lighting, not a fence of posts
     assert lp["clear"] >= 2.2 - 1e-9 and lp["door"] >= 3.0 - 1e-9, lp  # no lamp head stands over an agent crowd or at a busy door
     assert b["beds"] and all(d <= 3.0 for _, d in b["beds"]), b["beds"]  # a bed beside every home's and shop's door
     assert b["bedClear"] >= 0.45 - 1e-9, b["bedClear"]  # and no agent (a sprite 0.9 wide) stands in one
