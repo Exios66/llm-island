@@ -410,9 +410,8 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.badRadius = [null, -1, "40", Infinity, undefined].map((r) => run(() => VIZ.buildIsland(THREE, { radius: r }).radius));
   out.noLayout = run(() => VIZ.buildIsland(THREE, null));
   // A very large island stays cheap: the terrain is not one object or instance per cell.
-  const t0 = Date.now();
   const big = VIZ.buildIsland(THREE, { radius: 2000 });
-  out.big = { ms: Date.now() - t0, vertices: 0, instances: 0 };
+  out.big = { vertices: 0, instances: 0 };
   big.root.traverse((o) => {
     if (o.isMesh) out.big.vertices += o.geometry.attributes.position.count;
     if (o.isInstancedMesh && o.name !== "foam") out.big.instances += o.count; // the foam has its own cap (water test)
@@ -903,11 +902,17 @@ import(pathToFileURL(three).href).then((THREE) => {
       const t = perTree.get(v3.x + "," + v3.z);
       if (!t) { off.push([v3.x, v3.z]); continue; }
       t.top = Math.max(t.top, v3.y + sc.y / 2); t.w = Math.max(t.w, sc.x, sc.z);
+      if (mesh === trunks) t.trunkTop = v3.y + sc.y / 2;
+      else t.leafBase = Math.min(t.leafBase ?? Infinity, v3.y - sc.y / 2);
     }
   }
-  const tops = {}, width = {};
-  for (const t of perTree.values()) { (tops[t.kind] = tops[t.kind] || new Set()).add(t.top.toFixed(3)); width[t.kind] = Math.max(width[t.kind] || 0, t.w); }
-  out.shape = { tops: Object.fromEntries(Object.entries(tops).map(([k, s]) => [k, [...s]])), width, off: off.length };
+  const tops = {}, width = {}, joint = {};
+  for (const t of perTree.values()) {
+    (tops[t.kind] = tops[t.kind] || new Set()).add(t.top.toFixed(3)); width[t.kind] = Math.max(width[t.kind] || 0, t.w);
+    (joint[t.kind] = joint[t.kind] || new Set()).add(t.trunkTop.toFixed(3) + ":" + t.leafBase.toFixed(3)); // trunk top : lowest tier's base
+  }
+  out.shape = { tops: Object.fromEntries(Object.entries(tops).map(([k, s]) => [k, [...s]])), width, off: off.length,
+                joint: Object.fromEntries(Object.entries(joint).map(([k, s]) => [k, [...s]])) };
   out.leafCount = [leaves.count, trunks.count];
   // --- scatter on the reference layout
   const props = VIZ.placeProps(layout, []);
@@ -984,10 +989,10 @@ import(pathToFileURL(three).href).then((THREE) => {
   let eligible = 0;
   for (let x = -17; x <= 17; x++) for (let z = -17; z <= 17; z++) if (x * x + z * z <= 17 * 17 && !(Math.abs(x) <= 2 && Math.abs(z) <= 2)) eligible++;
   out.plain = [VIZ.buildScatter(plain, []).userData.count, eligible];
-  // --- a huge island: capped and quick; a tiny one and hostile ones do not throw
-  const t0 = Date.now();
+  // --- a huge island: capped and cheap (the cells drawn and checked, not the 12.6 million on it);
+  // a tiny one and hostile ones do not throw
   const huge = VIZ.buildScatter({ radius: 2000, square: { x: 0, z: 0, size: 4 }, paths: [], trees: [], locations: {} }, []);
-  out.huge = [huge.userData.count, huge.children.reduce((n, c) => n + c.count, 0), Date.now() - t0];
+  out.huge = [huge.userData.count, huge.children.reduce((n, c) => n + c.count, 0), huge.userData.candidates];
   out.tiny = VIZ.buildScatter({ radius: 3 }, []).userData.count;
   out.hostile = [null, {}, { radius: "x" }, { radius: 9, locations: { a: null }, paths: [1], square: "x", trees: [[NaN, 1]] }].map((l) => { try { return VIZ.buildScatter(l, [[1, 1], null, "x"]).userData.count; } catch (e) { return "error " + e.message; } });
   console.log(JSON.stringify(out));
@@ -1017,6 +1022,10 @@ def test_trees_and_scatter(viz_town_run, tmp_path):
     assert shape["off"] == 0 and out["leafCount"][1] == out["trees"], shape  # every part is on its tree
     assert all(len(t) == 1 for t in shape["tops"].values()) and len({t[0] for t in shape["tops"].values()}) == 3, shape  # three heights
     assert max(shape["width"].values()) <= 1.9 + 1e-9, shape  # no wider than a round tree used to be
+    # the conifer's trunk (1.4 tall) reaches into its lowest tier (base 1.35): no gap under the leaves
+    assert shape["joint"]["conifer"] == ["1.400:1.350"], shape["joint"]
+    for kind, joints in shape["joint"].items():  # and every shape's trunk meets its leaves
+        assert all(float(j.split(":")[0]) >= float(j.split(":")[1]) for j in joints), (kind, joints)
     assert out["deterministic"] is True
     assert [n for n, _ in out["names"]] == ["flowers", "grass-tufts", "rocks"] and all(c > 0 for _, c in out["names"]), out["names"]
     assert out["group"][0] == "scatter" and out["group"][1] == out["total"] and out["group"][2] is True, out["group"]
@@ -1034,7 +1043,8 @@ def test_trees_and_scatter(viz_town_run, tmp_path):
     assert out["hits"] == 0
     count, eligible = out["plain"]
     assert eligible / 9 <= count <= eligible / 4, out["plain"]  # about 1 per 6
-    assert 0 < out["huge"][0] <= 2000 and out["huge"][1] == out["huge"][0] and out["huge"][2] < 2000, out["huge"]
+    # the work is counted, not timed: at most 0.8 x 2,000 cells plus one per row (3,995 rows) are drawn
+    assert 0 < out["huge"][0] <= 2000 and out["huge"][1] == out["huge"][0] and out["huge"][2] <= 1600 + 3995, out["huge"]
     assert out["tiny"] == 0 and out["hostile"][:3] == [0, 0, 0], (out["tiny"], out["hostile"])
     assert isinstance(out["hostile"][3], int), out["hostile"]  # a valid radius with junk around it still scatters
 
@@ -1203,9 +1213,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   }
   out.wave = { worst, same, moves, bad: [NaN, null, "x"].map((v) => VIZ.waveHeight(v, 1, 1)) };
   const R = 14;
-  const t0 = Date.now();
   const big = VIZ.buildIsland(THREE, { radius: 2000 });
-  const bigMs = Date.now() - t0; // the big build only, not the foam and animation work below
   const layout = { radius: R, locations: {}, paths: [] };
   const a = VIZ.buildIsland(THREE, layout), b = VIZ.buildIsland(THREE, layout);
   const w = a.root.getObjectByName("water"), foam = a.root.getObjectByName("foam");
@@ -1288,7 +1296,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   a.water.tint(VIZ.skyColours(2));
   out.painted = w.material.color.getHex() === t(2);
   // a huge island stays cheap and capped
-  out.big = { ms: bigMs, vertices: big.root.getObjectByName("water").geometry.attributes.position.count, foam: big.root.getObjectByName("foam").count };
+  out.big = { vertices: big.root.getObjectByName("water").geometry.attributes.position.count, foam: big.root.getObjectByName("foam").count };
   const tiny = VIZ.buildIsland(THREE, { radius: 3 });
   out.tiny = [tiny.root.getObjectByName("foam").count > 0, Number.isFinite(tiny.root.getObjectByName("water").geometry.attributes.position.getY(5))];
   console.log(JSON.stringify(out));
@@ -1352,7 +1360,8 @@ def test_water_and_foam(tmp_path):
     assert spread["min"] < -math.pi + 0.05 and spread["max"] > math.pi - 0.05, spread  # from one side of the shore to the other
     assert spread["maxGap"] <= 2 * spread["meanGap"], spread  # no hole in the surf line
     assert out["painted"]
-    assert out["big"]["vertices"] < 20000 and out["big"]["foam"] <= 6000 and out["big"]["ms"] < 5000, out["big"]
+    # the work is counted, not timed: a radius-2000 sea stays under 20k vertices and 6,000 foam pieces
+    assert out["big"]["vertices"] < 20000 and out["big"]["foam"] <= 6000, out["big"]
     assert out["tiny"] == [True, True]
 
 

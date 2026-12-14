@@ -311,9 +311,17 @@ Rerunning into the same run directory overwrites the logs and deletes the old `m
 
 `llm-island viz RUN_DIR` reads the run's files (only `events.jsonl` is required; a truncated last line or a run that ended in an error still builds) and writes `viz.html`: the run digest, the vendored three.js r170 and the viewer's own JS/CSS in one file, with no network access at view time. The page shows only what the run logged: missing data stays visibly missing, and text is only ever clipped (ending in `…`). The same run directory always gives byte-identical HTML. A very large run is shown with less free text (a notice on the page says which level), never with fewer agents or ticks.
 
-Each agent is a blocky figure in its household's colour (grey without one) with its name above it. At each logged tick it stands in front of the door of its logged location; between ticks it walks there via the square. An agent without a logged location at a tick is hidden. Its latest `esm_affect` mood tints it warm (positive) or blue (negative); before its first record it has no tint. Play/Pause, a speed of 0.5x to 8x (1x = 3 s per tick) and the tick scrubber control playback, and the sky follows each tick's logged hour.
+Each agent is a blocky figure with its name above it. Its shirt is its household's colour (grey without one); its hair, skin, face and trousers are seeded decoration, chosen from the agent's index and id, and mean nothing about the run. At each logged tick it stands in front of the door of its logged location; between ticks it walks there via the square. An agent without a logged location at a tick is hidden. Its latest `esm_affect` mood tints it warm (positive) or blue (negative); before its first record it has no tint. Play/Pause, a speed of 0.5x to 8x (1x = 3 s per tick) and the tick scrubber control playback, and the sky follows each tick's logged hour.
 
-The **Quality** control in the toolbar sets how much the scene draws: *Low* has no shadows, *Medium* adds soft sun shadows (a 1024 shadow map) and *High* sharper ones (2048). It changes only the look, never what the page shows about the run. The page starts at High on a hardware WebGL renderer and at Medium on a software one (SwiftShader, llvmpipe) when the browser does not report its renderer, or when it reports only a generic masked renderer name. Opening the page as `viz.html#quality=low` (or `medium`, `high`) overrides that once at load; nothing is remembered between openings.
+The sky, the water, the props (fences, flower beds, lamp posts and chimney smoke), the scattered flowers, tufts and rocks, and people's looks are decoration, not run data. They are seeded from the layout and the agents' ids, so the same page always draws them the same way. Only the shirt's colour (the household) and the sky's time of day (the tick's logged hour) come from the run.
+
+The **Quality** control in the toolbar sets how much of that decoration the scene draws:
+
+- *Low*: no shadows, clouds, chimney smoke or scattered flowers, tufts and rocks.
+- *Medium*: soft sun shadows (a 1024 shadow map), clouds and chimney smoke.
+- *High*: sharper shadows (a 2048 shadow map), plus the scattered flowers, tufts and rocks.
+
+It changes only the look, never what the page shows about the run. The page starts at High on a hardware WebGL renderer. It starts at Medium on a software renderer (SwiftShader, llvmpipe), when the browser does not report its renderer, and when it reports only a generic masked renderer name. Opening the page as `viz.html#quality=low` (or `medium`, `high`) overrides that once at load; nothing is remembered between openings.
 
 What else the page draws, each from one logged record (at a tick it shows only records logged at ticks up to it):
 

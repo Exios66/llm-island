@@ -812,12 +812,14 @@
     const rate = total > 0 ? Math.min(1 / 6, (SCATTER_MAX * 0.8) / total) : 0;
     const seen = new Set();
     let picks = [];
+    let candidates = 0; // the cells drawn and checked: the work, about the cap plus a row count
     for (let row = 0; row < inner.length; row++) {
       const w = inner[row];
       if (w < 0) continue;
       const z = row - r;
       const width = 2 * w + 1;
       const k = Math.floor(width * rate + cellHash(z * 7 + 1, 13));
+      candidates += k;
       for (let j = 0; j < k; j++) {
         const x = -w + Math.min(Math.floor(cellHash(j * 131 + z, z * 17 + j + 5) * width), width - 1);
         const key = x + "," + z;
@@ -875,7 +877,7 @@
       count += mesh.count;
       group.add(mesh);
     }
-    group.userData = { count };
+    group.userData = { count, candidates };
     return group;
   };
 

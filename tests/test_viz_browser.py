@@ -2643,7 +2643,9 @@ def test_people_vary_and_shirts_keep_the_household_colour(agents_page):
         want = (household >> 16 & 255, household >> 8 & 255, household & 255)
         px = [tuple(int(c[i : i + 2], 16) for i in (1, 3, 5)) for c in people["shirt"][a]]
         main = sum(1 for p in px if p == want)
-        assert main >= len(px) / 2, (a, want, main, len(px))  # the household colour is the shirt's main colour
+        # the household colour is the shirt's main colour: at least 40% of the samples (a striped
+        # shirt's stripes cover about a quarter of the sample rows, buttons a seventh of its columns)
+        assert main >= 0.4 * len(px), (a, want, main, len(px))
         assert all(p == want or all(p[k] <= want[k] for k in range(3)) for p in px), (a, want, set(px))  # a pattern is a darker shade of it only
     # freckles are a darker shade (75%) of each face's own skin, so they show on every skin tone
     freckled = [a for a, look in enumerate(looks) if look["extra"] == "freckles"]
