@@ -313,7 +313,7 @@ Rerunning into the same run directory overwrites the logs and deletes the old `m
 
 Each agent is a blocky figure with its name above it. Its shirt is its household's colour (grey without one); its hair, skin, face and trousers are seeded decoration, chosen from the agent's index and id, and mean nothing about the run. At each logged tick it stands in front of the door of its logged location; between ticks it walks there via the square. An agent without a logged location at a tick is hidden. Its latest `esm_affect` mood tints it warm (positive) or blue (negative); before its first record it has no tint. Play/Pause, a speed of 0.5x to 8x (1x = 3 s per tick) and the tick scrubber control playback, and the sky follows each tick's logged hour.
 
-The sky, the water, the props (fences, flower beds, lamp posts and chimney smoke), the scattered flowers, tufts and rocks, and people's looks are decoration, not run data. They are seeded from the layout and the agents' ids, so the same page always draws them the same way. Only the shirt's colour (the household) and the sky's time of day (the tick's logged hour) come from the run.
+The sky, the water, the props (fences, flower beds, lamp posts and chimney smoke), the scattered flowers, tufts and rocks, and people's looks are decoration, not run data. They are seeded from the layout and the agents' ids, so the same page always draws them the same way. Only the shirt's colour (the household), the mood tint over the whole figure (its latest `esm_affect`) and the sky's time of day (the tick's logged hour) come from the run.
 
 The **Quality** control in the toolbar sets how much of that decoration the scene draws:
 
