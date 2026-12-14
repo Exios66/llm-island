@@ -290,41 +290,65 @@ def _run_start(events: Path) -> dict:
     return {}
 
 
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def _is_warning(w) -> bool:
-    return (isinstance(w, list) and len(w) == 3 and isinstance(w[0], str) and isinstance(w[2], str)
-            and isinstance(w[1], int) and not isinstance(w[1], bool))
+    return (isinstance(w, list) and len(w) == 3 and isinstance(w[0], str) and _is_int(w[1])
+            and isinstance(w[2], str))
+
+
+def _is_fingerprint(inputs) -> bool:
+    return isinstance(inputs, dict) and all(
+        isinstance(k, str) and (v is None or (isinstance(v, list) and len(v) == 2 and all(_is_int(x) for x in v)))
+        for k, v in inputs.items())  # fmt: skip
 
 
 def _reusable(cached: dict, run_dir: Path) -> bool:
     """Whether a summary.json read back may stand for the run as its files are now: written by
-    this ANALYZER_VERSION for the same input files (`input_fingerprint`), with every metrics
-    table still there."""
+    this ANALYZER_VERSION, with a well-formed `cache` whose `inputs` equal the run's
+    `input_fingerprint`, and with every metrics table present."""
     headline, cache = cached.get("headline"), cached.get(CACHE_KEY)
     if cached.get("analyzer_version") != ANALYZER_VERSION or not isinstance(headline, dict):
         return False
-    if not isinstance(cache, dict) or cache.get("inputs") != input_fingerprint(run_dir):
+    if not isinstance(cache, dict):
         return False
-    keys, warnings = cache.get("headline_keys"), cache.get("warnings")
-    if not (isinstance(keys, list) and len(keys) == len(headline) and set(keys) == set(headline)
+    inputs, keys, warnings = cache.get("inputs"), cache.get("headline_keys"), cache.get("warnings")
+    if not (_is_fingerprint(inputs) and isinstance(keys, list) and all(isinstance(k, str) for k in keys)
+            and len(keys) == len(headline) and set(keys) == set(headline)
             and isinstance(warnings, list) and all(_is_warning(w) for w in warnings)):
+        return False
+    if inputs != input_fingerprint(run_dir):
         return False
     return all((run_dir / "metrics" / f"{name}.csv").is_file() for name in METRIC_TABLES)
 
 
-def _cached_or_new_summary(run_dir: Path, force: bool) -> dict:
-    """The run's cached summary when `_reusable` (its cut-short warnings printed again, as
-    reading the files would, and its headline in the order `summarize_run` returns it), else
-    `summarize_run`."""
-    ev = run_dir / "events.jsonl"
-    sj = run_dir / "metrics" / "summary.json"
-    if not force and sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime:
+def _reused_summary(run_dir: Path) -> dict | None:
+    """The run's cached summary when `_reusable`, its headline in the order `summarize_run`
+    returns it; else None. Anything that goes wrong while checking means None (recompute)."""
+    try:
+        ev = run_dir / "events.jsonl"
+        sj = run_dir / "metrics" / "summary.json"
+        if not (sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime):
+            return None
         cached = _read_cached_summary(sj)
-        if cached is not None and _reusable(cached, run_dir):
-            cache = cached[CACHE_KEY]
-            for name, line, reason in cache["warnings"]:
-                print(cut_short_warning(run_dir / name, line, reason), file=sys.stderr)
-            return {**cached, "headline": {k: cached["headline"][k] for k in cache["headline_keys"]}}
-    return summarize_run(run_dir)
+        if cached is None or not _reusable(cached, run_dir):
+            return None
+        return {**cached, "headline": {k: cached["headline"][k] for k in cached[CACHE_KEY]["headline_keys"]}}
+    except Exception:  # noqa: BLE001 - a cache that cannot be checked is not used
+        return None
+
+
+def _cached_or_new_summary(run_dir: Path, force: bool) -> dict:
+    """The run's cached summary (`_reused_summary`), its cut-short warnings printed again as
+    reading the files would; with `force`, or when there is none, `summarize_run`."""
+    cached = None if force else _reused_summary(run_dir)
+    if cached is None:
+        return summarize_run(run_dir)
+    for name, line, reason in cached[CACHE_KEY]["warnings"]:
+        print(cut_short_warning(run_dir / name, line, reason), file=sys.stderr)
+    return cached
 
 
 def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.DataFrame:

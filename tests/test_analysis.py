@@ -1097,7 +1097,14 @@ def test_staging_summary_without_fingerprint_is_recomputed_once(cached_exp):
     lambda c: {**c, "headline_keys": c["headline_keys"][1:] + c["headline_keys"][:1] * 2},
     lambda c: {**c, "warnings": [["events.jsonl", True, "x"]]}, lambda c: {**c, "warnings": None},
     lambda c: list(c), lambda c: None,
-], ids=["inputs", "no_inputs", "key_missing", "key_twice", "warning", "no_warnings", "list", "null"])
+    lambda c: {**c, "headline_keys": [[k] for k in c["headline_keys"]]},
+    lambda c: {**c, "headline_keys": {k: 1 for k in c["headline_keys"]}},
+    lambda c: {**c, "inputs": {**c["inputs"], "events.jsonl": {"a": 1}}},
+    lambda c: {**c, "inputs": [[k, v] for k, v in c["inputs"].items()]},
+    lambda c: {**c, "warnings": [[["events.jsonl"], 1, "x"]]},
+    lambda c: {**c, "warnings": [{"events.jsonl": 1}]},
+], ids=["inputs", "no_inputs", "key_missing", "key_twice", "warning", "no_warnings", "list", "null",
+        "keys_unhashable", "keys_mapping", "input_unhashable", "inputs_list", "warning_name_list", "warning_mapping"])
 def test_summary_with_a_malformed_fingerprint_is_recomputed(cached_exp, change):
     from llm_island.analysis.summary import CACHE_KEY
 
@@ -1105,7 +1112,23 @@ def test_summary_with_a_malformed_fingerprint_is_recomputed(cached_exp, change):
     sj = run_dir / "metrics" / "summary.json"
     cached = json.loads(sj.read_text())
     sj.write_text(json.dumps({**cached, CACHE_KEY: change(cached[CACHE_KEY])}))
+    df = summarize_experiment(exp)
+    assert calls == [run_dir] and df["error"].tolist() == [""]
     summarize_experiment(exp)
+    assert calls == [run_dir]  # the recompute wrote a sound cache
+
+
+def test_a_reuse_check_that_raises_means_recompute(cached_exp, monkeypatch):
+    from llm_island.analysis import summary as summary_mod
+
+    _, run_dir, calls = cached_exp
+
+    def broken(run_dir):
+        raise RuntimeError("cannot fingerprint")
+
+    monkeypatch.setattr(summary_mod, "input_fingerprint", broken)
+    with pytest.raises(RuntimeError):  # summarize_run fingerprints too: the run's error, not the check's
+        summary_mod._cached_or_new_summary(run_dir, False)
     assert calls == [run_dir]
 
 
