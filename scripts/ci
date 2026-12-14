@@ -30,7 +30,7 @@ Browser tests (tests/test_viz_browser.py: Node + Playwright + headless Chromium)
 - fast runs only the SMOKE subset of the file: the tests marked browser_smoke (the availability
   gate, the page load under the CSP with three.js, a rendered frame and the one check at device
   pixel ratio 2, and on the agents page the agent count, playback, animated sky, scrubbed sky
-  and text summary, and mood checks: 2 Chromium launches, about 9.4 s against 59 s for the file, which
+  and text summary, and mood checks: 2 Chromium launches, about 9.5 s against 59 s for the file, which
   --browser-full partitions by as BROWSER_FULL_SECONDS). The agents page runs the scene checks
   only full-tier tests read (the cloud sweep, water, buildings, scenery, people) last, and only
   when a selected test needs them (Task H4): their assertions run in deep and --browser-full
@@ -184,8 +184,11 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 # the processes; every file still runs. Re-measure the whole table together, never one entry: the
 # table holds relative weights, and raising only some entries to a slower box's figures reshuffles
 # the split (Task 9: fast --browser 60.8-65.2 s, with both multi-process chaos files in one process).
+# One exception: the browser file's smoke entry was re-measured alone after H4's review round added
+# the agents page's High frame and the sky check's re-scrub (about 0.5 s): 9.53, 9.98, 9.52 s, so
+# 9.5 (the whole file then: 58.4, 57.1, 57.8 s, inside the box's drift of the 59.0 below, kept).
 FILE_SECONDS = {
-    "tests/test_chaos_runner.py": 13.1, "tests/test_cli.py": 9.5, "tests/test_viz_browser.py": 9.4,
+    "tests/test_chaos_runner.py": 13.1, "tests/test_cli.py": 9.5, "tests/test_viz_browser.py": 9.5,
     "tests/test_ci_script.py": 8.5, "tests/test_chaos.py": 7.0, "tests/test_check_pr_body.py": 5.3,
     "tests/test_viz_build.py": 4.5, "tests/test_chaos_stats.py": 3.9,
     "tests/test_chaos_invariants.py": 3.7, "tests/test_viz_digest.py": 3.1,
@@ -209,14 +212,11 @@ DEFAULT_FILE_SECONDS = 0.3
 PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"})
 # The whole of tests/test_viz_browser.py, measured as FILE_SECONDS is (a fresh pytest process on
 # the file alone, without the smoke filter, `taskset -c 0,1`, no other pytest running, median of 3
-# runs of the summed durations: 49.0, 51.2, 55.1 s on 2026-12-13 at the driver's device pixel ratio 1, with the
-# file's 53 tests; it was 78.8, 80.9, 90.0 s at ratio 2 (6212cf1, after the terrain walls were culled in 2e43c16),
-# 112.5 s before that and 56.2 s with 43 tests): what `_partition` weighs it with under --browser-full, where the
-# whole file runs. On 2026-12-14 the big-island sky test (its own Chromium launch) added 2.5 s: 58.6, 59.2,
-# 59.3 s (57 tests) against 56.4, 56.7, 57.8 s for the tree before it (0eb85f1), measured alternately on a box
-# that ran about 10% slower than on 2026-12-13; so 51.2 + 2.5. The smoke subset and test_viz_build.py were
-# unchanged against that tree (11.8 and 3.6 s against 11.8 and 3.5 s), so FILE_SECONDS stands. Re-measured with the
-# table for Task H4 (2026-12-14, after the viewer-look tests, 59 tests): 59.0, 60.7, 59.0 s.
+# runs of the summed durations): what `_partition` weighs it with under --browser-full, where the whole file runs.
+# Re-measured with the table for Task H4 (2026-12-14, after the viewer-look tests, 59 tests): 59.0, 60.7, 59.0 s.
+# History: 49.0, 51.2, 55.1 s on 2026-12-13 at the driver's device pixel ratio 1, with 53 tests (78.8, 80.9, 90.0 s
+# at ratio 2 on 6212cf1, 112.5 s before the terrain walls were culled in 2e43c16, 56.2 s with 43 tests); then
+# 51.2 + 2.5 s for the big-island sky test's own launch (58.6-59.3 s against 56.4-57.8 s on 0eb85f1, alternately).
 BROWSER_FULL_SECONDS = 59.0
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
 # that they agree), with why each cap exists.
