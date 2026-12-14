@@ -394,3 +394,27 @@ def test_unsafe_experiment_name_is_config_error(smoke_dict, name, why):
 def test_safe_experiment_names_stay_valid(smoke_dict, name):
     smoke_dict["name"] = name
     assert build(smoke_dict).name == name
+
+
+FREE = "shocks[0].params.quantity"  # free-form until the shocks are dry-applied: any value expands
+
+
+@pytest.mark.parametrize("factors, name", [
+    ({"days": [2, 2]}, "days=2"),
+    ({"logic": ["minimal", "esa", "minimal"]}, "logic=minimal"),
+    ({"days": [2, "2"]}, "days=2"),  # different values that print alike
+])
+def test_repeated_condition_names_are_config_errors(smoke_dict, factors, name):
+    # Both conditions would run into one directory, the second overwriting the first.
+    smoke_dict["factors"] = factors
+    with pytest.raises(ConfigError, match=rf"^factors: condition name\(s\) {re.escape(repr([name]))} given "
+                                          r"more than once"):
+        expand_conditions(build(smoke_dict))
+
+
+def test_condition_names_differing_only_in_case_are_config_errors(smoke_dict):
+    # macOS and Windows treat them as one directory by default.
+    smoke_dict["factors"] = {FREE: ["Calm", "calm"]}
+    with pytest.raises(ConfigError, match=r"^factors: condition names 'quantity=Calm' and 'quantity=calm' "
+                                          r"differ only in letter case"):
+        expand_conditions(build(smoke_dict))

@@ -126,12 +126,13 @@ model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unk
 explicit schedule day after `days`, `ticks_per_day` or `tick_minutes` below 1, `start_hour` outside
 `0..23`, `max_participants` below 2, an unknown shock type or instrument, an unknown factor path, an
 empty factor value list, two factors that set the same path (`logic` and `population.mix[*].logic`) or a
-`[*]` factor over an empty list, a seed given twice or outside `0..2**64-1`, a resource name or
-attitude-probe `id` given twice, or a `name` that is not a portable directory name; the message names
-the field. (The free-form entries of `population.personas` are not checked for unknown keys; planted
-`id`s must be unique.) Before any LLM call, every shock is also dry-applied (in firing order) to the
-run's structure, built from `persona_seed`: unknown agent, group or resource ids, unknown `params` or
-`targets` keys, malformed custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
+`[*]` factor over an empty list, factors that give two conditions one name (see Condition names), a
+seed given twice or outside `0..2**64-1`, a resource name or attitude-probe `id` given twice, or a
+`name` that is not a portable directory name; the message names the field. (The free-form entries of
+`population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before any LLM
+call, every shock is also dry-applied (in firing order) to the run's structure, built from
+`persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys, malformed
+custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
 
 ```yaml
 name: scarcity_demo              # output directory name (<out>/<name>); see Directory names below
@@ -217,8 +218,11 @@ Notes:
 - **Schedules** (instruments and probes): `daily` (last tick of each day), `twice_daily` (mid-day
   tick and last tick), `pre_post` (last tick of the day before the first shock, if any, and of the
   last day), or an explicit list of days (last tick of each listed day).
-- **Condition names** are `key=value` joined by commas (`logic=esa`); with no `factors` the single
-  condition is `default`.
+- **Condition names** are `key=value` joined by commas (`logic=esa`), `key` being the last field of
+  the factor's path; with no `factors` the single condition is `default`. Each condition is one
+  directory, so two conditions with the same name (a factor that repeats a value, as in `days: [2, 2]`,
+  or values that print alike) or with names that differ only in letter case (one directory on macOS
+  and Windows) are a `ConfigError`.
 - **Directory names.** A run is written to `<out>/<name>/<condition>/seed_<n>`, so `name` must be one
   directory name that works on Linux, macOS and Windows alike, or it is a `ConfigError`: not empty, no
   `/` or `\`, no `..`, none of `<>:"|?*` or control characters, no trailing dot or space, not a

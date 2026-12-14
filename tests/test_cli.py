@@ -577,3 +577,14 @@ def test_run_rejects_a_seed_outside_range(tmp_path):
     assert r.exit_code == 2, r.output
     assert "seed -1 is outside 0.." in r.output
     assert not out.exists()
+
+
+def test_validate_rejects_repeated_condition_names(tmp_path, smoke_dict):
+    smoke_dict["factors"] = {"days": [2, 2]}
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    for args in (["validate", str(path)], ["run", str(path), "--out", str(tmp_path / "runs"), "--dry-run"]):
+        r = CliRunner().invoke(main, args)
+        assert r.exit_code == 2, r.output
+        assert "factors: condition name(s) ['days=2'] given more than once" in r.output
+    assert not (tmp_path / "runs").exists()

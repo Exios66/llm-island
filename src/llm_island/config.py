@@ -7,6 +7,7 @@ import itertools
 import math
 import numbers
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -624,6 +625,26 @@ def _set_path(data: Any, segs: list[tuple[str, str | None]], value: Any, path: s
             _set_path(seq[i], segs[1:], value, path)
 
 
+def _folded(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _check_names(names: list[str]) -> None:
+    """Every condition is its own directory: no name twice (letter case and Unicode
+    normalization aside, as macOS and Windows compare names)."""
+    repeated = _repeated(names)
+    if repeated:
+        raise ConfigError(f"factors: condition name(s) {repeated} given more than once (a factor repeats a "
+                          "value, or two values print alike); each condition is one directory")
+    folded: dict[str, str] = {}
+    for name in names:
+        other = folded.setdefault(_folded(name), name)
+        if other != name:
+            raise ConfigError(f"factors: condition names {other!r} and {name!r} differ only in letter case "
+                              "(or Unicode normalization), so macOS and Windows would write them to one "
+                              "directory")
+
+
 def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     """Full-factorial product of ``cfg.factors``; one default condition if none."""
     if not cfg.factors:
@@ -642,12 +663,14 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
         paths[path], given[path], parsed[path] = vals, key, segs
     base = cfg.model_dump(mode="python")
     base["factors"] = {}
+    parts = [[f"{parsed[p][-1][0]}={v}" for v in vals] for p, vals in paths.items()]
+    combos = list(zip(itertools.product(*paths.values()), itertools.product(*parts)))
+    _check_names([",".join(named) for _, named in combos])
     conditions = []
-    for combo in itertools.product(*paths.values()):
+    for combo, named in combos:
         data = copy.deepcopy(base)
         values = dict(zip(paths, combo))
         for path, value in values.items():
             _set_path(data, parsed[path], value, path)
-        name = ",".join(f"{parsed[p][-1][0]}={v}" for p, v in values.items())
-        conditions.append(Condition(name, ExperimentConfig.model_validate(data), values))
+        conditions.append(Condition(",".join(named), ExperimentConfig.model_validate(data), values))
     return conditions
