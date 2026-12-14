@@ -137,6 +137,10 @@ A11Y_CHECK = """
 """.replace("__SCRUB__", _SCRUB)
 
 
+# True once the camera target is at the followed agent (a_ is replaced by its index).
+NEAR = ("const near = () => { const c = vizTest.cameraTarget(), w = vizTest.agentWorld(__A__);"
+        " return Math.hypot(c[0] - w[0], c[1] - w[1], c[2] - w[2]) < 0.05; };")
+
 # The quality control: a <select> labelled "Quality" in the footer controls, showing the level.
 QUALITY_CONTROL = """
 (() => {
@@ -224,17 +228,21 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": QUALITY_CONTROL},
                        {"do": "eval", "js": "vizTest.textureHash('roof')"},
                        {"do": "eval", "js": "[VIZ.look.spriteHash('sun'), VIZ.look.spriteHash('moon')]"},
-                       {"do": "eval", "js": DPR_CHECK}], dpr=2)  # fmt: skip
+                       {"do": "eval", "js": DPR_CHECK},
+                       {"do": "eval", "js": f"(async () => {{ vizTest.setTick(10); {_AWAIT_FRAMES} {_AWAIT_FRAMES} return true; }})()"},
+                       {"do": "click", "js": "vizTest.agentScreen(3)"},
+                       {"do": "eval", "js": "vizTest.panelAgent()"}], dpr=2)  # fmt: skip
     assert_clean(out)
     r = out["results"]
     # the one smoke check at device pixel ratio 2 (the other browser tests run at 1): the drawing
     # buffer is twice the canvas's CSS size, so a DPR-dependent bug still shows up in fast
-    assert r[-1]["dpr"] == 2 and r[-1]["bufferW"] == 2 * r[-1]["cssW"] and r[-1]["bufferH"] == 2 * r[-1]["cssH"] > 0
+    assert r[-4]["dpr"] == 2 and r[-4]["bufferW"] == 2 * r[-4]["cssW"] and r[-4]["bufferH"] == 2 * r[-4]["cssH"] > 0
+    assert r[-1] == 3  # and a click on an agent's screen position (CSS px) picks it at dpr 2
     # opened at #quality=low (the driver's default): no shadows, no scatter
     assert r[15] == {"quality": "low", "shadows": False, "textured": True, "scatterCount": 0}
     assert r[16] == {"label": "Quality", "value": "low", "options": ["low", "medium", "high"], "inControls": True}
     assert r[17] == ROOF_TEXTURE_HASH  # the generated pixels are the same in the browser as in node
-    assert r[-2] == [SUN_SPRITE_HASH, MOON_SPRITE_HASH]
+    assert r[-5] == [SUN_SPRITE_HASH, MOON_SPRITE_HASH]
     assert r[0] is True
     assert r[1] == "170" and r[2] > 1000 and "completed" in r[3]
     assert r[4] < r[5]  # night is darker than noon (the sky follows setSky)
@@ -621,11 +629,16 @@ BUILDINGS_CHECK = """
   out.low = vizTest.nightLights();
   vizTest.setTick(__NOON__); await frames();
   const props = VIZ.world.props, clear = VIZ.agentClearPoints();
-  const points = props.children.flatMap((c) => Array.from({ length: c.count }, (_, i) => (c.getMatrixAt(i, m), [m.elements[12], m.elements[14]])));
+  // a bed beside the door of every home and shop, with the real agent slots in the way
+  const soil = props.children.find((c) => c.name === "soil"), spots = Array.from({ length: soil.count }, (_, i) => (soil.getMatrixAt(i, m), [m.elements[12], m.elements[14]]));
+  out.beds = Object.entries(VIZ.digest.layout.locations).filter(([, l]) => l.kind === "home" || l.kind === "commercial")
+    .map(([id, l]) => [id, Math.min(...spots.map((p) => Math.hypot(p[0] - l.door[0], p[1] - l.door[1])))]);
+  out.bedClear = Math.min(...spots.map((p) => Math.min(...clear.map((c) => Math.hypot(c[0] - p[0], c[1] - p[1])))));
+  const points2 = props.children.filter((c) => c.name !== "soil" && c.name !== "flowers").flatMap((c) => Array.from({ length: c.count }, (_, i) => (c.getMatrixAt(i, m), [m.elements[12], m.elements[14]])));
   out.props = {
     names: props.children.map((c) => c.name), counts: props.children.map((c) => c.count), inScene: props.parent === VIZ.world.root,
     visibleAtLow: props.visible && props.children.every((c) => c.visible),
-    clear: clear.length, near: points.filter((p) => clear.some((c) => Math.hypot(c[0] - p[0], c[1] - p[1]) < 1.0)).length,
+    clear: clear.length, near: points2.filter((p) => clear.some((c) => Math.hypot(c[0] - p[0], c[1] - p[1]) < 1.0)).length,
     raycast: props.children.concat([smoke.mesh]).every((c) => c.raycast.length === 0 && c.raycast() === undefined),
   };
   return JSON.stringify(out);
@@ -2046,9 +2059,10 @@ def panel_page(viz_town_run, tmp_path_factory):
         # follow: on, then the agent walks to its next place
         ("follow_on", _eval(f"(async () => {{ vizTest.setTick({t_move - 1}); VIZ.openPanel({follow_a}); document.getElementById('follow').click(); {_FRAMES}"
                             " return [document.getElementById('follow').getAttribute('aria-pressed'), vizTest.followAgent()]; })()")),
-        ("follow_settle", {"do": "wait", "ms": 1500}),  # the camera eases by wall-clock time: let it reach the agent (frames are fast at dpr 1)
+        # the camera eases by wall-clock time: poll until it has reached the agent
+        ("follow_settle", _eval(f"(async () => {{ {_UNTIL} {NEAR} return await until(near, 8000); }})()".replace("__A__", str(follow_a)))),
         ("follow_move", _eval(f"(() => {{ const before = vizTest.cameraTarget(); vizTest.setTick({t_move}); return [before, vizTest.agentWorld({follow_a})]; }})()")),
-        ("follow_wait", {"do": "wait", "ms": 1500}),
+        ("follow_wait", _eval(f"(async () => {{ {_UNTIL} {NEAR} return await until(near, 8000); }})()".replace("__A__", str(follow_a)))),
         ("followed", _eval(f"[vizTest.cameraTarget(), vizTest.agentWorld({follow_a}), vizTest.followAgent()]")),
         # an orbit key ends it, and the camera then stays where it is
         ("key_focus", _eval("document.querySelector('#stage canvas').focus(); document.activeElement.tagName")),
@@ -2450,7 +2464,9 @@ def test_windows_lamps_and_smoke_follow_the_hour(agents_page):
     p = b["props"]
     assert p["inScene"] and p["visibleAtLow"], p  # props are shown at every level
     assert len(p["names"]) <= 8 and sum(p["counts"]) > 100, p  # a few instanced meshes
-    assert p["clear"] > 0 and p["near"] == 0, p  # nothing within 1.0 of an agent's slot
+    assert p["clear"] > 0 and p["near"] == 0, p  # nothing within 1.0 of an agent's slot (beds: 0.65)
+    assert b["beds"] and all(d <= 3.0 for _, d in b["beds"]), b["beds"]  # a bed beside every home's and shop's door
+    assert b["bedClear"] >= 0.65 - 1e-9, b["bedClear"]  # and no agent stands in one
     assert p["raycast"] is True, p  # props and smoke cannot be picked
 
 

@@ -641,14 +641,56 @@ import(pathToFileURL(three).href).then((THREE) => {
   // beds beside doors (homes and shops), flowers seeded
   out.beds = parts.soil.length;
   out.flowers = parts.flowers.length;
+  // every home and shop has a bed within 3 of its door; the soil's length is the bed's
+  const bedAt = (list, pl) => Math.min(...list.map(([x, , z]) => Math.hypot(x - pl.door[0], z - pl.door[1])));
+  const bedPlaces = Object.entries(layout.locations).filter(([, l]) => l.kind === "home" || l.kind === "commercial").map(([id, l]) => ({ id, ...l }));
+  out.bedDist = bedPlaces.map((l) => [l.id, bedAt(parts.soil, l)]);
+  // clear points that crowd both sides of every door: no 1 x 2 bed fits, a 1 x 1 bed still does
+  const face = { home: (l) => -(l.d - 0.6) / 2, commercial: (l) => 0.2 - (l.d - 0.8) / 2 };
+  const halfOf = { home: 0.9, commercial: 1.0 };
+  const world = (l, lx, lz) => { const a = (l.angle * Math.PI) / 180; return [l.x + lx * Math.cos(a) - lz * Math.sin(a), l.z + lx * Math.sin(a) + lz * Math.cos(a)]; };
+  const crowd = bedPlaces.flatMap((l) => [-1, 1].flatMap((sg) => [1.0, 2.4].map((off) => world(l, face[l.kind](l) - 0.55, sg * (halfOf[l.kind] + 0.2 + off)))));
+  const crowded = VIZ.placeProps(layout, crowd);
+  const soil = crowded.children.find((c) => c.name === "soil");
+  const m4 = new THREE.Matrix4();
+  const lens = Array.from({ length: soil.count }, (_, i) => (soil.getMatrixAt(i, m4), new THREE.Vector3().setFromMatrixColumn(m4, 2).length()));
+  const soilAt = at(soil);
+  out.crowded = {
+    dist: bedPlaces.map((l) => [l.id, bedAt(soilAt, l)]), lens, clearance: Math.min(...soilAt.map(([x, , z]) => Math.min(...crowd.map(([cx, cz]) => Math.hypot(cx - x, cz - z))))),
+    flowersInBeds: crowded.children.find((c) => c.name === "flowers").count > 0,
+  };
+  // lamp heads keep 0.5 clear of every building part (boxes in the building's own frame)
+  const heads = props.children.find((c) => c.name === "lamp-heads");
+  const headAt = at(heads);
+  let gap = Infinity;
+  for (const [hx, , hz] of headAt) {
+    for (const l of Object.values(layout.locations)) {
+      const [lx, lz] = toLocal(l, hx, hz);
+      const g = big.root.getObjectByName("building:" + Object.keys(layout.locations).find((k) => layout.locations[k] === l));
+      if (!g) continue;
+      for (const part of g.children) {
+        part.geometry.computeBoundingBox();
+        const b = part.geometry.boundingBox, c = part.position;
+        const dx = Math.max(b.min.x + c.x - lx, 0, lx - (b.max.x + c.x)), dz = Math.max(b.min.z + c.z - lz, 0, lz - (b.max.z + c.z));
+        gap = Math.min(gap, Math.hypot(dx, dz) - 0.18);
+      }
+    }
+  }
+  out.lampGap = gap;
+  // placing twice keeps one lamp material: the windows' and one lamp's
+  VIZ.placeProps(layout, []); VIZ.placeProps(layout, []);
+  VIZ.setNightLights(0);
+  out.glowCount = VIZ.nightLights().glows.length;
   const again = VIZ.placeProps(layout, []);
   out.deterministic = JSON.stringify(props.children.map((c) => Array.from(c.instanceMatrix.array))) === JSON.stringify(again.children.map((c) => Array.from(c.instanceMatrix.array)));
   // clear points: take some of the props' own places and place again
   const taken = every_prop.filter((_, i) => i % 9 === 0).map(([, [x, , z]]) => [x, z]);
   const cleared = VIZ.placeProps(layout, taken);
-  const parts2 = cleared.children.flatMap((c) => at(c));
+  // (the beds alone may come as close as 0.65: see the crowded check below)
+  const notBed = (c) => c.name !== "soil" && c.name !== "flowers";
+  const parts2 = cleared.children.filter(notBed).flatMap((c) => at(c));
   out.nearClear = parts2.filter(([x, , z]) => taken.some(([cx, cz]) => Math.hypot(cx - x, cz - z) < 1.0)).length;
-  out.dropped = every_prop.length - parts2.length;
+  out.dropped = every_prop.filter(([name]) => name !== "soil" && name !== "flowers").length - parts2.length;
   // raycast: nothing is hit, whatever the ray passes through
   const ray = new THREE.Raycaster();
   out.noRaycast = props.children.every((c) => c.raycast.length === 0 && c.raycast() === undefined);
@@ -661,7 +703,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   const chimneys = Object.values(layout.locations).filter((l) => l.kind === "home" || l.kind === "workplace").length;
   const smoke = big.smoke;
   out.smoke = { chimneys, puffs: smoke.count, name: smoke.group.name, raycast: smoke.mesh.raycast.length === 0 };
-  const lampMat = props.userData.lampMaterial;
+  const lampMat = VIZ.placeProps(layout, []).userData.lampMaterial; // the latest placement owns the registry slot
   const glow = (hour) => { VIZ.setNightLights(hour); return [big.windowMaterial.emissiveIntensity, lampMat.emissiveIntensity, smoke.mesh.visible]; };
   out.glow = { noon: glow(12), midnight: glow(0), dusk: glow(20.8), halfLight: glow(20.5), nine: glow(21), dawn: glow(5.2), nullHour: glow(null) };
   const lampColour = lampMat.emissive.getHex();
@@ -670,6 +712,8 @@ import(pathToFileURL(three).href).then((THREE) => {
   const p1 = JSON.stringify(smoke.positions(1)), p15 = JSON.stringify(smoke.positions(1.5));
   out.smokeMoves = [p1 !== p15, p1 === JSON.stringify(smoke.positions(1))];
   const first = smoke.positions(3);
+  const all = Array.from({ length: 150 }, (_, k) => smoke.positions(k * 0.2)).flat();
+  out.wrap = { early: Math.min(...all.filter((p) => p[4] <= 0.9).map((p) => p[3])), near: Math.max(...all.filter((p) => p[4] >= 0.99).map((p) => p[3])) };
   const tops = smoke.positions(0).map((p) => p[1]);
   const ys = Array.from({ length: 80 }, (_, k) => smoke.positions(k * 0.1)[0][1]);
   out.puffs = { sizeMin: Math.min(...first.map((p) => p[3])), sizeMax: Math.max(...first.map((p) => p[3])), rise: Math.max(...ys) - Math.min(...ys) };
@@ -722,6 +766,12 @@ def test_buildings_and_props(viz_town_run, tmp_path):
     assert out["corners"] == [True] * 4, out["corners"]  # a lamp post at each corner of the square
     assert out["lamps"] > 4 and out["heads"] == out["lamps"], out  # and some along the paths
     assert out["beds"] >= 1 and out["flowers"] >= out["beds"], out
+    assert out["bedDist"] and all(d <= 3.0 for _, d in out["bedDist"]), out["bedDist"]  # a bed beside every home's and shop's door
+    c = out["crowded"]
+    assert c["flowersInBeds"] and all(d <= 3.0 for _, d in c["dist"]), c["dist"]  # still, with slots crowding both sides
+    assert 1 in [round(n, 3) for n in c["lens"]] and c["clearance"] >= 0.65 - 1e-9, c  # as 1 x 1 beds, kept off the slots
+    assert out["lampGap"] >= 0.5, out["lampGap"]  # lamp heads stand clear of every building part
+    assert out["glowCount"] == 2, out["glowCount"]  # placing props twice does not pile up lamp materials
     assert out["deterministic"] is True
     assert out["nearClear"] == 0 and out["dropped"] > 0, out  # the clear points are kept off, and props moved for them
     assert out["noRaycast"] is True and out["hits"] == 0, out
@@ -735,7 +785,8 @@ def test_buildings_and_props(viz_town_run, tmp_path):
     assert g["halfLight"] == [pytest.approx(0.45), pytest.approx(0.45), False], g  # daylight 0.5: dimmer, no smoke yet
     assert out["lampEmissive"] == 0xFFD27A
     assert out["smokeMoves"] == [True, True]
-    assert out["puffs"]["sizeMin"] >= 0.3 - 1e-9 and out["puffs"]["sizeMax"] <= 0.6 + 1e-9, out["puffs"]
+    assert out["puffs"]["sizeMax"] <= 0.6 + 1e-9, out["puffs"]
+    assert out["wrap"]["early"] >= 0.3 - 1e-9 and out["wrap"]["near"] < 0.1, out["wrap"]  # shrinks away before the cycle wraps
     assert 2.5 < out["puffs"]["rise"] <= 3.0 + 1e-9, out["puffs"]  # a puff rises up to 3 units
     assert out["sync"] == [True, True]  # shown again after being hidden, the puffs catch up before a frame
 

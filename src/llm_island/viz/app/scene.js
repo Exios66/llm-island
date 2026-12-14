@@ -296,7 +296,7 @@
   // Windows and lamp heads glow with 0.9 x (1 - daylight) and the smoke shows when daylight < 0.35:
   // VIZ.setSky calls VIZ.setNightLights with the hour. The state is that of the island built last.
 
-  const night = { daylight: 1, glows: new Set(), smoke: null };
+  const night = { daylight: 1, glows: new Set(), smoke: null, lamp: null };
   const noRaycast = () => {};
 
   function applyNight() {
@@ -346,7 +346,8 @@
           const t = time / SMOKE_PERIOD + k / PUFFS + seeds[c];
           const phase = t - Math.floor(t);
           const sway = Math.sin(2 * Math.PI * (phase + seeds[c])) * 0.25;
-          const size = 0.3 + 0.3 * phase;
+          // swells 0.3 -> 0.6, then shrinks away over the last 10% of the cycle so the wrap does not pop
+          const size = (0.3 + 0.3 * phase) * Math.min(1, (1 - phase) * 10);
           out.push([v.x + sway + 0.6 * phase, v.y + 0.2 + SMOKE_RISE * phase, v.z + 0.3 * phase, size, phase]);
         }
       });
@@ -364,7 +365,7 @@
       applied = time;
       positions(time).forEach(([x, y, z, size, phase], i) => {
         mesh.setMatrixAt(i, m.compose(place.set(x, y, z), none, scale.set(size, size, size)));
-        mesh.setColorAt(i, colour.setScalar(0.85).lerp(fade, phase * phase)); // light grey, fading into the sky
+        mesh.setColorAt(i, colour.setScalar(0.85).lerp(fade, Math.min(1, Math.max(phase * phase, (phase - 0.9) * 10)))); // light grey, fading into the sky
       });
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
@@ -398,6 +399,7 @@
   const BED_FACE = { home: (w, d) => -(d - 0.6) / 2, commercial: (w, d) => 0.2 - (d - 0.8) / 2 };
   const LAMP_EVERY = 8;
   const CLEAR_RADIUS = 1.0;
+  const LAMP_MARGIN = 1.4; // a lamp stands this far outside any building's footprint (awnings reach 0.6, the head is 0.36 wide)
   const CORNER_SPOTS = [0.6, 1.0, 1.4, 1.8, 2.2, 2.6]
     .flatMap((ox) => [0.6, 1.0, 1.4, 1.8, 2.2, 2.6].map((oz) => [ox, oz]))
     .sort((p, q) => p[0] * p[0] + p[1] * p[1] - (q[0] * q[0] + q[1] * q[1]) || p[0] - q[0]);
@@ -443,8 +445,9 @@
     const toWorld = (pl, lx, lz) => [pl.loc.x + lx * pl.cos - lz * pl.sin, pl.loc.z + lx * pl.sin + lz * pl.cos];
     const toLocal = (pl, x, z) => [(x - pl.loc.x) * pl.cos + (z - pl.loc.z) * pl.sin, -(x - pl.loc.x) * pl.sin + (z - pl.loc.z) * pl.cos];
 
-    // Is (x, z) a bad spot for a prop? `own` is a place whose footprint does not count.
-    function blocked(x, z, own) {
+    // Is (x, z) a bad spot for a prop? `own` is a place whose footprint does not count; `clearR` is
+    // the distance kept from agent slots and `margin` the distance kept from other buildings.
+    function blocked(x, z, own, clearR = CLEAR_RADIUS + 0.05, margin = 0.3) {
       if (!finite(x) || !finite(z) || Math.hypot(x, z) > radius - 3.2) return true;
       const cx = Math.round(x);
       const cz = Math.round(z);
@@ -457,7 +460,7 @@
       for (let dx = -1; dx <= 1; dx++) {
         for (let dz = -1; dz <= 1; dz++) {
           const list = clear.get(Math.floor(x) + dx + "," + (Math.floor(z) + dz));
-          if (list && list.some((c) => Math.hypot(c[0] - x, c[1] - z) < CLEAR_RADIUS + 0.05)) return true;
+          if (list && list.some((c) => Math.hypot(c[0] - x, c[1] - z) < clearR)) return true;
         }
       }
       for (const [tx, tz] of trees) if (Math.hypot(tx - x, tz - z) < 0.9) return true;
@@ -467,7 +470,7 @@
         if (u > -0.6 && u < 2.4 && Math.abs(v) < pl.half) return true;
         if (pl === own) continue;
         const [lx, lz] = toLocal(pl, x, z);
-        if (Math.abs(lx) < pl.loc.d / 2 + 0.3 && Math.abs(lz) < pl.loc.w / 2 + 0.3) return true;
+        if (Math.abs(lx) < pl.loc.d / 2 + margin && Math.abs(lz) < pl.loc.w / 2 + margin) return true;
       }
       return false;
     }
@@ -499,31 +502,47 @@
       side(x1, z1, x0, z1, true);
     }
 
-    // Flower beds: a 1 x 2 soil bed beside the door of each home and shop, with seeded flowers.
+    // Flower beds: a soil bed beside the door of each home and shop, with seeded flowers. Tried in
+    // order: a 1 x 2 bed on either side of the door at three offsets along the facade; then,
+    // where agent slots crowd the door, a 1 x 1 bed that keeps only 0.65 from a slot (agents still
+    // never stand in it). A building where nothing fits gets no bed, the same way on every run.
     const soil = [];
     const flowers = [];
+    const BED_TRIES = [
+      { len: 2, clearR: CLEAR_RADIUS + 0.05, offsets: [1.0, 1.3, 1.6] },
+      { len: 1, clearR: 0.65, offsets: [0.5, 0.9, 1.3, 1.7] },
+    ];
     for (const pl of places) {
       const face = BED_FACE[pl.loc.kind];
       if (!face) continue;
-      const fx = face(pl.loc.w, pl.loc.d);
+      const lx = face(pl.loc.w, pl.loc.d) - 0.55;
       const first = cellHash(Math.round(pl.loc.x * 4), Math.round(pl.loc.z * 4)) < 0.5 ? -1 : 1;
-      for (const sgn of [first, -first]) {
-        const lz = sgn * (pl.half + 1.2);
-        const lx = fx - 0.55;
-        const ends = [-1, 0, 1].map((e) => toWorld(pl, lx, lz + e * 0.9));
-        if (ends.some(([x, z]) => blocked(x, z, pl))) continue;
-        const [x, z] = toWorld(pl, lx, lz);
-        soil.push({ x, z, angle: pl.loc.angle, colour: 0x6b4a2e, jitter: VIZ.look.jitter(x, 0.05, z) });
-        for (let i = 0; i < 2; i++) {
-          for (let j = 0; j < 4; j++) {
-            const hv = cellHash(Math.round(x * 8) + i * 5 + 3, Math.round(z * 8) + j * 7 + 1);
-            if (hv < 0.2) continue;
-            const [fx2, fz2] = toWorld(pl, lx - 0.25 + 0.5 * i + (hv - 0.6) * 0.2, lz - 0.75 + 0.5 * j + (cellHash(j + 11, Math.round(x * 8) + i) - 0.5) * 0.2);
-            const pick = cellHash(Math.round(fx2 * 8), Math.round(fz2 * 8) + 41);
-            flowers.push({ x: fx2, z: fz2, angle: pl.loc.angle, size: 0.2 + 0.08 * hv, colour: FLOWER_COLOURS[Math.min(Math.floor(pick * FLOWER_COLOURS.length), FLOWER_COLOURS.length - 1)] });
+      let bed = null;
+      for (const { len, clearR, offsets } of BED_TRIES) {
+        for (const off of offsets) {
+          for (const sgn of [first, -first]) {
+            const lz = sgn * (pl.half + 0.2 + off);
+            const samples = len === 2 ? [-0.9, 0, 0.9] : [0];
+            if (samples.some((e) => blocked(...toWorld(pl, lx, lz + e), pl, clearR))) continue;
+            bed = { len, lz };
+            break;
           }
+          if (bed) break;
         }
-        break; // one bed per building: the first side that is free
+        if (bed) break;
+      }
+      if (!bed) continue;
+      const { len, lz } = bed;
+      const [x, z] = toWorld(pl, lx, lz);
+      soil.push({ x, z, len, angle: pl.loc.angle, colour: 0x6b4a2e, jitter: VIZ.look.jitter(x, 0.05, z) });
+      for (let i = 0; i < 2; i++) {
+        for (let j = 0; j < len * 2; j++) {
+          const hv = cellHash(Math.round(x * 8) + i * 5 + 3, Math.round(z * 8) + j * 7 + 1);
+          if (hv < 0.2) continue;
+          const [fx2, fz2] = toWorld(pl, lx - 0.25 + 0.5 * i + (hv - 0.6) * 0.2, lz - len / 2 + 0.25 + 0.5 * j + (cellHash(j + 11, Math.round(x * 8) + i) - 0.5) * 0.2);
+          const pick = cellHash(Math.round(fx2 * 8), Math.round(fz2 * 8) + 41);
+          flowers.push({ x: fx2, z: fz2, angle: pl.loc.angle, size: 0.2 + 0.08 * hv, colour: FLOWER_COLOURS[Math.min(Math.floor(pick * FLOWER_COLOURS.length), FLOWER_COLOURS.length - 1)] });
+        }
       }
     }
 
@@ -542,7 +561,7 @@
         for (const sgn of [flip, -flip]) {
           const lx = x + sgn * nx * 1.3;
           const lz = z + sgn * nz * 1.3;
-          if (!blocked(lx, lz, null)) {
+          if (!blocked(lx, lz, null, CLEAR_RADIUS + 0.05, LAMP_MARGIN)) {
             lamps.push([lx, lz]);
             break;
           }
@@ -554,7 +573,7 @@
       for (const sx of [-1, 1]) {
         for (const sz of [-1, 1]) {
           // the nearest free spot to the corner outside the square (a path may leave through it)
-          const spot = CORNER_SPOTS.find(([ox, oz]) => !blocked(square.x + sx * (h + ox), square.z + sz * (h + oz), null));
+          const spot = CORNER_SPOTS.find(([ox, oz]) => !blocked(square.x + sx * (h + ox), square.z + sz * (h + oz), null, CLEAR_RADIUS + 0.05, LAMP_MARGIN));
           if (spot) lamps.push([square.x + sx * (h + spot[0]), square.z + sz * (h + spot[1])]);
         }
       }
@@ -582,7 +601,7 @@
       mat.compose(place.set(c.x, 0.4, c.z), spin(c.angle), scale.set(0.2, 0.8, 0.2));
     });
     add("soil", lit(0xffffff, VIZ.look.texture("path")), soil, (c, mat) => {
-      mat.compose(place.set(c.x, 0.09, c.z), spin(c.angle), scale.set(1.0, 0.18, 2.0));
+      mat.compose(place.set(c.x, 0.09, c.z), spin(c.angle), scale.set(1.0, 0.18, c.len));
     });
     add("flowers", lit(0xffffff), flowers, (c, mat) => {
       mat.compose(place.set(c.x, 0.18 + c.size / 2, c.z), spin(c.angle), scale.set(c.size, c.size, c.size));
@@ -595,6 +614,8 @@
     const heads = add("lamp-heads", lampMaterial, lamps.map(([x, z]) => ({ x, z })), (c, mat) => {
       mat.compose(place.set(c.x, 2.4, c.z), quat.identity(), scale.set(0.36, 0.36, 0.36));
     });
+    if (night.lamp) night.glows.delete(night.lamp); // placing twice keeps one lamp material
+    night.lamp = lampMaterial;
     night.glows.add(lampMaterial);
     applyNight();
     group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), lampMaterial, heads };
@@ -849,6 +870,7 @@
     const smoke = makeSmoke(smokeSources);
     root.add(smoke.group);
     night.glows = new Set([windowMaterial]);
+    night.lamp = null;
     night.smoke = smoke;
     applyNight();
     // Every lit surface but the water has a texture.
