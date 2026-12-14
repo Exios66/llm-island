@@ -16,12 +16,13 @@ from llm_island.config import ConfigError, ExperimentConfig
 from llm_island.llm.base import CallLog, LLMResponse
 from llm_island.llm.registry import build_clients
 from llm_island.sim.game_master import GameMaster
-from llm_island.sim.logging import RunLogger
+from llm_island.sim.logging import RunLogger, run_end
 from llm_island.sim.runner import (
     build_world,
     estimate_calls,
     run_experiment,
     run_single,
+    run_single_checked,
 )
 
 RUN_FILES = (
@@ -751,6 +752,49 @@ def test_cli_run_exits_nonzero_when_a_run_fails(tmp_path, monkeypatch):
     assert "1 run(s) failed" in r.output and "RuntimeError: provider exploded" in r.output
 
 
+def test_run_experiment_preflight_raises_before_any_run_directory(smoke_dict, tmp_path, monkeypatch):
+    """A client that cannot be built fails the whole experiment up front: no run directory is
+    made, instead of every run failing in turn (and wiping its directory) with the same error."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    smoke_dict["models"]["late"] = {"backend": "anthropic", "model": "m"}
+    smoke_dict["population"]["mix"][1]["model"] = "late"  # used, so built by every run
+    smoke_dict["seeds"] = [1, 2]
+    with pytest.raises(ImportError, match="anthropic SDK"):
+        run_experiment(cfg_of(smoke_dict), tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_preflight_wraps_any_constructor_error_naming_the_profile(smoke_dict, monkeypatch):
+    from llm_island.llm import registry
+    from llm_island.llm.registry import CLIENT_SETUP_ERRORS, ClientSetupError
+    from llm_island.sim import runner
+
+    def bad(cfg, name, seed, log):
+        raise ValueError("bad proxy config")
+
+    monkeypatch.setattr(registry, "build_client", bad)
+    with pytest.raises(ClientSetupError, match=r"model profile 'mock'.*ValueError: bad proxy config") as e:
+        runner.preflight_clients([cfg_of(smoke_dict)])
+    assert isinstance(e.value, CLIENT_SETUP_ERRORS) and isinstance(e.value.__cause__, ValueError)
+
+
+def test_preflight_builds_each_distinct_profile_once(smoke_dict, monkeypatch):
+    from llm_island.config import expand_conditions
+    from llm_island.llm import registry
+    from llm_island.sim import runner
+
+    built = []
+    real = registry.build_client
+    monkeypatch.setattr(registry, "build_client",
+                        lambda cfg, name, seed, log: built.append(name) or real(cfg, name, seed, log))
+    smoke_dict["factors"] = {"days": [2, 3], "models.mock.temperature": [0.1, 0.2]}
+    conds = expand_conditions(cfg_of(smoke_dict))
+    runner.preflight_clients([c.config for c in conds])
+    assert sorted(built) == ["mock", "mock"]  # two distinct mock profiles, not four
+
+
 def test_rerun_clears_stale_metrics_and_audit(smoke_dict, tmp_path):
     smoke_dict["days"] = 1
     smoke_dict["shocks"] = []
@@ -774,6 +818,218 @@ def test_rerun_clears_stale_metrics_and_audit(smoke_dict, tmp_path):
     os.utime(sj, (ev.stat().st_mtime - 100, ev.stat().st_mtime - 100))
     assert summarize_experiment(tmp_path / "smoke")["blame_gini"].tolist() == \
         first["blame_gini"].tolist()  # older than events.jsonl: recomputed
+
+
+def _fail_at_startup(monkeypatch, where):
+    """Make the next run die before its first tick: building clients, or building the world."""
+    from llm_island.sim import runner
+
+    def boom(*a, **k):
+        raise ImportError("startup failed")
+
+    monkeypatch.setattr(runner, where, boom)
+
+
+def test_an_os_error_setting_up_a_run_directory_fails_only_that_run(smoke_dict, tmp_path):
+    """A directory where config.resolved.yaml should go (or a locked file, a full disk) is that
+    run's recorded error; the experiment goes on and `run` lists it and exits 1."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    (tmp_path / "smoke" / "default" / "seed_1" / "config.resolved.yaml").mkdir(parents=True)
+    runs = run_experiment(cfg_of(smoke_dict), tmp_path)
+    bad, good = runs
+    assert [d for d, _ in runs.failed] == [bad]
+    assert runs.failed[0][1].startswith("IsADirectoryError")
+    assert [e["type"] for e in events_of(bad)] == ["run_start", "run_end"]
+    assert events_of(bad)[-1]["reason"] == "error"
+    assert events_of(good)[-1]["reason"] == "completed"
+    config = tmp_path / "c.yaml"
+    config.write_text(yaml.safe_dump(smoke_dict))
+    r = CliRunner().invoke(main, ["run", str(config), "--out", str(tmp_path)])
+    assert r.exit_code == 1 and "1 run(s) failed" in r.output and "IsADirectoryError" in r.output
+
+
+def test_clearing_that_fails_partway_leaves_no_completed_run_end(smoke_dict, tmp_path, monkeypatch):
+    """The RunLogger starts before the old artifacts are cleared: if clearing then fails (a locked
+    personas.json), the old logs and derived outputs are already gone and the run ends with
+    reason error, so the earlier run's `completed` can no longer be summarised as this one."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    summarize_run(run_dir)
+    assert (run_dir / "metrics").is_dir() and events_of(run_dir)[-1]["reason"] == "completed"
+    real = Path.unlink
+
+    def locked(self, *a, **k):
+        if self.name == "personas.json" and self.parent == run_dir:
+            raise PermissionError(f"{self.name} is locked")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    _, error = run_single_checked(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert error == "PermissionError: personas.json is locked"
+    events = events_of(run_dir)
+    assert [e["type"] for e in events] == ["run_start", "run_end"]
+    assert events[-1]["reason"] == "error" and events[-1]["error"] == error
+    assert not any(e.get("reason") == "completed" for e in events)
+    assert not (run_dir / "metrics").exists()
+
+
+def test_a_logger_that_fails_while_clearing_leaves_no_completed_run_end(smoke_dict, tmp_path, monkeypatch):
+    """The RunLogger truncates events.jsonl before it deletes anything else: if its own clean-up
+    then fails (a locked viz.html), the earlier run's `completed` run_end is already gone, and
+    the run is listed as failed (exit 1)."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    (run_dir / "viz.html").write_text("<html></html>")
+    assert events_of(run_dir)[-1]["reason"] == "completed"
+    real = Path.unlink
+
+    def locked(self, *a, **k):
+        if self.name == "viz.html" and self.parent == run_dir:
+            raise PermissionError("viz.html is locked")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    config = tmp_path / "c.yaml"
+    config.write_text(yaml.safe_dump(smoke_dict))
+    r = CliRunner().invoke(main, ["run", str(config), "--out", str(tmp_path / "out")])
+    assert r.exit_code == 1, r.output
+    assert "1 run(s) failed" in r.output and "PermissionError: viz.html is locked" in r.output
+    assert "completed" not in (run_dir / "events.jsonl").read_text()
+
+
+def test_a_logger_that_fails_to_open_a_log_closes_the_ones_it_opened(tmp_path, monkeypatch):
+    opened = []
+    real = Path.open
+
+    def flaky(self, *a, **k):
+        if self.name == "tone.jsonl":
+            raise OSError("disk full")
+        f = real(self, *a, **k)
+        opened.append(f)
+        return f
+
+    monkeypatch.setattr(Path, "open", flaky)
+    with pytest.raises(OSError, match="disk full"):
+        RunLogger(tmp_path / "run")
+    assert [Path(f.name).name for f in opened] == ["events.jsonl", "measures.jsonl"]
+    assert all(f.closed for f in opened)
+
+
+def test_an_error_clearing_old_artifacts_is_the_runs_recorded_error(smoke_dict, tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    def locked(run_dir, cache):
+        raise PermissionError("personas.json is locked")
+
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    monkeypatch.setattr(runner, "_clear_run_artifacts", locked)
+    _, error = run_single_checked(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert error == "PermissionError: personas.json is locked"
+
+
+@pytest.mark.parametrize("where", ["build_clients", "build_world"])
+def test_run_dying_at_startup_leaves_no_file_of_an_earlier_run(smoke_dict, tmp_path, monkeypatch, where):
+    """Every per-run artifact of an earlier run is removed or replaced before the new run writes
+    anything, so a run that dies early never leaves old files next to new ones."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    summarize_run(run_dir)
+    (run_dir / "audit").mkdir()
+    (run_dir / "audit" / "report.json").write_text("{}")
+    (run_dir / "viz.html").write_text("<html></html>")
+    (run_dir / "notes.txt").write_text("mine")  # not a run artifact: left alone
+    sibling = run_single(cfg_of(smoke_dict), "default", 2, tmp_path)
+    sibling_files = {p: p.read_bytes() for p in sibling.rglob("*") if p.is_file()}
+    cache = tmp_path / "smoke" / "personas.json"  # the experiment's shared persona cache
+    cached = cache.read_bytes()
+
+    _fail_at_startup(monkeypatch, where)
+    smoke_dict["population"]["persona_seed"] = 7  # a different config, so stale files would show
+    smoke_dict["days"] = 2
+    new_cfg = cfg_of(smoke_dict)
+    _, error = run_single_checked(new_cfg, "default", 1, tmp_path)
+    assert error == "ImportError: startup failed"
+
+    left = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*"))
+    assert left == ["config.resolved.yaml", "events.jsonl", "graph", "llm_calls_personas.jsonl",
+                    "measures.jsonl", "notes.txt", "resources.jsonl", "tone.jsonl"]
+    assert yaml.safe_load((run_dir / "config.resolved.yaml").read_text()) == new_cfg.model_dump(mode="json")
+    assert [e["type"] for e in events_of(run_dir)] == ["run_start", "run_end"]
+    for name in ("measures.jsonl", "tone.jsonl", "resources.jsonl", "llm_calls_personas.jsonl"):
+        assert (run_dir / name).read_text() == ""
+    assert (run_dir / "notes.txt").read_text() == "mine"
+    assert cache.read_bytes() == cached
+    assert {p: p.read_bytes() for p in sibling.rglob("*") if p.is_file()} == sibling_files
+
+
+def test_run_start_keeps_a_persona_cache_configured_inside_the_run_directory(smoke_dict, tmp_path,
+                                                                               monkeypatch):  # fmt: skip
+    """Clearing old artifacts never deletes the shared persona cache, even when
+    `population.persona_cache` points at the run directory's own personas.json."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    smoke_dict["population"]["persona_cache"] = str(run_dir / "personas.json")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    cache = run_dir / "personas.json"
+    cached = cache.read_bytes()
+    _fail_at_startup(monkeypatch, "build_clients")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert cache.read_bytes() == cached
+
+
+def test_run_start_removes_a_symlinked_artifact_but_never_its_target(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    outside = tmp_path / "elsewhere.json"
+    outside.write_text("[]")
+    (run_dir / "structure.json").unlink()
+    (run_dir / "structure.json").symlink_to(outside)
+    _fail_at_startup(monkeypatch, "build_clients")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    assert not (run_dir / "structure.json").is_symlink() and outside.read_text() == "[]"
+
+
+def test_run_start_keeps_a_run_file_that_is_the_persona_cache_under_another_name(smoke_dict, tmp_path,
+                                                                                monkeypatch):  # fmt: skip
+    """The same file as the persona cache under another name is kept. On a case-insensitive
+    filesystem `Personas.json` can be the run's personas.json; a hard link tests that branch."""
+    import os
+
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    cache = tmp_path / "cache" / "pop.json"
+    smoke_dict["population"]["persona_cache"] = str(cache)
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    (run_dir / "personas.json").unlink()
+    os.link(cache, run_dir / "personas.json")
+    _fail_at_startup(monkeypatch, "build_clients")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    assert (run_dir / "personas.json").exists() and (run_dir / "personas.json").samefile(cache)
+    assert not (run_dir / "structure.json").exists()  # the other artifacts are still cleared
+
+
+def test_run_start_unlinks_a_symlink_to_a_directory_and_leaves_the_directory(smoke_dict, tmp_path,
+                                                                             monkeypatch):  # fmt: skip
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    target = tmp_path / "keep"
+    target.mkdir()
+    (target / "inside.txt").write_text("kept")
+    (run_dir / "assignment.json").unlink()
+    (run_dir / "assignment.json").symlink_to(target, target_is_directory=True)
+    _fail_at_startup(monkeypatch, "build_clients")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    assert not (run_dir / "assignment.json").is_symlink() and not (run_dir / "assignment.json").exists()
+    assert [p.name for p in target.iterdir()] == ["inside.txt"] and (target / "inside.txt").read_text() == "kept"
 
 
 # --- review fixes: job loss, estimates, structured tokens, budget --------------------------
@@ -976,3 +1232,33 @@ def test_run_logs_refuse_non_finite_numbers(tmp_path):
     with pytest.raises(ValueError, match="JSON compliant"):
         logger.event({"type": "x", "v": float("inf")})
     logger.close()
+
+
+def test_run_end_reads_only_a_complete_last_record(tmp_path):
+
+    events = tmp_path / "events.jsonl"
+    assert run_end(tmp_path) is None  # no file
+    big = json.dumps({"type": "tick", "pad": "x" * 200_000})  # longer than one read chunk
+    end = {"type": "run_end", "reason": "completed", "ticks_completed": 2, "pad": "y" * 100_000}
+    events.write_text(big + "\n" + json.dumps(end) + "\n\n")
+    assert run_end(tmp_path) == end
+    events.write_text(json.dumps(end) + "\n")  # a single line
+    assert run_end(tmp_path) == end
+    events.write_text(big + "\n" + json.dumps(end))  # no final newline, but whole
+    assert run_end(tmp_path) == end
+    events.write_text(big + "\n" + json.dumps(end)[:-20])  # cut short mid-write
+    assert run_end(tmp_path) is None
+    events.write_text(json.dumps(end) + "\n" + big + "\n")  # run_end not last
+    assert run_end(tmp_path) is None
+    events.write_text("")
+    assert run_end(tmp_path) is None
+
+
+@pytest.mark.parametrize("trail", ["\r\n\r\n", "\n \n", "\n\t \r\n"])
+def test_run_end_ignores_trailing_whitespace(tmp_path, trail):
+    end = {"type": "run_end", "reason": "completed", "ticks_completed": 2}
+    tick = json.dumps({"type": "tick"})
+    (tmp_path / "events.jsonl").write_text(tick + "\n" + json.dumps(end) + trail, newline="")
+    assert run_end(tmp_path) == end
+    (tmp_path / "events.jsonl").write_text(json.dumps(end) + trail, newline="")  # one line only
+    assert run_end(tmp_path) == end

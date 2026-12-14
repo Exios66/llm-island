@@ -483,3 +483,11 @@ def test_report_json_refuses_non_finite_numbers(smoke_run_dir, monkeypatch, tmp_
     monkeypatch.setattr(auditor, "band_for", lambda score: float("nan"))
     with pytest.raises(ValueError, match="JSON compliant"):
         audit_run(run_dir, MockLLM("m", 1))
+
+
+
+def test_audit_reexports_run_end():
+    from llm_island.audit import auditor
+    from llm_island.sim import logging
+
+    assert auditor.run_end is logging.run_end

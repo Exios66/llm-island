@@ -40,7 +40,8 @@ pip install -e '.[openai]'           # adds the OpenAI SDK (any OpenAI-compatibl
 ```
 
 The provider SDKs are optional; the core never imports them. A config that uses a backend whose SDK
-is missing exits with code 2 and a message naming the extra to install.
+is missing exits with code 2 and a message naming the extra to install; `run` checks this before it
+starts any run, so earlier results in the output directory are left as they were.
 
 ## Quickstart
 
@@ -65,17 +66,31 @@ llm-island run configs/paper_job_loss.yaml                 # everything
 ```
 
 Local models: declare a profile with `backend: openai_compatible` and a `base_url` (vLLM, Ollama,
-llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `api_key_env`
-(default `OPENAI_API_KEY`, or `EMPTY` for servers that ignore it).
+llama.cpp server, ...); see `configs/mixed_models.yaml`.
+
+API keys: a profile with `api_key_env: VAR` uses the key in `VAR`. If `VAR` is unset or empty, a
+command that builds that profile's client stops with exit code 2 and a message naming `VAR`. `run`
+builds the profiles of `population.mix` and `instrument_model`; `personas` builds
+`instrument_model`; `audit` builds the profile it scores with. A profile that no command builds,
+such as one kept for `audit --model`, is not checked. A command never falls back to another key,
+which could bill another account. Without `api_key_env`, an `openai_compatible`
+profile reads `OPENAI_API_KEY`, or sends `EMPTY` for servers that ignore the key. An `anthropic`
+profile reads `ANTHROPIC_API_KEY`, else the Anthropic SDK looks up credentials its own way.
+Two misconfigurations are not caught before a run starts. One is an `anthropic` profile without
+`api_key_env` for which the SDK finds no credentials. The SDK has other credential sources besides
+`ANTHROPIC_API_KEY` (for example `ANTHROPIC_AUTH_TOKEN` or its own configuration), so only the
+SDK can tell, and it does so when a request is made. The other is a key that is set but wrong,
+for either backend. Both make each run fail at its first LLM call, with `run_end` reason `error`,
+and `run` exits with code 1.
 
 ## CLI
 
 | Command | What it does |
 |---|---|
-| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. A run that fails (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
-| `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
+| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. Before any run starts, it builds the client of every model profile the selected runs use, which are those of `population.mix` and `instrument_model`. Other profiles are never built by a run. If this finds a missing provider SDK, an `api_key_env` variable that is unset or empty, or any other error from a client's constructor, `run` prints `error: <message naming the profile or the SDK>` on stderr and exits with code 2, and no run directory is created or changed. A run that fails later (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
+| `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). If the `instrument_model` client cannot be built (a missing SDK, an `api_key_env` variable that is unset or empty, or any other error from its constructor), it prints `error:` and exits with code 2, before writing anything. |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
-| `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |
+| `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N] [--allow-incomplete]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. A run that stopped cleanly on its budget (`run_end` reason `budget_exhausted`) is audited, with a warning on stderr that it covers fewer days than planned. Any other run that did not finish is refused with `error:` and exit code 2 before any LLM call, since its logs are partial: the last line of `events.jsonl` is a `run_end` with reason `error` (or another reason that is not `completed`), or it is not a `run_end` at all (the run was killed or is still going, or that line is cut short). `--allow-incomplete` audits such a run anyway, with a warning on stderr. If the client of `PROFILE` cannot be built, it prints `error:` naming the profile or the SDK and exits with code 2, leaving `audit/` as it was. |
 | `llm-island viz RUN_DIR [--out PATH]` | Writes one self-contained, offline HTML file (default `RUN_DIR/viz.html`) that replays the run on a three.js voxel island, and prints its path. A directory without `events.jsonl` gives `error:` and exit code 2. |
 | `llm-island chaos run --tier fast\|deep (--n N \| --budget-minutes M) [--seed N] [--workers N] [--scenario-timeout S] [--out chaos-out]` | Runs generated chaos scenarios `seed`, `seed + 1`, ... through the real runner and checks every invariant; failures are shrunk and written to `OUT/failures/`. With more than one worker, a scenario that takes longer than `--scenario-timeout` seconds (default 300) is stopped and reported as a harness error of its seed; when a worker process dies, the scenarios it took with it run again one at a time, and only one whose worker dies again is a harness error. The batch goes on either way. With `--workers 1` scenarios run in-process with no time limit, and `--scenario-timeout` is refused. `--budget-minutes` may be at most 10080 (one week) and `--scenario-timeout` at most 86400 (one day): a longer budget would keep a batch running practically forever, and the per-scenario watchdog overflows on longer limits. Prints a report and exits with code 1 unless the batch is ok. See [Testing](#testing). |
 | `llm-island chaos replay PATH...` | Replays failure or regression files (a directory means its `*.json`); exits with code 1 if any still fails. |
@@ -130,6 +145,7 @@ models:                          # named profiles
   local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
   instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
   # backend: anthropic | openai_compatible | mock | chaos (see Testing);  api_key_env optional
+  # (api_key_env: VAR names the key's variable; unset or empty VAR is an error, see Quickstart)
   # structured_max_tokens (optional): output limit for tone ratings, questionnaires and the audit;
   # default max(max_tokens, 1500) in a run and 4096 for the audit. Set it if your server's limit is lower.
 instrument_model: instruments    # profile for personas, tone rating, narration, questionnaires
@@ -183,7 +199,7 @@ measurement:
   sociometric_max_targets: 10
 
 conversation: {max_conversations_per_location: 1, max_participants: 4, max_turns: 6}
-budget: {max_llm_calls: 20000}   # optional; the run stops cleanly with reason budget_exhausted
+budget: {max_llm_calls: 20000}   # optional; the run stops cleanly with reason budget_exhausted (audit scores it, with a warning)
 runtime: {concurrency: 1}        # optional; > 1 runs independent LLM calls of a step on that many threads (not with a budget)
 rumours: []                      # optional initial rumours [{id, claim, about}]; the rumour shock registers its own
 
@@ -305,7 +321,16 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 | `<analysed dir>/summary.csv` | After `analyze` on a directory that is not a run: written in that analysed directory itself, which is `runs/<name>/` for a single experiment, or the parent directory when it holds several experiments; one row per run. Columns: `experiment` (the experiment name logged in `run_start`; else the run directory's grand-parent name; empty if neither exists), `run` (the run directory relative to the analysed directory, `/`-separated), `condition`, `seed`, then the headline keys. Rows are sorted by experiment, condition, seed, run |
 | `runs/<name>/personas.json` | Shared persona cache (unless `persona_cache` is set) |
 
-Rerunning into the same run directory overwrites the logs and deletes the old `metrics/`, `audit/` and `viz.html`.
+Rerunning into the same run directory first clears the earlier run. The run's logger empties the
+logs, `events.jsonl` first, and then deletes the old `metrics/`, `audit/`, `viz.html` and `graph/`
+snapshots. If the logger fails while doing so (a locked file, say), the run is listed as failed and
+`run` exits with code 1. If `events.jsonl` could not even be opened, nothing has been cleared;
+otherwise `events.jsonl` is left empty, with no `run_end`, so no old `completed` can be read as
+this run's. Once the logger has started, the run logs `run_start` and deletes the old
+`personas.json`, `assignment.json`, `structure.json` and `llm_calls*.jsonl`. Only then does it
+write the new `config.resolved.yaml` and the rest. So a run that dies after that point, even while
+deleting those files, has a `run_end` with reason `error` and never leaves old and new files side
+by side. Other files in the directory, and the shared persona cache, are kept.
 
 ### Viewer
 

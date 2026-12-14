@@ -9,7 +9,7 @@ from llm_island.config import ChaosSettings, ConfigError, ExperimentConfig
 from llm_island.llm.base import CallLog, _extract_object
 from llm_island.llm.mock import MockLLM
 from llm_island.llm.providers import ATTEMPTS
-from llm_island.llm.registry import build_clients
+from llm_island.llm.registry import build_client
 
 PROMPT = "Options:\n- option: {\"kind\":\"rest\"}\n- option: {\"kind\":\"take\"}\n"
 
@@ -325,9 +325,9 @@ def test_registry_builds_chaos(smoke_dict, tmp_path):
     smoke_dict["models"]["c"] = {"backend": "chaos", "chaos": {"rate": 0.0}}
     cfg = ExperimentConfig.model_validate(smoke_dict)
     path = tmp_path / "calls.jsonl"
-    clients = build_clients(cfg, 7, CallLog(path, None))
-    assert clients["c"].name == "c"
-    clients["c"].complete("hi", purpose="narration")
+    client = build_client(cfg, "c", 7, CallLog(path, None))  # "c" is in no mix: build_clients skips it
+    assert client.name == "c"
+    client.complete("hi", purpose="narration")
     rec = json.loads(path.read_text().splitlines()[0])
     assert rec["model"].startswith("chaos:")
 

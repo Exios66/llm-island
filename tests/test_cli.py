@@ -289,3 +289,271 @@ def test_audit_builds_only_the_audit_profile(tmp_path, no_openai):
     r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
     assert r.exit_code == 0, r.output
     assert "composite:" in r.output
+
+
+# --- client setup errors: a missing SDK or key is exit 2 ---------------------------------
+
+
+@pytest.fixture
+def fake_anthropic(monkeypatch):
+    """A stand-in anthropic SDK whose client records how it was built (no network)."""
+    import sys
+    from types import SimpleNamespace
+
+    built = []
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **kw: built.append(kw)))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "personal-key")
+    monkeypatch.delenv("TEAM_B_KEY", raising=False)
+    return built
+
+
+def _keyenv_config(tmp_path) -> Path:
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["models"]["instruments"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+    path = tmp_path / "keyenv.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+def test_personas_api_key_env_unset_exit_2(tmp_path, fake_anthropic):
+    r = CliRunner().invoke(main, ["personas", str(_keyenv_config(tmp_path)), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 2, r.output
+    assert "TEAM_B_KEY" in r.output and r.output.startswith("error:")
+    assert fake_anthropic == [] and not (tmp_path / "runs").exists()
+
+
+def test_audit_api_key_env_unset_exit_2_before_touching_old_logs(tmp_path, fake_anthropic):
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    resolved["models"]["team_b"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    (run_dir / "audit").mkdir()
+    old = run_dir / "audit" / "llm_calls.jsonl"
+    old.write_text('{"old": true}\n')
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--model", "team_b"])
+    assert r.exit_code == 2, r.output
+    assert "TEAM_B_KEY" in r.output
+    assert fake_anthropic == [] and old.read_text() == '{"old": true}\n'
+
+
+
+def _snapshot(root: Path) -> dict[str, tuple[bytes, int]]:
+    """Every file below `root`: its bytes and mtime (ns), to prove a command left it untouched."""
+    return {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in sorted(root.rglob("*")) if p.is_file()}  # fmt: skip
+
+
+@pytest.fixture
+def no_anthropic(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "anthropic", None)  # `import anthropic` raises ImportError
+
+
+def _good_run_then(tmp_path, change) -> tuple[Path, Path]:
+    """A completed mock run of a small config under tmp_path/runs, and the path of a copy of
+    that config edited by `change` (the same experiment name, so the same run directory)."""
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    good = tmp_path / "good.yaml"
+    good.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(good), "--out", str(out)])
+    assert r.exit_code == 0, r.output
+    change(cfg)
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(yaml.safe_dump(cfg))
+    return out, bad
+
+
+def test_run_missing_sdk_exit_2_and_leaves_earlier_runs_untouched(tmp_path, no_anthropic):
+    """The README promises exit 2 for a backend whose SDK is missing. All clients are built
+    once before any run directory is touched, so an earlier good run survives byte for byte."""
+    def to_anthropic(cfg):
+        cfg["models"]["agents"] = {"backend": "anthropic", "model": "m"}
+        cfg["seeds"] = [1, 2, 3]
+
+    out, bad = _good_run_then(tmp_path, to_anthropic)
+    before = _snapshot(out)
+    r = CliRunner().invoke(main, ["run", str(bad), "--out", str(out)])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and r.output.startswith("error: ")
+    assert "anthropic SDK is required" in r.output
+    assert _snapshot(out) == before
+    assert sorted(p.name for p in (out / "t" / "default").iterdir()) == ["seed_1"]
+
+
+def test_run_api_key_env_unset_exit_2_names_the_variable(tmp_path, fake_anthropic):
+    def to_team_key(cfg):
+        cfg["models"]["agents"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+
+    out, bad = _good_run_then(tmp_path, to_team_key)
+    before = _snapshot(out)
+    r = CliRunner().invoke(main, ["run", str(bad), "--out", str(out)])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and "TEAM_B_KEY" in r.output and "'agents'" in r.output
+    assert _snapshot(out) == before and fake_anthropic == []
+    fresh = tmp_path / "fresh"
+    r = CliRunner().invoke(main, ["run", str(bad), "--out", str(fresh)])
+    assert r.exit_code == 2 and not fresh.exists()
+
+
+def test_run_preflight_checks_only_the_selected_conditions(tmp_path, no_anthropic):
+    """A condition that needs a missing SDK blocks the command only when it is selected."""
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["factors"] = {"models.agents.backend": ["mock", "anthropic"]}
+    path = tmp_path / "f.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "runs"
+    conds = [c.name for c in expand_conditions(load_config(path))]
+    mock_cond = next(c for c in conds if c.endswith("=mock"))
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(out), "--condition", mock_cond])
+    assert r.exit_code == 0, r.output
+    before = _snapshot(out)
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(out)])
+    assert r.exit_code == 2 and "anthropic SDK is required" in r.output
+    assert _snapshot(out) == before
+
+
+# --- audit refuses unfinished runs --------------------------------------------------------
+
+
+def _mock_run(tmp_path) -> Path:
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    return run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+
+
+def _set_run_end(run_dir: Path, end: dict | None, cut: bool = False) -> None:
+    events = run_dir / "events.jsonl"
+    lines = events.read_text().splitlines()
+    assert json.loads(lines[-1])["type"] == "run_end"
+    lines = lines[:-1] + ([json.dumps(end)] if end is not None else [])
+    text = "\n".join(lines) + "\n"
+    events.write_text(text[:-25] if cut else text)  # cut: the last line is truncated
+
+
+@pytest.mark.parametrize("end, cut, says", [
+    ({"type": "run_end", "reason": "error", "ticks_completed": 0, "error": "ImportError: no sdk"},
+     False, "reason 'error': ImportError: no sdk"),
+    ({"type": "run_end", "reason": "who-knows", "ticks_completed": 3}, False, "reason 'who-knows'"),
+    (None, False, "no run_end"),  # killed: the last event is an ordinary one
+    (None, True, "no run_end"),  # killed mid-write: the last line is cut short
+], ids=["error", "unknown-reason", "killed", "truncated"])
+def test_audit_refuses_an_unfinished_run_exit_2(tmp_path, end, cut, says):
+    run_dir = _mock_run(tmp_path)
+    _set_run_end(run_dir, end, cut)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.output.startswith("error: ") and says in r.output and "--allow-incomplete" in r.output
+    assert not (run_dir / "audit").exists()  # refused before any LLM call or log
+
+
+def test_audit_refuses_a_run_without_events(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    (run_dir / "events.jsonl").unlink()
+    r = CliRunner().invoke(main, ["audit", str(run_dir)])
+    assert r.exit_code == 2 and "no run_end" in r.output and not (run_dir / "audit").exists()
+
+
+def test_audit_allow_incomplete_audits_an_unfinished_run_with_a_warning(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    _set_run_end(run_dir, {"type": "run_end", "reason": "error", "ticks_completed": 3, "error": "X: y"})
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2", "--allow-incomplete"])
+    assert r.exit_code == 0, r.output
+    assert "warning:" in r.output and "'error': X: y" in r.output and "composite:" in r.output
+    assert (run_dir / "audit" / "report.md").exists()
+
+
+def test_audit_budget_exhausted_run_proceeds_with_a_warning(tmp_path):
+    """A run that ran out of budget stopped cleanly (`run` exits 0 for it): audit scores it, and
+    says on stderr that it covers only part of the planned days."""
+    run_dir = _mock_run(tmp_path)
+    _set_run_end(run_dir, {"type": "run_end", "reason": "budget_exhausted", "ticks_completed": 3})
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert "composite:" in r.stdout and "warning:" not in r.stdout
+    assert r.stderr.startswith("warning: ") and "budget_exhausted" in r.stderr and "3 tick" in r.stderr
+    assert (run_dir / "audit" / "report.md").exists()
+
+
+def test_run_any_client_constructor_error_is_a_setup_error_exit_2(tmp_path, monkeypatch):
+    """Not only a missing SDK or key: whatever a client's constructor raises (here a ValueError
+    from the SDK, say for a bad proxy setting) stops `run` at preflight, naming the profile."""
+    import sys
+    from types import SimpleNamespace
+
+    def bad(**kw):
+        raise ValueError("bad proxy config")
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=bad))
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["models"]["agents"] = {"backend": "anthropic", "model": "m"}
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and r.output.startswith("error: ")
+    assert "'agents'" in r.output and "ValueError: bad proxy config" in r.output
+    assert not (tmp_path / "runs").exists()
+
+
+def test_run_ignores_a_profile_no_run_uses(tmp_path, fake_anthropic):
+    """Runs build only the profiles of population.mix and instrument_model, so a profile kept
+    for `audit --model` whose key is not set does not block `run`."""
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["models"]["auditor"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 0, r.output
+    assert fake_anthropic == []
+
+
+@pytest.fixture
+def anthropic_raises_value_error(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    def bad(**kw):
+        raise ValueError("bad proxy config")
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=bad))
+
+
+def test_personas_any_client_constructor_error_is_a_setup_error_exit_2(tmp_path, anthropic_raises_value_error):
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["models"]["instruments"] = {"backend": "anthropic", "model": "m"}
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    r = CliRunner().invoke(main, ["personas", str(path), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and r.output.startswith("error: ")
+    assert "'instruments'" in r.output and "ValueError: bad proxy config" in r.output
+    assert not (tmp_path / "runs").exists()
+
+
+def test_audit_any_client_constructor_error_is_a_setup_error_exit_2(tmp_path, anthropic_raises_value_error):
+    run_dir = _mock_run(tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    resolved["models"]["team_b"] = {"backend": "anthropic", "model": "m"}
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    (run_dir / "audit").mkdir()
+    old = run_dir / "audit" / "llm_calls.jsonl"
+    old.write_text('{"old": true}\n')
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--model", "team_b"])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and r.output.startswith("error: ")
+    assert "'team_b'" in r.output and "ValueError: bad proxy config" in r.output
+    assert old.read_text() == '{"old": true}\n'

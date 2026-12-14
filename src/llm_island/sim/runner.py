@@ -30,7 +30,12 @@ from llm_island.config import (
     expand_conditions,
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
-from llm_island.llm.registry import build_client, build_clients
+from llm_island.llm.registry import (
+    build_client,
+    build_client_checked,
+    build_clients,
+    run_profiles,
+)
 from llm_island.measures.instruments import due_instruments
 from llm_island.sim.game_master import GameMaster, load_instruments
 from llm_island.sim.logging import RunLogger, dumps
@@ -246,6 +251,31 @@ def _write_json(path: Path, data) -> None:
 
 # --- running ------------------------------------------------------------------------------
 
+# Per-run files the runner writes besides the RunLogger's streams. A new run in the same
+# directory removes them (`_clear_run_artifacts`) right after its RunLogger has truncated the
+# streams and graph snapshots and deleted the derived metrics/, audit/ and viz.html, and
+# before anything else is written.
+RUN_ARTIFACTS = ("config.resolved.yaml", "personas.json", "assignment.json", "structure.json",
+                 "llm_calls.jsonl", "llm_calls_personas.jsonl")  # fmt: skip
+
+
+def _clear_run_artifacts(run_dir: Path, persona_cache: Path) -> None:
+    """Remove the `RUN_ARTIFACTS` of an earlier run in `run_dir`, so a run that dies early never
+    leaves old files next to new ones. Only files directly in `run_dir`: a symlink is removed,
+    never its target; a directory of such a name is not ours and stays; and the persona cache,
+    when `population.persona_cache` places it in the run directory, is kept. That is checked by
+    path and, for a regular file, by identity (`samefile`), which also catches another spelling of
+    its name on a case-insensitive filesystem, or a hard link."""
+    cache = persona_cache.parent.resolve() / persona_cache.name
+    for name in RUN_ARTIFACTS:
+        path = run_dir / name
+        if path.parent.resolve() / path.name == cache:
+            continue
+        if path.is_symlink():
+            path.unlink()  # the link, never its target
+        elif not path.is_dir() and not (path.exists() and cache.exists() and path.samefile(cache)):
+            path.unlink(missing_ok=True)
+
 
 def run_single(
     cfg: ExperimentConfig,
@@ -275,30 +305,38 @@ def run_single_checked(
     validate_run_config(cfg)
     exp_dir = Path(out_dir) / cfg.name
     run_dir = exp_dir / condition_name / f"seed_{seed}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    calls_path = run_dir / "llm_calls.jsonl"
-    calls_path.unlink(missing_ok=True)
-    call_log = CallLog(calls_path, cfg.budget.max_llm_calls)  # the budget covers the simulation only
-    persona_calls_path = run_dir / "llm_calls_personas.jsonl"
-    persona_calls_path.write_text("", encoding="utf-8")
-    persona_log = CallLog(persona_calls_path, None)
-    logger = RunLogger(run_dir)
-    logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
-                  "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
+    cache = persona_cache_path(cfg, out_dir)
     reason, done, error = "error", 0, None
+    logger: RunLogger | None = None
     gm: GameMaster | None = None
+    # Everything from here on is inside the try, setting up the directory included: an OSError
+    # there (a directory or a locked file of an artifact's name, a full disk) is this run's
+    # recorded error, and the experiment goes on. The RunLogger starts first: if it fails,
+    # nothing has been cleared; once it has started, the old logs and derived outputs are gone,
+    # so a clearing that fails partway still ends in this run's run_end with reason error,
+    # never in the earlier run's `completed`.
     try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        logger = RunLogger(run_dir)  # truncates the streams, deletes metrics/, audit/ and viz.html
+        logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
+                      "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
+        _clear_run_artifacts(run_dir, cache)
+        # Written first, so even a run that fails at once records the config it was started with.
+        (run_dir / "config.resolved.yaml").write_text(
+            yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
+        # The budget covers the simulation only.
+        call_log = CallLog(run_dir / "llm_calls.jsonl", cfg.budget.max_llm_calls)
+        persona_calls_path = run_dir / "llm_calls_personas.jsonl"
+        persona_calls_path.write_text("", encoding="utf-8")
+        persona_log = CallLog(persona_calls_path, None)
         clients = build_clients(cfg, seed, call_log)
         # Personas come from the instrument model seeded by persona_seed, so the same
         # population is generated whichever run happens to fill the cache. Their calls are
         # logged apart and not budgeted, so a cold or warm cache leaves the simulation unchanged.
         persona_client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed,
                                       persona_log)  # fmt: skip
-        cache = persona_cache_path(cfg, out_dir)
         world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,
                                                   persona_cache=cache)  # fmt: skip
-        (run_dir / "config.resolved.yaml").write_text(
-            yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
         _write_json(run_dir / "personas.json", [p.to_dict() for p in personas])
         _write_json(run_dir / "assignment.json", assignment)
         _write_json(run_dir / "structure.json", _structure_dict(world.structure))
@@ -314,12 +352,34 @@ def run_single_checked(
     finally:
         if gm is not None:
             gm.close()
-        end = {"type": "run_end", "reason": reason, "ticks_completed": done}
-        if error is not None:
-            end["error"] = error
-        logger.event(end)
-        logger.close()
+        if logger is not None:  # else the directory could not be set up: nothing to log into
+            end = {"type": "run_end", "reason": reason, "ticks_completed": done}
+            if error is not None:
+                end["error"] = error
+            logger.event(end)
+            logger.close()
     return run_dir, error
+
+
+def preflight_clients(configs) -> None:
+    """Build, once, every model client the runs of `configs` will build, before any of them starts.
+
+    A run builds a client for each profile it uses (the registry's `run_profiles`: the mix's
+    profiles and `instrument_model`), so a missing SDK or an unset
+    `api_key_env` variable would fail every run in turn, each after clearing its directory.
+    Building each distinct (name, profile) here first raises that error (one of the registry's
+    `CLIENT_SETUP_ERRORS`) while nothing is written; any other error from a client's constructor
+    is raised as a ClientSetupError that names the profile (`build_client_checked`). The clients
+    are thrown away: building one makes no LLM call and logs nothing.
+    """
+    seen: set[tuple[str, str]] = set()
+    for cfg in configs:
+        for name in run_profiles(cfg):
+            key = (name, cfg.models[name].model_dump_json())
+            if key in seen:
+                continue
+            seen.add(key)
+            build_client_checked(cfg, name, 0, CallLog(None, None))
 
 
 class ExperimentRuns(list):
@@ -339,12 +399,14 @@ def run_experiment(
 ) -> ExperimentRuns:
     """Every (condition, seed) run in order; `conditions` selects by name, `seeds` replaces the config's.
 
-    A run that fails is logged as such and the experiment goes on; failures are listed in
-    the result's `failed`.
+    Every model client the selected runs need is built first (`preflight_clients`): a missing
+    SDK or API key raises before any run directory is touched. A run that fails later is logged
+    as such and the experiment goes on; failures are listed in the result's `failed`.
     """
     conds = _select(cfg, conditions)
     for c in conds:
         validate_run_config(c.config)
+    preflight_clients(c.config for c in conds)
     runs = ExperimentRuns()
     for c in conds:
         for seed in (list(seeds) if seeds is not None else c.config.seeds):

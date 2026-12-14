@@ -66,6 +66,7 @@ def main() -> None:
               help="Print the LLM-call estimate per condition and for the experiment; write nothing.")
 def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool) -> None:
     """Run every (condition, seed) of an experiment CONFIG."""
+    from llm_island.llm.registry import CLIENT_SETUP_ERRORS
     from llm_island.sim.runner import (
         estimate_calls,
         run_experiment,
@@ -100,7 +101,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
                               conditions=list(conditions) or None)
     except ConfigError as e:
         _fail(str(e))
-    except ImportError as e:
+    except CLIENT_SETUP_ERRORS as e:  # from the preflight, before any run directory is touched
         _fail(f"{e}")
     for d in dirs:
         click.echo(str(d))
@@ -118,19 +119,20 @@ def personas(config: str, out: str) -> None:
     """Generate (and cache) the personas of CONFIG without running a simulation."""
     from llm_island.agents.persona import load_or_generate_personas
     from llm_island.llm.base import CallLog
-    from llm_island.llm.registry import build_client
+    from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
     from llm_island.sim.runner import _PERSONA_STREAM, _stream, persona_generator
 
     cfg = _load(config)
     exp_dir = Path(out) / cfg.name
-    exp_dir.mkdir(parents=True, exist_ok=True)
     cache = Path(cfg.population.persona_cache) if cfg.population.persona_cache else exp_dir / "personas.json"
     try:
-        client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed, CallLog(None, None))
+        client = build_client_checked(cfg, cfg.instrument_model, cfg.population.persona_seed,
+                                      CallLog(None, None))  # fmt: skip
+        exp_dir.mkdir(parents=True, exist_ok=True)  # only once the client is built
         ps = load_or_generate_personas(
             cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache,
             generator_model=persona_generator(cfg))
-    except ImportError as e:
+    except CLIENT_SETUP_ERRORS as e:
         _fail(f"{e}")
     click.echo(f"{len(ps)} personas cached at {cache}")
 
@@ -175,25 +177,43 @@ def analyze(path: str) -> None:
 @click.argument("run_dir", type=click.Path(exists=True, file_okay=False))
 @click.option("--model", default=None, help="Model profile from the run's config (default: its instrument_model).")
 @click.option("--sample-agents", default=10, show_default=True, type=click.IntRange(min=1), help="Agents sampled into the audit excerpt.")
-def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
+@click.option("--allow-incomplete", is_flag=True,
+              help="Audit a run that failed, was killed or is still going (refused otherwise).")
+def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete: bool) -> None:
     """Score a finished run with the LLM auditor."""
     from llm_island.audit.auditor import audit_run
     from llm_island.llm.base import CallLog
-    from llm_island.llm.registry import build_client
+    from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
+    from llm_island.sim.logging import run_end
 
     rd = Path(run_dir)
     resolved = rd / "config.resolved.yaml"
     if not resolved.exists():
         _fail(f"{rd} has no config.resolved.yaml; is it a run directory?")
+    end = run_end(rd)
+    if end is not None and end.get("reason") == "budget_exhausted":
+        # A clean stop (`run` exits 0 for it): scored, with a note that it is shorter than planned.
+        click.echo(f"warning: {rd} stopped when its LLM call budget ran out, after "
+                   f"{end.get('ticks_completed')} tick(s) (run_end reason 'budget_exhausted'); "
+                   "auditing the days it ran", err=True)  # fmt: skip
+    elif end is None or end.get("reason") != "completed":
+        why = ("has no run_end event (still running, killed, or its events.jsonl is cut short)"
+               if end is None else
+               f"did not complete (run_end reason {end.get('reason')!r}"
+               + (f": {end['error']}" if end.get("error") else "") + ")")  # fmt: skip
+        if not allow_incomplete:
+            _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
+        click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)
     try:
         cfg = ExperimentConfig.model_validate(yaml.safe_load(resolved.read_text()))
         profile = model or cfg.instrument_model
         if profile not in cfg.models:
             raise ConfigError(f"--model: unknown model profile {profile!r}; known: {sorted(cfg.models)}")
-        (rd / "audit").mkdir(exist_ok=True)
         calls = rd / "audit" / "llm_calls.jsonl"
+        # A setup error leaves audit/ alone.
+        client = build_client_checked(cfg, profile, 0, CallLog(calls, None))
+        (rd / "audit").mkdir(exist_ok=True)
         calls.unlink(missing_ok=True)
-        client = build_client(cfg, profile, 0, CallLog(calls, None))
         tokens = cfg.models[profile].structured_max_tokens
         report = audit_run(rd, client, sample_agents=sample_agents,
                            **({} if tokens is None else {"max_tokens": tokens}))
@@ -201,7 +221,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int) -> None:
         _fail(str(e))
     except ValueError as e:
         _fail(str(e))
-    except ImportError as e:
+    except CLIENT_SETUP_ERRORS as e:
         _fail(f"{e}")
     click.echo(f"composite: {report['paper_composite']}  band: {report['band']}")
     click.echo(f"report: {rd / 'audit' / 'report.md'}")

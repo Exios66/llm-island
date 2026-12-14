@@ -16,6 +16,7 @@ import yaml
 from llm_island.analysis.load import RunData, load_run, read_jsonl
 from llm_island.llm.base import LLMClient, complete_json
 from llm_island.prompts import render
+from llm_island.sim.logging import run_end  # noqa: F401 - re-export
 
 _REF_LINE_RE = re.compile(r"^\[E(\d+)\]", re.MULTILINE)
 _REF_RE = re.compile(r"^\[?E(\d+)\]?$")

@@ -45,31 +45,38 @@ DERIVED_FILES = ("viz.html",)
 class RunLogger:
     """Writes events, measures, tone and resource records.
 
-    Starting a logger truncates the files of an earlier run in the same directory and
-    deletes its derived `metrics/` and `audit/` outputs and a stale `viz.html`.
+    Starting a logger truncates the files of an earlier run in the same directory, events.jsonl
+    first, and only then deletes its derived `metrics/` and `audit/` outputs, a stale `viz.html`
+    and its graph snapshots. So if that clean-up fails partway (a locked file), no old
+    `run_end` is left to be read as this run's; the files opened so far are closed again and
+    the error is raised.
     """
 
     def __init__(self, run_dir: Path):
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        for name in DERIVED_DIRS:
-            shutil.rmtree(self.run_dir / name, ignore_errors=True)
-        for name in DERIVED_FILES:
-            path = self.run_dir / name
-            # Like rmtree(ignore_errors=True) on a file above: a directory of that name is not
-            # ours to delete, so it is left alone (a symlink is removed, never its target).
-            if path.is_symlink() or not path.is_dir():
-                path.unlink(missing_ok=True)
         self.graph_dir = self.run_dir / "graph"
-        self.graph_dir.mkdir(exist_ok=True)
-        for old in self.graph_dir.glob("day_*.json"):
-            old.unlink()
-        # Line-buffered so a long run can be followed while it is going.
-        self._files = {
-            key: (self.run_dir / name).open("w", encoding="utf-8", buffering=1)
-            for key, name in STREAMS.items()
-        }
+        self._files: dict[str, Any] = {}
         self.closed = False
+        try:
+            # Line-buffered so a long run can be followed while it is going. STREAMS starts with
+            # events, so the old run_end is the first thing to go.
+            for key, name in STREAMS.items():
+                self._files[key] = (self.run_dir / name).open("w", encoding="utf-8", buffering=1)
+            for name in DERIVED_DIRS:
+                shutil.rmtree(self.run_dir / name, ignore_errors=True)
+            for name in DERIVED_FILES:
+                path = self.run_dir / name
+                # Like rmtree(ignore_errors=True) on a file above: a directory of that name is not
+                # ours to delete, so it is left alone (a symlink is removed, never its target).
+                if path.is_symlink() or not path.is_dir():
+                    path.unlink(missing_ok=True)
+            self.graph_dir.mkdir(exist_ok=True)
+            for old in self.graph_dir.glob("day_*.json"):
+                old.unlink()
+        except BaseException:
+            self.close()
+            raise
 
     def _write(self, stream: str, record: dict) -> None:
         self._files[stream].write(dumps(record) + "\n")
@@ -96,3 +103,28 @@ class RunLogger:
         for f in self._files.values():
             f.close()
         self.closed = True
+
+
+def run_end(run_dir: Path) -> dict | None:
+    """The run's `run_end` event: the last line of its events.jsonl, if that is one.
+
+    None when there is no such file, or its last line is not a complete `run_end` record (the
+    run is still going, or was killed, possibly mid-write, which leaves a last line that does not
+    parse). Reads only the end of the file.
+    """
+    path = Path(run_dir) / "events.jsonl"
+    try:
+        with path.open("rb") as fh:
+            tail, pos = b"", fh.seek(0, 2)
+            while pos > 0 and b"\n" not in tail.rstrip():  # rstrip(): all trailing whitespace
+                step = min(65536, pos)
+                pos -= step
+                fh.seek(pos)
+                tail = fh.read(step) + tail
+    except OSError:
+        return None
+    try:
+        record = json.loads(tail.rstrip().rsplit(b"\n", 1)[-1])
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) and record.get("type") == "run_end" else None
