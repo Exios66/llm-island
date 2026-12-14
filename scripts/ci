@@ -29,7 +29,7 @@ Browser tests (tests/test_viz_browser.py: Node + Playwright + headless Chromium)
   always runs. Without Node or Playwright the browser tests skip in fast.
 - fast runs only the SMOKE subset of the file: the tests marked browser_smoke (the availability
   gate, the page load under the CSP with three.js and a rendered frame, and the agent count and
-  playback checks: 2 Chromium launches, about 9.5 s against 51 s for the file, which
+  playback checks: 2 Chromium launches, about 9.5 s against 54 s for the file, which
   --browser-full partitions by as BROWSER_FULL_SECONDS). Every browser test
   carries the module-wide viz_browser marker, and fast passes `-m "browser_smoke or not
   viz_browser"` to its pytest processes, which keeps every non-browser test and filters only the
@@ -173,8 +173,11 @@ PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"}
 # runs of the summed durations: 49.0, 51.2, 55.1 s on 2026-12-13 at the driver's device pixel ratio 1, with the
 # file's 53 tests; it was 78.8, 80.9, 90.0 s at ratio 2 (6212cf1, after the terrain walls were culled in 2e43c16),
 # 112.5 s before that and 56.2 s with 43 tests): what `_partition` weighs it with under --browser-full, where the
-# whole file runs.
-BROWSER_FULL_SECONDS = 51.2
+# whole file runs. On 2026-12-14 the big-island sky test (its own Chromium launch) added 2.5 s: 58.6, 59.2,
+# 59.3 s (57 tests) against 56.4, 56.7, 57.8 s for the tree before it (0eb85f1), measured alternately on a box
+# that ran about 10% slower than on 2026-12-13; so 51.2 + 2.5. The smoke subset and test_viz_build.py were
+# unchanged against that tree (11.8 and 3.6 s against 11.8 and 3.5 s), so FILE_SECONDS stands.
+BROWSER_FULL_SECONDS = 53.7
 # Restated from llm_island.chaos (this script imports nothing from the package; a test checks
 # that they agree), with why each cap exists.
 MAX_SCENARIO_TIMEOUT_S = 86400.0  # one day
