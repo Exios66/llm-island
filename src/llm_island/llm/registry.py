@@ -26,7 +26,10 @@ CLIENT_SETUP_ERRORS: tuple[type[Exception], ...] = (ImportError, ClientSetupErro
 
 
 def build_client(cfg: ExperimentConfig, name: str, seed: int, call_log: CallLog) -> LLMClient:
-    """The logged client of profile `name` alone, so other profiles' SDKs are not needed."""
+    """The logged client of profile `name` alone, so other profiles' SDKs are not needed.
+
+    Provider clients retry by the config's `runtime.retry`; the `chaos` backend keeps its own
+    fixed policy (`chaos.model.CHAOS_RETRY`), so its scenarios do not depend on the config's."""
     profile = cfg.models[name]
     if profile.backend == "mock":
         client: LLMClient = MockLLM(name, zlib.crc32(f"{seed}|{name}".encode()))
@@ -35,9 +38,9 @@ def build_client(cfg: ExperimentConfig, name: str, seed: int, call_log: CallLog)
             name, zlib.crc32(f"{seed}|{name}".encode()), profile.chaos or ChaosSettings()
         )
     elif profile.backend == "anthropic":
-        client = AnthropicClient(name, profile)
+        client = AnthropicClient(name, profile, cfg.runtime.retry)
     else:
-        client = OpenAICompatibleClient(name, profile)
+        client = OpenAICompatibleClient(name, profile, cfg.runtime.retry)
     return call_log.wrap(client)
 
 

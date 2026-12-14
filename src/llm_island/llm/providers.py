@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import time
 import zlib
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 
-from llm_island.config import ModelProfile
+from llm_island.config import ModelProfile, RetryPolicy
 from llm_island.llm.base import LLMResponse
 
-ATTEMPTS = 5
-BACKOFF_BASE_S = 2.0
-BACKOFF_CAP_S = 60.0
+DEFAULT_RETRY = RetryPolicy()  # runtime.retry's defaults
 _TRANSIENT_NAMES = {
     "RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError",
     "ServiceUnavailableError", "OverloadedError",
@@ -29,27 +30,99 @@ def _retryable(exc: Exception) -> bool:
     return type(exc).__name__ in _TRANSIENT_NAMES
 
 
-def backoff_delays(prompt: str) -> list[float]:
-    """Waits between attempts: base 2 s doubling, capped at 60 s, with jitter in [0.5, 1).
+def backoff_delays(prompt: str, policy: RetryPolicy = DEFAULT_RETRY) -> list[float]:
+    """Waits between the policy's attempts: `base_s` doubling, capped at `cap_s`, with jitter in
+    [0.5, 1) (by default 2 s doubling to 60 s, 7 waits).
 
     The jitter comes from a generator seeded by the prompt's crc32, so it is reproducible;
-    it only ever affects wall time.
+    it only ever affects wall time. A longer policy only adds waits after the same first ones.
     """
     rng = random.Random(zlib.crc32(prompt.encode("utf-8")))
-    return [min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2.0**k) * (0.5 + 0.5 * rng.random())
-            for k in range(ATTEMPTS - 1)]  # fmt: skip
+    return [min(policy.cap_s, policy.base_s * 2.0 ** min(k, 1000)) * (0.5 + 0.5 * rng.random())
+            for k in range(policy.attempts - 1)]  # fmt: skip
 
 
-def _with_backoff(fn, prompt: str, sleep=time.sleep):
-    """`fn()`, retried on transient errors up to `ATTEMPTS` times in all; others re-raise."""
-    delays = backoff_delays(prompt)
-    for attempt in range(ATTEMPTS):
+def _seconds(value) -> float | None:
+    """A finite, non-negative number of seconds from a number or its text, else None."""
+    if isinstance(value, bytes):
+        value = value.decode("latin-1")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        seconds = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _seconds_or_date(value, now) -> float | None:
+    """A Retry-After value: seconds, or an HTTP-date (the seconds from `now()` until then)."""
+    seconds = _seconds(value)
+    if seconds is not None or not isinstance(value, str):
+        return seconds
+    try:
+        when = parsedate_to_datetime(value.strip())
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:  # "-0000": UTC, with no claim about the sender's zone
+        when = when.replace(tzinfo=UTC)
+    return _seconds(when.timestamp() - now())
+
+
+def _header(headers, name: str):
+    """Header `name` (lower case) of a mapping-like `headers`, matched without regard to case;
+    None if absent or if the headers cannot be read."""
+    try:
+        value = headers.get(name)
+        if value is None and hasattr(headers, "items"):
+            value = next((v for k, v in headers.items() if str(k).lower() == name), None)
+    except Exception:  # noqa: BLE001 - a header we cannot read is a header we do not have
+        return None
+    return value
+
+
+def retry_after_s(exc: BaseException, now=time.time) -> float | None:
+    """How long the provider asked to wait before the next try, in seconds, or None.
+
+    Read from the error's HTTP response headers (the anthropic and openai SDKs' errors carry
+    `exc.response.headers`): `retry-after-ms`, else `retry-after` in seconds or as an HTTP-date;
+    else from a `retry_after` attribute. A value that is missing, unparsable, negative or not
+    finite (or a date in the past) is ignored. Not clamped here: see `_with_backoff`.
+    """
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is not None:
+        ms = _seconds(_header(headers, "retry-after-ms"))
+        if ms is not None:
+            return ms / 1000.0
+        seconds = _seconds_or_date(_header(headers, "retry-after"), now)
+        if seconds is not None:
+            return seconds
+    return _seconds_or_date(getattr(exc, "retry_after", None), now)
+
+
+def _with_backoff(fn, prompt: str, sleep=None, policy: RetryPolicy = DEFAULT_RETRY, now=time.time):
+    """`fn()`, retried on transient errors up to `policy.attempts` times in all; others re-raise.
+
+    Before each retry it waits its `backoff_delays` delay or, when the error carries a
+    Retry-After (`retry_after_s`), the longer of the two, with Retry-After clamped to
+    `policy.retry_after_max_s`. A Retry-After never makes a non-transient error retryable.
+    `sleep` defaults to time.sleep (looked up at the call).
+    """
+    sleep = time.sleep if sleep is None else sleep
+    delays = backoff_delays(prompt, policy)
+    for attempt in range(policy.attempts):
         try:
             return fn()
         except Exception as exc:
-            if attempt == ATTEMPTS - 1 or not _retryable(exc):
+            if attempt == policy.attempts - 1 or not _retryable(exc):
                 raise
-            sleep(delays[attempt])
+            wait = delays[attempt]
+            asked = retry_after_s(exc, now)
+            if asked is not None:
+                wait = max(wait, min(asked, policy.retry_after_max_s))
+            sleep(wait)
 
 
 class ClientSetupError(RuntimeError):
@@ -77,13 +150,14 @@ def _named_key(name: str, profile: ModelProfile) -> str | None:
 
 
 class AnthropicClient:
-    def __init__(self, name: str, profile: ModelProfile):
+    def __init__(self, name: str, profile: ModelProfile, retry: RetryPolicy | None = None):
         try:
             import anthropic
         except ImportError as e:
             raise ImportError("The anthropic SDK is required: pip install 'llm-island[anthropic]'") from e
         self.name = name
         self.profile = profile
+        self.retry = DEFAULT_RETRY if retry is None else retry  # runtime.retry, from the registry
         key = _named_key(name, profile) or os.environ.get("ANTHROPIC_API_KEY")
         # Retries are ours (_with_backoff); the SDK's own would multiply them.
         self._client = (anthropic.Anthropic(api_key=key, max_retries=0) if key
@@ -100,7 +174,7 @@ class AnthropicClient:
         if system:
             kwargs["system"] = system
         t0 = time.perf_counter()
-        msg = _with_backoff(lambda: self._client.messages.create(**kwargs), prompt)
+        msg = _with_backoff(lambda: self._client.messages.create(**kwargs), prompt, policy=self.retry)
         text = "".join(getattr(b, "text", "") for b in msg.content)
         return LLMResponse(
             text=text,
@@ -112,13 +186,14 @@ class AnthropicClient:
 
 
 class OpenAICompatibleClient:
-    def __init__(self, name: str, profile: ModelProfile):
+    def __init__(self, name: str, profile: ModelProfile, retry: RetryPolicy | None = None):
         try:
             import openai
         except ImportError as e:
             raise ImportError("The openai SDK is required: pip install 'llm-island[openai]'") from e
         self.name = name
         self.profile = profile
+        self.retry = DEFAULT_RETRY if retry is None else retry  # runtime.retry, from the registry
         key = _named_key(name, profile) or os.environ.get("OPENAI_API_KEY") or "EMPTY"
         self._client = openai.OpenAI(base_url=profile.base_url, api_key=key, max_retries=0)
 
@@ -136,6 +211,7 @@ class OpenAICompatibleClient:
                 temperature=p.temperature,
             ),
             prompt,
+            policy=self.retry,
         )
         usage = resp.usage
         return LLMResponse(

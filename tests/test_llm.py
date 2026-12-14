@@ -272,29 +272,286 @@ def test_backoff_retries_transient_errors_with_capped_delays():
     assert providers._with_backoff(fn, "prompt", sleep=slept.append) == "ok"
     assert len(calls) == 5 and len(slept) == 4
     delays = providers.backoff_delays("prompt")
-    assert slept == delays == providers.backoff_delays("prompt")  # reproducible jitter
+    assert len(delays) == 7  # the default policy: 8 attempts in all
+    assert slept == delays[:4] and delays == providers.backoff_delays("prompt")  # reproducible jitter
     for k, d in enumerate(delays):
         base = min(60.0, 2.0 * 2**k)
         assert 0.5 * base <= d < base
 
 
-def test_backoff_gives_up_after_five_attempts_and_skips_permanent_errors():
+def test_backoff_jitter_is_the_same_as_before_for_the_first_waits():
+    """The policy changes how many waits there are, not the jitter: the crc32-seeded draws of
+    the old five-attempt schedule are the first four waits of any longer one."""
+    import random
+    import zlib
+
+    from llm_island.config import RetryPolicy
     from llm_island.llm import providers
 
+    rng = random.Random(zlib.crc32(b"prompt"))
+    legacy = [min(60.0, 2.0 * 2.0**k) * (0.5 + 0.5 * rng.random()) for k in range(4)]
+    assert providers.backoff_delays("prompt", RetryPolicy(attempts=5)) == legacy
+    assert providers.backoff_delays("prompt")[:4] == legacy
+    custom = providers.backoff_delays("prompt", RetryPolicy(attempts=4, base_s=1.0, cap_s=3.0))
+    jitter = [x / min(60.0, 2.0 * 2**k) for k, x in enumerate(legacy)]
+    assert custom == pytest.approx([j * b for j, b in zip(jitter, [1.0, 2.0, 3.0])])  # base 1, cap 3
+
+
+@pytest.mark.parametrize("attempts", [1, 2, 5, 8])
+def test_backoff_gives_up_after_the_policys_attempts_and_skips_permanent_errors(attempts):
+    from llm_island.config import RetryPolicy
+    from llm_island.llm import providers
+
+    policy = RetryPolicy(attempts=attempts)
     slept = []
-    fn, calls = _flaky([_Status(500)] * 9)
+    fn, calls = _flaky([_Status(500)] * 20)
     with pytest.raises(_Status):
-        providers._with_backoff(fn, "p", sleep=slept.append)
-    assert len(calls) == 5 and len(slept) == 4
+        providers._with_backoff(fn, "p", sleep=slept.append, policy=policy)
+    assert len(calls) == attempts and len(slept) == attempts - 1
+    assert slept == providers.backoff_delays("p", policy)
+    slept.clear()
     fn, calls = _flaky([_Status(400), _Status(500)])
     with pytest.raises(_Status, match="400"):
-        providers._with_backoff(fn, "p", sleep=slept.append)
+        providers._with_backoff(fn, "p", sleep=slept.append, policy=policy)
     assert len(calls) == 1
     fn, calls = _flaky([ValueError("bad request")])
     with pytest.raises(ValueError):
+        providers._with_backoff(fn, "p", sleep=slept.append, policy=policy)
+    assert len(calls) == 1 and slept == []
+    assert max(providers.backoff_delays("x" * 50, RetryPolicy(attempts=30))) < 60.0
+
+
+def test_backoff_default_policy_is_eight_attempts():
+    from llm_island.llm import providers
+
+    slept = []
+    fn, calls = _flaky([_Status(503)] * 20)
+    with pytest.raises(_Status):
         providers._with_backoff(fn, "p", sleep=slept.append)
-    assert len(calls) == 1
-    assert max(providers.backoff_delays("x" * 50)) < 60.0
+    assert len(calls) == 8 and len(slept) == 7
+    nominal = [min(60.0, 2.0 * 2**k) for k in range(7)]
+    assert sum(nominal) == 182.0  # 2+4+8+16+32+60+60 s: about 3 minutes before a call fails
+    assert 0.5 * sum(nominal) <= sum(slept) < sum(nominal)
+
+
+# --- Retry-After ----------------------------------------------------------------------------
+
+
+class _Headers:
+    """Case-insensitive headers, like httpx.Headers (the SDKs' `exc.response.headers`)."""
+
+    def __init__(self, items):
+        self._items = {k.lower(): v for k, v in items.items()}
+
+    def get(self, name, default=None):
+        return self._items.get(name.lower(), default)
+
+
+class _APIStatusError(Exception):
+    """Shaped like anthropic's and openai's APIStatusError: `status_code` and an httpx-like
+    `response` whose `headers` hold the server's headers."""
+
+    def __init__(self, status, headers=None, *, plain_dict=False):
+        super().__init__(f"Error code: {status}")
+        from types import SimpleNamespace
+
+        self.status_code = status
+        hdrs = dict(headers or {}) if plain_dict else _Headers(headers or {})
+        self.response = SimpleNamespace(status_code=status, headers=hdrs)
+
+
+class _WithAttribute(ConnectionError):
+    def __init__(self, retry_after):
+        super().__init__("slow down")
+        self.retry_after = retry_after
+
+
+NOW = 1_800_000_000.0  # a fixed clock for HTTP-date values
+
+
+def _http_date(offset_s: float) -> str:
+    from email.utils import formatdate
+
+    return formatdate(NOW + offset_s, usegmt=True)
+
+
+@pytest.mark.parametrize("exc, expected", [
+    (_APIStatusError(429, {"retry-after": "7"}), 7.0),
+    (_APIStatusError(429, {"Retry-After": "2.5"}), 2.5),
+    (_APIStatusError(429, {"retry-after": " 12 "}), 12.0),
+    (_APIStatusError(429, {"retry-after": "0"}), 0.0),
+    (_APIStatusError(429, {"retry-after": _http_date(90)}), 90.0),
+    (_APIStatusError(429, {"retry-after-ms": "1500"}), 1.5),
+    (_APIStatusError(429, {"retry-after-ms": "1500", "retry-after": "9"}), 1.5),  # ms is finer
+    (_APIStatusError(429, {"retry-after-ms": "soon", "retry-after": "9"}), 9.0),
+    (_APIStatusError(429, {"RETRY-AFTER": "4"}, plain_dict=True), 4.0),  # a plain dict of headers
+    (_APIStatusError(429, {"retry-after": "100000"}), 100000.0),  # clamped by the caller, not here
+    (_WithAttribute(3), 3.0),
+    (_WithAttribute(0.25), 0.25),
+    (_WithAttribute("6"), 6.0),
+    (_APIStatusError(429, {}), None),
+    (_APIStatusError(429, {"retry-after": "soon"}), None),
+    (_APIStatusError(429, {"retry-after": ""}), None),
+    (_APIStatusError(429, {"retry-after": "-3"}), None),
+    (_APIStatusError(429, {"retry-after-ms": "-3"}), None),
+    (_APIStatusError(429, {"retry-after": "nan"}), None),
+    (_APIStatusError(429, {"retry-after": "inf"}), None),
+    (_APIStatusError(429, {"retry-after-ms": "NaN"}), None),
+    (_APIStatusError(429, {"retry-after": "1e400"}), None),
+    (_APIStatusError(429, {"retry-after": _http_date(-60)}), None),  # a date in the past
+    (_APIStatusError(429, {"retry-after": "Mon, 99 Foo 2026 25:61:00 GMT"}), None),
+    (_WithAttribute(-1), None),
+    (_WithAttribute(float("nan")), None),
+    (_WithAttribute(float("inf")), None),
+    (_WithAttribute(True), None),
+    (_WithAttribute(None), None),
+    (_WithAttribute(object()), None),
+    (TimeoutError(), None),
+    (RuntimeError("no response"), None),
+], ids=lambda v: v if isinstance(v, (float, type(None))) else repr(getattr(v, "response", v))[:60])
+def test_retry_after_seconds(exc, expected):
+    from llm_island.llm import providers
+
+    got = providers.retry_after_s(exc, now=lambda: NOW)
+    assert got == pytest.approx(expected) if expected is not None else got is None
+
+
+def test_retry_after_headers_that_raise_are_ignored():
+    from types import SimpleNamespace
+
+    from llm_island.llm import providers
+
+    class Broken:
+        def get(self, name, default=None):
+            raise RuntimeError("broken headers")
+
+    exc = ConnectionError("x")
+    exc.response = SimpleNamespace(headers=Broken())
+    assert providers.retry_after_s(exc) is None
+    exc.retry_after = 2
+    assert providers.retry_after_s(exc) == 2.0
+
+
+def test_backoff_waits_the_longer_of_its_delay_and_retry_after():
+    from llm_island.config import RetryPolicy
+    from llm_island.llm import providers
+
+    policy = RetryPolicy(attempts=5, retry_after_max_s=300.0)
+    delays = providers.backoff_delays("p", policy)  # about 1-2, 2-4, 4-8, 8-16 s
+    slept = []
+    fn, calls = _flaky([_APIStatusError(429, {"retry-after": "30"}),  # longer: 30 s
+                        _APIStatusError(503, {"retry-after-ms": "10"}),  # shorter: the delay
+                        _APIStatusError(429, {"retry-after": "1000"}),  # clamped to 300 s
+                        _APIStatusError(429, {"retry-after": "junk"})])  # ignored: the delay
+    assert providers._with_backoff(fn, "p", sleep=slept.append, policy=policy) == "ok"
+    assert len(calls) == 5
+    assert slept == [30.0, delays[1], 300.0, delays[3]]
+
+
+def test_retry_after_max_zero_ignores_retry_after():
+    from llm_island.config import RetryPolicy
+    from llm_island.llm import providers
+
+    policy = RetryPolicy(attempts=2, retry_after_max_s=0)
+    slept = []
+    fn, _ = _flaky([_APIStatusError(429, {"retry-after": "30"})])
+    providers._with_backoff(fn, "p", sleep=slept.append, policy=policy)
+    assert slept == providers.backoff_delays("p", policy)
+
+
+@pytest.mark.parametrize("exc", [_APIStatusError(400, {"retry-after": "5"}),
+                                 _APIStatusError(401, {"retry-after-ms": "5"}),
+                                 ValueError("bad")])
+def test_retry_after_does_not_make_an_error_retryable(exc):
+    from llm_island.llm import providers
+
+    if isinstance(exc, ValueError):
+        exc.retry_after = 5
+    slept = []
+    fn, calls = _flaky([exc])
+    with pytest.raises(type(exc)):
+        providers._with_backoff(fn, "p", sleep=slept.append)
+    assert len(calls) == 1 and slept == []
+
+
+def test_retry_after_is_not_waited_after_the_last_attempt():
+    from llm_island.config import RetryPolicy
+    from llm_island.llm import providers
+
+    slept = []
+    fn, calls = _flaky([_APIStatusError(429, {"retry-after": "60"})] * 3)
+    with pytest.raises(_APIStatusError):
+        providers._with_backoff(fn, "p", sleep=slept.append, policy=RetryPolicy(attempts=3))
+    assert len(calls) == 3 and slept == [60.0, 60.0]
+
+
+# --- the policy reaches the provider clients ------------------------------------------------
+
+
+def _rate_limited_sdks(monkeypatch, failures: int):
+    """Stand-in SDK modules whose clients fail `failures` times with a 429 asking for 45 s, then
+    answer; returns the list of calls made."""
+    from types import SimpleNamespace
+
+    calls = []
+
+    def create(**kw):
+        calls.append(kw)
+        if len(calls) <= failures:
+            raise _APIStatusError(429, {"retry-after": "45"})
+        usage = SimpleNamespace(input_tokens=1, output_tokens=1, prompt_tokens=1, completion_tokens=1)
+        return SimpleNamespace(content=[SimpleNamespace(text="hi")], usage=usage,
+                               choices=[SimpleNamespace(message=SimpleNamespace(content="hi"))])
+
+    anthropic = SimpleNamespace(Anthropic=lambda **kw: SimpleNamespace(messages=SimpleNamespace(create=create)))
+    openai = SimpleNamespace(OpenAI=lambda **kw: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    monkeypatch.setitem(sys.modules, "anthropic", anthropic)
+    monkeypatch.setitem(sys.modules, "openai", openai)
+    return calls
+
+
+@pytest.mark.parametrize("backend", ["anthropic", "openai_compatible"])
+def test_the_configs_retry_policy_reaches_the_provider_clients(smoke_dict, monkeypatch, backend):
+    import time
+
+    from llm_island.llm import providers
+
+    smoke_dict["models"]["remote"] = {"backend": backend, "model": "m"}
+    smoke_dict["instrument_model"] = "remote"
+    smoke_dict["runtime"] = {"retry": {"attempts": 3, "base_s": 1.0, "cap_s": 1.0, "retry_after_max_s": 20}}
+    cfg = ExperimentConfig.model_validate(smoke_dict)
+    slept = []
+    monkeypatch.setattr(time, "sleep", slept.append)
+    calls = _rate_limited_sdks(monkeypatch, failures=10)
+    client = build_client(cfg, "remote", 1, CallLog(None, None))
+    with pytest.raises(_APIStatusError):
+        client.complete("hello", purpose="narration")
+    assert len(calls) == 3 and slept == [20.0, 20.0]  # 3 attempts; Retry-After 45 s clamped to 20
+    calls = _rate_limited_sdks(monkeypatch, failures=2)
+    slept.clear()
+    client = build_client(cfg, "remote", 1, CallLog(None, None))
+    assert client.complete("hello", purpose="narration").text == "hi"  # fails twice, then answers
+    assert len(calls) == 3 and slept == [20.0, 20.0]
+    del smoke_dict["runtime"]
+    calls = _rate_limited_sdks(monkeypatch, failures=10)
+    slept.clear()
+    client = build_client(ExperimentConfig.model_validate(smoke_dict), "remote", 1, CallLog(None, None))
+    with pytest.raises(_APIStatusError):
+        client.complete("hello", purpose="narration")
+    delays = providers.backoff_delays("hello")
+    assert len(calls) == 8 and slept == [max(45.0, d) for d in delays]  # the defaults
+
+
+def test_a_client_built_without_a_policy_uses_the_defaults(monkeypatch):
+    from llm_island.config import ModelProfile, RetryPolicy
+    from llm_island.llm import providers
+
+    _rate_limited_sdks(monkeypatch, failures=0)
+    a = providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m"))
+    o = providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m"),
+                                         retry=RetryPolicy(attempts=2))  # fmt: skip
+    assert a.retry == RetryPolicy() and o.retry == RetryPolicy(attempts=2)
 
 
 def test_sdk_retries_disabled(monkeypatch):

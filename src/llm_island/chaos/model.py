@@ -8,10 +8,16 @@ import random
 import zlib
 
 from llm_island.chaos import MODES
-from llm_island.config import ChaosSettings
+from llm_island.config import ChaosSettings, RetryPolicy
 from llm_island.llm.base import LLMResponse
 from llm_island.llm.mock import MockLLM
 from llm_island.llm.providers import _with_backoff
+
+# The retry policy of a chaos client: the five attempts provider clients had before
+# runtime.retry, pinned so scenario outcomes (how many injected transient errors a call
+# absorbs before it fails) do not move with the provider defaults or a config's runtime.retry.
+# Its waits are never slept.
+CHAOS_RETRY = RetryPolicy(attempts=5)
 
 NON_OK_MODES = tuple(m for m in MODES if m != "ok")
 _DEFAULT_MODES = tuple(m for m in NON_OK_MODES if m != "provider_error")
@@ -139,7 +145,7 @@ class ChaosLLM:
             return LLMResponse(text, f"chaos:{mode}", base.input_tokens, len(text.split()), 0.0, retried)
 
         try:
-            return _with_backoff(once, prompt, sleep=lambda s: None)
+            return _with_backoff(once, prompt, sleep=lambda s: None, policy=CHAOS_RETRY)
         except ChaosTransientError as e:  # retries exhausted: the last error is this one
             e.retried_errors = tuple(absorbed[:-1])
             raise
