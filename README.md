@@ -364,6 +364,11 @@ write the new `config.resolved.yaml` and the rest. So a run that dies after that
 deleting those files, has a `run_end` with reason `error` and never leaves old and new files side
 by side. Other files in the directory, and the shared persona cache, are kept.
 
+A run closes `measures.jsonl`, `tone.jsonl` and `resources.jsonl` (and flushes `events.jsonl`)
+before it writes `run_end`: if that fails (a full disk), `run_end` has reason `error` with that
+error, the same text `run` lists for the failed run. `events.jsonl` is closed last; if only that
+fails, `run` prints a `warning:` naming the run and the run's result stands.
+
 ### Viewer
 
 `llm-island viz RUN_DIR` reads the run's files (only `events.jsonl` is required; a truncated last line or a run that ended in an error still builds) and writes `viz.html`: the run digest, the vendored three.js r170 and the viewer's own JS/CSS in one file, with no network access at view time. The page shows only what the run logged: missing data stays visibly missing, and text is only ever clipped (ending in `…`). The same run directory always gives byte-identical HTML. A very large run is shown with less free text (a notice on the page says which level), never with fewer agents or ticks.

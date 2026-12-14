@@ -97,21 +97,46 @@ class RunLogger:
         path = self.graph_dir / f"day_{day:02d}.json"
         path.write_text(dumps(snapshot, indent=2) + "\n", encoding="utf-8")
 
-    def close(self) -> None:
-        """Close every stream, even when closing one fails (its flush on a full disk, say), and
-        mark the logger closed; then raise the first error, if any. Closing it again does nothing."""
-        if self.closed:
-            return
-        self.closed = True
-        first: BaseException | None = None
-        for f in self._files.values():
+    def _close_streams(self, keys, first: BaseException | None = None) -> None:
+        """Close the streams named (those not closed already), every one even when closing one
+        fails (its flush on a full disk, say); then raise the first error, if any (`first`, an
+        error the caller already met, counts as earliest). An interrupt (a BaseException that is
+        not an Exception: Ctrl-C, SIGTERM) is raised before an error that came earlier, which goes
+        with it as a note, so a Ctrl-C is never lost behind an OSError."""
+        for key in keys:
+            f = self._files[key]
+            if f.closed:
+                continue
             try:
                 f.close()
             except BaseException as exc:  # noqa: BLE001 - raised below, once every stream is closed
                 if first is None:
                     first = exc
+                elif isinstance(first, Exception) and not isinstance(exc, Exception):
+                    exc.add_note(f"before it, closing a run log failed: {type(first).__name__}: {first}")
+                    first = exc
         if first is not None:
             raise first
+
+    def close_data_streams(self) -> None:
+        """Flush events.jsonl, then close the other streams (measures, tone, resources): done
+        before the run's `run_end` is written, so a failure here can still be logged in it. The
+        closes are tried even when the flush fails; errors are raised as by `_close_streams`."""
+        first: BaseException | None = None
+        try:
+            self._files["events"].flush()
+        except BaseException as exc:  # noqa: BLE001 - raised once the others are closed
+            first = exc
+        self._close_streams([k for k in self._files if k != "events"], first)
+
+    def close(self) -> None:
+        """Close every stream still open (after `close_data_streams`, events.jsonl alone) and mark
+        the logger closed, even when closing one fails; then raise the error (`_close_streams`).
+        Closing it again does nothing."""
+        if self.closed:
+            return
+        self.closed = True
+        self._close_streams(list(self._files))
 
     def close_while_raising(self, exc: BaseException) -> None:
         """`close`, while `exc` is on its way out: an error closing the logs is added to `exc` as a

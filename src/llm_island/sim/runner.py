@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -289,27 +290,61 @@ def interrupt_error(exc: KeyboardInterrupt) -> str:
     return f"interrupted ({'SIGTERM' if isinstance(exc, Terminated) else 'SIGINT'})"
 
 
-def _log_end_and_close(logger: RunLogger, end: dict, unwinding: BaseException | None) -> str | None:
-    """Log the run's `end` and close its logs, which is tried even if logging `end` fails.
+def _end_run(logger: RunLogger, run_dir: Path, reason: str, done: int, error: str | None,
+             unwinding: BaseException | None) -> str | None:
+    """Close the run's logs around its `run_end`; return the run's error, which is always the
+    `error` its run_end logs.
 
-    An error closing them never takes the place of an exception already on its way out (`unwinding`,
-    an interrupt say, or one from logging `end`): it is added to that one as a note
-    (`RunLogger.close_while_raising`). With nothing on its way out it is returned, as "closing the
-    run's logs failed: <type>: <message>", for the run's error: its logs may be incomplete.
+    measures, tone and resources are closed and events.jsonl flushed first: if that fails, the
+    run ends with reason "error" and "closing the run's logs failed: <type>: <message>" (after
+    its own error, if it had one). Then run_end is written; events.jsonl is closed last, and if
+    only that fails a `warning:` on stderr names the run and the result stands.
+    While an exception is on its way out (`unwinding`: an interrupt, say), it keeps its run_end,
+    and an error closing the logs or writing run_end goes with it as a note instead of replacing
+    it (`RunLogger.close_while_raising`). An interrupt while the logs close is the run's
+    interrupt: its run_end says so, and it is raised once logged.
     """
+    interrupted: KeyboardInterrupt | None = None  # while the logs closed, with nothing else unwinding
     try:
-        logger.event(end)
-    except BaseException as exc:  # an interrupt mid-write, or a full disk: still close the logs
+        logger.close_data_streams()
+    except Exception as exc:  # noqa: BLE001 - the run's error, logged in its run_end
+        if unwinding is not None:
+            unwinding.add_note(f"closing the run's logs also failed: {type(exc).__name__}: {exc}")
+        else:
+            failed = f"closing the run's logs failed: {type(exc).__name__}: {exc}"
+            reason, error = "error", failed if error is None else f"{error}; {failed}"
+    except KeyboardInterrupt as exc:  # Ctrl-C (or Terminated) while closing: logged, then raised
+        if unwinding is None:
+            reason, error, unwinding = "interrupted", interrupt_error(exc), exc
+            interrupted = exc
+        # else the exception already unwinding goes on (an interrupt too, as a rule)
+    end = {"type": "run_end", "reason": reason, "ticks_completed": done}
+    if error is not None:
+        end["error"] = error
+    try:
+        logger.event(end)  # line-buffered: written and flushed
+    except Exception as exc:
+        if unwinding is None:  # a full disk, say: this error leaves the run, the logs closed
+            logger.close_while_raising(exc)
+            raise
+        unwinding.add_note(f"writing the run's run_end failed: {type(exc).__name__}: {exc}")
+        logger.close_while_raising(unwinding)
+        if interrupted is not None:
+            raise interrupted from None
+        return error
+    except BaseException as exc:  # an interrupt mid-write: still close the logs
         logger.close_while_raising(exc)
         raise
-    if unwinding is not None:
-        logger.close_while_raising(unwinding)
-        return None
     try:
         logger.close()
-    except Exception as exc:  # noqa: BLE001 - this run's failure, not the experiment's
-        return f"closing the run's logs failed: {type(exc).__name__}: {exc}"
-    return None
+    except Exception as exc:  # noqa: BLE001 - run_end is in: the run's result stands
+        print(f"warning: run {run_dir}: closing events.jsonl after its run_end failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr)  # fmt: skip
+        if unwinding is not None:
+            unwinding.add_note(f"closing the run's logs also failed: {type(exc).__name__}: {exc}")
+    if interrupted is not None:
+        raise interrupted
+    return error
 
 
 def run_single(
@@ -345,9 +380,10 @@ def run_single_checked(
     run directory as `run_dir` and, as `run_started`, whether the run's logger had started (if
     not, the directory still holds whatever an earlier run left there).
 
-    An error closing the run's logs (a flush on a full disk) never replaces an exception on its
-    way out (it becomes a note on it); otherwise it fails the run, its message appended to the
-    run's own error if it had one (`_log_end_and_close`).
+    The returned error is always the one the run's `run_end` logs. An error closing the run's
+    measures, tone or resources log (a flush on a full disk) fails the run, appended to its own
+    error if it had one; one closing events.jsonl, after run_end, only warns on stderr. Neither
+    replaces an exception on its way out: it becomes a note on it (`_end_run`).
     """
     validate_run_config(cfg)
     exp_dir = Path(out_dir) / cfg.name
@@ -410,12 +446,7 @@ def run_single_checked(
             # closing the pool writes nothing, so the order changes no file.
             try:
                 if logger is not None:  # else the directory could not be set up: nothing to log into
-                    end = {"type": "run_end", "reason": reason, "ticks_completed": done}
-                    if error is not None:
-                        end["error"] = error
-                    close_error = _log_end_and_close(logger, end, unwinding)
-                    if close_error is not None:
-                        error = f"{error}; {close_error}" if error is not None else close_error
+                    error = _end_run(logger, run_dir, reason, done, error, unwinding)
             finally:
                 if gm is not None:
                     gm.close()
