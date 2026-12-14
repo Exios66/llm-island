@@ -27,6 +27,7 @@ from llm_island.config import (
     ConfigError,
     ExperimentConfig,
     PopulationSlice,
+    check_seeds,
     expand_conditions,
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
@@ -403,6 +404,7 @@ def run_experiment(
     SDK or API key raises before any run directory is touched. A run that fails later is logged
     as such and the experiment goes on; failures are listed in the result's `failed`.
     """
+    check_seeds(seeds)
     conds = _select(cfg, conditions)
     for c in conds:
         validate_run_config(c.config)
@@ -495,6 +497,7 @@ def estimate_calls(cfg: ExperimentConfig, *, out_dir: str | Path = "runs",
     are compared by resolved path. A file used by more than one population is overwritten as
     they take turns, so any run may regenerate: those conditions count persona calls for every run.
     """
+    check_seeds(seeds)
     selected = [c.config if seeds is None else c.config.model_copy(update={"seeds": list(seeds)})
                 for c in _select(cfg, conditions)]  # fmt: skip
     caches = [(c, str(persona_cache_path(c, out_dir).resolve()), _persona_key(c)) for c in selected]

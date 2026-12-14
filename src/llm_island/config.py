@@ -92,6 +92,13 @@ def seeds_problem(seeds: list[int]) -> str | None:
     return None
 
 
+def check_seeds(seeds: list[int] | None) -> None:
+    """A ConfigError if `seeds` (when given, e.g. to replace a config's) could not be run."""
+    problem = None if seeds is None else seeds_problem(list(seeds))
+    if problem:
+        raise ConfigError(f"seeds: {problem}")
+
+
 def _check_schedule(value: Any, where: str) -> None:
     if isinstance(value, str):
         if value not in SCHEDULE_NAMES:
