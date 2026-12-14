@@ -894,8 +894,10 @@ def test_rerun_clears_stale_metrics_and_audit(smoke_dict, tmp_path):
     sj.write_text(json.dumps(stale))
     ev = run_dir / "events.jsonl"
     os.utime(sj, (ev.stat().st_mtime - 100, ev.stat().st_mtime - 100))
+    assert summarize_experiment(tmp_path / "smoke")["blame_gini"].tolist() == [123.0]  # its own mtime does not count
+    os.utime(ev, (ev.stat().st_mtime - 1, ev.stat().st_mtime - 1))
     assert summarize_experiment(tmp_path / "smoke")["blame_gini"].tolist() == \
-        first["blame_gini"].tolist()  # older than events.jsonl: recomputed
+        first["blame_gini"].tolist()  # events.jsonl changed since (its mtime): recomputed
 
 
 def _fail_at_startup(monkeypatch, where):

@@ -1,8 +1,11 @@
+import io
 import json
 import math
 import os
 import re
 import shutil
+import time
+from pathlib import Path
 
 import networkx as nx
 import numpy as np
@@ -496,40 +499,37 @@ def test_summary_records_analyzer_version(smoke_run):
     assert summarize_run(run_dir)["analyzer_version"] == ANALYZER_VERSION
 
 
+def _summarised_run(tmp_path):
+    """A one-line run summarised once (a sound cache), and its summary.json as a dict."""
+    run = tmp_path / "exp" / "c" / "seed_1"
+    run.mkdir(parents=True)
+    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    summarize_run(run)
+    sj = run / "metrics" / "summary.json"
+    return sj, json.loads(sj.read_text())
+
+
 @pytest.mark.parametrize("version", [None, -1])
 def test_summary_from_another_analyzer_is_recomputed(tmp_path, version):
-    import os
-
-    run = tmp_path / "exp" / "c" / "seed_1"
-    run.mkdir(parents=True)
-    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
-    (run / "metrics").mkdir()
-    stale = {"headline": {"blame_gini": 0.99}}
-    if version is not None:
+    sj, stale = _summarised_run(tmp_path)  # sound but for its version
+    stale["headline"]["blame_gini"] = 0.99
+    if version is None:
+        del stale["analyzer_version"]
+    else:
         stale["analyzer_version"] = version
-    sj = run / "metrics" / "summary.json"
     sj.write_text(json.dumps(stale))
-    later = (run / "events.jsonl").stat().st_mtime + 100
-    os.utime(sj, (later, later))  # newer than the run's events
     df = summarize_experiment(tmp_path / "exp")
     assert df["blame_gini"].tolist() == [0.0]
-    assert "analyzer_version" in json.loads(sj.read_text())
+    assert json.loads(sj.read_text())["analyzer_version"] == ANALYZER_VERSION
 
 
-@pytest.mark.parametrize("text", ['{"analyzer_version": 4, "headl', "[]", "",
-                                  json.dumps({"analyzer_version": ANALYZER_VERSION})],
+@pytest.mark.parametrize("text", ['{"analyzer_version": 4, "headl', "[]", "", "no_headline"],
                          ids=["truncated", "non_object_root", "empty", "no_headline"])
 def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
-    import os
-
-    run = tmp_path / "exp" / "c" / "seed_1"
-    run.mkdir(parents=True)
-    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
-    (run / "metrics").mkdir()
-    sj = run / "metrics" / "summary.json"
+    sj, cached = _summarised_run(tmp_path)
+    if text == "no_headline":
+        text = json.dumps({k: v for k, v in cached.items() if k != "headline"})
     sj.write_text(text)  # e.g. an interrupted earlier write
-    later = (run / "events.jsonl").stat().st_mtime + 100
-    os.utime(sj, (later, later))  # newer than the run's events, so it would be reused
     df = summarize_experiment(tmp_path / "exp")
     assert df["seed"].tolist() == [1] and df["blame_gini"].tolist() == [0.0]
     assert isinstance(json.loads(sj.read_text()), dict)
@@ -538,50 +538,123 @@ def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
 @pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "1e400"])
 def test_cached_summary_with_non_finite_number_is_recomputed(tmp_path, raw):
     # summarize_run writes non-finite values as null, so a cache holding one was not written by it.
-    run = tmp_path / "exp" / "c" / "seed_1"
-    run.mkdir(parents=True)
-    (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
-    (run / "metrics").mkdir()
-    sj = run / "metrics" / "summary.json"
-    sj.write_text(f'{{"analyzer_version": {ANALYZER_VERSION}, "headline": {{"blame_gini": {raw}}}}}')
-    later = (run / "events.jsonl").stat().st_mtime + 100
-    os.utime(sj, (later, later))  # newer than the run's events, so it would be reused
+    sj, cached = _summarised_run(tmp_path)
+    cached["headline"]["blame_gini"] = "@"
+    sj.write_text(json.dumps(cached).replace('"@"', raw))
     df = summarize_experiment(tmp_path / "exp")
     assert df["blame_gini"].tolist() == [0.0]
     assert json.loads(sj.read_text())["headline"]["blame_gini"] == 0.0
 
 
 def test_summary_json_is_written_atomically(tmp_path, monkeypatch):
+    """A failed write leaves no partial summary.json: the old one is removed before the tables
+    are rewritten (so it cannot vouch for them), and the new one is put in place whole, last."""
     import os
 
     (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
     summarize_run(tmp_path)
     sj = tmp_path / "metrics" / "summary.json"
     before = sj.read_text()
+    real = os.replace
 
-    def crash(*a, **k):
-        raise OSError("interrupted before the new summary was in place")
+    def crash(src, dst, *a, **k):
+        if Path(dst).name == "summary.json":
+            raise OSError("interrupted before the new summary was in place")
+        return real(src, dst, *a, **k)
 
     monkeypatch.setattr(os, "replace", crash)
     with pytest.raises(OSError, match="interrupted"):
         summarize_run(tmp_path)
-    assert sj.read_text() == before  # a failed write leaves the previous summary intact
-    assert sorted(p.name for p in sj.parent.iterdir() if "summary" in p.name) == ["summary.json"]
+    assert not sj.exists()
+    assert not [p.name for p in sj.parent.iterdir() if p.name.endswith(".tmp")]
+    monkeypatch.setattr(os, "replace", real)
+    summarize_run(tmp_path)
+    assert sj.read_text() == before
+
+
+def test_a_recompute_cut_short_while_writing_tables_is_redone(cached_exp, monkeypatch):
+    """A table write that fails half way (an exception, a full disk) must not leave the old
+    summary.json vouching for a damaged table: the next call summarises the run again."""
+    import errno
+
+    exp, run_dir, calls = cached_exp
+    good = {p.name: p.read_bytes() for p in sorted((run_dir / "metrics").glob("*.csv"))}
+    real = pd.DataFrame.to_csv
+    seen = []
+
+    def full_disk(self, path_or_buf=None, *a, **k):
+        seen.append(1)
+        if len(seen) == 5:  # conflict_support.csv
+            if path_or_buf is not None:  # written in place: leave half a file, as a crash would
+                Path(path_or_buf).write_text("day,loc")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, path_or_buf, *a, **k)
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", full_disk)
+    df = summarize_experiment(exp, force=True)
+    assert df["error"].str.contains("No space left").all()
+    monkeypatch.setattr(pd.DataFrame, "to_csv", real)
+    calls.clear()
+    summarize_experiment(exp)
+    assert calls == [run_dir]
+    assert {p.name: p.read_bytes() for p in sorted((run_dir / "metrics").glob("*.csv"))} == good
+
+
+def test_a_recompute_removes_its_own_leftover_temp_files(cached_exp):
+    """A kill or power loss mid-write can leave `_write_text_atomic`'s temp files behind; the next
+    recompute removes those (tables and summary.json) once older than TEMP_SWEEP_AGE_S, and
+    nothing else in metrics/."""
+    from llm_island.analysis.summary import TEMP_SWEEP_AGE_S
+
+    exp, run_dir, _ = cached_exp
+    metrics = run_dir / "metrics"
+    stale = [metrics / "conflict_support.csv.0123456789abcdef0123456789abcdef.tmp",
+             metrics / "summary.json.fedcba9876543210fedcba9876543210.tmp"]
+    kept = [metrics / "notes.txt", metrics / "other.csv.0123456789abcdef0123456789abcdef.tmp",
+            metrics / "network.csv.not-a-uuid.tmp", metrics / "network.csv.bak"]
+    fresh = metrics / "blame.csv.00112233445566778899aabbccddeeff.tmp"  # another analyze, mid-write
+    old = time.time() - TEMP_SWEEP_AGE_S - 5
+    for path in stale + kept + [fresh]:
+        path.write_text("x")
+        if path is not fresh:
+            os.utime(path, (old, old))
+    summarize_experiment(exp, force=True)
+    assert not any(p.exists() for p in stale)
+    assert all(p.read_text() == "x" for p in kept)
+    assert fresh.read_text() == "x"  # younger than TEMP_SWEEP_AGE_S: not ours to remove
+
+
+def test_metrics_tables_are_written_atomically(cached_exp, monkeypatch):
+    import os
+
+    _, run_dir, _ = cached_exp
+    table = run_dir / "metrics" / "conflict_support.csv"
+    before = table.read_bytes()
+    assert before.endswith(b"\n") and b"\r" not in before
+    real = os.replace
+
+    def crash(src, dst, *a, **k):
+        if Path(dst).name == "conflict_support.csv":
+            raise OSError("interrupted before the new table was in place")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", crash)
+    with pytest.raises(OSError, match="interrupted"):
+        summarize_run(run_dir)
+    assert table.read_bytes() == before
+    assert not [p.name for p in table.parent.iterdir() if p.name.endswith(".tmp")]
 
 
 def test_fresh_summary_of_this_analyzer_is_reused(tmp_path):
-    import os
-
-    from llm_island.analysis.summary import ANALYZER_VERSION
-
     run = tmp_path / "exp" / "c" / "seed_1"
     run.mkdir(parents=True)
     (run / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
-    (run / "metrics").mkdir()
+    summarize_run(run)
     sj = run / "metrics" / "summary.json"
-    sj.write_text(json.dumps({"analyzer_version": ANALYZER_VERSION, "headline": {"blame_gini": 0.5}}))
-    later = (run / "events.jsonl").stat().st_mtime + 100
-    os.utime(sj, (later, later))
+    cached = json.loads(sj.read_text())
+    assert cached["analyzer_version"] == ANALYZER_VERSION
+    cached["headline"]["blame_gini"] = 0.5
+    sj.write_text(json.dumps(cached))
     assert summarize_experiment(tmp_path / "exp")["blame_gini"].tolist() == [0.5]
 
 
@@ -772,17 +845,6 @@ def test_summary_reports_run_status_and_isolates_a_broken_run(tmp_path, capsys):
     ]
 
 
-def test_summary_status_columns_are_not_cached(tmp_path):
-    """A run resumed or cut short after it was summarised is reported as it is now."""
-    run_dir = write_run(tmp_path / "town" / "default" / "seed_1", end=_END, config=_config())
-    assert summarize_experiment(tmp_path / "town")["run_end_reason"].tolist() == ["completed"]
-    events = run_dir / "events.jsonl"
-    events.write_text("\n".join(events.read_text().splitlines()[:-1]) + "\n")
-    os.utime(run_dir / "metrics" / "summary.json", (events.stat().st_mtime + 10,) * 2)  # cache stays fresh
-    df = summarize_experiment(tmp_path / "town")
-    assert df["run_end_reason"].tolist() == ["missing"] and df["ticks_completed"].isna().all()
-
-
 def test_summary_status_of_an_unreadable_run(tmp_path):
     (tmp_path / "town" / "default" / "seed_1" / "events.jsonl").mkdir(parents=True)  # cannot be read
     df = summarize_experiment(tmp_path / "town")
@@ -849,3 +911,341 @@ def test_config_sha_ignores_seeds_and_follows_edits(smoke_dict, tmp_path, monkey
     (runs[0] / "config.resolved.yaml").write_text("[unclosed")
     (runs[1] / "config.resolved.yaml").unlink()
     assert config_sha(runs[0]) == config_sha(runs[1]) == ""
+
+
+# -- the summary cache, one-pass conflict/support rates, run_start from the first line --------
+
+
+def _old_conflict_support_rates(tone_df):
+    """conflict_support_rates as it was before it went one pass (staging 2ac429e): the reference."""
+    from llm_island.analysis.dynamics import SUPPORT_LABELS, _truthy, dyadic_escalation
+
+    def rates(df):
+        n = len(df)
+        hostile = int((df["label"] == "hostile").sum())
+        negative = int((pd.to_numeric(df["valence"], errors="coerce") < 0).sum())
+        supportive = sum(1 for label, offer in zip(df["label"], df["support_offer"], strict=True)
+                         if label in SUPPORT_LABELS or _truthy(offer))
+        return {"n_utterances": n, "hostile_rate": hostile / n if n else None,
+                "negative_rate": negative / n if n else None,
+                "supportive_rate": supportive / n if n else None,
+                "escalation": dyadic_escalation(df)}
+
+    cols = ["day", "location_id", "n_utterances", "hostile_rate", "negative_rate",
+            "supportive_rate", "escalation"]
+    rows = []
+    if not tone_df.empty:
+        for day, g in tone_df.groupby("day"):
+            rows.append({"day": int(day), "location_id": "ALL", **rates(g)})
+            for loc, gl in g.groupby("location_id"):
+                rows.append({"day": int(day), "location_id": loc, **rates(gl)})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def _random_tone(n, days, locations, seed=0, n_agents=6):
+    """Utterances over several days and locations, out of order, with ties in tick, missing
+    valences and locations, support offers and listener lists of every length."""
+    rng = np.random.default_rng(seed)
+    agents = [f"a{i}" for i in range(n_agents)]
+    labels = ["hostile", "warm", "supportive", "neutral", "dismissive"]
+    rows = []
+    for k in range(n):
+        speaker = agents[rng.integers(len(agents))]
+        others = [a for a in agents if a != speaker]
+        listeners = [others[i] for i in rng.permutation(len(others))[:rng.integers(0, 4)]]
+        valence = float("nan") if rng.random() < 0.1 else float(rng.integers(-2, 3))
+        loc = None if rng.random() < 0.05 else locations[rng.integers(len(locations))]
+        tick = int(rng.integers(0, 40))
+        rows.append({"conversation_id": f"c{rng.integers(5)}", "tick": tick, "day": days[tick % len(days)],
+                     "location_id": loc, "speaker_id": speaker, "listeners": listeners,
+                     "label": labels[rng.integers(len(labels))], "valence": valence,
+                     "support_offer": bool(rng.random() < 0.2), "turn": k % 7})
+    return _tone(rows)
+
+
+@pytest.mark.parametrize("case", ["days_and_locations", "one_location", "one_row", "empty"])
+def test_one_pass_conflict_support_rates_equal_the_old_ones(case):
+    tone = {"days_and_locations": lambda: _random_tone(400, [1, 2, 3, 5], ["park", "cafe", "home_1", "work"]),
+            "one_location": lambda: _random_tone(150, [1, 2], ["park"], seed=1),
+            "one_row": lambda: _random_tone(1, [4], ["park"], seed=2),
+            "empty": lambda: _tone([]).iloc[0:0]}[case]()
+    new, old = conflict_support_rates(tone), _old_conflict_support_rates(tone)
+    pd.testing.assert_frame_equal(new, old)
+    assert new.to_csv(index=False) == old.to_csv(index=False)
+    if case == "days_and_locations":
+        assert len(new) > 12 and new["escalation"].notna().any()
+
+
+def test_contagion_partners_grouped_by_position_give_the_old_results():
+    """Golden values from staging 2ac429e, which grouped conversations with a frame per group.
+    Within 1e-12: the null's mean moves in its last digit with the number of BLAS threads."""
+    tone = _random_tone(120, [1, 2, 3, 4, 5], ["park", "cafe"], seed=3, n_agents=14)
+    rng = np.random.default_rng(5)
+    m = pd.DataFrame([{"agent_id": f"a{i}", "day": d, "instrument": "esm_affect", "score_name": "negative_affect",
+                       "value": float(rng.uniform(1, 7))} for d in range(1, 7) for i in range(14)])
+    assert emotional_contagion(m, tone, n_perm=200, seed=1) == pytest.approx({
+        "r": -0.023582141147435107, "null_mean": -0.04744144349843083, "p": 1.0, "n_pairs": 70}, rel=1e-12, abs=0)
+    assert emotional_contagion(*_contagion_data(4), n_perm=100, seed=7) == pytest.approx({
+        "r": 0.015911652474408608, "null_mean": -0.00870025231204647, "p": 0.7722772277227723, "n_pairs": 180},
+        rel=1e-12, abs=0)
+
+
+def _counting_summarize_run(monkeypatch):
+    from llm_island.analysis import summary as summary_mod
+
+    calls = []
+    real = summary_mod.summarize_run
+
+    def counting(run_dir):
+        calls.append(Path(run_dir))
+        return real(run_dir)
+
+    monkeypatch.setattr(summary_mod, "summarize_run", counting)
+    return calls
+
+
+@pytest.fixture(scope="module")
+def _summarised_exp(tmp_path_factory):
+    """A small run with every input file, summarised."""
+    exp = tmp_path_factory.mktemp("summarised") / "exp"
+    run_dir = write_run(exp / "default" / "seed_1", end=_END, config=_config(), measures="")
+    for name, data in (("assignment.json", {"a0": "x", "a1": "y"}), ("structure.json", {}), ("personas.json", [])):
+        (run_dir / name).write_text(json.dumps(data))
+    utterance = {"conversation_id": "c0", "tick": 0, "day": 1, "location_id": "l", "speaker_id": "a0",
+                 "listeners": ["a1"], "label": "warm", "valence": 1}
+    (run_dir / "tone.jsonl").write_text(json.dumps(utterance) + "\n")
+    (run_dir / "resources.jsonl").write_text("")
+    (run_dir / "graph").mkdir()
+    for day in (1, 2):
+        snapshot = {"nodes": ["a0", "a1"], "edges": [{"source": "a0", "target": "a1", "affinity": 0.5}]}
+        (run_dir / "graph" / f"day_{day:02d}.json").write_text(json.dumps(snapshot))
+    summarize_experiment(exp)
+    return exp
+
+
+@pytest.fixture
+def cached_exp(_summarised_exp, tmp_path, monkeypatch):
+    """An experiment of one smoke run with a current summary (copied with its mtimes, so the
+    cache holds); summarize_run calls are counted."""
+    exp = tmp_path / "exp"
+    shutil.copytree(_summarised_exp, exp)
+    return exp, exp / "default" / "seed_1", _counting_summarize_run(monkeypatch)
+
+
+def _metrics_state(run_dir):
+    return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in sorted((run_dir / "metrics").iterdir())}
+
+
+def test_summary_cache_is_reused_without_rewriting_metrics(cached_exp):
+    exp, run_dir, calls = cached_exp
+    before, text = _metrics_state(run_dir), (exp / "summary.csv").read_text()
+    df = summarize_experiment(exp)
+    assert calls == [] and _metrics_state(run_dir) == before
+    assert (exp / "summary.csv").read_text() == text and df["error"].tolist() == [""]
+    summarize_experiment(exp, force=True)
+    assert calls == [run_dir] and (exp / "summary.csv").read_text() == text
+
+
+def _append_newline(path):
+    st = path.stat()
+    with path.open("a") as f:
+        f.write("\n")  # still valid JSON, YAML or JSON lines
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))  # the same mtime: only the size tells
+
+
+INPUTS = ["events.jsonl", "measures.jsonl", "tone.jsonl", "resources.jsonl", "structure.json",
+          "personas.json", "assignment.json", "config.resolved.yaml", "graph/day_01.json"]
+
+
+@pytest.mark.parametrize("name", INPUTS)
+def test_summary_cache_notices_each_input_file(cached_exp, name):
+    exp, run_dir, calls = cached_exp
+    path = run_dir / name
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns - 1_000_000_000))  # touched (not into the future)
+    summarize_experiment(exp)
+    assert calls == [run_dir]
+    summarize_experiment(exp)
+    assert calls == [run_dir]  # then fresh again
+    _append_newline(path)  # edited, its mtime kept
+    summarize_experiment(exp)
+    assert calls == [run_dir, run_dir]
+
+
+@pytest.mark.parametrize("change", ["new_snapshot", "removed_snapshot", "new_log", "removed_log",
+                                    "missing_metrics_csv"])
+def test_summary_cache_notices_files_that_come_and_go(cached_exp, change):
+    exp, run_dir, calls = cached_exp
+    if change == "new_snapshot":
+        shutil.copy(run_dir / "graph" / "day_02.json", run_dir / "graph" / "day_03.json")
+    elif change == "removed_snapshot":
+        (run_dir / "graph" / "day_02.json").unlink()
+    elif change == "new_log":
+        (run_dir / "resources.jsonl").rename(run_dir / "kept")
+        summarize_experiment(exp)
+        calls.clear()
+        (run_dir / "kept").rename(run_dir / "resources.jsonl")
+    elif change == "removed_log":
+        (run_dir / "tone.jsonl").unlink()
+    else:
+        (run_dir / "metrics" / "network.csv").unlink()
+    summarize_experiment(exp)
+    assert calls == [run_dir]
+    assert (run_dir / "metrics" / "network.csv").exists()
+
+
+def test_staging_summary_without_fingerprint_is_recomputed_once(cached_exp):
+    from llm_island.analysis.summary import CACHE_KEY
+
+    exp, run_dir, calls = cached_exp
+    sj = run_dir / "metrics" / "summary.json"
+    current = json.loads(sj.read_text())
+    staging = {k: v for k, v in current.items() if k != CACHE_KEY}
+    sj.write_text(json.dumps(staging, indent=2, sort_keys=True))  # as staging wrote it
+    summarize_experiment(exp)
+    assert calls == [run_dir] and json.loads(sj.read_text()) == current
+    summarize_experiment(exp)
+    assert calls == [run_dir]
+
+
+@pytest.mark.parametrize("change", [
+    lambda c: {**c, "inputs": "x"}, lambda c: {k: v for k, v in c.items() if k != "inputs"},
+    lambda c: {**c, "headline_keys": c["headline_keys"][1:]},
+    lambda c: {**c, "headline_keys": c["headline_keys"][1:] + c["headline_keys"][:1] * 2},
+    lambda c: {**c, "warnings": [["events.jsonl", True, "x"]]}, lambda c: {**c, "warnings": None},
+    lambda c: list(c), lambda c: None,
+    lambda c: {**c, "headline_keys": [[k] for k in c["headline_keys"]]},
+    lambda c: {**c, "headline_keys": {k: 1 for k in c["headline_keys"]}},
+    lambda c: {**c, "inputs": {**c["inputs"], "events.jsonl": {"a": 1}}},
+    lambda c: {**c, "inputs": [[k, v] for k, v in c["inputs"].items()]},
+    lambda c: {**c, "warnings": [[["events.jsonl"], 1, "x"]]},
+    lambda c: {**c, "warnings": [{"events.jsonl": 1}]},
+], ids=["inputs", "no_inputs", "key_missing", "key_twice", "warning", "no_warnings", "list", "null",
+        "keys_unhashable", "keys_mapping", "input_unhashable", "inputs_list", "warning_name_list", "warning_mapping"])
+def test_summary_with_a_malformed_fingerprint_is_recomputed(cached_exp, change):
+    from llm_island.analysis.summary import CACHE_KEY
+
+    exp, run_dir, calls = cached_exp
+    sj = run_dir / "metrics" / "summary.json"
+    cached = json.loads(sj.read_text())
+    sj.write_text(json.dumps({**cached, CACHE_KEY: change(cached[CACHE_KEY])}))
+    df = summarize_experiment(exp)
+    assert calls == [run_dir] and df["error"].tolist() == [""]
+    summarize_experiment(exp)
+    assert calls == [run_dir]  # the recompute wrote a sound cache
+
+
+def test_summary_cache_survives_an_events_log_dated_in_the_future(cached_exp):
+    """Clock skew (a log copied from a machine whose clock runs ahead): the fingerprint holds
+    events.jsonl's size and mtime, so the summary is reused, not recomputed on every call."""
+    exp, run_dir, calls = cached_exp
+    ev = run_dir / "events.jsonl"
+    future = ev.stat().st_mtime_ns + 3600 * 10**9
+    os.utime(ev, ns=(future, future))
+    summarize_experiment(exp)
+    assert calls == [run_dir]  # changed: summarised once
+    summarize_experiment(exp)
+    summarize_experiment(exp)
+    assert calls == [run_dir]
+
+
+def test_a_reuse_check_that_raises_means_recompute(cached_exp, monkeypatch):
+    from llm_island.analysis import summary as summary_mod
+
+    _, run_dir, calls = cached_exp
+
+    def broken(run_dir):
+        raise RuntimeError("cannot fingerprint")
+
+    monkeypatch.setattr(summary_mod, "input_fingerprint", broken)
+    with pytest.raises(RuntimeError):  # summarize_run fingerprints too: the run's error, not the check's
+        summary_mod._cached_or_new_summary(run_dir, False)
+    assert calls == [run_dir]
+
+
+def test_summary_cache_replays_the_cut_short_warnings(tmp_path, capsys, monkeypatch):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_1", end=_END, tail='{"type": "x', measures='{"type": "measure"}\n{"ty')
+    write_run(exp / "default" / "seed_2", seed=2, end=_END)
+    summarize_experiment(exp)
+    first = capsys.readouterr().err
+    assert first.count("skipped as cut short") == 2 and "line 4" in first and "measures.jsonl line 2" in first
+    text = (exp / "summary.csv").read_text()
+    calls = _counting_summarize_run(monkeypatch)
+    summarize_experiment(exp)
+    assert calls == [] and capsys.readouterr().err == first
+    assert (exp / "summary.csv").read_text() == text
+
+
+def test_summary_status_columns_are_not_cached(tmp_path, monkeypatch):
+    """A run resumed or cut short after it was summarised is reported as it is now: config_sha
+    and run_end come from the files each time, even with a cached summary."""
+    from llm_island.analysis.summary import CACHE_KEY, input_fingerprint
+
+    run_dir = write_run(tmp_path / "town" / "default" / "seed_1", end=_END, config=_config())
+    assert summarize_experiment(tmp_path / "town")["run_end_reason"].tolist() == ["completed"]
+    events = run_dir / "events.jsonl"
+    events.write_text("\n".join(events.read_text().splitlines()[:-1]) + "\n")
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(_config(days=2)))
+    sj = run_dir / "metrics" / "summary.json"
+    cached = json.loads(sj.read_text())
+    cached[CACHE_KEY]["inputs"] = input_fingerprint(run_dir)  # as if the cache were still fresh
+    sj.write_text(json.dumps(cached))
+    calls = _counting_summarize_run(monkeypatch)
+    df = summarize_experiment(tmp_path / "town")
+    assert calls == [] and df["run_end_reason"].tolist() == ["missing"]
+    assert df["config_sha"].tolist() == [config_sha(run_dir)] != [""]
+
+
+class _CountingPath(type(Path())):
+    """A path whose binary reads count the bytes taken from the file."""
+
+    read = 0
+
+    def open(self, mode="r", *args, **kwargs):
+        f = super().open("rb", buffering=0)
+        outer = self
+
+        class Raw(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, b):
+                k = f.readinto(b)
+                _CountingPath.read += k
+                return k
+
+            def close(self):
+                f.close()
+                super().close()
+
+        assert mode == "rb", outer
+        return io.BufferedReader(Raw())
+
+
+def test_run_start_is_read_from_the_first_line(tmp_path):
+    from llm_island.analysis.summary import _run_start
+
+    start = {"type": "run_start", "condition": "c", "seed": 3, "experiment": "town"}
+    ev = tmp_path / "events.jsonl"
+    filler = json.dumps({"type": "tick", "pad": "x" * 1000}) + "\n"
+    ev.write_text("\n" + json.dumps(start) + "\n" + filler * 2000)  # about 2 MB
+    _CountingPath.read = 0
+    assert _run_start(_CountingPath(ev)) == start
+    assert _CountingPath.read <= 256 * 1024  # one buffer, not the 2 MB
+
+
+@pytest.mark.parametrize("first", ["{oops", '{"type": "tick", "tick": 0}', "[1, 2]", '{"type": "run_start", "x": NaN}'],
+                         ids=["garbage", "another_record", "not_an_object", "nan"])
+def test_run_start_falls_back_to_a_scan(tmp_path, first):
+    from llm_island.analysis.summary import _run_start
+
+    start = {"type": "run_start", "condition": "c", "seed": 3}
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(first + "\n" + json.dumps({"type": "tick"}) + "\n" + json.dumps(start) + "\n")
+    got = _run_start(ev)
+    if first.endswith("NaN}"):  # json.loads takes NaN, as staging's scan did
+        assert got["type"] == "run_start" and math.isnan(got["x"])
+    else:
+        assert got == start
+    assert _run_start(tmp_path / "missing.jsonl") == {}

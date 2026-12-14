@@ -64,6 +64,17 @@ def _event_days(events_df: pd.DataFrame) -> list[int]:
     return sorted(int(d) for d in events_df["day"].dropna().unique())
 
 
+def _group_rows(tone_df: pd.DataFrame, keys: str | list[str]) -> list[tuple[object, np.ndarray]]:
+    """Each group of `tone_df.groupby(keys)`, in its order (missing keys left out, as groupby
+    does), as (key, the group's row positions in ascending order)."""
+    grouped = tone_df.groupby(keys)
+    codes = grouped.ngroup().to_numpy(dtype=float)  # NaN for a row with a missing key
+    order = np.argsort(codes, kind="stable")
+    sorted_codes = codes[order]
+    bounds = np.searchsorted(sorted_codes, np.arange(grouped.ngroups + 1))
+    return [(key, order[bounds[i]:bounds[i + 1]]) for i, key in enumerate(grouped.size().index)]
+
+
 # -- blame / ostracism -----------------------------------------------------
 
 
@@ -183,12 +194,14 @@ def emotional_contagion(measures_df: pd.DataFrame, tone_df: pd.DataFrame,
     for (a, d), v in affect.items():
         by_day.setdefault(int(d), {})[a] = float(v)
     partners: dict[tuple[str, int], set[str]] = {}
-    for _, grp in tone_df.groupby(["conversation_id", "day"]):
-        people = set(grp["speaker_id"])
-        for ls in grp["listeners"]:
-            people.update(_listeners(ls))
+    # Per conversation and day (rows read by position, column-wise: no frame per group).
+    speakers, listeners, days = tone_df["speaker_id"].tolist(), tone_df["listeners"].tolist(), tone_df["day"].tolist()
+    for _, pos in _group_rows(tone_df, ["conversation_id", "day"]):
+        people = {speakers[i] for i in pos}
+        for i in pos:
+            people.update(_listeners(listeners[i]))
         for a in people:
-            partners.setdefault((a, int(grp["day"].iloc[0])), set()).update(people - {a})
+            partners.setdefault((a, int(days[pos[0]])), set()).update(people - {a})
     xs, ys, zs, pools, sizes = [], [], [], [], []
     for (a, d), ps in sorted(partners.items()):
         today = by_day.get(d, {})
@@ -226,52 +239,75 @@ def emotional_contagion(measures_df: pd.DataFrame, tone_df: pd.DataFrame,
 # -- conflict / support ----------------------------------------------------
 
 
-def _dyad_sequences(tone_df: pd.DataFrame) -> list[list[float]]:
+def _escalation_of(speakers, listeners, valences) -> float | None:
+    """Pooled lag-1 autocorrelation of valence within each (speaker, listener) dyad, over
+    utterances given in (tick, conversation, turn) order; an utterance without valence is left out."""
     seqs: dict[tuple[str, str], list[float]] = {}
-    ordered = tone_df.sort_values(["tick", "conversation_id", "turn"], kind="stable")
-    # Column-wise rather than iterrows (a Series per row): the same values, many times faster.
-    for speaker, listeners, valence in zip(ordered["speaker_id"], ordered["listeners"], ordered["valence"],
-                                           strict=True):  # fmt: skip
+    for speaker, heard, valence in zip(speakers, listeners, valences, strict=True):
         if valence is None or (isinstance(valence, float) and math.isnan(valence)):
             continue
-        for l in _listeners(listeners):
+        for l in _listeners(heard):
             seqs.setdefault((speaker, l), []).append(float(valence))
-    return list(seqs.values())
-
-
-def dyadic_escalation(tone_df: pd.DataFrame) -> float | None:
-    """Pooled lag-1 autocorrelation of valence within ordered (speaker, listener) dyads."""
-    if tone_df.empty:
-        return None
-    pairs = [(s[i], s[i + 1]) for s in _dyad_sequences(tone_df) for i in range(len(s) - 1)]
+    pairs = [(s[i], s[i + 1]) for s in seqs.values() for i in range(len(s) - 1)]
     if not pairs:
         return None
     a = np.array(pairs)
     return _pearson(a[:, 0], a[:, 1])
 
 
-def _rates(df: pd.DataFrame) -> dict:
-    """Shares of utterances: labelled hostile; negative valence; warm/supportive or offering help."""
-    n = len(df)
-    hostile = int((df["label"] == "hostile").sum())
-    negative = int((pd.to_numeric(df["valence"], errors="coerce") < 0).sum())
-    supportive = sum(1 for label, offer in zip(df["label"], df["support_offer"], strict=True)
-                     if label in SUPPORT_LABELS or _truthy(offer))
-    return {"n_utterances": n, "hostile_rate": hostile / n if n else None,
-            "negative_rate": negative / n if n else None,
-            "supportive_rate": supportive / n if n else None,
-            "escalation": dyadic_escalation(df)}
+_UTTERANCE_ORDER = ["tick", "conversation_id", "turn"]
+
+
+def dyadic_escalation(tone_df: pd.DataFrame) -> float | None:
+    """Pooled lag-1 autocorrelation of valence within ordered (speaker, listener) dyads."""
+    if tone_df.empty:
+        return None
+    ordered = tone_df.sort_values(_UTTERANCE_ORDER, kind="stable")
+    # Column-wise rather than iterrows (a Series per row): the same values, many times faster.
+    return _escalation_of(ordered["speaker_id"], ordered["listeners"], ordered["valence"])
 
 
 def conflict_support_rates(tone_df: pd.DataFrame) -> pd.DataFrame:
+    """Per day, over all its utterances (location_id `ALL`) and per location (sorted): their
+    count, the shares labelled hostile, with negative valence and warm/supportive or offering
+    help, and the dyadic escalation (`dyadic_escalation`) among them.
+
+    One pass: each row's flags are computed once, the rows sorted once in utterance order, and
+    each group reads its rows by position, giving what grouping and sorting each group did.
+    """
     cols = ["day", "location_id", "n_utterances", "hostile_rate", "negative_rate",
             "supportive_rate", "escalation"]
     rows = []
     if not tone_df.empty:
-        for day, g in tone_df.groupby("day"):
-            rows.append({"day": int(day), "location_id": "ALL", **_rates(g)})
-            for loc, gl in g.groupby("location_id"):
-                rows.append({"day": int(day), "location_id": loc, **_rates(gl)})
+        hostile = (tone_df["label"] == "hostile").to_numpy(dtype=bool, na_value=False)
+        negative = (pd.to_numeric(tone_df["valence"], errors="coerce") < 0).to_numpy(dtype=bool, na_value=False)
+        supportive = np.array([label in SUPPORT_LABELS or _truthy(offer)
+                               for label, offer in zip(tone_df["label"], tone_df["support_offer"], strict=True)],
+                              dtype=bool)  # fmt: skip
+        # Each row's place in utterance order: a group's rows taken in that order are the group
+        # sorted on its own (a stable sort keeps tied rows in row order either way).
+        order = tone_df.reset_index(drop=True).sort_values(_UTTERANCE_ORDER, kind="stable").index.to_numpy()
+        rank = np.empty(len(tone_df), dtype=np.int64)
+        rank[order] = np.arange(len(tone_df))
+        speakers, listeners = tone_df["speaker_id"].tolist(), tone_df["listeners"].tolist()
+        valences = tone_df["valence"].tolist()
+
+        def rates(pos: np.ndarray) -> dict:
+            n = len(pos)
+            ordered = pos[np.argsort(rank[pos], kind="stable")]
+            return {"n_utterances": n, "hostile_rate": int(hostile[pos].sum()) / n,
+                    "negative_rate": int(negative[pos].sum()) / n,
+                    "supportive_rate": int(supportive[pos].sum()) / n,
+                    "escalation": _escalation_of([speakers[i] for i in ordered], [listeners[i] for i in ordered],
+                                                 [valences[i] for i in ordered])}  # fmt: skip
+
+        by_place: dict[object, list[tuple[object, np.ndarray]]] = {}
+        for (day, loc), pos in _group_rows(tone_df, ["day", "location_id"]):
+            by_place.setdefault(day, []).append((loc, pos))
+        for day, pos in _group_rows(tone_df, "day"):
+            rows.append({"day": int(day), "location_id": "ALL", **rates(pos)})
+            for loc, lpos in by_place.get(day, []):
+                rows.append({"day": int(day), "location_id": loc, **rates(lpos)})
     return pd.DataFrame(rows, columns=cols)
 
 

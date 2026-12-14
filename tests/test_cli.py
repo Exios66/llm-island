@@ -918,3 +918,32 @@ def test_analyze_run_with_a_record_of_an_odd_shape_is_an_error_not_a_traceback(t
     r = CliRunner().invoke(main, ["analyze", str(run_dir)])
     assert r.exit_code == 1 and r.stdout == ""
     assert r.stderr == "error: AttributeError: 'list' object has no attribute 'items'\n"
+
+
+def test_analyze_experiment_reuses_cached_summaries_unless_forced(tmp_path, monkeypatch):
+    from conftest import write_run
+
+    from llm_island.analysis import summary as summary_mod
+
+    exp = tmp_path / "town"
+    for seed in (1, 2):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_COMPLETED,
+                  config={"name": "town", "seeds": [seed]})
+    r = CliRunner().invoke(main, ["analyze", str(exp)])
+    assert r.exit_code == 0, r.output
+    text = (exp / "summary.csv").read_text()
+    metrics = {p: p.stat().st_mtime_ns for p in sorted(exp.rglob("metrics/*.csv"))}
+    assert len(metrics) == 18
+    calls = []
+    real = summary_mod.summarize_run
+    monkeypatch.setattr(summary_mod, "summarize_run", lambda d: calls.append(Path(d).name) or real(d))
+    r = CliRunner().invoke(main, ["analyze", str(exp)])
+    assert r.exit_code == 0 and r.stderr == "" and calls == [], r.output
+    assert r.stdout == f"{exp / 'summary.csv'} (2 rows)\n" and (exp / "summary.csv").read_text() == text
+    assert {p: p.stat().st_mtime_ns for p in metrics} == metrics
+    r = CliRunner().invoke(main, ["analyze", "--force", str(exp)])
+    assert r.exit_code == 0 and calls == ["seed_1", "seed_2"], r.output
+    assert (exp / "summary.csv").read_text() == text
+    calls.clear()
+    r = CliRunner().invoke(main, ["analyze", str(exp / "default" / "seed_1")])  # a run: always recomputed
+    assert r.exit_code == 0 and calls == ["seed_1"], r.output
