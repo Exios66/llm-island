@@ -52,9 +52,12 @@ Fast tier budget (spec §7 and §10.7)
   not fit. Each process gets a `--basetemp` of its own (in pytest's shared default root the two
   processes' exit-time cleanups raced), in one directory that is removed after the run when every
   process passed, inside the time the budget counts, and kept, with its path printed, otherwise.
-  Inside it each process deletes a passed test's tmp_path at the test's teardown
-  (`-o tmp_path_retention_policy=failed`; a failed test's is kept), so the two processes share
-  that work as they go instead of leaving it all to the final cleanup (Task H4).
+  Inside it each process deletes a test's tmp_path at the test's teardown unless the test's call
+  failed (`-o tmp_path_retention_policy=failed`), so the two processes share that work as they go
+  instead of leaving it all to the final cleanup (Task H4). The root a failing run keeps therefore
+  holds the tmp_path of each test whose call failed (and the session fixtures' directories) only:
+  a test that errors in setup, or one stopped by the budget's SIGINT, loses its tmp_path too, and
+  so do the passed tests' files (viz-overview.png, say).
 - The budget is enforced while the processes run: at FAST_BUDGET_S they get SIGINT (pytest
   still prints its durations), FAST_GRACE_S later SIGKILL; the slowest tests known are listed
   and the run fails. The wall-clock printed and checked against the budget at the end runs from
@@ -136,7 +139,7 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
   --browser-full keep their assertions; the smoke run keeps a frame at High and back, about 0.3 s,
   under assert_clean, added in the review round); moves the scrubbed-sky and text-summary checks to
   the agents page (DPR 1) as the smoke test test_scrub_moves_the_sky_and_the_text_summary, the same
-  assertions; deletes a passed test's tmp_path in its teardown
+  assertions; deletes a test's tmp_path in its teardown unless its call failed
   (`-o tmp_path_retention_policy=failed`); and re-measures FILE_SECONDS and BROWSER_FULL_SECONDS as
   a whole. The smoke subset alone: 9.2, 9.7, 9.3 s against 12.3, 12.3, 12.7 s; the whole browser
   file is unchanged (59.0, 58.6 s against 59.4, 59.0 s). `fast`: 40.5, 41.3, 41.1 s wall (median
@@ -225,10 +228,12 @@ _POLL_S = 0.05
 SLOWEST_SHOWN = 15
 CHANGED_PATHS = ("src/", "tests/", "configs/", "scripts/", "pyproject.toml")
 VIZ_BROWSER_FILE = "tests/test_viz_browser.py"
-# Each passed test's tmp_path is removed at its teardown, inside its process (Task H4): the two
-# processes share the deletion of the run directories the tests write (about 0.8 GB, 9,500 files)
-# as they go, where it used to come after both had finished, as the tmp root's cleanup (1.7-2.7 s
-# on 2 cores). A failed test's tmp_path is kept, and so is the whole root of a run that did not pass.
+# A test's tmp_path is removed at its teardown, inside its process (Task H4): the two processes
+# share the deletion of the run directories the tests write (about 0.8 GB, 9,500 files) as they go,
+# where it used to come after both had finished, as the tmp root's cleanup (1.7-2.7 s on 2 cores).
+# pytest (7.3 and up) keeps a tmp_path only when the test's call failed: not for an error in setup,
+# nor for a test stopped by the budget's SIGINT. The root of a run that did not pass is still kept
+# and printed, holding what is left: those failed calls' tmp_paths and the session directories.
 TMP_RETENTION = "tmp_path_retention_policy=failed"
 # Markers (registered in pyproject.toml). Every test in the browser file carries viz_browser (a
 # module-level pytestmark); the smoke subset also carries browser_smoke. The fast tier selects the

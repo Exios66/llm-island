@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "coverage"]
+dev = ["pytest>=7.3", "coverage"]  # 7.3: the tmp_path_retention_policy option scripts/ci passes
 anthropic = ["anthropic"]
 openai = ["openai"]
 
