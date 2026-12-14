@@ -160,7 +160,9 @@ def ostracism_index(events_df: pd.DataFrame, day_split: int) -> pd.DataFrame:
 
 def _residualise(v: np.ndarray, z: np.ndarray) -> np.ndarray:
     """Residuals of each row of `v` after OLS on [1, z] (works on 1-D or 2-D `v`): v - mean(v)
-    - b (z - mean(z)), b = cov(v, z) / var(z), and b = 0 for a constant z.
+    - b (z - mean(z)), b = cov(v, z) / var(z), and b = 0 for a z constant up to rounding:
+    sqrt(sum((z - mean(z))^2)) <= n eps max|z|, as the pinv cutoff used before (relative to the
+    largest singular value) treated it, so no slope is fitted to rounding noise.
 
     Closed form, elementwise: a matrix product would go through BLAS, whose sums split with the
     number of threads (and the CPU), changing the last digits from one process to the next.
@@ -168,7 +170,7 @@ def _residualise(v: np.ndarray, z: np.ndarray) -> np.ndarray:
     zc = z - z.mean()
     vc = v - v.mean(axis=-1, keepdims=True)
     szz = (zc * zc).sum()
-    if szz == 0:
+    if math.sqrt(szz) <= z.size * np.finfo(float).eps * np.abs(z).max():
         return vc
     return vc - ((vc * zc).sum(axis=-1, keepdims=True) / szz) * zc
 

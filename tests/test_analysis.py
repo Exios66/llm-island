@@ -203,6 +203,30 @@ def test_residualise_and_pearson_match_least_squares_and_corrcoef():
     assert _pearson([1, 2], [3, 4]) is None and _pearson([1, 1, 1], [1, 2, 3]) is None
 
 
+def _staging_residualise(v, z):
+    """The residuals as computed before (pinv of the design, whose cutoff treats a z constant up to
+    rounding as constant)."""
+    design = np.column_stack([np.ones_like(z), z])
+    return v - v @ (design @ np.linalg.pinv(design)).T
+
+
+def test_residualise_treats_a_z_constant_up_to_rounding_as_constant():
+    """z equal to 3.0 but for an ulp either way has no slope to fit (it would fit rounding noise):
+    as pinv's cutoff did, z counts as constant while sqrt(sum((z - mean)^2)) <= n eps max|z|."""
+    z = np.array([3.0, np.nextafter(3.0, 4), 3.0, 3.0, np.nextafter(3.0, 2), 3.0, 3.0, 3.0])
+    v = np.random.default_rng(0).uniform(1, 7, (3, z.size))
+    expected = _staging_residualise(v, z)
+    assert np.abs(expected - (v - v.mean(axis=1, keepdims=True))).max() <= 1e-12  # what pinv gave
+    assert np.abs(_residualise(v, z) - expected).max() <= 1e-12
+    assert np.array_equal(_residualise(v, z), v - v.mean(axis=1, keepdims=True))
+    big = z * 1e6  # the cutoff scales with |z|
+    assert np.array_equal(_residualise(v, big), v - v.mean(axis=1, keepdims=True))
+    spread = np.array([3.0, 3.0 + 1e-4, 3.0, 3.0])  # far above rounding: a slope is fitted
+    w = v[:, :4]
+    assert np.abs(_residualise(w, spread) - _staging_residualise(w, spread)).max() <= 1e-8
+    assert not np.allclose(_residualise(w, spread), w - w.mean(axis=1, keepdims=True))
+
+
 def test_contagion_empty_and_degenerate():
     assert emotional_contagion(pd.DataFrame(), pd.DataFrame())["p"] is None
     m = measures_to_long([])
