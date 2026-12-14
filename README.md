@@ -231,9 +231,9 @@ Notes:
   255 bytes (many factors with long values) is a `ConfigError`.
 - **Directory names.** A run is written to `<out>/<name>/<condition>/seed_<n>`, so `name` must be one
   directory name that works on Linux, macOS and Windows alike, or it is a `ConfigError`: not empty, no
-  `/` or `\`, no `..`, none of `<>:"|?*` or control characters, no trailing dot or space, not a
-  Windows device name (`CON`, `NUL`, `COM1`, ...) and at most 255 bytes of UTF-8. This keeps every run
-  inside `--out`.
+  `/` or `\`, no `..`, none of `<>:"|?*` or control characters, no trailing dot or space, not a Windows
+  device name (`CON`, `NUL`, `CONIN$`, `COM0`-`COM9`, `LPT¹`, ..., with or without an extension) and at
+  most 255 bytes of UTF-8. This keeps every run inside `--out`.
 - **Planted agents**: personas are numbered by order, so `population.personas[0]` is `a00` unless it
   sets `id` (an `id` that repeats another agent's id is a ConfigError). Reference
   them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.

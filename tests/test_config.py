@@ -5,6 +5,7 @@ import pytest
 from llm_island.config import (
     ConfigError,
     ExperimentConfig,
+    dir_name_problem,
     expand_conditions,
     load_config,
 )
@@ -495,3 +496,14 @@ def test_persona_seed_outside_range_is_config_error(smoke_dict, seed):
     smoke_dict["population"]["persona_seed"] = seed
     with pytest.raises(ConfigError, match=rf"^population\.persona_seed: {seed} is outside 0\.\.{2**64 - 1}"):
         build(smoke_dict)
+
+
+@pytest.mark.parametrize("name", ["COM0", "lpt0", "COM¹", "LPT².txt", "com³", "CONIN$", "conout$.log",
+                                  "Con .txt", "nul.tar.gz", "AUX"])
+def test_every_windows_device_name_is_refused(name):
+    assert dir_name_problem(name) == "is a reserved device name on Windows"
+
+
+@pytest.mark.parametrize("name", ["COM10", "LPT⁴", "CONIN", "console", "auxiliary", "nul_"])
+def test_names_that_only_look_like_device_names_are_kept(name):
+    assert dir_name_problem(name) is None

@@ -43,7 +43,9 @@ MAX_SEED = 2**64 - 1  # numpy takes no negative seed; the bound keeps `seed_<n>`
 MAX_NAME_BYTES = 255  # a file name's limit: bytes on Linux, UTF-16 units (never more) on macOS/Windows
 _SEPARATORS = frozenset("/\\")
 _NOT_ON_WINDOWS = frozenset('<>:"|?*')
-_WINDOWS_DEVICES = frozenset(["CON", "PRN", "AUX", "NUL", *(f"{d}{i}" for d in ("COM", "LPT") for i in range(1, 10))])
+# Device names Windows reserves, with any extension: COM and LPT take 0-9 and the superscripts 1-3.
+_WINDOWS_DEVICES = frozenset(["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+                              *(f"{d}{i}" for d in ("COM", "LPT") for i in "0123456789\u00b9\u00b2\u00b3")])
 
 
 def _shown(text: str, most: int = 40) -> str:
