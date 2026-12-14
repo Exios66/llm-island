@@ -50,7 +50,8 @@ _LISTING_REASONS = ("completed", "budget_exhausted")  # run_end reasons a rules_
 
 
 def _pending_rules(events: list[dict]) -> tuple[list[str], int]:
-    """Problems with the run's `rules_pending` event(s), and how many listed rules were checked.
+    """Problems with the run's `rules_pending` event(s), and how many rules were checked: each
+    listed rule, and each pending rule a completed or budget_exhausted run failed to list.
 
     Each listed rule is pending, was proposed (a `rule` event "proposed" before the listing, with
     the same resource, cap and proposer), and has no "adopted" or "rejected" event. The event is
@@ -106,6 +107,7 @@ def _pending_rules(events: list[dict]) -> tuple[list[str], int]:
         listed = {r.get("rule_id") for i in at if isinstance(events[i].get("rules"), list)
                   for r in events[i]["rules"] if isinstance(r, dict) and isinstance(r.get("rule_id"), str)}  # fmt: skip
         missing = sorted(set(proposed) - set(resolved) - listed)
+        checked += len(missing)
         if missing:
             found.append(f"rule(s) {missing} still pending at run_end {end['reason']!r} but not listed "
                          f"in rules_pending")  # fmt: skip
@@ -136,16 +138,15 @@ def check_resources(ctx: RunContext) -> list[Violation]:
 
     - Pending rules: the `rules_pending` event, as `_pending_rules` checks it.
 
-    A run without any resource record, rule or rules_pending event has nothing to check and is
-    unexercised.
+    A run without any resource record or pending rule to check is unexercised.
     """
     if ctx.run_dir is None:
         return not_exercised(ctx, "resources")
     records = read_records(ctx.run_dir / "resources.jsonl")
     events = read_records(ctx.run_dir / "events.jsonl")
-    if not records and not any(e.get("type") in ("rule", "rules_pending") for e in events):
-        return not_exercised(ctx, "resources")  # no resource, or the run ended before day 1 did
     found, pending_checks = _pending_rules(events)
+    if not records and not found and not pending_checks:
+        return not_exercised(ctx, "resources")  # no resource, or the run ended before day 1 did
     states = [r for r in records if r.get("type") == "state"]
     for r in states:
         q = as_number(r.get("quantity"))

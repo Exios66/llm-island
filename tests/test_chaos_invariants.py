@@ -928,6 +928,7 @@ def test_resources_accepts_rules_pending_as_the_product_writes_it(tmp_path, reas
     assert ctx.checks["resources.pending_rule_checks"] == 1
     ctx = _pending_run(tmp_path / "none", lambda ev: ev.pop(PENDING_AT), reason="error")
     assert inv.check_resources(ctx) == []  # an error or interrupted run never lists its pending rules
+    assert "resources" in ctx.unexercised  # and with no resource record nothing was checked
 
 
 @pytest.mark.parametrize("change, expect", [
