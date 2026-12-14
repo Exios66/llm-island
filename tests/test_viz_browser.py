@@ -436,6 +436,16 @@ def test_budget_run_last_tick_partial(tmp_path, smoke_dict):
     assert r["stopped"] == [n - 1, False, 1, "Play"]  # playing past the last tick pauses there
 
 
+# The draw calls of one frame of the reference town at the default camera (at Low, the test
+# default), and the meshes of each building.
+DRAW_CALLS = """(() => {
+  const w = VIZ.world;
+  VIZ.orbit.update(); w.dirty = true; VIZ.render();
+  const buildings = w.root.children.filter((c) => c.name.startsWith("building:")).map((g) => g.children.filter((c) => c.isMesh).length);
+  return { calls: w.renderer.info.render.calls, buildings };
+})()"""
+
+
 @needs_browser
 def test_five_building_kinds_distinct(viz_town_run, tmp_path):
     html = write_html(viz_town_run, tmp_path / "town.html")
@@ -443,8 +453,14 @@ def test_five_building_kinds_distinct(viz_town_run, tmp_path):
     assert set(present) == KINDS  # the reference town has every kind
     out = drive(html, [{"do": "wait_ready"},
                        {"do": "eval", "js": "JSON.stringify(vizTest.buildingKinds())"},
-                       {"do": "eval", "js": "JSON.stringify(vizTest.buildingKinds().map((k) => [k, vizTest.kindSignature(k)]))"}])  # fmt: skip
+                       {"do": "eval", "js": "JSON.stringify(vizTest.buildingKinds().map((k) => [k, vizTest.kindSignature(k)]))"},
+                       {"do": "eval", "js": DRAW_CALLS}])  # fmt: skip
     assert_clean(out)
+    # a building's parts are merged per texture: at most 6 meshes each (11.5 on average when every
+    # part was a mesh), and the whole frame about 112 calls (204 then)
+    calls = out["results"][3]
+    assert len(calls["buildings"]) == 15 and max(calls["buildings"]) <= 6, calls
+    assert calls["calls"] <= 130, calls
     assert sorted(json.loads(out["results"][1])) == present
     signatures = dict(json.loads(out["results"][2]))
     assert set(signatures) == KINDS

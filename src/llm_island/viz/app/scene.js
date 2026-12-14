@@ -214,8 +214,11 @@
 
   // One building per location. A location of a kind this viewer does not know, or without a
   // finite position, angle and positive width and depth, is skipped: nothing is drawn at a
-  // made-up size or place.
-  function buildBuildings(root, layout, partMaterial, partGeometry, windowMaterial) {
+  // made-up size or place. A building is a group of a few meshes: its parts merged into one mesh
+  // per texture (each part's colour, with its jitter step, in the vertex colours), so a building
+  // costs one draw call per texture it uses (at most 5) plus one for its windows, which keep their
+  // own mesh and the glowing material every window shares.
+  function buildBuildings(root, layout, partColour, partMaterial, partGeometry, windowMaterial) {
     const built = {}; // kind -> {group, colour}
     const smokeSources = []; // world positions of the chimney tops
     const chimneys = [];
@@ -234,6 +237,7 @@
       group.name = "building:" + id;
       group.userData = { locationId: id, kind };
       const windows = [];
+      const byTexture = new Map(); // texture -> the parts that use it: {geometry, at, colour}
       group.userData.windows = []; // boxes [x0, y0, z0, x1, y1, z1] in the building's frame
       group.userData.door = null;
       for (const [role, sx, sy, sz, cx, cy, cz, tag] of builder(w, d, ROLES)) {
@@ -241,22 +245,28 @@
         if (tag === "doorframe") group.userData.door = [box[0], box[1], box[2], box[3], box[4], box[5]];
         if (tag === "chimney") chimneys.push(new THREE.Vector3(cx, cy + sy / 2, cz));
         if (role === "window") {
-          windows.push([sx, sy, sz, cx, cy, cz]);
+          windows.push({ geometry: new THREE.BoxGeometry(sx, sy, sz), at: [cx, cy, cz] });
           group.userData.windows.push([box[0], box[1], box[2], box[3], box[4], box[5]]);
           continue;
         }
         const texture = role === "main" ? MAIN_TEXTURE[kind] : ROLE_TEXTURE[role];
         const colour = role === "awning" ? AWNING_COLOUR : role === "knob" ? KNOB_COLOUR : palette[role];
-        // a seeded lightness per part, in a few steps so that materials are shared
+        // a seeded lightness per part, in a few steps (as when each step had a material of its own)
         const bucket = Math.round(((VIZ.look.jitter(loc.x + cx, cy, loc.z + cz) - 0.94) / 0.12) * (JITTER_BUCKETS - 1));
-        const mesh = new THREE.Mesh(partGeometry(sx, sy, sz, !UNTILED.has(texture)), partMaterial(colour, bucket, texture));
+        if (!byTexture.has(texture)) byTexture.set(texture, []);
+        byTexture.get(texture).push({ geometry: partGeometry(sx, sy, sz, !UNTILED.has(texture)), at: [cx, cy, cz], colour: partColour(colour, bucket) });
+      }
+      for (const [texture, parts] of byTexture) {
+        // the building's parts of one texture in one mesh; every part casts and receives shadows
+        const mesh = new THREE.Mesh(mergeParts(parts), partMaterial(texture));
+        mesh.name = "parts:" + texture;
         mesh.castShadow = mesh.receiveShadow = true;
-        mesh.position.set(cx, cy, cz);
         group.add(mesh);
       }
       if (windows.length) {
         // every window of a building in one mesh, with the material all windows share
-        const mesh = new THREE.Mesh(mergedBoxes(windows), windowMaterial);
+        const mesh = new THREE.Mesh(mergeParts(windows), windowMaterial);
+        for (const w of windows) w.geometry.dispose();
         mesh.name = "windows";
         mesh.receiveShadow = true;
         group.add(mesh);
@@ -271,27 +281,43 @@
     return { built, smokeSources };
   }
 
-  // Boxes [sx, sy, sz, cx, cy, cz] merged into one geometry (position, normal, uv, index).
-  function mergedBoxes(boxes) {
-    const position = [];
-    const normal = [];
-    const uv = [];
-    const index = [];
-    for (const [sx, sy, sz, cx, cy, cz] of boxes) {
-      const g = new THREE.BoxGeometry(sx, sy, sz);
-      const base = position.length / 3;
-      const pos = g.attributes.position;
-      for (let i = 0; i < pos.count; i++) position.push(pos.getX(i) + cx, pos.getY(i) + cy, pos.getZ(i) + cz);
-      normal.push(...g.attributes.normal.array);
-      uv.push(...g.attributes.uv.array);
-      for (const i of g.index.array) index.push(base + i);
-      g.dispose();
+  // Indexed geometries (boxes), each moved by `at` = [x, y, z], merged into one geometry: position,
+  // normal, uv, index, and a vertex colour when every part has a `colour` (a THREE.Color). Only
+  // core three: no BufferGeometryUtils.
+  function mergeParts(parts) {
+    let vertices = 0;
+    let indices = 0;
+    for (const { geometry } of parts) {
+      vertices += geometry.attributes.position.count;
+      indices += geometry.index.count;
+    }
+    const position = new Float32Array(vertices * 3);
+    const normal = new Float32Array(vertices * 3);
+    const uv = new Float32Array(vertices * 2);
+    const coloured = parts.length > 0 && parts.every((p) => p.colour);
+    const color = coloured ? new Float32Array(vertices * 3) : null;
+    const index = new Uint32Array(indices);
+    let v = 0;
+    let n = 0;
+    for (const { geometry, at, colour } of parts) {
+      const pos = geometry.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        position[(v + i) * 3] = pos.getX(i) + at[0];
+        position[(v + i) * 3 + 1] = pos.getY(i) + at[1];
+        position[(v + i) * 3 + 2] = pos.getZ(i) + at[2];
+        if (color) color.set([colour.r, colour.g, colour.b], (v + i) * 3);
+      }
+      normal.set(geometry.attributes.normal.array, v * 3);
+      uv.set(geometry.attributes.uv.array, v * 2);
+      for (const i of geometry.index.array) index[n++] = v + i;
+      v += pos.count;
     }
     const merged = new THREE.BufferGeometry();
-    merged.setAttribute("position", new THREE.Float32BufferAttribute(position, 3));
-    merged.setAttribute("normal", new THREE.Float32BufferAttribute(normal, 3));
-    merged.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
-    merged.setIndex(index);
+    merged.setAttribute("position", new THREE.BufferAttribute(position, 3));
+    merged.setAttribute("normal", new THREE.BufferAttribute(normal, 3));
+    merged.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+    if (color) merged.setAttribute("color", new THREE.BufferAttribute(color, 3));
+    merged.setIndex(new THREE.BufferAttribute(index, 1));
     return merged;
   }
 
@@ -1052,17 +1078,23 @@
       if (!lits.has(name)) lits.set(name, new THREE.MeshLambertMaterial({ color: 0xffffff, map: VIZ.look.texture(name) }));
       return lits.get(name);
     };
-    // Building parts: one material per (colour, jitter step, texture), so at most JITTER_BUCKETS per colour.
-    const materials = new Map();
-    const partMaterial = (colour, bucket, texture) => {
+    // Building parts: a colour per (colour, jitter step), so at most JITTER_BUCKETS shades of a
+    // colour, carried as vertex colours; one white vertex-coloured material per texture, shared by
+    // every building (white times the vertex colour is the colour the part's own material had).
+    const colours = new Map();
+    const partColour = (colour, bucket) => {
       const step = Math.min(Math.max(bucket, 0), JITTER_BUCKETS - 1);
-      const key = colour + "|" + step + "|" + texture;
-      if (!materials.has(key)) {
+      const key = colour + "|" + step;
+      if (!colours.has(key)) {
         const c = new THREE.Color(colour).multiplyScalar(0.94 + (0.12 * step) / (JITTER_BUCKETS - 1));
-        c.set(Math.min(c.r, 1), Math.min(c.g, 1), Math.min(c.b, 1));
-        materials.set(key, new THREE.MeshLambertMaterial({ color: c, map: VIZ.look.texture(texture) }));
+        colours.set(key, c.set(Math.min(c.r, 1), Math.min(c.g, 1), Math.min(c.b, 1)));
       }
-      return materials.get(key);
+      return colours.get(key);
+    };
+    const materials = new Map();
+    const partMaterial = (texture) => {
+      if (!materials.has(texture)) materials.set(texture, new THREE.MeshLambertMaterial({ color: 0xffffff, map: VIZ.look.texture(texture), vertexColors: true }));
+      return materials.get(texture);
     };
     // A box of the part's size; its texture repeats once per world unit (whole tiles), unless untiled.
     const geometries = new Map();
@@ -1089,7 +1121,7 @@
     const windowMaterial = new THREE.MeshLambertMaterial({
       color: PALETTES.home.window, map: windowTexture, emissive: WINDOW_GLOW, emissiveMap: windowTexture, emissiveIntensity: 0,
     });
-    const { built, smokeSources } = buildBuildings(root, lay, partMaterial, partGeometry, windowMaterial);
+    const { built, smokeSources } = buildBuildings(root, lay, partColour, partMaterial, partGeometry, windowMaterial);
     const smoke = makeSmoke(smokeSources);
     root.add(smoke.group);
     night.glows = new Set([windowMaterial]);

@@ -425,10 +425,17 @@ import(pathToFileURL(three).href).then((THREE) => {
   const nameOf = (m) => VIZ.look.NAMES.find((n) => m.map === VIZ.look.texture(n)) || null;
   const partTextures = {};
   const mains = new Set();
+  const mainSteps = new Set();
   for (const child of full.root.children) {
     if (!child.name.startsWith("building:")) continue;
     const kind = child.userData.kind;
-    if (kind === "home") mains.add(child.children[0].material);
+    if (kind === "home") {
+      // the main part is the first part of the first mesh: its jitter step is in its vertex colour
+      const main = child.children[0];
+      mains.add(main.material);
+      mainSteps.add([0, 1, 2].map((k) => main.geometry.attributes.color.array[k].toFixed(4)).join(","));
+    }
+    if (kind === "commercial") out.commercialPlaster = child.getObjectByName("parts:plaster").geometry.index.count / 3;
     partTextures[kind] = partTextures[kind] || new Set();
     child.children.forEach((part, i) => partTextures[kind].add((i === 0 ? "main:" : "") + nameOf(part.material)));
   }
@@ -439,6 +446,7 @@ import(pathToFileURL(three).href).then((THREE) => {
     out.mainTexture[kind] = out.partTextures[kind].filter((n) => n.startsWith("main:"));
   }
   out.homeMainMaterials = mains.size;
+  out.homeMainSteps = mainSteps.size;
   out.ground = {};
   for (const name of ["square", "paths", "trunks", "leaves", "water"]) {
     const o = full.root.getObjectByName(name);
@@ -488,10 +496,13 @@ def test_scene_skips_malformed_layout_and_reaches_fatal(tmp_path):
                                   "commercial": ["main:plaster"], "group_venue": ["main:plank"]}, out["mainTexture"]
     parts = out["partTextures"]
     assert {"roof", "plank", "door"} <= set(parts["home"]) and {"roof", "plank", "door"} <= set(parts["commercial"])
-    assert "plaster" in parts["commercial"]  # the awning (not the main part) takes the plaster texture
+    # the awning's two white stripes and the knob share the plaster texture with the main part:
+    # one mesh of 4 boxes (12 triangles each)
+    assert out["commercialPlaster"] == 4 * 12, out["commercialPlaster"]
     assert all("window" in names for names in parts.values())  # every kind has windows, drawn with the window texture
     assert out["ground"] == {"square": "stone", "paths": "path", "trunks": "bark", "leaves": "leaves", "water": None}
-    assert 2 <= out["homeMainMaterials"] <= 5, out["homeMainMaterials"]  # 41 homes share at most 5 jitter steps
+    assert out["homeMainMaterials"] == 1  # 41 homes share one material per texture
+    assert 2 <= out["homeMainSteps"] <= 5, out["homeMainSteps"]  # and at most 5 jitter steps, in their vertex colours
     assert all(w <= 1024 and h <= 1024 for w, h in out["bigMap"]), out["bigMap"]  # fixed size, whatever the radius
     webgl = "WebGL is not available in this browser; the replay needs WebGL."
     for key in ("nullContext", "rendererThrows"):
@@ -598,7 +609,7 @@ import(pathToFileURL(three).href).then((THREE) => {
     out.kinds[kind] = {
       windows: windows.length, doorBox: Boolean(door), clear: windows.every((w) => !overlap(w, door)),
       windowTriangles: wm.geometry.index.count / 3, triangles: tri, castShadow: wm.castShadow,
-      doorParts: g.children.filter((c) => c.name !== "windows").length,
+      meshes: g.children.length, partsCast: g.children.filter((c) => c.name !== "windows").every((c) => c.castShadow && c.receiveShadow),
     };
   }
   out.sharedWindowMaterial = windowMaterials.size;
@@ -607,6 +618,11 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.triDistinct = new Set(Object.values(out.kinds).map((k) => k.triangles)).size;
   // --- props on the reference layout
   const big = VIZ.buildIsland(THREE, layout);
+  // meshes (draw calls) per building on the reference layout, and the materials they use
+  const perBuilding = big.root.children.filter((c) => c.name.startsWith("building:")).map((g) => g.children.length);
+  const partMaterials = new Set();
+  big.root.traverse((o) => { if (o.isMesh && o.name.startsWith("parts:")) partMaterials.add(o.material); });
+  out.drawCalls = { buildings: perBuilding.length, max: Math.max(...perBuilding), total: perBuilding.reduce((a, b) => a + b, 0), materials: partMaterials.size };
   const props = VIZ.placeProps(layout, []);
   const at = (mesh) => { const m = new THREE.Matrix4(), v = new THREE.Vector3(); return Array.from({ length: mesh.count }, (_, i) => (mesh.getMatrixAt(i, m), v.setFromMatrixPosition(m).toArray())); };
   const parts = Object.fromEntries(props.children.map((c) => [c.name, at(c)]));
@@ -780,6 +796,12 @@ def test_buildings_and_props(viz_town_run, tmp_path):
         assert k["windows"] >= 2 and k["doorBox"] and k["clear"], (kind, k)  # windows never overlap the door
         assert k["windowTriangles"] == 12 * k["windows"] and k["castShadow"] is False, (kind, k)
     assert out["triDistinct"] == 5, out["kinds"]  # five silhouettes
+    # a building is one mesh per texture its parts use (all of them cast shadows) plus its windows:
+    # at most 6 draw calls, not one per part (about 11 before the merge)
+    assert all(k["meshes"] <= 6 and k["partsCast"] for k in out["kinds"].values()), out["kinds"]
+    calls = out["drawCalls"]
+    assert calls["buildings"] == 15 and calls["max"] <= 6 and calls["total"] <= 6 * 15, calls
+    assert calls["materials"] <= 6, calls  # one vertex-coloured material per texture, shared by every building
     assert out["sharedWindowMaterial"] == 1  # every window of every building shares one material
     assert out["windowMaterial"] == {"lambert": True, "emissive": 0xFFC870, "map": True, "same": True}
     assert out["children"] <= 8 and out["total"] > 100, out  # a handful of instanced meshes, not one mesh per prop
