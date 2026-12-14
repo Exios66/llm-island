@@ -7,6 +7,9 @@ ACES_FILMIC = 4
 # the page test in the browser, so the generator gives the same pixels in both.
 ROOF_TEXTURE_HASH = "74b74f0f"
 
+# FNV-1a of the grass_side texture's 16x16 RGBA bytes: the grass cells' sides; pinned like the roof.
+GRASS_SIDE_TEXTURE_HASH = "f46cb98a"
+
 # FNV-1a of the sun and moon sprites' 16x16 RGBA bytes (look.js spritePixels): pinned like the roof.
 SUN_SPRITE_HASH = "4bb458c1"
 MOON_SPRITE_HASH = "deb46153"

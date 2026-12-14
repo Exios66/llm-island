@@ -38,7 +38,9 @@
   }
 
   // The base pattern of each texture: a function (x, y, n) -> [r, g, b] (0-255), where n(salt)
-  // is the texel's noise. Kept light so that the colour a part has stays its colour.
+  // is the texel's noise. Kept light so that the colour a part has stays its colour. A fourth
+  // element SOIL marks an earth texel (grass_side's lower rows): it does not change the pixels.
+  const SOIL = "soil";
   const grey = (v) => [v, v, v];
   const PATTERNS = {
     grass(x, y, n) {
@@ -48,9 +50,10 @@
       return grey(232 + Math.floor(n(2) * 14));
     },
     grass_side(x, y, n) {
-      // flipY is false: row 0 is the bottom of the face, so the grass band is in the last rows
+      // flipY is false: row 0 is the bottom of the face, so the grass band is in the last rows; the
+      // rows under it are the earth (marked SOIL: a terrain atlas may give them a soil colour)
       if (y > 15 - (3 + (n(0) < 0.4 ? 1 : 0))) return grey(246 - Math.floor(n(1) * 10));
-      return [214 + Math.floor(n(2) * 14), 206 + Math.floor(n(2) * 14), 196 + Math.floor(n(2) * 12)];
+      return [214 + Math.floor(n(2) * 14), 206 + Math.floor(n(2) * 14), 196 + Math.floor(n(2) * 12), SOIL];
     },
     sand(x, y, n) {
       const v = n(0);
@@ -133,6 +136,7 @@
     const seed = seedOf(name);
     const pattern = PATTERNS[name];
     const data = new Uint8Array(SIZE * SIZE * 4);
+    const soil = new Uint8Array(SIZE * SIZE); // 1 for an earth texel
     for (let y = 0; y < SIZE; y++) {
       for (let x = 0; x < SIZE; x++) {
         const rgb = pattern(x, y, (salt) => noise(seed, x, y, salt));
@@ -140,9 +144,10 @@
         const i = (y * SIZE + x) * 4;
         for (let c = 0; c < 3; c++) data[i + c] = Math.min(255, Math.max(0, Math.round(rgb[c] * f)));
         data[i + 3] = 255;
+        soil[y * SIZE + x] = rgb[3] === SOIL ? 1 : 0;
       }
     }
-    return { size: SIZE, data };
+    return { size: SIZE, data, soil };
   }
 
   // FNV-1a of the pixel bytes: a compact way for tests to pin what the generator draws.
@@ -165,10 +170,14 @@
   }
 
   // A texture of tile x tile cells: each cell one of `shades` (chosen by cellHash, as the flat
-  // shade texture did) times the 16x16 pattern `name`. One cell is one 16x16 block.
-  function terrainPixels(shades, tile, name) {
+  // shade texture did) times the 16x16 pattern `name`. One cell is one 16x16 block. With `soil` (a
+  // hex), the pattern's earth texels (SOIL) take that colour instead of the cell's shade: grass_side
+  // then has a band of grass over brown earth.
+  function terrainPixels(shades, tile, name, soil) {
     if (!Array.isArray(shades) || shades.length === 0) throw new Error("VIZ.look.terrainPixels: shades must be a non-empty array");
-    const pat = pixels(name || "grass").data;
+    const pattern = pixels(name || "grass");
+    const pat = pattern.data;
+    const earth = Number.isInteger(soil) ? [(soil >> 16) & 255, (soil >> 8) & 255, soil & 255] : null;
     const n = tile * SIZE;
     const data = new Uint8Array(n * n * 4);
     // one 16 x 16 block per shade (the pattern times the shade), copied into every cell of that shade
@@ -176,7 +185,8 @@
       const rgb = [(c >> 16) & 255, (c >> 8) & 255, c & 255];
       const block = new Uint8Array(SIZE * SIZE * 4);
       for (let p = 0; p < block.length; p += 4) {
-        for (let k = 0; k < 3; k++) block[p + k] = Math.round((rgb[k] * pat[p + k]) / 255);
+        const colour = earth && pattern.soil[p >> 2] ? earth : rgb;
+        for (let k = 0; k < 3; k++) block[p + k] = Math.round((colour[k] * pat[p + k]) / 255);
         block[p + 3] = 255;
       }
       return block;
@@ -296,11 +306,11 @@
       }
       return textures.get(name);
     },
-    // The terrain atlas as a texture, cached by its shades, tile and pattern like the others.
-    terrainTexture(shades, tile, name) {
-      const key = ["terrain", name || "grass", tile, shades.join(",")].join("|");
+    // The terrain atlas as a texture, cached by its shades, tile, pattern and soil like the others.
+    terrainTexture(shades, tile, name, soil) {
+      const key = ["terrain", name || "grass", tile, shades.join(","), Number.isInteger(soil) ? soil : ""].join("|");
       if (!textures.has(key)) {
-        const p = terrainPixels(shades, tile, name);
+        const p = terrainPixels(shades, tile, name, soil);
         textures.set(key, dataTexture(p.data, p.size));
       }
       return textures.get(key);

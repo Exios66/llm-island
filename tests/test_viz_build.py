@@ -12,6 +12,7 @@ import yaml
 from click.testing import CliRunner
 from viz_constants import (
     ACES_FILMIC,
+    GRASS_SIDE_TEXTURE_HASH,
     MOON_SPRITE_HASH,
     ROOF_TEXTURE_HASH,
     SUN_SPRITE_HASH,
@@ -468,7 +469,7 @@ import(pathToFileURL(three).href).then((THREE) => {
     const o = full.root.getObjectByName(name);
     out.ground[name] = o.material.map ? nameOf(o.material) : null;
   }
-  out.bigMap = big.root.getObjectByName("terrain").children.map((m) => [m.material.map.image.width, m.material.map.image.height]);
+  out.bigMap = big.root.getObjectByName("terrain").children.flatMap((m) => [].concat(m.material)).map((m) => [m.map.image.width, m.map.image.height]);
   out.textured = island.textured;
   // WebGL: a null context, then a context the renderer constructor throws on.
   for (const [key, ctx] of [["nullContext", null], ["rendererThrows", {}]]) {
@@ -562,8 +563,17 @@ import(pathToFileURL(three).href).then((THREE) => {
         }
       }
       const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+      // the grass mesh: its tops with the grass atlas, then its sides with grass_side over soil
+      const mats = [].concat(mesh.material), T = VIZ.terrainShades;
+      const sideMap = mats.length === 2 && mats[1].map === VIZ.look.terrainTexture(T.grass, 64, "grass_side", T.soil);
+      const groups = mesh.geometry.groups.map((g) => [g.start, g.count, g.materialIndex]);
+      // every side quad's triangles are in the side group, every top quad's in the top group
+      const index = mesh.geometry.index.array, inGroup = (g, q) => { for (let k = g[0]; k < g[0] + g[1]; k++) if (index[k] >= q * 4 && index[k] < q * 4 + 4) return true; return false; };
+      let grouped = groups.length === 2;
+      for (let q = 0; grouped && q < quads; q++) grouped = inGroup(groups[nor.getY(q * 4) === 1 ? 0 : 1], q);
       out.push({ radius, tops: [...tops], cells: cells.size, zWalls: zWalls.length, wantZ: want.z.length,
-                 spans: [...new Set(spans)], zOk: same(zWalls, want.z), xOk: same(xWalls, want.x), triangles: mesh.geometry.index.count / 3 });
+                 spans: [...new Set(spans)], zOk: same(zWalls, want.z), xOk: same(xWalls, want.x), triangles: mesh.geometry.index.count / 3,
+                 materials: mats.length, sideMap, grouped, grass: mesh === island.root.getObjectByName("terrain").children[0], topMap: mats[0].map === VIZ.look.terrainTexture(mats.length === 2 ? T.grass : T.sand, 64, mats.length === 2 ? "grass" : "sand") });
     }
   }
   console.log(JSON.stringify(out));
@@ -592,6 +602,9 @@ def test_terrain_builds_only_the_visible_walls(tmp_path):
     for m in meshes:  # every wall spans its mesh's whole height: grass 0 down to -2, sand -0.35 down to -2.35
         want = {"0.000": "-2.000:0.000", "-0.350": "-2.350:-0.350"}  # the top it has, and the span of its walls
         assert [want[t] for t in m["tops"]] == m["spans"], m
+    for m in meshes:  # the grass (top 0) has its sides in grass_side over soil; the sand is one textured material
+        grass = m["grass"]
+        assert m["topMap"] is True and (m["materials"], m["sideMap"], m["grouped"]) == ((2, True, True) if grass else (1, False, False)), m
     big = [m for m in meshes if m["radius"] == 31]
     # the z walls of both meshes come to about two shore lengths (354 measured), not one wall per row and side
     assert sum(m["zWalls"] for m in big) < 4 * math.pi * 31 + 10, big
@@ -1413,6 +1426,17 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.terrainCached = tt === VIZ.look.terrainTexture([0x6aa84f], 4, "grass");
   out.terrainDistinct = [tt !== VIZ.look.terrainTexture([0x6aa84f, 0x5d9b45], 4, "grass"), tt !== VIZ.look.terrainTexture([0x6aa84f], 8, "grass")];
   out.terrain = { size: terrain.size, bytes: terrain.data.length };
+  // grass_side over soil: the earth texels (below the band) take the soil colour, the band the cell's shade
+  const plainSide = VIZ.look.terrainPixels([0x6aa84f], 1, "grass_side").data, soilSide = VIZ.look.terrainPixels([0x6aa84f], 1, "grass_side", 0x8f6b46).data;
+  const mask = VIZ.look.pixels("grass_side").soil, rgbAt = (d, i) => [d[i * 4], d[i * 4 + 1], d[i * 4 + 2]];
+  out.soil = { earth: 0, band: 0, bandSame: true, earthBrown: true };
+  for (let i = 0; i < 256; i++) {
+    if (mask[i]) { out.soil.earth++; const [r, g, b] = rgbAt(soilSide, i); out.soil.earthBrown = out.soil.earthBrown && r > g && g > b; }
+    else { out.soil.band++; out.soil.bandSame = out.soil.bandSame && rgbAt(soilSide, i).join() === rgbAt(plainSide, i).join(); }
+  }
+  out.soil.topRowsBand = [15, 14, 13].every((y) => Array.from({ length: 16 }, (_, x) => mask[y * 16 + x]).every((v) => v === 0));
+  out.soil.otherMasks = VIZ.look.NAMES.filter((n) => n !== "grass_side").every((n) => VIZ.look.pixels(n).soil.every((v) => v === 0));
+  out.soilCached = VIZ.look.terrainTexture([0x6aa84f], 4, "grass_side", 0x8f6b46) !== VIZ.look.terrainTexture([0x6aa84f], 4, "grass_side");
   // the terrain atlases of the real shades are pinned byte for byte (the same bytes as before the one-block-per-shade refactor)
   out.terrainHashes = Object.fromEntries(Object.entries({ grass: [0x6fb04f, 0x67a649, 0x77b957], sand: [0xe6d49c, 0xdcc88d] }).map(([n, shades]) => [n, VIZ.look.fnv(VIZ.look.terrainPixels(shades, 64, n).data)]));
   out.emptyShades = [[], null].map((s) => { try { VIZ.look.terrainPixels(s, 4); return "no error"; } catch (err) { return String(err.message); } });
@@ -1463,6 +1487,10 @@ def test_look_textures(tmp_path):
     assert all(0.94 <= v <= 1.06 for v in out["wild"]), out["wild"]
     assert out["terrain"] == {"size": 64, "bytes": 64 * 64 * 4}
     assert out["terrainHashes"] == {"grass": "8bc193e1", "sand": "3f0a304d"}
+    assert out["hashes"]["grass_side"] == GRASS_SIDE_TEXTURE_HASH  # the soil marker does not change its pixels
+    soil = out["soil"]
+    assert soil["earth"] >= 150 and soil["band"] >= 48 and soil["bandSame"] and soil["earthBrown"], soil  # grass band over brown earth
+    assert soil["topRowsBand"] and soil["otherMasks"] and out["soilCached"] is True, soil
     assert all("non-empty array" in m for m in out["emptyShades"]), out["emptyShades"]
     assert all(out["texture"].values()), out["texture"]
     top, bottom = out["grassSide"]

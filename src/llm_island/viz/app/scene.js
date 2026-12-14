@@ -882,6 +882,7 @@
   // --- ground ------------------------------------------------------------------------------
 
   const GRASS_SHADES = [0x6fb04f, 0x67a649, 0x77b957];
+  const SOIL_COLOUR = 0x8f6b46; // the earth under the grass band on the grass cells' sides
   const SAND_SHADES = [0xe6d49c, 0xdcc88d];
   const SHADE_TILE = 64; // cells per repeat of the terrain texture (64 x 16 = 1024 texels square)
 
@@ -891,19 +892,22 @@
     return r < 0 || v < 0 ? -1 : Math.floor(Math.sqrt(v) + 1e-9);
   }
 
-  VIZ.terrainShades = { grass: GRASS_SHADES, sand: SAND_SHADES };
+  VIZ.terrainShades = { grass: GRASS_SHADES, sand: SAND_SHADES, soil: SOIL_COLOUR };
 
   // One mesh of boxes ("slabs") [x0, x1, z]: cells x0..x1 of row z, from `bottom` to `top`.
   // The top and the +x/-x ends are drawn, and the +z/-z sides only where no cell of the same mesh
   // borders them (an interior side is never seen); the bottom is under water; texture coordinates are
-  // world units / SHADE_TILE, so one cell is one 16 x 16 block.
-  function slabMesh(slabs, top, bottom, shades, name) {
+  // world units / SHADE_TILE, so one cell is one 16 x 16 block. With `side` ({name, soil}) the sides
+  // have a texture of their own (the mesh then has two groups: the tops, then the sides).
+  function slabMesh(slabs, top, bottom, shades, name, side) {
     const pos = [];
     const nor = [];
     const uv = [];
-    const idx = [];
+    const topIdx = [];
+    const sideIdx = [];
     const t = SHADE_TILE;
     function quad(corners, normal, uvs) {
+      const idx = normal[1] === 1 ? topIdx : sideIdx;
       const base = pos.length / 3;
       const [a, b, c] = corners;
       const cross = [
@@ -960,8 +964,13 @@
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
     geometry.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
     geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
-    geometry.setIndex(idx);
-    return new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ map: VIZ.look.terrainTexture(shades, SHADE_TILE, name) }));
+    geometry.setIndex(topIdx.concat(sideIdx));
+    const material = new THREE.MeshLambertMaterial({ map: VIZ.look.terrainTexture(shades, SHADE_TILE, name) });
+    if (!side) return new THREE.Mesh(geometry, material);
+    geometry.addGroup(0, topIdx.length, 0);
+    geometry.addGroup(topIdx.length, sideIdx.length, 1);
+    const sides = new THREE.MeshLambertMaterial({ map: VIZ.look.terrainTexture(shades, SHADE_TILE, side.name, side.soil) });
+    return new THREE.Mesh(geometry, [material, sides]);
   }
 
   function pathCells(layout) {
@@ -1017,7 +1026,9 @@
       if (land > inner) sand.push([-land, -inner - 1, z], [inner + 1, land, z]);
     }
     const terrain = new THREE.Group();
-    terrain.add(slabMesh(grass, 0, -2, GRASS_SHADES, "grass"), slabMesh(sand, -0.35, -2.35, SAND_SHADES, "sand"));
+    // The grass cells' sides (seen above the lower sand rim) are grass_side: a band of grass over earth.
+    const grassSide = { name: "grass_side", soil: SOIL_COLOUR };
+    terrain.add(slabMesh(grass, 0, -2, GRASS_SHADES, "grass", grassSide), slabMesh(sand, -0.35, -2.35, SAND_SHADES, "sand"));
     named("terrain", terrain);
 
     // The square: stone tiles; then the paths: dirt tiles (not over the square).
@@ -1140,7 +1151,8 @@
     // Every lit surface but the water has a texture.
     let textured = true;
     root.traverse((o) => {
-      if (o.isMesh && o.name !== "water" && o.name !== "foam" && !(o.material && o.material.map)) textured = false;
+      if (!o.isMesh || o.name === "water" || o.name === "foam") return;
+      if (!(Array.isArray(o.material) ? o.material : [o.material]).every((m) => m && m.map)) textured = false;
     });
     return { root, built, radius: lay.radius, layout: lay, textured, water, smoke, windowMaterial };
   };
