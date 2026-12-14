@@ -29,6 +29,7 @@ from llm_island.config import (
     PopulationSlice,
     check_seeds,
     expand_conditions,
+    select_conditions,
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
 from llm_island.llm.registry import (
@@ -470,15 +471,8 @@ def persona_cache_path(cfg: ExperimentConfig, out_dir: str | Path) -> Path:
 
 
 def _select(cfg: ExperimentConfig, conditions: list[str] | None) -> list[Condition]:
-    """The conditions of `cfg`, or those named in `conditions` (an unknown name is a ConfigError)."""
-    conds = expand_conditions(cfg)
-    if conditions is not None:
-        known = [c.name for c in conds]
-        unknown = [n for n in conditions if n not in known]
-        if unknown:
-            raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
-        conds = [c for c in conds if c.name in conditions]
-    return conds
+    """The conditions of `cfg`, or those named in `conditions` (see `select_conditions`)."""
+    return select_conditions(expand_conditions(cfg), conditions)
 
 
 def _persona_key(cfg: ExperimentConfig) -> str:

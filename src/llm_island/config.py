@@ -11,7 +11,7 @@ import numbers
 import re
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import UnionType
 from typing import Any, Literal, Union, get_args, get_origin
@@ -583,9 +583,19 @@ _SEGMENT = re.compile(r"^([A-Za-z_]\w*)(?:\[(\*|\d+)\])?$")
 
 @dataclass
 class Condition:
+    """One combination of factor values. `name` is its directory name (`key=value,...`, with
+    values shortened where needed); `label` is the same built from the full values (`str(value)`),
+    the name before values were shortened, which `--condition` also accepts. `shortened` maps each
+    shortened `key=<digest>` part of `name` to its full `key=value` part."""
+
     name: str
     config: ExperimentConfig
     factor_values: dict[str, Any]
+    label: str = ""
+    shortened: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.label = self.label or self.name
 
 
 def _parse_path(path: str) -> list[tuple[str, str | None]]:
@@ -785,15 +795,64 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
         paths[path], given[path], parsed[path] = vals, key, segs
     base = cfg.model_dump(mode="python")
     base["factors"] = {}
-    parts = [[f"{parsed[p][-1][0]}={t}" for t in _value_texts(given[p], parsed[p][-1][0], vals)]
-             for p, vals in paths.items()]
+    keys = {p: parsed[p][-1][0] for p in paths}
+    parts = [list(zip((f"{keys[p]}={t}" for t in _value_texts(given[p], keys[p], vals)),
+                      (f"{keys[p]}={v}" for v in vals)))
+             for p, vals in paths.items()]  # (directory part, readable part) per value
     combos = list(zip(itertools.product(*paths.values()), itertools.product(*parts)))
-    _check_names([(",".join(named), {given[p]: v for p, v in zip(paths, combo)}) for combo, named in combos])
+    _check_names([(",".join(d for d, _ in named), {given[p]: v for p, v in zip(paths, combo)})
+                  for combo, named in combos])
     conditions = []
     for combo, named in combos:
         data = copy.deepcopy(base)
         values = dict(zip(paths, combo))
         for path, value in values.items():
             _set_path(data, parsed[path], value, path)
-        conditions.append(Condition(",".join(named), ExperimentConfig.model_validate(data), values))
+        conditions.append(Condition(",".join(d for d, _ in named), ExperimentConfig.model_validate(data), values,
+                                    label=",".join(r for _, r in named),
+                                    shortened={d: r for d, r in named if d != r}))
     return conditions
+
+
+def _display(text: str, most: int = 60) -> str:
+    """`text` on one line for a message: control and invisible characters escaped, clipped."""
+    shown = "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+    return shown if len(shown) <= most else f"{shown[:most]}... ({len(shown)} characters)"
+
+
+def shortened_lines(conditions: list[Condition]) -> list[str]:
+    """`<directory part> -> <full key=value>` for each shortened factor value, in order."""
+    seen: dict[str, str] = {}
+    for c in conditions:
+        for d, r in c.shortened.items():
+            seen.setdefault(d, r)
+    return [f"{d} -> {_display(r)}" for d, r in seen.items()]
+
+
+def select_conditions(conditions: list[Condition], names: list[str] | None) -> list[Condition]:
+    """The conditions named in `names` (all if None), in expansion order. A name is a directory
+    name or, for conditions with shortened values, the readable `label` built from the full
+    values (the name before shortening). Unknown or ambiguous names are a ConfigError."""
+    if names is None:
+        return conditions
+    by_name = {c.name: c for c in conditions}
+    chosen: set[str] = set()
+    unknown = []
+    for asked in names:
+        if asked in by_name:
+            chosen.add(asked)
+            continue
+        matches = [c.name for c in conditions if c.label == asked]
+        if len(matches) > 1:
+            raise ConfigError(f"conditions: {_display(asked)!r} matches more than one condition ({matches}); "
+                              "give its directory name")
+        if matches:
+            chosen.add(matches[0])
+        else:
+            unknown.append(asked)
+    if unknown:
+        mapping = shortened_lines(conditions)
+        raise ConfigError(f"conditions: unknown condition(s) {unknown} (give a directory name, or the full value, "
+                          f"which validate prints for each shortened one); known: {list(by_name)}"
+                          + (f"; shortened: {', '.join(mapping)}" if mapping else ""))
+    return [c for c in conditions if c.name in chosen]

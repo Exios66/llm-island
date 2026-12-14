@@ -22,6 +22,8 @@ from llm_island.config import (
     expand_conditions,
     load_config,
     seeds_problem,
+    select_conditions,
+    shortened_lines,
 )
 
 EXIT_USAGE = 2
@@ -86,16 +88,12 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
 
     cfg = _load(config)
     try:
-        conds = expand_conditions(cfg)
-        if conditions:
-            known = [c.name for c in conds]
-            unknown = [n for n in conditions if n not in known]
-            if unknown:
-                raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
-            conds = [c for c in conds if c.name in conditions]
+        conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
         for c in conds:
             validate_run_config(c.config)
         if dry_run:
+            for line in shortened_lines(conds):
+                click.echo(f"  {line}", err=True)  # stdout holds the JSON
             # Each condition on its own, plus the whole run (key "experiment"), where conditions
             # that share a persona cache file share or contend for its population.
             estimates = {}
@@ -252,6 +250,8 @@ def validate(config: str) -> None:
     except ConfigError as e:
         _fail(str(e))
     click.echo(f"{config}: OK, {len(conds)} condition(s): {', '.join(c.name for c in conds)}")
+    for line in shortened_lines(conds):
+        click.echo(f"  {line}")
 
 
 @main.group()

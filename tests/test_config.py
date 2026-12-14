@@ -8,6 +8,8 @@ from llm_island.config import (
     dir_name_problem,
     expand_conditions,
     load_config,
+    select_conditions,
+    shortened_lines,
 )
 
 
@@ -582,3 +584,57 @@ def test_lone_surrogate_in_a_factor_value_is_config_error(smoke_dict, value):
     smoke_dict["factors"] = {FREE: [value, "x"]}
     with pytest.raises(ConfigError, match=r"^factors\.shocks\[0\]\.params\.quantity: .*lone surrogate"):
         expand_conditions(build(smoke_dict))
+
+
+def _ollama(smoke_dict):
+    smoke_dict["models"]["llama3.1:8b"] = {"backend": "mock"}  # an Ollama-style model name
+    smoke_dict["factors"] = {"model": ["mock", "llama3.1:8b"]}
+    return expand_conditions(build(smoke_dict))
+
+
+def test_a_condition_keeps_its_readable_name_beside_its_directory_name(smoke_dict):
+    conds = _ollama(smoke_dict)
+    assert [(c.name, c.label) for c in conds] == [("model=mock", "model=mock"),
+                                                  ("model=79721fc1", "model=llama3.1:8b")]
+    assert shortened_lines(conds) == ["model=79721fc1 -> model=llama3.1:8b"]
+
+
+@pytest.mark.parametrize("asked", ["model=79721fc1", "model=llama3.1:8b"])
+def test_select_conditions_takes_the_directory_name_or_the_readable_one(smoke_dict, asked):
+    conds = _ollama(smoke_dict)
+    assert [c.name for c in select_conditions(conds, [asked])] == ["model=79721fc1"]
+
+
+def test_unknown_condition_error_lists_the_shortened_values(smoke_dict):
+    conds = _ollama(smoke_dict)
+    with pytest.raises(ConfigError, match=re.escape(
+            "conditions: unknown condition(s) ['model=llama3'] (give a directory name, or the full "
+            "value, which validate prints for each shortened one); known: ['model=mock', "
+            "'model=79721fc1']; shortened: model=79721fc1 -> model=llama3.1:8b")):
+        select_conditions(conds, ["model=llama3"])
+
+
+def test_long_free_text_is_shortened_but_selectable_by_its_full_text(smoke_dict):
+    text = "Members share the harvest equally and settle disputes by a show of hands."  # > 64 bytes
+    smoke_dict["factors"] = {NORMS: [text, "none"]}
+    conds = expand_conditions(build(smoke_dict))
+    assert re.fullmatch(r"norms=[0-9a-f]{8}", conds[0].name) and conds[0].label == f"norms={text}"
+    assert select_conditions(conds, [f"norms={text}"]) == conds[:1]
+    (line,) = shortened_lines(conds)
+    full = f"norms={text}"
+    assert line == f"{conds[0].name} -> {full[:60]}... ({len(full)} characters)"  # clipped
+
+
+def test_shortened_lines_escape_control_characters(smoke_dict):
+    smoke_dict["factors"] = {FREE: ["a\tb"]}
+    (line,) = shortened_lines(expand_conditions(build(smoke_dict)))
+    assert line.endswith(" -> quantity=a\\tb")
+
+
+def test_a_readable_name_shared_by_two_conditions_must_be_given_as_a_directory_name(smoke_dict):
+    smoke_dict["factors"] = {FREE: [{1: "a"}, "{1: 'a'}"]}  # a mapping, and a text that prints alike
+    conds = expand_conditions(build(smoke_dict))
+    assert conds[0].label == conds[1].label == "quantity={1: 'a'}" and conds[0].name != conds[1].name
+    with pytest.raises(ConfigError, match=r"matches more than one condition .*give its directory name"):
+        select_conditions(conds, ["quantity={1: 'a'}"])
+    assert select_conditions(conds, [conds[1].name]) == conds[1:]

@@ -601,7 +601,10 @@ def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_lo
     r = CliRunner().invoke(main, ["validate", str(path)])
     assert r.exit_code == 0, r.output
     names = [c.name for c in expand_conditions(load_config(path))]
-    assert r.output.endswith(f"2 condition(s): {', '.join(names)}\n")
+    assert r.output.splitlines()[0].endswith(f"2 condition(s): {', '.join(names)}")
+    assert r.output.splitlines()[1:] == [  # each shortened value, clipped
+        f"  {names[0].split(',')[0]} -> conversation={{'max_turns': 1}}",
+        f"  {names[1].split(',')[1]} -> shocks=[{{'day': 1, 'params': {{'text': 'A long notice. A long... (372 characters)"]
     assert re.fullmatch(r"conversation=[0-9a-f]{8},shocks=\[\]", names[0])  # factors in key order
     assert re.fullmatch(r"conversation=[0-9a-f]{8},shocks=[0-9a-f]{8}", names[1])
     out = tmp_path / "runs"
@@ -621,3 +624,50 @@ def test_validate_rejects_a_negative_persona_seed_without_a_traceback(tmp_path, 
     r = CliRunner().invoke(main, ["validate", str(path)])
     assert r.exit_code == 2, r.output
     assert "population.persona_seed: -1 is outside 0.." in r.output
+
+
+def _ollama_config(tmp_path, smoke_dict):
+    smoke_dict["models"]["llama3.1:8b"] = {"backend": "mock"}  # an Ollama-style model name: ':' is not portable
+    smoke_dict["factors"] = {"model": ["mock", "llama3.1:8b"]}
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    return path
+
+
+def test_validate_prints_each_shortened_value(tmp_path, smoke_dict):
+    r = CliRunner().invoke(main, ["validate", str(_ollama_config(tmp_path, smoke_dict))])
+    assert r.exit_code == 0, r.output
+    assert r.output.splitlines()[1:] == ["  model=79721fc1 -> model=llama3.1:8b"]
+
+
+@pytest.mark.parametrize("asked", ["model=llama3.1:8b", "model=79721fc1"])
+def test_run_condition_takes_the_old_readable_name_or_the_directory_name(tmp_path, smoke_dict, asked):
+    path = _ollama_config(tmp_path, smoke_dict)
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(tmp_path / "runs"), "--dry-run",
+                                  "--condition", asked])
+    assert r.exit_code == 0, r.output
+    assert set(json.loads(r.stdout)) == {"model=79721fc1", "experiment"}
+    assert json.loads(r.stdout)["experiment"]["runs"] == 1
+    assert r.stderr == "  model=79721fc1 -> model=llama3.1:8b\n"  # the JSON on stdout stays parseable
+
+
+def test_run_unknown_condition_lists_the_shortened_values(tmp_path, smoke_dict):
+    path = _ollama_config(tmp_path, smoke_dict)
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(tmp_path / "runs"), "--condition", "llama"])
+    assert r.exit_code == 2
+    assert "shortened: model=79721fc1 -> model=llama3.1:8b" in r.output
+    assert not (tmp_path / "runs").exists()
+
+
+def test_run_by_readable_name_writes_the_shortened_directory(tmp_path, smoke_dict):
+    text = "Members share the harvest equally and settle disputes by a show of hands."  # > 64 bytes
+    smoke_dict.update(days=1, shocks=[], factors={"structure.groups[0].norms": [text, "none"]})
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(out), "--condition", f"norms={text}"])
+    assert r.exit_code == 0, r.output
+    (run_dir,) = [Path(line) for line in r.stdout.split()]
+    assert re.fullmatch(r"norms=[0-9a-f]{8}", run_dir.parent.name) and run_dir.name == "seed_1"
+    start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
+    assert start["factor_values"] == {"structure.groups[0].norms": text}
