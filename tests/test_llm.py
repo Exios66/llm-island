@@ -198,6 +198,22 @@ def test_build_clients_wraps_and_seeds(smoke_dict, tmp_path):
             == clients[name].complete("hi", purpose="narration").text)
 
 
+def test_build_clients_builds_only_the_profiles_a_run_uses(smoke_dict, monkeypatch):
+    from llm_island.llm import registry
+
+    smoke_dict["models"]["spare"] = {"backend": "anthropic", "model": "m"}  # e.g. for audit --model
+    smoke_dict["models"]["agents"] = {"backend": "mock"}
+    smoke_dict["population"]["mix"][0]["model"] = "agents"
+    cfg = ExperimentConfig.model_validate(smoke_dict)
+
+    def refuse(*a, **k):
+        raise AssertionError("an unused profile was built")
+
+    monkeypatch.setattr(registry, "AnthropicClient", refuse)
+    assert registry.run_profiles(cfg) == ["mock", "agents"]  # in cfg.models order
+    assert sorted(build_clients(cfg, 7, CallLog(None, None))) == ["agents", "mock"]
+
+
 def test_build_client_builds_one_profile_like_build_clients(smoke_dict, monkeypatch):
     from llm_island.llm import registry
 

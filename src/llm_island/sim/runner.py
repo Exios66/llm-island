@@ -35,6 +35,7 @@ from llm_island.llm.registry import (
     ClientSetupError,
     build_client,
     build_clients,
+    run_profiles,
 )
 from llm_island.measures.instruments import due_instruments
 from llm_island.sim.game_master import GameMaster, load_instruments
@@ -356,7 +357,8 @@ def run_single_checked(
 def preflight_clients(configs) -> None:
     """Build, once, every model client the runs of `configs` will build, before any of them starts.
 
-    A run builds a client for each of its config's model profiles, so a missing SDK or an unset
+    A run builds a client for each profile it uses (the registry's `run_profiles`: the mix's
+    profiles and `instrument_model`), so a missing SDK or an unset
     `api_key_env` variable would fail every run in turn, each after clearing its directory.
     Building each distinct (name, profile) here first raises that error (one of the registry's
     `CLIENT_SETUP_ERRORS`) while nothing is written; any other error from a client's constructor
@@ -365,8 +367,8 @@ def preflight_clients(configs) -> None:
     """
     seen: set[tuple[str, str]] = set()
     for cfg in configs:
-        for name, profile in cfg.models.items():
-            key = (name, profile.model_dump_json())
+        for name in run_profiles(cfg):
+            key = (name, cfg.models[name].model_dump_json())
             if key in seen:
                 continue
             seen.add(key)

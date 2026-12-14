@@ -68,9 +68,12 @@ llm-island run configs/paper_job_loss.yaml                 # everything
 Local models: declare a profile with `backend: openai_compatible` and a `base_url` (vLLM, Ollama,
 llama.cpp server, ...); see `configs/mixed_models.yaml`.
 
-API keys: a profile with `api_key_env: VAR` uses the key in `VAR`. If `VAR` is unset or empty,
-`run`, `personas` and `audit` stop with exit code 2 and a message naming `VAR`. They never fall back
-to another key, which could bill another account. Without `api_key_env`, an `openai_compatible`
+API keys: a profile with `api_key_env: VAR` uses the key in `VAR`. If `VAR` is unset or empty, a
+command that builds that profile's client stops with exit code 2 and a message naming `VAR`. `run`
+builds the profiles of `population.mix` and `instrument_model`; `personas` builds
+`instrument_model`; `audit` builds the profile it scores with. A profile that no command builds,
+such as one kept for `audit --model`, is not checked. A command never falls back to another key,
+which could bill another account. Without `api_key_env`, an `openai_compatible`
 profile reads `OPENAI_API_KEY`, or sends `EMPTY` for servers that ignore the key. An `anthropic`
 profile reads `ANTHROPIC_API_KEY`, else the Anthropic SDK looks up credentials its own way.
 
@@ -78,7 +81,7 @@ profile reads `ANTHROPIC_API_KEY`, else the Anthropic SDK looks up credentials i
 
 | Command | What it does |
 |---|---|
-| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. Before any run starts, it builds every model client the selected runs need: a missing provider SDK, an `api_key_env` variable that is unset or empty, or any other error from a client's constructor prints `error: <message naming the profile or the SDK>` on stderr and exits with code 2, and no run directory is created or changed. A run that fails later (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
+| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. Before any run starts, it builds the client of every model profile the selected runs use, which are those of `population.mix` and `instrument_model`. Other profiles are never built by a run. If this finds a missing provider SDK, an `api_key_env` variable that is unset or empty, or any other error from a client's constructor, `run` prints `error: <message naming the profile or the SDK>` on stderr and exits with code 2, and no run directory is created or changed. A run that fails later (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N] [--allow-incomplete]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. A run that stopped cleanly on its budget (`run_end` reason `budget_exhausted`) is audited, with a warning on stderr that it covers fewer days than planned. Any other run that did not finish is refused with `error:` and exit code 2 before any LLM call, since its logs are partial: the last line of `events.jsonl` is a `run_end` with reason `error` (or another reason that is not `completed`), or it is not a `run_end` at all (the run was killed or is still going, or that line is cut short). `--allow-incomplete` audits such a run anyway, with a warning on stderr. |

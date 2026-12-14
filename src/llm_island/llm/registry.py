@@ -15,7 +15,8 @@ from llm_island.llm.providers import (
     OpenAICompatibleClient,
 )
 
-__all__ = ["CLIENT_SETUP_ERRORS", "ClientSetupError", "MissingAPIKeyError", "build_client", "build_clients"]
+__all__ = ["CLIENT_SETUP_ERRORS", "ClientSetupError", "MissingAPIKeyError", "build_client", "build_clients",
+           "run_profiles"]  # fmt: skip
 
 # What building a client raises when the machine is not set up for a profile: its SDK is not
 # installed (ImportError), or a ClientSetupError, such as a MissingAPIKeyError for an unset or
@@ -40,5 +41,14 @@ def build_client(cfg: ExperimentConfig, name: str, seed: int, call_log: CallLog)
     return call_log.wrap(client)
 
 
+def run_profiles(cfg: ExperimentConfig) -> list[str]:
+    """The profiles a run uses, in `cfg.models` order: those of `population.mix` (the agents) and
+    `instrument_model` (personas, narration, tone, questionnaires). Other profiles, such as one
+    kept for `audit --model`, are never built by a run."""
+    used = {s.model for s in cfg.population.mix} | {cfg.instrument_model}
+    return [name for name in cfg.models if name in used]
+
+
 def build_clients(cfg: ExperimentConfig, seed: int, call_log: CallLog) -> dict[str, LLMClient]:
-    return {name: build_client(cfg, name, seed, call_log) for name in cfg.models}
+    """The logged clients of the profiles a run uses (`run_profiles`)."""
+    return {name: build_client(cfg, name, seed, call_log) for name in run_profiles(cfg)}

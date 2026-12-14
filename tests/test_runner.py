@@ -758,7 +758,8 @@ def test_run_experiment_preflight_raises_before_any_run_directory(smoke_dict, tm
     import sys
 
     monkeypatch.setitem(sys.modules, "anthropic", None)
-    smoke_dict["models"]["late"] = {"backend": "anthropic", "model": "m"}  # built by every run
+    smoke_dict["models"]["late"] = {"backend": "anthropic", "model": "m"}
+    smoke_dict["population"]["mix"][1]["model"] = "late"  # used, so built by every run
     smoke_dict["seeds"] = [1, 2]
     with pytest.raises(ImportError, match="anthropic SDK"):
         run_experiment(cfg_of(smoke_dict), tmp_path / "out")

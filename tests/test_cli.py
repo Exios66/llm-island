@@ -505,3 +505,16 @@ def test_run_any_client_constructor_error_is_a_setup_error_exit_2(tmp_path, monk
     assert r.output.count("\n") == 1 and r.output.startswith("error: ")
     assert "'agents'" in r.output and "ValueError: bad proxy config" in r.output
     assert not (tmp_path / "runs").exists()
+
+
+def test_run_ignores_a_profile_no_run_uses(tmp_path, fake_anthropic):
+    """Runs build only the profiles of population.mix and instrument_model, so a profile kept
+    for `audit --model` whose key is not set does not block `run`."""
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["models"]["auditor"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 0, r.output
+    assert fake_anthropic == []
