@@ -400,6 +400,8 @@
   const LAMP_EVERY = 8;
   const CLEAR_RADIUS = 1.0;
   const BED_CLEAR = 0.45; // a flower bed's box stays this far from a slot point: half the sprite's width
+  const LAMP_CLEAR = 2.2; // a lamp stands this far from every slot point: its head would cover an agent's torso and name plate
+  const LAMP_DOOR = 3.0; // and this far from the door of a place that has slots
   const LAMP_MARGIN = 1.4; // a lamp stands this far outside any building's footprint (awnings reach 0.6, the head is 0.36 wide)
   const CORNER_SPOTS = [0.6, 1.0, 1.4, 1.8, 2.2, 2.6]
     .flatMap((ox) => [0.6, 1.0, 1.4, 1.8, 2.2, 2.6].map((oz) => [ox, oz]))
@@ -407,7 +409,9 @@
 
   // One live props group per build: placing again replaces the night-light registry's lamp material,
   // so an older group's lamp heads stop glowing (the app places once, after the slots are known).
-  VIZ.placeProps = function (layout, clearPoints) {
+  // `slotted` lists the ids of the places that have agent slots (their doors keep lamps away); left out,
+  // every place counts.
+  VIZ.placeProps = function (layout, clearPoints, slotted) {
     const lay = isObject(layout) ? layout : {};
     const radius = positive(lay.radius) ? lay.radius : 0;
     const group = new THREE.Group();
@@ -460,8 +464,9 @@
         }
       }
       if (square && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= square.size / 2 + 0.5) return true;
-      for (let dx = -1; dx <= 1; dx++) {
-        for (let dz = -1; dz <= 1; dz++) {
+      const reach = Math.ceil(clearR);
+      for (let dx = -reach; dx <= reach; dx++) {
+        for (let dz = -reach; dz <= reach; dz++) {
           const list = clear.get(Math.floor(x) + dx + "," + (Math.floor(z) + dz));
           if (list && list.some((c) => Math.hypot(c[0] - x, c[1] - z) < clearR)) return true;
         }
@@ -566,29 +571,41 @@
       }
     }
 
-    // Lamp posts: every 8th path cell (beside the path) and one at each corner of the square.
+    // Lamp posts: every 8th path cell (beside the path) and one at each corner of the square. A lamp
+    // keeps LAMP_CLEAR from every slot point (its head would cover agents from the oblique camera) and,
+    // on a path, LAMP_DOOR from the door of any place with slots. A blocked candidate slides along the
+    // path (one cell either way, then two) before it is dropped.
+    const doors = places.filter((pl) => slotted === undefined || (slotted !== null && typeof slotted[Symbol.iterator] === "function" && new Set(slotted).has(pl.id))).map((pl) => pl.door);
     const lamps = [];
     let lampCandidates = 0;
     let pathLamps = 0;
+    let slidLamps = 0;
     for (const line of pathLines(lay)) {
       const cells = line.filter(([x, z]) => !(square && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= square.size / 2) && Math.hypot(x, z) <= radius - 1);
-      for (let i = LAMP_EVERY / 2; i < cells.length; i += LAMP_EVERY) {
+      for (let i0 = LAMP_EVERY / 2; i0 < cells.length; i0 += LAMP_EVERY) {
         lampCandidates++;
-        const [x, z] = cells[i];
-        const [px, pz] = cells[Math.max(i - 1, 0)];
-        const [qx, qz] = cells[Math.min(i + 1, cells.length - 1)];
-        const len = Math.hypot(qx - px, qz - pz) || 1;
-        const nx = -(qz - pz) / len;
-        const nz = (qx - px) / len;
-        const flip = cellHash(x + 5, z + 3) < 0.5 ? 1 : -1;
-        for (const sgn of [flip, -flip]) {
-          const lx = x + sgn * nx * 1.3;
-          const lz = z + sgn * nz * 1.3;
-          if (!blocked(lx, lz, null, CLEAR_RADIUS + 0.05, LAMP_MARGIN)) {
+        let found = false;
+        for (const shift of [0, -1, 1, -2, 2]) {
+          const i = i0 + shift;
+          if (i < 0 || i >= cells.length) continue;
+          const [x, z] = cells[i];
+          const [px, pz] = cells[Math.max(i - 1, 0)];
+          const [qx, qz] = cells[Math.min(i + 1, cells.length - 1)];
+          const len = Math.hypot(qx - px, qz - pz) || 1;
+          const nx = -(qz - pz) / len;
+          const nz = (qx - px) / len;
+          const flip = cellHash(x + 5, z + 3) < 0.5 ? 1 : -1;
+          for (const sgn of [flip, -flip]) {
+            const lx = x + sgn * nx * 1.3;
+            const lz = z + sgn * nz * 1.3;
+            if (blocked(lx, lz, null, LAMP_CLEAR, LAMP_MARGIN) || doors.some((d) => Math.hypot(d[0] - lx, d[1] - lz) < LAMP_DOOR)) continue;
             lamps.push([lx, lz]);
             pathLamps++;
+            if (shift !== 0) slidLamps++;
+            found = true;
             break;
           }
+          if (found) break;
         }
       }
     }
@@ -597,7 +614,7 @@
       for (const sx of [-1, 1]) {
         for (const sz of [-1, 1]) {
           // the nearest free spot to the corner outside the square (a path may leave through it)
-          const spot = CORNER_SPOTS.find(([ox, oz]) => !blocked(square.x + sx * (h + ox), square.z + sz * (h + oz), null, CLEAR_RADIUS + 0.05, LAMP_MARGIN));
+          const spot = CORNER_SPOTS.find(([ox, oz]) => !blocked(square.x + sx * (h + ox), square.z + sz * (h + oz), null, LAMP_CLEAR, LAMP_MARGIN));
           if (spot) lamps.push([square.x + sx * (h + spot[0]), square.z + sz * (h + spot[1])]);
         }
       }
@@ -642,14 +659,14 @@
     night.lamp = lampMaterial;
     night.glows.add(lampMaterial);
     applyNight();
-    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), pathLamps, lampCandidates, lampMaterial, heads };
+    group.userData = { fences: boards.length, posts: posts.length, beds: soil.length, flowers: flowers.length, lamps: lamps.map((l) => l.slice()), pathLamps, lampCandidates, slidLamps, lampMaterial, heads };
     return group;
   };
 
   // Tree shapes: trunk [width, height]; tiers [centre y, width, height] of leaf blocks; two greens.
   const TREE_SHAPES = {
     round: { trunk: [0.5, 1.6], tiers: [[2.1, 1.9, 1.54], [3.2, 1.1, 1.06]], colours: [0x2f7d3a, 0x3b8f45] },
-    conifer: { trunk: [0.4, 1.2], tiers: [[1.6, 1.7, 0.5], [2.2, 1.2, 0.5], [2.8, 0.7, 0.5], [3.25, 0.35, 0.4]], colours: [0x24663a, 0x2b7240] },
+    conifer: { trunk: [0.4, 1.4], tiers: [[1.6, 1.7, 0.5], [2.2, 1.2, 0.5], [2.8, 0.7, 0.5], [3.25, 0.35, 0.4]], colours: [0x24663a, 0x2b7240] },
     tall: { trunk: [0.4, 2.4], tiers: [[3.0, 1.3, 1.2], [3.95, 0.9, 0.9]], colours: [0x3f8f3a, 0x4a9a3e] },
   };
   const TREE_KINDS = ["round", "conifer", "tall"];
@@ -696,7 +713,14 @@
         if (!mesh.isInstancedMesh) continue;
         for (let i = 0; i < mesh.count; i++) {
           mesh.getMatrixAt(i, m4);
-          propSet.add(Math.round(m4.elements[12]) + "," + Math.round(m4.elements[14]));
+          // every cell the instance's box covers (its unit cube, scaled and turned): the bounds of
+          // the box on the ground, so a long fence board blocks every cell it passes over
+          const e = m4.elements;
+          const hx = (Math.abs(e[0]) + Math.abs(e[4]) + Math.abs(e[8])) / 2;
+          const hz = (Math.abs(e[2]) + Math.abs(e[6]) + Math.abs(e[10])) / 2;
+          for (let cx = Math.round(e[12] - hx); cx <= Math.round(e[12] + hx); cx++) {
+            for (let cz = Math.round(e[14] - hz); cz <= Math.round(e[14] + hz); cz++) propSet.add(cx + "," + cz);
+          }
         }
       }
     }
@@ -782,7 +806,7 @@
         const pick = cellHash(x * 11 + 5, z * 7 + 3);
         kinds.flowers.push({ x: px, z: pz, spin, colour: FLOWER_COLOURS[Math.min(Math.floor(pick * FLOWER_COLOURS.length), FLOWER_COLOURS.length - 1)] });
       } else if (h < 0.8) {
-        kinds["grass-tufts"].push({ x: px, z: pz, spin, colour: cellHash(x + 9, z + 2) < 0.5 ? 0x4f9a3c : 0x5aa844, jitter: VIZ.look.jitter(x, 0.2, z) });
+        kinds["grass-tufts"].push({ x: px, z: pz, spin, colour: cellHash(x + 9, z + 2) < 0.5 ? 0x2a6b34 : 0xb8d95c, jitter: VIZ.look.jitter(x, 0.2, z) });
       } else {
         kinds.rocks.push({ x: px, z: pz, spin, s: 0.8 + 0.5 * cellHash(x - 4, z + 6), colour: ROCK_SHADES[Math.min(Math.floor(cellHash(x + 2, z - 8) * 3), 2)], jitter: VIZ.look.jitter(x, 0.4, z) });
       }
@@ -794,7 +818,7 @@
     const material = new THREE.MeshLambertMaterial({ color: 0xffffff });
     const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
     const parts = [
-      ["flowers", box(0.16, 0.34, 0.16), 0.17, () => 1],
+      ["flowers", box(0.22, 0.34, 0.22), 0.17, () => 1],
       ["grass-tufts", box(0.3, 0.2, 0.3), 0.1, () => 1],
       ["rocks", box(0.34, 0.2, 0.28), 0.1, (c) => c.s],
     ];

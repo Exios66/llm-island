@@ -184,7 +184,7 @@
     // where an agent can.
     if (world && world.root && typeof VIZ.placeProps === "function") {
       const clearPoints = VIZ.agentClearPoints();
-      world.props = VIZ.placeProps(layout, clearPoints);
+      world.props = VIZ.placeProps(layout, clearPoints, Array.from(slotCount.keys()));
       world.root.add(world.props);
       // Scenery scatter (High only), clear of the same slots and of the props just placed.
       if (typeof VIZ.buildScatter === "function" && world.optional) {

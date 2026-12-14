@@ -642,6 +642,16 @@ BUILDINGS_CHECK = """
   };
   out.bedClear = Math.min(...Array.from({ length: soil.count }, (_, i) => Math.min(...clear.map((c) => boxDist(i, c[0], c[1])))));
   const points2 = props.children.filter((c) => c.name !== "soil" && c.name !== "flowers").flatMap((c) => Array.from({ length: c.count }, (_, i) => (c.getMatrixAt(i, m), [m.elements[12], m.elements[14]])));
+  // lamps: 2.2 from every slot point, and 3.0 from the door of every place an agent ever stands at
+  const lampPosts = props.children.find((c) => c.name === "lamp-posts");
+  const lampAt = Array.from({ length: lampPosts.count }, (_, i) => (lampPosts.getMatrixAt(i, m), [m.elements[12], m.elements[14]]));
+  const used = new Set(VIZ.digest.ticks.flatMap((t) => Array.isArray(t.loc) ? t.loc : []).filter((id) => typeof id === "string"));
+  const usedDoors = Object.entries(VIZ.digest.layout.locations).filter(([id, l]) => used.has(id) && Array.isArray(l.door)).map(([, l]) => l.door);
+  out.lamps = {
+    count: lampAt.length, doors: usedDoors.length,
+    clear: Math.min(...lampAt.flatMap((p) => clear.map((c) => Math.hypot(c[0] - p[0], c[1] - p[1])))),
+    door: Math.min(...lampAt.flatMap((p) => usedDoors.map((d) => Math.hypot(d[0] - p[0], d[1] - p[1])))),
+  };
   out.props = {
     names: props.children.map((c) => c.name), counts: props.children.map((c) => c.count), inScene: props.parent === VIZ.world.root,
     visibleAtLow: props.visible && props.children.every((c) => c.visible),
@@ -2514,7 +2524,10 @@ def test_windows_lamps_and_smoke_follow_the_hour(agents_page):
     p = b["props"]
     assert p["inScene"] and p["visibleAtLow"], p  # props are shown at every level
     assert len(p["names"]) <= 8 and sum(p["counts"]) > 100, p  # a few instanced meshes
-    assert p["clear"] > 0 and p["near"] == 0, p  # nothing within 1.0 of an agent's slot (beds: 0.65)
+    assert p["clear"] > 0 and p["near"] == 0, p  # nothing within 1.0 of an agent's slot (beds are checked by their box, 0.45 below)
+    lp = b["lamps"]
+    assert lp["count"] > 4 and lp["doors"] > 0, lp
+    assert lp["clear"] >= 2.2 - 1e-9 and lp["door"] >= 3.0 - 1e-9, lp  # no lamp head stands over an agent crowd or at a busy door
     assert b["beds"] and all(d <= 3.0 for _, d in b["beds"]), b["beds"]  # a bed beside every home's and shop's door
     assert b["bedClear"] >= 0.45 - 1e-9, b["bedClear"]  # and no agent (a sprite 0.9 wide) stands in one
     assert p["raycast"] is True, p  # props and smoke cannot be picked

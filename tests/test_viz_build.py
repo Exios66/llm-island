@@ -685,6 +685,20 @@ import(pathToFileURL(three).href).then((THREE) => {
     }
   }
   out.lampGap = gap;
+  // lamp readability: agents' slots at every door; path lamps keep 2.2 from each slot point and 3.0 from the door of a place with slots
+  const ids = Object.keys(layout.locations);
+  const doorCrowd = ids.flatMap((id) => { const l = layout.locations[id], a = (l.angle * Math.PI) / 180, nx = -Math.cos(a), nz = -Math.sin(a); return [-1.6, 0, 1.6].flatMap((t) => [1.2, 3.0].map((n) => [l.door[0] + nx * n - nz * t, l.door[1] + nz * n + nx * t])); });
+  const readable = VIZ.placeProps(layout, doorCrowd, ids);
+  const lampPos = at(readable.children.find((c) => c.name === "lamp-posts")).map(([x, , z]) => [x, z]);
+  out.lampRules = {
+    clear: Math.min(...lampPos.flatMap(([x, z]) => doorCrowd.map(([cx, cz]) => Math.hypot(cx - x, cz - z)))),
+    // the path lamps only (the square's corner lamps are not near a door): every lamp here is checked, none may be within 3.0 of a door
+    door: Math.min(...lampPos.flatMap(([x, z]) => ids.map((id) => Math.hypot(layout.locations[id].door[0] - x, layout.locations[id].door[1] - z)))),
+    placed: [readable.userData.pathLamps, readable.userData.lampCandidates], slid: readable.userData.slidLamps, lamps: lampPos.length,
+    corners: [-1, 1].flatMap((sx) => [-1, 1].map((sz) => lampPos.some(([x, z]) => Math.sign(x - sq.x) === sx && Math.sign(z - sq.z) === sz && Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) < half + 4.5))),
+    // only the doors of places with slots count: one place without, its door area may hold a lamp
+    open: VIZ.placeProps(layout, doorCrowd, []).userData.pathLamps,
+  };
   // placing twice keeps one lamp material: the windows' and one lamp's
   VIZ.placeProps(layout, []); VIZ.placeProps(layout, []);
   VIZ.setNightLights(0);
@@ -774,13 +788,20 @@ def test_buildings_and_props(viz_town_run, tmp_path):
     assert out["corners"] == [True] * 4, out["corners"]  # a lamp post at each corner of the square
     assert out["lamps"] > 4 and out["heads"] == out["lamps"], out  # and some along the paths
     placed, candidates = out["pathLamps"]
-    assert candidates >= 8 and placed >= 0.75 * candidates, out["pathLamps"]  # the 1.4 facade margin drops few path lamps
+    assert candidates >= 8 and placed >= 0.75 * candidates, out["pathLamps"]  # with no agents, the 1.4 facade margin drops few path lamps
     assert out["beds"] >= 1 and out["flowers"] >= out["beds"], out
     assert out["bedDist"] and all(d <= 3.0 for _, d in out["bedDist"]), out["bedDist"]  # a bed beside every home's and shop's door
     c = out["crowded"]
     assert c["flowersInBeds"] and all(d <= 3.0 for _, d in c["dist"]), c["dist"]  # still, with slots crowding both sides
+    assert c["lens"] and all(round(n, 3) == 1 for n in c["lens"]), c["lens"]  # every bed is 1 x 1 where slots crowd both sides
     assert 1 in [round(n, 3) for n in c["lens"]] and c["clearance"] >= 0.45 - 1e-9, c  # as 1 x 1 beds, their box 0.45 (half a sprite) from every slot
     assert out["lampGap"] >= 0.5, out["lampGap"]  # lamp heads stand clear of every building part
+    r = out["lampRules"]
+    assert r["clear"] >= 2.2 - 1e-9, r  # a lamp head never stands in front of an agent's torso
+    assert r["door"] >= 3.0 - 1e-9, r  # nor near a door that has a crowd
+    assert r["slid"] > 0 and r["lamps"] > 4 and r["corners"] == [True] * 4, r  # blocked lamps slide along the path; the square keeps its corners
+    assert r["placed"][1] >= 8 and r["placed"][0] >= 0.6 * r["placed"][1], r["placed"]
+    assert r["open"] >= r["placed"][0], r  # a door with no slots does not drop its lamps
     assert out["glowCount"] == 2, out["glowCount"]  # placing props twice does not pile up lamp materials
     assert out["deterministic"] is True
     assert out["nearClear"] == 0 and out["dropped"] > 0, out  # the clear points are kept off, and props moved for them
@@ -859,7 +880,25 @@ import(pathToFileURL(three).href).then((THREE) => {
       if (Math.abs(lx) <= l.d / 2 + 0.5 && Math.abs(lz) <= l.w / 2 + 0.5) blocked.add(x + "," + z);
     }
   }
-  for (const c of props.children.flatMap((c) => at(c).map((p) => cell(p)))) blocked.add(c[0] + "," + c[1]);
+  // every cell a prop's box covers, found by walking over the box itself (not the app's bounds of it)
+  const cover = new Set();
+  let multi = 0;
+  const corner = new THREE.Vector3();
+  for (const mesh of props.children) {
+    for (let i = 0; i < mesh.count; i++) {
+      mesh.getMatrixAt(i, m4);
+      const mine = new Set();
+      for (let u = -0.5; u <= 0.5001; u += 0.1) for (let w = -0.5; w <= 0.5001; w += 0.1) {
+        corner.set(u, 0, w).applyMatrix4(m4);
+        mine.add(Math.round(corner.x) + "," + Math.round(corner.z));
+      }
+      if (mine.size > 1) multi++;
+      for (const k of mine) cover.add(k);
+    }
+  }
+  for (const k of cover) blocked.add(k);
+  out.multiCell = multi;
+  layout.trees.forEach(([x, z]) => blocked.add(Math.round(x) + "," + Math.round(z)));
   const near = (cx, cz) => { for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) if (blocked.has(cx + dx + "," + (cz + dz))) return true; return false; };
   out.bad = {
     near: pts.filter(([, p]) => near(...cell(p))).length,
@@ -873,6 +912,22 @@ import(pathToFileURL(three).href).then((THREE) => {
   let hits = 0;
   for (const [, p] of pts.slice(0, 80)) { ray.set(new THREE.Vector3(p[0], p[1] + 5, p[2]), new THREE.Vector3(0, -1, 0)); hits += ray.intersectObject(a, true).length; }
   out.hits = hits;
+  // --- the reference layout: about 1 per 6 eligible cells (grass inside radius - 3, 1 cell from anything in the way, 1.0 from a slot)
+  {
+    const R = layout.radius - 3;
+    let ok = 0;
+    for (let x = -R; x <= R; x++) for (let z = -R; z <= R; z++) {
+      if (x * x + z * z > R * R || near(x, z)) continue;
+      const px = x, pz = z;
+      if (clear.some((c) => Math.hypot(c[0] - px, c[1] - pz) < 1.0)) continue;
+      ok++;
+    }
+    out.reference = [a.userData.count, ok];
+  }
+  // flowers are 0.22 wide; tufts are clearly darker or lighter than the 0x67a649 grass
+  out.flowerSize = new THREE.Vector3().setFromMatrixScale((flowers.getMatrixAt(0, m4), m4)).x * flowers.geometry.parameters.width;
+  const tufts = a.children.find((c) => c.name === "grass-tufts");
+  out.tuftColours = [...new Set(Array.from({ length: tufts.count }, (_, i) => [0, 1, 2].map((k) => tufts.instanceColor.array[i * 3 + k].toFixed(3)).join(",")))];
   // --- a plain island: about 1 per 6 eligible cells
   const plain = { radius: 20, square: { x: 0, z: 0, size: 2 }, paths: [], trees: [], locations: {} };
   let eligible = 0;
@@ -916,6 +971,15 @@ def test_trees_and_scatter(viz_town_run, tmp_path):
     assert out["group"][0] == "scatter" and out["group"][1] == out["total"] and out["group"][2] is True, out["group"]
     assert out["bad"] == {"near": 0, "edge": 0, "clear": 0}, out["bad"]
     assert out["flowerColours"] == 5, out["flowerColours"]
+    assert out["flowerSize"] == pytest.approx(0.22), out["flowerSize"]
+    srgb = lambda v: 1.055 * v ** (1 / 2.4) - 0.055 if v > 0.0031308 else 12.92 * v  # the instance colours are linear
+    lum = lambda c: 0.2126 * srgb(c[0]) + 0.7152 * srgb(c[1]) + 0.0722 * srgb(c[2])
+    grass = lum(tuple(((v / 255) / 12.92 if v / 255 <= 0.04045 else (((v / 255) + 0.055) / 1.055) ** 2.4) for v in (0x67, 0xA6, 0x49)))
+    tufts = [tuple(float(v) for v in c.split(",")) for c in out["tuftColours"]]
+    assert tufts and all(abs(lum(t) - grass) > 0.15 for t in tufts), (grass, out["tuftColours"])  # darker or lighter than the 0x67a649 grass, clearly
+    assert out["multiCell"] > 0, out["multiCell"]  # some props (fence boards, beds) cover more than their centre cell
+    count, eligible = out["reference"]
+    assert eligible / 8 <= count <= eligible / 5, out["reference"]  # about 1 per 6, on the reference layout
     assert out["hits"] == 0
     count, eligible = out["plain"]
     assert eligible / 9 <= count <= eligible / 4, out["plain"]  # about 1 per 6
