@@ -848,6 +848,32 @@ def test_an_os_error_setting_up_a_run_directory_fails_only_that_run(smoke_dict, 
     assert r.exit_code == 1 and "1 run(s) failed" in r.output and "IsADirectoryError" in r.output
 
 
+def test_clearing_that_fails_partway_leaves_no_completed_run_end(smoke_dict, tmp_path, monkeypatch):
+    """The RunLogger starts before the old artifacts are cleared: if clearing then fails (a locked
+    personas.json), the old logs and derived outputs are already gone and the run ends with
+    reason error, so the earlier run's `completed` can no longer be summarised as this one."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    summarize_run(run_dir)
+    assert (run_dir / "metrics").is_dir() and events_of(run_dir)[-1]["reason"] == "completed"
+    real = Path.unlink
+
+    def locked(self, *a, **k):
+        if self.name == "personas.json" and self.parent == run_dir:
+            raise PermissionError(f"{self.name} is locked")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    _, error = run_single_checked(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert error == "PermissionError: personas.json is locked"
+    events = events_of(run_dir)
+    assert [e["type"] for e in events] == ["run_start", "run_end"]
+    assert events[-1]["reason"] == "error" and events[-1]["error"] == error
+    assert not any(e.get("reason") == "completed" for e in events)
+    assert not (run_dir / "metrics").exists()
+
+
 def test_an_error_clearing_old_artifacts_is_the_runs_recorded_error(smoke_dict, tmp_path, monkeypatch):
     from llm_island.sim import runner
 

@@ -253,8 +253,9 @@ def _write_json(path: Path, data) -> None:
 # --- running ------------------------------------------------------------------------------
 
 # Per-run files the runner writes besides the RunLogger's streams. A new run in the same
-# directory removes them before it writes anything (`_clear_run_artifacts`); the RunLogger
-# truncates the streams and graph snapshots and deletes the derived metrics/, audit/ and viz.html.
+# directory removes them (`_clear_run_artifacts`) right after its RunLogger has truncated the
+# streams and graph snapshots and deleted the derived metrics/, audit/ and viz.html, and
+# before anything else is written.
 RUN_ARTIFACTS = ("config.resolved.yaml", "personas.json", "assignment.json", "structure.json",
                  "llm_calls.jsonl", "llm_calls_personas.jsonl")  # fmt: skip
 
@@ -311,13 +312,16 @@ def run_single_checked(
     gm: GameMaster | None = None
     # Everything from here on is inside the try, setting up the directory included: an OSError
     # there (a directory or a locked file of an artifact's name, a full disk) is this run's
-    # recorded error, and the experiment goes on.
+    # recorded error, and the experiment goes on. The RunLogger starts first: if it fails,
+    # nothing has been cleared; once it has started, the old logs and derived outputs are gone,
+    # so a clearing that fails partway still ends in this run's run_end with reason error,
+    # never in the earlier run's `completed`.
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
-        _clear_run_artifacts(run_dir, cache)
         logger = RunLogger(run_dir)  # truncates the streams, deletes metrics/, audit/ and viz.html
         logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
                       "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
+        _clear_run_artifacts(run_dir, cache)
         # Written first, so even a run that fails at once records the config it was started with.
         (run_dir / "config.resolved.yaml").write_text(
             yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
