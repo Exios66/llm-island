@@ -677,7 +677,7 @@ def _set_path(data: Any, segs: list[tuple[str, str | None]], value: Any, path: s
             _set_path(seq[i], segs[1:], value, path)
 
 
-MAX_VALUE_BYTES = 64  # a longer factor value is shortened in condition names
+MAX_VALUE_BYTES = 64  # UTF-8 bytes of str(value) itself (not of `key=value`) above which a value is shortened
 MIN_DIGEST, DIGEST_STEP = 8, 4  # hex digits of a shortened value: 8, more only to tell two apart
 
 
@@ -800,8 +800,10 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     """Full-factorial product of ``cfg.factors``; one default condition if none.
 
     A condition is named `key=value` for each factor, joined by commas, where `key` is the last
-    field of the factor's path and `value` is shortened if needed (`_value_texts`) so that the
-    name is a portable directory name; the full values are in `Condition.factor_values`.
+    field of the factor's path. Plain, short values whose `key=value` is a portable directory name
+    are written as `str(value)`; mappings, sets and unsafe or long values are shortened
+    (`_value_texts`). The full values are in `Condition.factor_values`, and `Condition.label` is the
+    name built from them.
     """
     if not cfg.factors:
         return [Condition("default", cfg, {})]
