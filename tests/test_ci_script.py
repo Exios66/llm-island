@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib.machinery
 import importlib.util
+import inspect
 import os
 import shutil
 import subprocess
@@ -96,17 +97,21 @@ _QUICK_READY = _QUICK + "\nready()\n"  # reports ready as its last statement, th
 
 _START_LIMIT_S = 60  # a child that is not ready by then is a failure to see, not a hang
 _GRACE_S = 10  # for children that exit on SIGINT: the wait ends when they have, so this is a cap
-_BUDGET_S = 600  # never reached in real time: `_Clock` moves past it once the children are ready
+_BUDGET_S = 0.3  # counted in `_Clock` time, which starts once the children are ready
 
 
 class _Clock:
-    """Stands in for `time` in scripts/ci: `monotonic` jumps past the budget once every child is
-    ready (and the finishing ones have exited), so the budget is spent only after the stand-ins
-    run their scripts. Records the real time of the jump in `fired_at`."""
+    """Stands in for `time` in scripts/ci. Its clock is frozen until every child is ready (and
+    the finishing ones have exited), then advances by exactly what `sleep` sleeps, so the budget
+    is spent only after the stand-ins run their scripts, and the reading at which a process is
+    interrupted is exact, whatever the load. `fired_at` is the real time the clock started;
+    `interrupted_at` the clock readings at which `_interrupt` was called."""
 
     def __init__(self, files, finishing):
         self.files, self.finishing = files, set(finishing)
-        self.started, self.fired_at, self.offset = time.monotonic(), None, 0.0
+        self.started, self.fired_at, self.now = time.monotonic(), None, 0.0
+        self.interrupted_at: list[float] = []
+        self.after = None  # real seconds from the clock's start to the return of the run
 
     def _ready(self):
         for i, path in enumerate(self.files):
@@ -116,45 +121,76 @@ class _Clock:
                 return False
         return True
 
-    def monotonic(self):
-        now = time.monotonic()
-        if self.fired_at is None and (self._ready() or now - self.started > _START_LIMIT_S):
-            self.fired_at, self.offset = now, 2 * _BUDGET_S
-        return now + self.offset
+    def _start_if_ready(self):
+        real = time.monotonic()
+        if self.fired_at is None and (self._ready() or real - self.started > _START_LIMIT_S):
+            self.fired_at = real
 
-    sleep = staticmethod(time.sleep)
+    def monotonic(self):
+        self._start_if_ready()
+        return self.now
+
+    def sleep(self, seconds):
+        time.sleep(seconds)  # looked up at call time, so patching `time.sleep` is seen
+        self._start_if_ready()
+        if self.fired_at is not None:
+            self.now += seconds
 
 
 def _run_staged(monkeypatch, tmp_path, scripts, finishing=(), grace_s=_GRACE_S):
     """`run_processes` over the stand-in `scripts` (indices in `finishing` end on their own).
-    Returns the result and the real seconds from the budget's end to the return."""
+    Returns the result and the `_Clock` of the run."""
     files = [tmp_path / f"ready-{i}" for i in range(len(scripts))]
     cmds = [[sys.executable, "-c", _PRELUDE + code, str(f)] for code, f in zip(scripts, files)]
     clock = _Clock(files, finishing)
+    real_interrupt = ci._interrupt
+
+    def interrupt(proc):
+        clock.interrupted_at.append(clock.now)
+        real_interrupt(proc)
+
     with monkeypatch.context() as m:
         m.setattr(ci, "time", clock)
+        m.setattr(ci, "_interrupt", interrupt)
         res = ci.run_processes(cmds, budget_s=_BUDGET_S, grace_s=grace_s)
-    return res, time.monotonic() - clock.fired_at
+    assert clock.fired_at is not None, f"every process ended before all were ready: {res}"
+    clock.after = time.monotonic() - clock.fired_at
+    return res, clock
 
 
 @pytest.mark.skipif(os.name != "posix", reason="SIGINT and process groups are POSIX")
 def test_processes_past_the_budget_are_stopped_with_their_output_kept(monkeypatch, tmp_path, capsys):
-    res, _ = _run_staged(monkeypatch, tmp_path, [_HANGS, _QUICK_READY], finishing=[1])
+    res, clock = _run_staged(monkeypatch, tmp_path, [_HANGS, _QUICK_READY], finishing=[1])
     assert res["stopped"] == [1]
     assert res["codes"] == [2, 0]
     assert "tests/test_a.py::test_hangs" in res["outputs"][0]
     assert ci._slowest(res["outputs"])[0] == "4.05s call     tests/test_a.py::test_hangs"
     streamed = capsys.readouterr().out
     assert "[1] collected" in streamed and "[2] 0.20s setup" in streamed
+    # The stop comes at the budget: not before it, and within one poll of it (not, say, 1.5x).
+    (at,) = clock.interrupted_at
+    assert _BUDGET_S - 1e-9 <= at <= _BUDGET_S + ci._POLL_S + 0.01
 
 
 @pytest.mark.skipif(os.name != "posix", reason="SIGINT and process groups are POSIX")
 def test_a_process_that_ignores_sigint_is_killed_after_the_grace_period(monkeypatch, tmp_path):
-    res, after = _run_staged(monkeypatch, tmp_path, [_IGNORES_SIGINT, _QUICK_READY], finishing=[1], grace_s=0.5)
+    res, clock = _run_staged(monkeypatch, tmp_path, [_IGNORES_SIGINT, _QUICK_READY], finishing=[1], grace_s=0.5)
     assert res["stopped"] == [1]
     assert res["codes"][0] < 0 and res["codes"][1] == 0  # killed by a signal; the quick one untouched
     assert res["outputs"][0] == "collected\n"
-    assert after < 30  # not the 60 s the child would sleep
+    assert clock.after < 30  # not the 60 s the child would sleep
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGINT and process groups are POSIX")
+def test_exiting_ignoring_and_finished_processes_are_told_apart_in_one_run(monkeypatch, tmp_path):
+    """One child exits on SIGINT inside the grace period while another ignores it and is killed
+    at its end, and a third has finished before the budget."""
+    res, _ = _run_staged(monkeypatch, tmp_path, [_HANGS, _IGNORES_SIGINT, _QUICK_READY], finishing=[2], grace_s=3)
+    assert res["stopped"] == [1, 2]
+    assert res["codes"][0] == 2 and res["codes"][1] < 0 and res["codes"][2] == 0
+    assert "tests/test_a.py::test_hangs" in res["outputs"][0]
+    assert res["outputs"][1] == "collected\n"
+    assert res["seconds"][0] < res["seconds"][1]  # the exiting one was seen to exit, not killed with the rest
 
 
 # A pytest stand-in with a worker: it starts a `sleep 60` grandchild (which shares its output
@@ -195,16 +231,23 @@ _needs_proc = pytest.mark.skipif(not Path("/proc/self/stat").exists() or shutil.
                                  reason="reads /proc and runs sleep")  # fmt: skip
 
 # The reader must not wait on the grandchild's pipe: after the budget the run takes well under
-# the grace period plus the reader's join (`_GRACE_S + 1`), which is what a blocked reader costs,
-# and far under the grandchild's 60 s.
-_READER_FREE_S = _GRACE_S - 2
+# what a blocked reader costs, the join of the readers (`grace_s + 1`, see the test below), and
+# far under the grandchild's 60 s.
+_JOIN_S = _GRACE_S + 1
+_READER_FREE_S = _JOIN_S - 3
+
+
+def test_the_reader_bound_matches_the_readers_join_in_run_processes():
+    source = inspect.getsource(ci.run_processes)
+    assert "r.join(timeout=grace_s + 1)" in source  # _JOIN_S; a join of 0 would also lose output
+    assert _READER_FREE_S < _JOIN_S - 1 and _READER_FREE_S > _BUDGET_S + 1
 
 
 @_needs_proc
 def test_stopping_a_process_also_stops_its_children(monkeypatch, tmp_path):
-    res, after = _run_staged(monkeypatch, tmp_path, [_LEAVES_A_GRANDCHILD])
+    res, clock = _run_staged(monkeypatch, tmp_path, [_LEAVES_A_GRANDCHILD])
     assert res["stopped"] == [1] and res["codes"] == [2]
-    assert after < _READER_FREE_S  # the reader did not wait on the grandchild's pipe
+    assert clock.after < _READER_FREE_S  # the reader did not wait on the grandchild's pipe
     assert _gone(_worker_pid(res["outputs"][0]))
 
 
@@ -212,9 +255,9 @@ def test_stopping_a_process_also_stops_its_children(monkeypatch, tmp_path):
 def test_without_waitid_the_stop_path_still_reaps_the_group(monkeypatch, tmp_path):
     """macOS has no os.waitid: exits are seen with poll(), and the group is still killed."""
     monkeypatch.delattr(ci.os, "waitid", raising=False)
-    res, after = _run_staged(monkeypatch, tmp_path, [_LEAVES_A_GRANDCHILD, _QUICK_READY], finishing=[1])
+    res, clock = _run_staged(monkeypatch, tmp_path, [_LEAVES_A_GRANDCHILD, _QUICK_READY], finishing=[1])
     assert res["stopped"] == [1] and res["codes"] == [2, 0]
-    assert after < _READER_FREE_S
+    assert clock.after < _READER_FREE_S
     monkeypatch.undo()
     assert _gone(_worker_pid(res["outputs"][0]))
 
