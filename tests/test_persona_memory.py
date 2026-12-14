@@ -68,7 +68,7 @@ def test_the_viewer_and_the_runners_import_without_scipy():
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False)
     assert out.returncode == 0, out.stderr
-    where, loaded = out.stdout.splitlines()
+    where, loaded = out.stdout.splitlines()[-2:]  # the last two lines are ours
     assert Path(where).resolve() == Path(llm_island.__file__).resolve()
     assert loaded == "[]"
 
