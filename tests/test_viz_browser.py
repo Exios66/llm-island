@@ -897,9 +897,22 @@ PEOPLE_CHECK = """
 HOUSEHOLD_COLOURS = [0xD9483B, 0x2F7FD6, 0x3AA55D, 0xE39B2D, 0x8E5BD1, 0x1FB3B3, 0xD6589F, 0x7A8F2A, 0xA4642F, 0x4A5BD6, 0xC9B324, 0x2E8F77]
 
 
+def _full_tier_test_selected(request: pytest.FixtureRequest, fixture: str) -> bool:
+    """Whether this session runs a test that uses `fixture` and is not in the smoke subset (a test
+    deep and --browser-full run, or one picked by hand); never in the fast tier's smoke run."""
+    return any(fixture in getattr(item, "fixturenames", ()) and item.get_closest_marker("browser_smoke") is None
+               for item in request.session.items)  # fmt: skip
+
+
 @pytest.fixture(scope="module")
-def agents_page(viz_town_run, tmp_path_factory):
-    """One Chromium launch on the reference town for the agent, slot, sky and playback checks."""
+def agents_page(viz_town_run, tmp_path_factory, request):
+    """One Chromium launch on the reference town for the agent, slot, sky and playback checks.
+
+    The scene checks that only full-tier tests read (the cloud sweep, the water, the buildings at
+    night, the scenery at High and the people: about 2.9 s of the page on 2 cores) come after
+    every step a smoke test reads, in the same launch, and run only when a selected test needs
+    them (Task H4): the smoke run (scripts/ci fast) skips them, and the steps before them see the
+    same page either way."""
     tmp = tmp_path_factory.mktemp("agents")
     html = write_html(viz_town_run, tmp / "town.html")
     digest = _digest(html)
@@ -941,12 +954,14 @@ def agents_page(viz_town_run, tmp_path_factory):
                          " (_, a) => VIZ.agentPositionAt(a, i, 1))))")),
         ("toward", _eval(TOWARD_CHECK)),
         ("sky", _eval(ANIMATED_SKY_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
-        ("clouds_near", _eval(CLOUDS_NEAR_CHECK.replace("__NOON__", str(noon)))),
-        ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
-        ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
-        ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
-        ("people", _eval(PEOPLE_CHECK)),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
+        *([
+            ("clouds_near", _eval(CLOUDS_NEAR_CHECK.replace("__NOON__", str(noon)))),
+            ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
+            ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
+            ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
+            ("people", _eval(PEOPLE_CHECK)),
+        ] if _full_tier_test_selected(request, "agents_page") else []),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "t_move": t_move, "first": first, "mixed": mixed, "night": night,
             "noon": noon, "ticks": {int(k): v for k, v in json.loads(r["ticks"]).items()}}
