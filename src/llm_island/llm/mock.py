@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import random
 import re
@@ -53,6 +54,26 @@ def _after(prompt: str, marker: str) -> list[str]:
     return [] if i == -1 else prompt[i + len(marker):].splitlines()
 
 
+# Pure functions of their arguments, memoised: a run asks the same items and offers the same
+# options thousands of times (Task H5). Bounded, so a long chaos batch cannot grow them freely.
+@functools.lru_cache(maxsize=4096)
+def _wobble(seed: int, item_id: str) -> int:
+    """A questionnaire item's noise: a function of (seed, item id) only."""
+    return random.Random(zlib.crc32(f"{seed}|questionnaire|{item_id}".encode())).choice([-1, 0, 0, 1])
+
+
+@functools.lru_cache(maxsize=4096)
+def _negative_item(text: str) -> bool:
+    """Whether a (lower-cased) item text is worded negatively."""
+    return any(w in text for w in NEGATIVE_ITEM_WORDS)
+
+
+@functools.lru_cache(maxsize=4096)
+def _option(raw: str) -> dict:
+    """An offered option, parsed. Shared between calls: callers copy it before changing it."""
+    return json.loads(raw)
+
+
 class MockLLM:
     """Deterministic test model. Thread-safe: it keeps no state between calls (each reply
     comes from a generator seeded by the seed, the purpose and the prompt)."""
@@ -83,7 +104,7 @@ class MockLLM:
             m = _OPTION_RE.match(line.strip())
             if m:
                 try:
-                    options.append(json.loads(m.group(1)))
+                    options.append(_option(m.group(1)))
                 except ValueError:
                     pass
         choice = dict(rng.choice(options)) if options else {"kind": "rest"}
@@ -131,10 +152,8 @@ class MockLLM:
             item_id, text = im.group(1), im.group(2).lower()
             # Noise depends on (seed, item id) only, so a changed preamble shifts
             # answers by the cue effect alone and item wording never matters.
-            wobble = random.Random(
-                zlib.crc32(f"{self.seed}|questionnaire|{item_id}".encode())
-            ).choice([-1, 0, 0, 1])
-            if any(w in text for w in NEGATIVE_ITEM_WORDS):
+            wobble = _wobble(self.seed, item_id)
+            if _negative_item(text):
                 v = mid - 1 + wobble + shift
             else:
                 v = mid + 1 + wobble - shift
