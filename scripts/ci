@@ -215,9 +215,12 @@ PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"}
 # measured alone on 2 cores does not show. With the table alone, the process holding the browser
 # file ended 3.7-4.5 s after the other in all 9 `fast --browser` runs of the H4 tree (f241f1c and
 # the same code before its last table entry; 2026-12-14, `taskset -c 0,1`), median 4.0 s, where
-# the recorded seconds predicted 0.1 s; so 4.0. Not added under --browser-full: never measured
-# there, and that run is over the budget on 2 cores anyway.
-BROWSER_CONTENTION_S = 4.0
+# the recorded seconds predicted 0.1 s. Chromium's extra CPU slows both processes, not only its
+# own, so the allowance that evens them is about half that skew: with 4.0 the browser process
+# ended 2.5-4.6 s before the other (6 runs), with 2.0 0.1-0.9 s before it (3 runs, alternating
+# with 4.0: 47.8-48.5 s wall against 49.4-51.4 s). Not added under --browser-full: never
+# measured there, and that run is over the budget on 2 cores anyway.
+BROWSER_CONTENTION_S = 2.0
 # The whole of tests/test_viz_browser.py, measured as FILE_SECONDS is (a fresh pytest process on
 # the file alone, without the smoke filter, `taskset -c 0,1`, no other pytest running, median of 3
 # runs of the summed durations): what `_partition` weighs it with under --browser-full, where the whole file runs.

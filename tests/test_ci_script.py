@@ -465,20 +465,21 @@ def test_partition_weighs_the_whole_browser_file_with_browser_full(monkeypatch):
 
 def test_partition_adds_the_browser_contention_allowance_to_the_smoke_subset(monkeypatch):
     """Chromium uses more than its process's core: the split weighs the browser smoke subset at
-    its measured seconds plus BROWSER_CONTENTION_S, 4.0 s, the median of how much later the browser
-    process ended in the H4 tree's fast --browser runs (3.7-4.5 s, 9 runs). The table itself stays
-    as measured; the whole file (--browser-full) gets no allowance."""
-    assert ci.BROWSER_CONTENTION_S == 4.0
+    its measured seconds plus BROWSER_CONTENTION_S, 2.0 s: half the median of how much later the
+    browser process ended in the H4 tree's fast --browser runs (3.7-4.5 s, 9 runs), since Chromium's
+    extra CPU slows both processes (4.0 overshot: the browser process then ended 2.5-4.6 s first).
+    The table itself stays as measured; the whole file (--browser-full) gets no allowance."""
+    assert ci.BROWSER_CONTENTION_S == 2.0
     browser = ci.VIZ_BROWSER_FILE
     files = [browser, "tests/test_a.py", "tests/test_b.py"]
-    monkeypatch.setattr(ci, "FILE_SECONDS", {browser: 7.0, "tests/test_a.py": 10.0, "tests/test_b.py": 6.0})
+    monkeypatch.setattr(ci, "FILE_SECONDS", {browser: 9.0, "tests/test_a.py": 10.0, "tests/test_b.py": 6.0})
     monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 20.0)
-    # smoke: 7 + 4 = 11 | 10 + 6 (without the allowance: 10 | 7 + 6)
+    # smoke: 9 + 2 = 11 | 10 + 6 (without the allowance: 10 | 9 + 6)
     assert ci._partition(files, 2) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
-    assert ci.FILE_SECONDS[browser] == 7.0  # the table is not changed
+    assert ci.FILE_SECONDS[browser] == 9.0  # the table is not changed
     # whole file: 20 + 0 | 10 + 6, the same as without the allowance
     assert ci._partition(files, 2, full=True) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
-    monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 9.0)  # 10 | 9 + 6; with 4 more it would be 13 | 10 + 6
+    monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 9.0)  # 10 | 9 + 6; with 2 more it would be 11 | 10 + 6
     assert ci._partition(files, 2, full=True) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
     monkeypatch.setattr(ci, "BROWSER_CONTENTION_S", 0.0)
     assert ci._partition(files, 2) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
