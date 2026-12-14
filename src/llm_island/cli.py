@@ -147,6 +147,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
     """Run every (condition, seed) of an experiment CONFIG."""
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS
     from llm_island.sim.runner import (
+        call_log_note,
         estimate_calls,
         plan_runs,
         run_experiment,
@@ -186,6 +187,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
                 estimates[c.name] = estimate_calls(one, out_dir=out)
             estimates["experiment"] = estimate_calls(cfg, out_dir=out, seeds=list(seeds) or None,
                                                      conditions=list(conditions) or None, runs=runs)  # fmt: skip
+            click.echo(call_log_note(estimates, bool(cfg.factors)), err=True)
             click.echo(json.dumps(estimates, indent=2, sort_keys=True))
             return
         with _sigterm_interrupts():

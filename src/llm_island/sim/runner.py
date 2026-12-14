@@ -616,6 +616,39 @@ def run_experiment(
 
 # --- cost estimate ------------------------------------------------------------------------
 
+# Bytes of llm_calls.jsonl per simulation call that `estimate_calls` counts, measured on the
+# mock backend: 1.6 to 2.0 KB on the 20-agent, 12-day examples, 2.5 KB on an 80-agent, 20-day
+# ESA run (313 MB for 123,840 estimated calls). A logged call averages 2.4 to 4.6 KB (prompts
+# grow with the town), but the estimate counts more calls than a run makes. Real models write
+# longer replies, so their logs are bigger.
+CALL_LOG_BYTES_PER_CALL = 2500
+
+
+def approx_size(n: int) -> str:
+    """`n` bytes for a reader: two significant figures below 10 of a unit, whole units above
+    (decimal KB, MB, GB)."""
+    if n == 0:
+        return "0 KB"
+    unit, scale = next(((u, k) for u, k in (("GB", 10**9), ("MB", 10**6)) if n >= k), ("KB", 10**3))
+    v = n / scale
+    return f"{v:.1f} {unit}" if v < 10 else f"{v:.0f} {unit}"
+
+
+def call_log_note(estimates: dict[str, dict[str, int]], factors: bool) -> str:
+    """The approximate size of llm_calls.jsonl per run of each condition with runs, and in
+    total, from `run --dry-run`'s `estimates` (`estimate_calls` per condition, plus key
+    "experiment"); persona calls are logged elsewhere. `factors`: name the conditions."""
+    def size(e: dict[str, int], runs: int = 1) -> str:
+        return approx_size((e["total"] - e["personas"]) * CALL_LOG_BYTES_PER_CALL // runs)
+
+    per_run = [f"{size(e, e['runs'])} per run" + (f" for {name}" if factors else "")
+               for name, e in estimates.items() if name != "experiment" and e["runs"]]
+    lead = f"{', '.join(per_run)}; " if per_run else ""
+    total = estimates["experiment"]
+    return (f"note: llm_calls.jsonl will take about {lead}{size(total)} in total for {total['runs']} run(s) "
+            f"(approximate: {CALL_LOG_BYTES_PER_CALL / 1000:g} KB per estimated call, measured on the mock "
+            "backend; real models' longer replies make it bigger)")
+
 
 def _estimate_run(cfg: ExperimentConfig) -> dict[str, int]:
     n = cfg.population.size

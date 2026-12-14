@@ -169,7 +169,7 @@ def test_dry_run_prints_estimate_no_files(tmp_path):
     out = tmp_path / "runs"
     r = CliRunner().invoke(main, ["run", str(CONFIGS / "paper_job_loss.yaml"), "--out", str(out), "--dry-run"])
     assert r.exit_code == 0, r.output
-    est = json.loads(r.output)
+    est = json.loads(r.stdout)
     conds = {"logic=minimal", "logic=rational", "logic=esa"}
     assert set(est) == conds | {"experiment"}
     assert est["logic=esa"]["total"] > est["logic=minimal"]["total"] > 0
@@ -186,10 +186,10 @@ def test_dry_run_experiment_estimate_counts_a_shared_cache_file_per_run(tmp_path
     path = tmp_path / "exp.yaml"
     path.write_text(yaml.safe_dump(smoke_dict))
     args = ["run", str(path), "--out", str(tmp_path / "runs"), "--dry-run"]
-    est = json.loads(CliRunner().invoke(main, args).output)
+    est = json.loads(CliRunner().invoke(main, args).stdout)
     assert est["size=4"]["personas"] == 2 * 4 and est["size=8"]["personas"] == 2 * 8
     assert est["experiment"]["personas"] == 2 * 2 * (4 + 8) and est["experiment"]["runs"] == 4
-    sel = json.loads(CliRunner().invoke(main, args + ["--condition", "size=8", "--seed", "3"]).output)
+    sel = json.loads(CliRunner().invoke(main, args + ["--condition", "size=8", "--seed", "3"]).stdout)
     assert set(sel) == {"size=8", "experiment"} and sel["experiment"]["runs"] == 1
     assert sel["experiment"]["personas"] == 2 * 8
 
@@ -655,7 +655,8 @@ def test_run_condition_takes_the_old_readable_name_or_the_directory_name(tmp_pat
     assert r.exit_code == 0, r.output
     assert set(json.loads(r.stdout)) == {"model=79721fc1", "experiment"}
     assert json.loads(r.stdout)["experiment"]["runs"] == 1
-    assert r.stderr == "  model=79721fc1 -> model=llama3.1:8b\n"  # the JSON on stdout stays parseable
+    shortened, note = r.stderr.splitlines()  # the JSON on stdout stays parseable
+    assert shortened == "  model=79721fc1 -> model=llama3.1:8b" and note.startswith("note: llm_calls.jsonl")
 
 
 def test_run_unknown_condition_lists_the_shortened_values(tmp_path, smoke_dict):
@@ -1164,6 +1165,8 @@ def test_skip_completed_builds_no_client_when_every_run_is_skipped(tmp_path, no_
 
 
 def test_dry_run_skip_completed_estimates_only_the_runs_that_would_execute(tmp_path):
+    from llm_island.sim.runner import call_log_note
+
     cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
     del cfg["models"]["local"]
     cfg["seeds"] = [1, 2]
@@ -1182,7 +1185,9 @@ def test_dry_run_skip_completed_estimates_only_the_runs_that_would_execute(tmp_p
     assert r.stderr == (f"skipped (completed): {exp / 'days=1' / 'seed_1'}\n"
                         f"skipped (completed): {exp / 'days=1' / 'seed_2'}\n"
                         f"skipped (completed): {exp / 'days=2' / 'seed_1'}\n"
-                        "skipped 3 completed run(s)\n")  # fmt: skip
+                        "skipped 3 completed run(s)\n"
+                        f"{call_log_note(est, True)}\n")  # fmt: skip
+    assert "per run for days=2; " in r.stderr and "for days=1" not in r.stderr  # it ran none
     assert est["days=1"]["runs"] == est["days=1"]["total"] == 0
     assert est["days=2"]["runs"] == 1 and est["experiment"]["runs"] == 1
     per_run = {k: v // 2 for k, v in full["days=2"].items() if k not in ("personas", "total")}
@@ -1367,7 +1372,8 @@ def test_dry_run_prints_warnings_once_and_its_json_unchanged(tmp_path):
     expected = {"default": estimate_calls(cfg, out_dir=out), "experiment": estimate_calls(cfg, out_dir=out)}
     assert r.stdout == json.dumps(expected, indent=2, sort_keys=True) + "\n"
     warnings = _warning_lines(path)
-    assert r.stderr == warnings
+    assert r.stderr.startswith(warnings) and r.stderr.count("warning: ") == 2
+    assert r.stderr[len(warnings):].startswith("note: llm_calls.jsonl will take about ")
     assert not out.exists()
 
 
@@ -1378,3 +1384,31 @@ def test_run_warns_only_about_the_selected_conditions(tmp_path):
     assert [x for x in r.stderr.splitlines() if x.startswith("warning: ")] == [
         ("warning: measurement.individual.swls: pre_post, but there is no shock, so there is no pre "
          "measurement: it is measured once, at the end of the last day (day 2) (condition days=2)")]
+
+
+def test_approx_size():
+    from llm_island.sim.runner import approx_size
+
+    assert [approx_size(n) for n in (0, 2_500, 81_000, 4_140_000, 313_310_541, 1_234_000_000)] == [
+        "0 KB", "2.5 KB", "81 KB", "4.1 MB", "313 MB", "1.2 GB"]
+
+
+def test_dry_run_estimates_the_size_of_llm_calls_jsonl_from_the_calls(tmp_path, smoke_dict):
+    from llm_island.sim.runner import CALL_LOG_BYTES_PER_CALL, approx_size
+
+    smoke_dict["seeds"] = [1, 2]
+    smoke_dict["factors"] = {"population.size": [4, 8]}
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    r = _run(path, "--out", tmp_path / "runs", "--dry-run")
+    assert r.exit_code == 0, r.output
+    est = json.loads(r.stdout)
+    calls = {k: e["total"] - e["personas"] for k, e in est.items()}  # persona calls have their own log
+    assert calls["size=8"] > 1.5 * calls["size=4"] > 0
+    per_run = {k: approx_size(calls[k] * CALL_LOG_BYTES_PER_CALL // est[k]["runs"]) for k in ("size=4", "size=8")}
+    total = approx_size(calls["experiment"] * CALL_LOG_BYTES_PER_CALL)
+    assert per_run["size=8"] != per_run["size=4"]
+    assert r.stderr == (f"note: llm_calls.jsonl will take about {per_run['size=4']} per run for size=4, "
+                        f"{per_run['size=8']} per run for size=8; {total} in total for 4 run(s) (approximate: "
+                        "2.5 KB per estimated call, measured on the mock backend; real models' longer "
+                        "replies make it bigger)\n")  # fmt: skip
