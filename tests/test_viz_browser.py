@@ -756,6 +756,25 @@ SCENERY_CHECK = """
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
 
+# Always run, smoke run included (Task H4): the page at High, the only level that shows everything
+# (shadows from a 2048 map, scatter, clouds, smoke), drawn for two frames, then back at the level
+# before and drawn again, with one call each into the clouds, water, night lights and people. It
+# reads little: the point is that a throw or console error at High fails every smoke test of the
+# page (assert_clean), now that the scene checks that drew at High run only in the full tier.
+HIGH_FRAME_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const before = VIZ.quality(), w = VIZ.world;
+  VIZ.setQuality("high"); await frames();
+  const high = vizTest.look();
+  w.sky.objects.clouds.sync(w.camera.position);
+  const water = vizTest.water(), lights = vizTest.nightLights(), look = vizTest.appearance(0);
+  VIZ.setQuality(before); await frames();
+  return JSON.stringify({ before, high: [high.quality, high.shadows, high.scatterCount > 0], after: [VIZ.quality(), vizTest.look().shadows],
+                          water: water.count > 0, glows: lights.glows.length > 0, look: typeof look === "object" && look !== null });
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
 # Pause mid-walk at tick T (phase 0.2): the paused view is phase 1 (positions and, after a frame,
 # sprites at the tick's slots); the next play resumes at 0.2.
 PAUSE_MID_CHECK = """
@@ -886,9 +905,12 @@ def agents_page(viz_town_run, tmp_path_factory, request):
 
     The scene checks that only full-tier tests read (the cloud sweep, the water, the buildings at
     night, the scenery at High and the people: about 2.9 s of the page on 2 cores) come after
-    every step a smoke test reads, in the same launch, and run only when a selected test needs
-    them (Task H4): the smoke run (scripts/ci fast) skips them, and the steps before them see the
-    same page either way."""
+    every other step, in the same launch, and run only when a selected test needs them (Task H4):
+    deep and --browser-full run them and their assertions; the smoke run (scripts/ci fast) does
+    not. The smoke run still draws the page at High and back (high_frame, about 0.3 s), with one
+    call into the clouds, water, night lights and people, under every smoke test's assert_clean,
+    but it no longer checks what the scene checks assert. The steps before them see the same page
+    either way."""
     tmp = tmp_path_factory.mktemp("agents")
     html = write_html(viz_town_run, tmp / "town.html")
     digest = _digest(html)
@@ -933,13 +955,14 @@ def agents_page(viz_town_run, tmp_path_factory, request):
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
         ("scrub_sky", _eval(SKY_CHECK)),
         ("a11y", _eval(A11Y_CHECK)),
+        ("high_frame", _eval(HIGH_FRAME_CHECK)),
         *([
             ("clouds_near", _eval(CLOUDS_NEAR_CHECK.replace("__NOON__", str(noon)))),
             ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
             ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
             ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
             ("people", _eval(PEOPLE_CHECK)),
-        ] if _full_tier_test_selected(request, "agents_page") else []),
+        ] if _full_tier_test_selected(request, request.fixturename) else []),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "t_move": t_move, "first": first, "mixed": mixed, "night": night,
             "noon": noon, "ticks": {int(k): v for k, v in json.loads(r["ticks"]).items()}}
@@ -953,6 +976,9 @@ def test_agent_count(agents_page):
     assert r["ready"] is True
     assert r["counts"][0] == 12 == len(agents_page["digest"]["agents"])
     assert r["counts"][1] == len(agents_page["digest"]["ticks"])
+    # the page drew at High and came back to Low without a throw or console error (assert_clean)
+    assert json.loads(r["high_frame"]) == {"before": "low", "high": ["high", True, True], "after": ["low", False],
+                                           "water": True, "glows": True, "look": True}  # fmt: skip
 
 
 @needs_browser
