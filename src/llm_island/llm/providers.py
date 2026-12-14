@@ -52,6 +52,25 @@ def _with_backoff(fn, prompt: str, sleep=time.sleep):
             sleep(delays[attempt])
 
 
+class MissingAPIKeyError(RuntimeError):
+    """A profile names its key variable (`api_key_env`) but that variable is unset or empty."""
+
+
+def _named_key(name: str, profile: ModelProfile) -> str | None:
+    """The key from the profile's `api_key_env`, or None when the profile names no variable.
+
+    A named variable that is unset or blank raises MissingAPIKeyError: falling back to the
+    default variable or to the SDK's own credentials would bill another account."""
+    if not profile.api_key_env:
+        return None
+    key = os.environ.get(profile.api_key_env)
+    if not key or not key.strip():
+        raise MissingAPIKeyError(
+            f"model profile {name!r}: api_key_env names {profile.api_key_env}, which is "
+            f"{'unset' if key is None else 'empty'}; set it to the API key for this profile")
+    return key
+
+
 class AnthropicClient:
     def __init__(self, name: str, profile: ModelProfile):
         try:
@@ -60,7 +79,7 @@ class AnthropicClient:
             raise ImportError("The anthropic SDK is required: pip install 'llm-island[anthropic]'") from e
         self.name = name
         self.profile = profile
-        key = os.environ.get(profile.api_key_env or "ANTHROPIC_API_KEY")
+        key = _named_key(name, profile) or os.environ.get("ANTHROPIC_API_KEY")
         # Retries are ours (_with_backoff); the SDK's own would multiply them.
         self._client = (anthropic.Anthropic(api_key=key, max_retries=0) if key
                         else anthropic.Anthropic(max_retries=0))  # fmt: skip
@@ -95,7 +114,7 @@ class OpenAICompatibleClient:
             raise ImportError("The openai SDK is required: pip install 'llm-island[openai]'") from e
         self.name = name
         self.profile = profile
-        key = os.environ.get(profile.api_key_env or "OPENAI_API_KEY") or "EMPTY"
+        key = _named_key(name, profile) or os.environ.get("OPENAI_API_KEY") or "EMPTY"
         self._client = openai.OpenAI(base_url=profile.base_url, api_key=key, max_retries=0)
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):

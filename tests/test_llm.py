@@ -297,6 +297,74 @@ def test_sdk_retries_disabled(monkeypatch):
     assert seen["anthropic"]["max_retries"] == 0 and seen["openai"]["max_retries"] == 0
 
 
+def _fake_sdks(monkeypatch):
+    """Stand-in anthropic and openai modules that record the keyword arguments of each client."""
+    from types import SimpleNamespace
+
+    seen = {}
+    fake = SimpleNamespace(Anthropic=lambda **kw: seen.setdefault("anthropic", kw),
+                           OpenAI=lambda **kw: seen.setdefault("openai", kw))
+    monkeypatch.setitem(sys.modules, "anthropic", fake)
+    monkeypatch.setitem(sys.modules, "openai", fake)
+    return seen
+
+
+@pytest.mark.parametrize("backend", ["anthropic", "openai_compatible"])
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_api_key_env_unset_or_empty_is_refused_naming_the_variable(monkeypatch, backend, value):
+    """A profile that names its key variable never falls back to the SDK's default key (which
+    would bill another account) nor, for OpenAI-compatible servers, to the EMPTY placeholder."""
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    seen = _fake_sdks(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "personal-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "personal-key")
+    if value is None:
+        monkeypatch.delenv("TEAM_B_KEY", raising=False)
+    else:
+        monkeypatch.setenv("TEAM_B_KEY", value)
+    cls = providers.AnthropicClient if backend == "anthropic" else providers.OpenAICompatibleClient
+    with pytest.raises(providers.MissingAPIKeyError, match="TEAM_B_KEY") as e:
+        cls("team_b", ModelProfile(backend=backend, model="m", api_key_env="TEAM_B_KEY"))
+    assert "team_b" in str(e.value) and "personal-key" not in str(e.value)
+    assert seen == {}  # no SDK client was built
+
+
+def test_api_key_env_set_is_the_key_used(monkeypatch):
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    seen = _fake_sdks(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "personal-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "personal-key")
+    monkeypatch.setenv("TEAM_B_KEY", "team-key")
+    providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m", api_key_env="TEAM_B_KEY"))
+    providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m",
+                                                       api_key_env="TEAM_B_KEY"))  # fmt: skip
+    assert seen["anthropic"]["api_key"] == "team-key" and seen["openai"]["api_key"] == "team-key"
+
+
+def test_without_api_key_env_the_documented_defaults_stay(monkeypatch):
+    """No api_key_env: Anthropic reads ANTHROPIC_API_KEY, else leaves the key to the SDK (which
+    has other ways to authenticate); OpenAI-compatible reads OPENAI_API_KEY, else EMPTY."""
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    seen = _fake_sdks(monkeypatch)
+    providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m"))
+    providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m"))
+    assert "api_key" not in seen["anthropic"] and seen["openai"]["api_key"] == "EMPTY"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k1")
+    monkeypatch.setenv("OPENAI_API_KEY", "k2")
+    seen = _fake_sdks(monkeypatch)
+    providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m"))
+    providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m"))
+    assert seen["anthropic"]["api_key"] == "k1" and seen["openai"]["api_key"] == "k2"
+
+
 class Exploding:
     name = "boom"
 

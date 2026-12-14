@@ -65,8 +65,13 @@ llm-island run configs/paper_job_loss.yaml                 # everything
 ```
 
 Local models: declare a profile with `backend: openai_compatible` and a `base_url` (vLLM, Ollama,
-llama.cpp server, ...); see `configs/mixed_models.yaml`. The key is read from `api_key_env`
-(default `OPENAI_API_KEY`, or `EMPTY` for servers that ignore it).
+llama.cpp server, ...); see `configs/mixed_models.yaml`.
+
+API keys: a profile with `api_key_env: VAR` uses the key in `VAR`. If `VAR` is unset or empty,
+`personas` and `audit` stop with exit code 2 and a message naming `VAR`. They never fall back
+to another key, which could bill another account. Without `api_key_env`, an `openai_compatible`
+profile reads `OPENAI_API_KEY`, or sends `EMPTY` for servers that ignore the key. An `anthropic`
+profile reads `ANTHROPIC_API_KEY`, else the Anthropic SDK looks up credentials its own way.
 
 ## CLI
 
@@ -130,6 +135,7 @@ models:                          # named profiles
   local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
   instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
   # backend: anthropic | openai_compatible | mock | chaos (see Testing);  api_key_env optional
+  # (api_key_env: VAR names the key's variable; unset or empty VAR is an error, see Quickstart)
   # structured_max_tokens (optional): output limit for tone ratings, questionnaires and the audit;
   # default max(max_tokens, 1500) in a run and 4096 for the audit. Set it if your server's limit is lower.
 instrument_model: instruments    # profile for personas, tone rating, narration, questionnaires

@@ -289,3 +289,54 @@ def test_audit_builds_only_the_audit_profile(tmp_path, no_openai):
     r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
     assert r.exit_code == 0, r.output
     assert "composite:" in r.output
+
+
+# --- client setup errors: a missing SDK or key is exit 2 ---------------------------------
+
+
+@pytest.fixture
+def fake_anthropic(monkeypatch):
+    """A stand-in anthropic SDK whose client records how it was built (no network)."""
+    import sys
+    from types import SimpleNamespace
+
+    built = []
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **kw: built.append(kw)))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "personal-key")
+    monkeypatch.delenv("TEAM_B_KEY", raising=False)
+    return built
+
+
+def _keyenv_config(tmp_path) -> Path:
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["models"]["instruments"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+    path = tmp_path / "keyenv.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+def test_personas_api_key_env_unset_exit_2(tmp_path, fake_anthropic):
+    r = CliRunner().invoke(main, ["personas", str(_keyenv_config(tmp_path)), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 2, r.output
+    assert "TEAM_B_KEY" in r.output and r.output.startswith("error:")
+    assert fake_anthropic == []
+
+
+def test_audit_api_key_env_unset_exit_2_before_touching_old_logs(tmp_path, fake_anthropic):
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    resolved["models"]["team_b"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    (run_dir / "audit").mkdir()
+    old = run_dir / "audit" / "llm_calls.jsonl"
+    old.write_text('{"old": true}\n')
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--model", "team_b"])
+    assert r.exit_code == 2, r.output
+    assert "TEAM_B_KEY" in r.output
+    assert fake_anthropic == [] and old.read_text() == '{"old": true}\n'
+

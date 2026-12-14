@@ -8,7 +8,16 @@ from llm_island.chaos.model import ChaosLLM
 from llm_island.config import ChaosSettings, ExperimentConfig
 from llm_island.llm.base import CallLog, LLMClient
 from llm_island.llm.mock import MockLLM
-from llm_island.llm.providers import AnthropicClient, OpenAICompatibleClient
+from llm_island.llm.providers import (
+    AnthropicClient,
+    MissingAPIKeyError,
+    OpenAICompatibleClient,
+)
+
+# What building a client raises when the machine is not set up for a profile: its SDK is not
+# installed, or the key variable its `api_key_env` names is unset or empty. The CLI maps these
+# to exit code 2, before any run directory or log is touched.
+CLIENT_SETUP_ERRORS: tuple[type[Exception], ...] = (ImportError, MissingAPIKeyError)
 
 
 def build_client(cfg: ExperimentConfig, name: str, seed: int, call_log: CallLog) -> LLMClient:
