@@ -787,6 +787,24 @@ def test_fast_gives_each_process_its_own_basetemp(monkeypatch, cores):
     assert not any(t.parent.exists() for t in temps)  # removed after the run
 
 
+@pytest.mark.parametrize("cores", [1, 2])
+def test_fast_processes_remove_each_passed_tests_tmp_path(monkeypatch, pytestconfig, cores):
+    """Every pytest process deletes a passed test's tmp_path at its teardown (pytest's retention
+    policy "failed"), so the run directories the tests write are deleted by both processes as they
+    go, not all at the end (Task H4); a failed test's is kept. The option is one pytest knows."""
+    seen = []
+    monkeypatch.setattr(ci, "_cpus", lambda: cores)
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
+    monkeypatch.setattr(ci, "run_processes", _capture_run(seen))
+    assert ci.main(["fast"]) == 0
+    assert len(seen) == cores
+    for cmd in seen:
+        rest = cmd[3:]  # after `python -m pytest`
+        assert rest[rest.index("-o") + 1] == ci.TMP_RETENTION == "tmp_path_retention_policy=failed"
+    key, value = ci.TMP_RETENTION.split("=")
+    assert pytestconfig.getini(key) in {"all", "failed", "none"} and value == "failed"  # a known ini key
+
+
 def _tmp_roots(cmds):
     """The one directory that holds every `--basetemp` of the commands."""
     (root,) = {t.parent for cmd in cmds for t in _basetemps(cmd)}
