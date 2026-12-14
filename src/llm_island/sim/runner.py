@@ -301,10 +301,17 @@ def _end_run(logger: RunLogger, run_dir: Path, reason: str, done: int, error: st
     only that fails a `warning:` on stderr names the run and the result stands.
     While an exception is on its way out (`unwinding`: an interrupt, say), it keeps its run_end,
     and an error closing the logs or writing run_end goes with it as a note instead of replacing
-    it (`RunLogger.close_while_raising`). An interrupt while the logs close is the run's
-    interrupt: its run_end says so, and it is raised once logged.
+    it (`RunLogger.close_while_raising`). An interrupt while the data logs close is the run's
+    interrupt: its run_end says so (the exact interrupt text; an error the run had already failed
+    with becomes a note on the interrupt), and it is raised once run_end is logged and the logs
+    closed. Another BaseException there (SystemExit) ends the run as one from the run's body does,
+    reason "error" with no error text, and is raised the same way.
+
+    One window is left: a Ctrl-C while the final close of events.jsonl runs, with nothing else
+    unwinding, arrives after run_end is written, so run_end keeps its reason (completed, say)
+    while the interrupt reaches the caller (the CLI reports it).
     """
-    interrupted: KeyboardInterrupt | None = None  # while the logs closed, with nothing else unwinding
+    interrupted: BaseException | None = None  # raised while the logs closed, with nothing else unwinding
     try:
         logger.close_data_streams()
     except Exception as exc:  # noqa: BLE001 - the run's error, logged in its run_end
@@ -313,10 +320,15 @@ def _end_run(logger: RunLogger, run_dir: Path, reason: str, done: int, error: st
         else:
             failed = f"closing the run's logs failed: {type(exc).__name__}: {exc}"
             reason, error = "error", failed if error is None else f"{error}; {failed}"
-    except KeyboardInterrupt as exc:  # Ctrl-C (or Terminated) while closing: logged, then raised
+    except BaseException as exc:  # noqa: BLE001 - Ctrl-C, SIGTERM, SystemExit: logged, then raised
         if unwinding is None:
-            reason, error, unwinding = "interrupted", interrupt_error(exc), exc
-            interrupted = exc
+            if isinstance(exc, KeyboardInterrupt):
+                if error is not None:  # run_end keeps the exact interrupt text
+                    exc.add_note(f"the run had already failed: {error}")
+                reason, error = "interrupted", interrupt_error(exc)
+            else:  # as one leaving the run's body: reason error, no error text (none is known)
+                reason = "error"
+            unwinding = interrupted = exc
         # else the exception already unwinding goes on (an interrupt too, as a rule)
     end = {"type": "run_end", "reason": reason, "ticks_completed": done}
     if error is not None:

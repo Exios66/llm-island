@@ -948,6 +948,45 @@ def test_an_interrupt_while_the_data_logs_close_is_logged_as_the_runs_interrupt(
     assert not (tmp_path / "smoke" / "default" / "seed_2").exists()
 
 
+def test_an_interrupt_while_the_data_logs_close_keeps_the_runs_earlier_error_as_a_note(smoke_dict, tmp_path,
+                                                                                      monkeypatch):
+    """run_end's error stays the exact interrupt text (the chaos outcome invariant reads it); the
+    error the run had already failed with goes with the interrupt as a note."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    _failing_clients(monkeypatch, fail_seeds={1})
+    loggers = []
+    _stream_fails_to_close(monkeypatch, "tone", loggers, exc=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    assert info.value.run_dir == run_dir
+    assert info.value.__notes__ == ["the run had already failed: RuntimeError: provider exploded"]
+    end = events_of(run_dir)[-1]
+    assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGINT)"
+    assert len(loggers) == 1 and _all_closed(loggers)
+
+
+def test_another_base_exception_while_the_data_logs_close_still_logs_run_end_then_is_raised(smoke_dict, tmp_path,
+                                                                                          monkeypatch):
+    """A SystemExit while the logs close ends the run as one in the run's body does (reason error,
+    the error unknown to the run: none logged), run_end is written and every log closed, then the
+    SystemExit goes on and no further run starts."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    loggers = []
+    _stream_fails_to_close(monkeypatch, "tone", loggers, exc=SystemExit(3))
+    with pytest.raises(SystemExit) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    assert info.value.code == 3
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    assert events_of(run_dir)[-1] == {"type": "run_end", "reason": "error", "ticks_completed": 8}
+    assert run_end(run_dir) == events_of(run_dir)[-1]
+    assert len(loggers) == 1 and _all_closed(loggers)
+    assert not (tmp_path / "smoke" / "default" / "seed_2").exists()
+
+
 def test_an_error_writing_run_end_while_an_interrupt_unwinds_does_not_replace_it(smoke_dict, tmp_path, monkeypatch):
     smoke_dict["days"] = 1
     smoke_dict["shocks"] = []
