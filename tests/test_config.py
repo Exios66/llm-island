@@ -401,25 +401,37 @@ FREE = "shocks[0].params.quantity"  # free-form until the shocks are dry-applied
 NORMS = "structure.groups[0].norms"  # a free-text field
 
 
-@pytest.mark.parametrize("factors, name", [
-    ({"days": [2, 2]}, "days=2"),
-    ({"logic": ["minimal", "esa", "minimal"]}, "logic=minimal"),
-    ({"days": [2, "2"]}, "days=2"),  # different values that print alike
-    ({FREE: [{"a": 1, "b": 2}, {"b": 2, "a": 1}]}, None),  # equal mappings, shortened alike
+@pytest.mark.parametrize("factors, name, values", [
+    ({"days": [2, 2]}, "days=2", "{'days': 2} and {'days': 2}"),
+    ({"logic": ["minimal", "esa", "minimal"]}, "logic=minimal",
+     "{'logic': 'minimal'} and {'logic': 'minimal'}"),
+    ({"days": [2, "2"]}, "days=2", "{'days': 2} and {'days': '2'}"),  # different values that print alike
+    ({FREE: [{"a": 1, "b": 2}, {"b": 2, "a": 1}]}, None,  # equal mappings, shortened alike
+     "{'shocks[0].params.quantity': {'a': 1, 'b': 2}} and {'shocks[0].params.quantity': {'b': 2, 'a': 1}}"),
+    # A ',' or '=' in a value reads as part of another factor's: both are quantity=1,resource=2,resource=3
+    ({FREE: ["1,resource=2", "1"], "shocks[0].params.resource": ["3", "2,resource=3"]},
+     "quantity=1,resource=2,resource=3",
+     ("{'shocks[0].params.quantity': '1,resource=2', 'shocks[0].params.resource': '3'} and "
+      "{'shocks[0].params.quantity': '1', 'shocks[0].params.resource': '2,resource=3'}")),
 ])
-def test_repeated_condition_names_are_config_errors(smoke_dict, factors, name):
+def test_repeated_condition_names_are_config_errors_that_show_the_values(smoke_dict, factors, name, values):
     # Both conditions would run into one directory, the second overwriting the first.
     smoke_dict["factors"] = factors
-    shown = re.escape(repr([name])) if name else r"\['quantity=[0-9a-f]{8}'\]"
-    with pytest.raises(ConfigError, match=rf"^factors: condition name\(s\) {shown} given more than once"):
+    shown = re.escape(repr(name)) if name else r"'quantity=[0-9a-f]{8}'"
+    with pytest.raises(ConfigError) as e:
         expand_conditions(build(smoke_dict))
+    assert re.match(rf"^factors: condition name {shown} is given twice, by factor values ", str(e.value))
+    assert values in str(e.value)
+    assert "a value with ',' or '=' reads as part of another factor's" in str(e.value)
+    assert str(e.value).endswith("remove the repeat or change one of the values")
 
 
 def test_condition_names_differing_only_in_case_are_config_errors(smoke_dict):
     # macOS and Windows treat them as one directory by default.
     smoke_dict["factors"] = {FREE: ["Calm", "calm"]}
-    with pytest.raises(ConfigError, match=r"^factors: condition names 'quantity=Calm' and 'quantity=calm' "
-                                          r"differ only in letter case"):
+    with pytest.raises(ConfigError, match=r"^factors: condition names 'quantity=Calm' and 'quantity=calm', "
+                                          r"from factor values .*'Calm'.*'calm'.*, differ only in letter case.*; "
+                                          r"rename or change one of the values$"):
         expand_conditions(build(smoke_dict))
 
 

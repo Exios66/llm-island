@@ -733,21 +733,30 @@ def _folded(name: str) -> str:
     return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
-def _check_names(names: list[str]) -> None:
+def _clipped(text: str, most: int = 160) -> str:
+    return text if len(text) <= most else f"{text[:most]}... ({len(text)} characters)"
+
+
+def _check_names(named: list[tuple[str, dict[str, Any]]]) -> None:
     """Every condition is its own directory: no name twice (letter case and Unicode
-    normalization aside, see `_folded`), none too long."""
-    repeated = _repeated(names)
-    if repeated:
-        raise ConfigError(f"factors: condition name(s) {repeated} given more than once (a factor repeats a "
-                          "value, or two values print alike); each condition is one directory")
-    folded: dict[str, str] = {}
-    for name in names:
-        other = folded.setdefault(_folded(name), name)
-        if other != name:
-            raise ConfigError(f"factors: condition names {other!r} and {name!r} differ only in letter case "
-                              "or Unicode normalization, so macOS and Windows may write them to one "
-                              "directory")
-    for name in names:
+    normalization aside, see `_folded`), none too long. `named` holds each condition's name and
+    factor values (keyed as the config gives the factors), which the errors show."""
+    seen: dict[str, tuple[str, dict[str, Any]]] = {}
+    for name, values in named:
+        other, other_values = seen.setdefault(_folded(name), (name, values))
+        if other_values is values:
+            continue
+        both = f"{_clipped(repr(other_values))} and {_clipped(repr(values))}"
+        if other == name:
+            raise ConfigError(
+                f"factors: condition name {name!r} is given twice, by factor values {both} (each condition "
+                "is one directory): a factor repeats a value, two values print alike, or a value with ',' "
+                "or '=' reads as part of another factor's; remove the repeat or change one of the values")
+        raise ConfigError(
+            f"factors: condition names {other!r} and {name!r}, from factor values {both}, differ only in "
+            "letter case or Unicode normalization, so macOS and Windows may write them to one directory; "
+            "rename or change one of the values")
+    for name, _ in named:
         if len(name.encode()) > MAX_NAME_BYTES:
             raise ConfigError(f"factors: condition name {_shown(name)} is longer than {MAX_NAME_BYTES} bytes, "
                               "too long for a directory name; use fewer factors or shorter values")
@@ -779,7 +788,7 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     parts = [[f"{parsed[p][-1][0]}={t}" for t in _value_texts(given[p], parsed[p][-1][0], vals)]
              for p, vals in paths.items()]
     combos = list(zip(itertools.product(*paths.values()), itertools.product(*parts)))
-    _check_names([",".join(named) for _, named in combos])
+    _check_names([(",".join(named), {given[p]: v for p, v in zip(paths, combo)}) for combo, named in combos])
     conditions = []
     for combo, named in combos:
         data = copy.deepcopy(base)
