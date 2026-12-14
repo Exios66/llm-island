@@ -192,7 +192,7 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 # some entries to a slower box's figures reshuffles the split (Task 9: fast --browser 60.8-65.2 s,
 # with both multi-process chaos files in one process).
 # One exception: the browser file's smoke entry was re-measured alone after H4's review round added
-# the agents page's High frame and the sky check's re-scrub (about 0.5 s): 9.53, 9.98, 9.52 s, so
+# the agents page's High frame and the sky check's re-scrub (about 0.6 s): 9.53, 9.98, 9.52 s, so
 # 9.5 (the whole file then: 58.4, 57.1, 57.8 s, inside the box's drift of the 59.0 below, kept).
 FILE_SECONDS = {
     "tests/test_chaos_runner.py": 13.1, "tests/test_cli.py": 9.5, "tests/test_viz_browser.py": 9.5,
