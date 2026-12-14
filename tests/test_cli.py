@@ -1190,3 +1190,111 @@ def test_dry_run_skip_completed_estimates_only_the_runs_that_would_execute(tmp_p
     assert _snapshot(out) == before  # a dry run writes nothing
     plain = json.loads(_run(path, "--out", out, "--dry-run").stdout)
     assert plain == full  # without the flag, the estimate is as before
+
+
+# --- one notion of "the same config": --skip-completed and analyze's config_sha ----------------
+
+
+def _analyze_stderr(exp: Path) -> str:
+    r = CliRunner().invoke(main, ["analyze", str(exp)])
+    assert r.exit_code == 0, r.output
+    return r.stderr
+
+
+def _shas(exp: Path) -> list[str]:
+    import csv
+
+    with (exp / "summary.csv").open() as fh:
+        return [row["config_sha"] for row in csv.DictReader(fh)]
+
+
+def test_analyze_does_not_call_runs_kept_after_a_runtime_only_change_stale(tmp_path):
+    """Reviewer's repro 1: seed_2 resumed with runtime.concurrency 2 (seed_1 kept by
+    --skip-completed): one config for analyze too, as for the skip check."""
+    out = tmp_path / "runs"
+    assert _run(_two_seed_config(tmp_path), "--out", out, "--seed", "1").exit_code == 0
+    r = _run(_two_seed_config(tmp_path, runtime={"concurrency": 2, "retry": {"attempts": 3}}), "--out", out,
+             "--skip-completed")
+    assert r.exit_code == 0 and r.stderr == "skipped 1 completed run(s)\n", r.output
+    assert _analyze_stderr(out / "t") == ""
+    first, second = _shas(out / "t")
+    assert first == second and re.fullmatch(r"[0-9a-f]{12}", first)
+
+
+def test_analyze_does_not_call_a_run_saved_before_runtime_retry_stale(tmp_path):
+    """Reviewer's repro 2: seed_1's config.resolved.yaml was written before runtime.retry
+    existed; it is read with today's defaults, so it is the same config as seed_2's."""
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, _ = _run_dirs(out)
+    saved = yaml.safe_load((done / "config.resolved.yaml").read_text())
+    del saved["runtime"]["retry"]
+    (done / "config.resolved.yaml").write_text(yaml.safe_dump(saved, sort_keys=True))
+    assert _analyze_stderr(out / "t") == ""
+    assert len(set(_shas(out / "t"))) == 1
+
+
+def test_analyze_still_warns_about_a_real_config_edit(tmp_path):
+    out = tmp_path / "runs"
+    assert _run(_two_seed_config(tmp_path), "--out", out, "--seed", "1").exit_code == 0
+    r = _run(_two_seed_config(tmp_path, days=2), "--out", out, "--seed", "2", "--skip-completed")
+    assert r.exit_code == 0, r.output
+    stderr = _analyze_stderr(out / "t")
+    first, second = _shas(out / "t")
+    assert first != second
+    assert stderr.startswith("warning: condition default has runs from 2 different configs (config_sha ")
+    assert first in stderr and second in stderr and stderr.endswith("); rerun or move the stale runs\n")
+
+
+def test_config_sha_fallbacks(tmp_path):
+    """Missing or not YAML: empty. Parses but no longer validates: the digest of the file as
+    written without `seeds` (as before), so stale detection between such runs still works."""
+    import hashlib
+
+    from llm_island.analysis.summary import config_sha
+
+    out = tmp_path / "runs"
+    assert _run(_two_seed_config(tmp_path), "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    valid = config_sha(done)
+    assert valid == config_sha(other) and re.fullmatch(r"[0-9a-f]{12}", valid)
+    (other / "config.resolved.yaml").write_text("{unclosed")
+    assert config_sha(other) == ""
+    (other / "config.resolved.yaml").unlink()
+    assert config_sha(other) == ""
+    saved = yaml.safe_load((done / "config.resolved.yaml").read_text())
+    for invalid in ({**saved, "days": 0}, {**saved, "dayz": 1}, {"name": "t", "seeds": [1], "days": 1}):
+        (other / "config.resolved.yaml").write_text(yaml.safe_dump(invalid, sort_keys=True))
+        written = json.dumps({k: v for k, v in invalid.items() if k != "seeds"}, sort_keys=True,
+                             separators=(",", ":"))  # fmt: skip
+        assert config_sha(other) == hashlib.sha256(written.encode()).hexdigest()[:12] != valid
+    as_seeds = {"name": "t", "seeds": [2], "days": 1}
+    (done / "config.resolved.yaml").write_text(yaml.safe_dump(as_seeds))
+    assert config_sha(done) == config_sha(other)  # seeds still left out
+    (done / "config.resolved.yaml").write_text(yaml.safe_dump({**as_seeds, "runtime": {"concurrency": 2}}))
+    assert config_sha(done) != config_sha(other)  # as written: runtime is part of it
+
+
+def test_skip_check_and_config_sha_share_one_function(tmp_path, monkeypatch):
+    """The skip check and config_sha are one notion of the same config: both call
+    config.config_identity, so they cannot drift apart."""
+    from llm_island import config as config_module
+    from llm_island.analysis import summary
+    from llm_island.sim import runner
+
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out, "--seed", "1").exit_code == 0
+    done, _ = _run_dirs(out)
+    seen = []
+    real = config_module.config_identity
+
+    def spy(data):
+        seen.append(1)
+        return real(data)
+
+    monkeypatch.setattr(config_module, "config_identity", spy)
+    summary.config_sha(done)
+    assert seen
+    seen.clear()
+    runner.plan_runs(load_config(path), out, seeds=[1], skip_completed=True)
+    assert len(seen) == 2  # the current config and the saved one

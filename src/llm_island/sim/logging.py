@@ -6,14 +6,12 @@ so identical simulations produce byte-identical files.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import yaml
 
 STREAMS = {
     "events": "events.jsonl",
@@ -174,36 +172,3 @@ def run_end(run_dir: Path) -> dict | None:
         return None
     return record if isinstance(record, dict) and record.get("type") == "run_end" else None
 
-
-# Fields of config.resolved.yaml that differ between runs of one config: `seeds` (`--seed`
-# replaces the seeds run, and adding a seed is no edit of the configuration). Nothing else does:
-# every run of a condition is written from the same condition config.
-PER_RUN_CONFIG_KEYS = ("seeds",)
-
-
-def resolved_config_yaml(cfg: Any) -> str:
-    """The text of the config.resolved.yaml a run of `cfg` (an ExperimentConfig) writes."""
-    return yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True)
-
-
-def config_digest(data: Any) -> str | None:
-    """The SHA-256 (hex) of a resolved config as read back from config.resolved.yaml, as
-    sorted-key compact JSON without its per-run fields (`PER_RUN_CONFIG_KEYS`): equal for every
-    run of one condition of one config. None if `data` is not a mapping or not JSON-writable."""
-    if not isinstance(data, dict):
-        return None
-    try:
-        text = json.dumps({k: v for k, v in data.items() if k not in PER_RUN_CONFIG_KEYS},
-                          sort_keys=True, separators=(",", ":"))  # fmt: skip
-    except (ValueError, TypeError, RecursionError):
-        return None
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def saved_config_digest(run_dir: Path) -> str | None:
-    """`config_digest` of the run's config.resolved.yaml; None if it is missing or unreadable."""
-    try:
-        data = yaml.safe_load((Path(run_dir) / "config.resolved.yaml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
-        return None
-    return config_digest(data)

@@ -642,6 +642,74 @@ def load_config(path: str | Path) -> ExperimentConfig:
     return ExperimentConfig.model_validate(raw)
 
 
+# --- the same config ---------------------------------------------------------
+
+# Left out when two runs' configs are compared (`config_identity`): `seeds` (one config, many
+# runs; `--seed` replaces the seeds run) and `runtime` (concurrency and retry change only the wall
+# time and the line order of llm_calls.jsonl, never what a completed run wrote).
+IDENTITY_IGNORED_KEYS = ("seeds", "runtime")
+# What was left out before configs were read with today's defaults: the fallback for a saved
+# config that no longer validates.
+WRITTEN_IGNORED_KEYS = ("seeds",)
+
+
+@dataclass(frozen=True)
+class ConfigIdentity:
+    """Which config a run was made with: `digest` (SHA-256 hex) and whether it was `valid`."""
+
+    digest: str
+    valid: bool
+
+
+def _json_digest(data: dict, ignored: tuple[str, ...]) -> str:
+    text = json.dumps({k: v for k, v in data.items() if k not in ignored}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def resolved_config_yaml(cfg: ExperimentConfig) -> str:
+    """The text of the config.resolved.yaml a run of `cfg` writes."""
+    return yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True)
+
+
+def config_identity(data: Any) -> ConfigIdentity | None:
+    """The one notion of "the same config", for `run --skip-completed` and analyze's `config_sha`.
+
+    `data` is a config as read from a config.resolved.yaml. If it validates (as `load_config`
+    validates), its resolved form, every field added since it was written taking today's default,
+    is digested as sorted-key compact JSON (1, 1.0 and true stay distinct) without
+    `IDENTITY_IGNORED_KEYS`; `valid` is True. If it no longer validates, the mapping as written is
+    digested without `seeds` only, so runs saved with different such configs still differ;
+    `valid` is False. None if `data` is not a mapping or cannot be written as JSON.
+    """
+    if not isinstance(data, dict):
+        return None
+    try:
+        cfg = ExperimentConfig.model_validate(data)
+    except (ConfigError, ValueError, TypeError, RecursionError):
+        try:
+            return ConfigIdentity(_json_digest(data, WRITTEN_IGNORED_KEYS), False)
+        except (ValueError, TypeError, RecursionError):
+            return None
+    return ConfigIdentity(_json_digest(cfg.model_dump(mode="json"), IDENTITY_IGNORED_KEYS), True)
+
+
+def current_config_identity(cfg: ExperimentConfig) -> ConfigIdentity:
+    """`config_identity` of the config.resolved.yaml a run of `cfg` would write, read back."""
+    identity = config_identity(yaml.safe_load(resolved_config_yaml(cfg)))
+    assert identity is not None and identity.valid, "a run's own config must validate"
+    return identity
+
+
+def saved_config_identity(run_dir: str | Path) -> ConfigIdentity | None:
+    """`config_identity` of the run's config.resolved.yaml; None if it is missing or unreadable
+    (not YAML, or not a mapping)."""
+    try:
+        data = yaml.safe_load((Path(run_dir) / "config.resolved.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return None
+    return config_identity(data)
+
+
 # --- factorial expansion -----------------------------------------------------
 
 FACTOR_SHORTHAND = {

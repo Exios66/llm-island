@@ -16,7 +16,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
-import yaml
 
 from llm_island.agents.agent import Agent
 from llm_island.agents.logics import make_logic
@@ -26,11 +25,14 @@ from llm_island.config import (
     ChaosSettings,
     Condition,
     ConfigError,
+    ConfigIdentity,
     ExperimentConfig,
     PopulationSlice,
     check_seeds,
+    current_config_identity,
     expand_conditions,
-    load_config,
+    resolved_config_yaml,
+    saved_config_identity,
     select_conditions,
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
@@ -45,7 +47,6 @@ from llm_island.sim.game_master import GameMaster, load_instruments
 from llm_island.sim.logging import (
     RunLogger,
     dumps,
-    resolved_config_yaml,
     run_end,
 )
 from llm_island.sim.shocks import apply_shock
@@ -499,37 +500,23 @@ def run_dir_of(cfg: ExperimentConfig, condition_name: str, seed: int, out_dir: s
     return Path(out_dir) / cfg.name / condition_name / f"seed_{seed}"
 
 
-# Left out when `run --skip-completed` compares a completed run's config with the current one:
-# `seeds` (one config, many runs) and `runtime` (concurrency and retry change only the wall time
-# and the line order of llm_calls.jsonl, never what a completed run wrote).
-SKIP_IGNORED_KEYS = ("seeds", "runtime")
-
-
-def skip_comparable(cfg: ExperimentConfig) -> str:
-    """`cfg` as `run --skip-completed` compares it: its resolved form (every default filled in)
-    without `SKIP_IGNORED_KEYS`, as sorted-key compact JSON (so 1, 1.0 and true stay distinct)."""
-    data = {k: v for k, v in cfg.model_dump(mode="json").items() if k not in SKIP_IGNORED_KEYS}
-    return json.dumps(data, sort_keys=True, separators=(",", ":"))
-
-
-def completed_check(run_dir: Path, current: str) -> tuple[bool, str | None]:
+def completed_check(run_dir: Path, current: ConfigIdentity) -> tuple[bool, str | None]:
     """For `run --skip-completed`: whether `run_dir` holds a run that completed with the config
-    whose `skip_comparable` form is `current`, so it can be left alone; and, when it completed
-    with another config (or one that is missing, unreadable or no longer valid), a note saying
-    it runs again.
+    whose identity is `current` (`config.current_config_identity`), so it can be left alone; and,
+    when it completed with another config (or one that is missing, unreadable or no longer
+    valid), a note saying it runs again.
 
     Completed means the last line of its events.jsonl is a run_end with reason "completed"
-    (`sim.logging.run_end`). Its config.resolved.yaml is read with the config loader, so fields
-    added since it was written take today's defaults, and compared without `seeds` and `runtime`
-    (`SKIP_IGNORED_KEYS`). Any other run (interrupted, error, budget_exhausted, cut short,
-    missing) is simply run again: (False, None).
+    (`sim.logging.run_end`). Its config.resolved.yaml is compared by `config.config_identity`, as
+    analyze's `config_sha` compares runs: read with today's defaults, without `seeds` and
+    `runtime`. Any other run (interrupted, error, budget_exhausted, cut short, missing) is simply
+    run again: (False, None).
     """
     end = run_end(run_dir)
     if end is None or end.get("reason") != "completed":
         return False, None
-    try:
-        saved = skip_comparable(load_config(Path(run_dir) / "config.resolved.yaml"))
-    except (ConfigError, OSError, ValueError, TypeError, RecursionError):
+    saved = saved_config_identity(run_dir)
+    if saved is None or not saved.valid:
         return False, (f"note: {run_dir} completed but its config.resolved.yaml is missing, unreadable or no "
                        "longer valid; running it again")  # fmt: skip
     if saved == current:
@@ -559,9 +546,7 @@ def plan_runs(cfg: ExperimentConfig, out_dir: str | Path, *, seeds: list[int] | 
         validate_run_config(c.config)
     plan = []
     for c in conds:
-        # What this condition's runs would write, read back the way a saved one is (`completed_check`).
-        current = (skip_comparable(ExperimentConfig.model_validate(yaml.safe_load(resolved_config_yaml(c.config))))
-                   if skip_completed else None)  # fmt: skip
+        current = current_config_identity(c.config) if skip_completed else None
         for seed in (list(seeds) if seeds is not None else c.config.seeds):
             run = PlannedRun(c, seed, run_dir_of(c.config, c.name, seed, out_dir))
             if skip_completed:

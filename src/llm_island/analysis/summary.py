@@ -16,7 +16,8 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 
-from llm_island.sim.logging import run_end, saved_config_digest
+from llm_island.config import saved_config_identity
+from llm_island.sim.logging import run_end
 
 from . import dynamics as dyn
 from .load import RunData, cut_short_lines, cut_short_warning, load_run
@@ -240,11 +241,14 @@ def summarize_run(run_dir: str | Path) -> dict:
 
 
 def config_sha(run_dir: str | Path) -> str:
-    """The first 12 hex digits of the SHA-256 of the run's `config.resolved.yaml`, as sorted-key
-    compact JSON without its per-run fields (`sim.logging.config_digest`):
-    equal for every run of one condition of one config, different once the config is edited.
-    Empty if the file is missing or cannot be read as a mapping."""
-    return (saved_config_digest(Path(run_dir)) or "")[:12]
+    """The first 12 hex digits of the run's config digest (`config.saved_config_identity`, the
+    notion `run --skip-completed` uses): its config.resolved.yaml read with today's defaults,
+    without `seeds` and `runtime`, so equal for every run of one condition of one config even
+    across `runtime` settings and updates that add config fields, and different once the config
+    is edited. A saved config that no longer validates is digested as written, without `seeds`.
+    Empty if the file is missing or not YAML (or not a mapping)."""
+    identity = saved_config_identity(run_dir)
+    return "" if identity is None else identity.digest[:12]
 
 
 def run_status(run_dir: str | Path) -> dict:
