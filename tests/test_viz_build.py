@@ -1634,3 +1634,48 @@ def test_big_simultaneous_arrival_takes_dense_slots_in_linear_time(tmp_path):
     assert out["dense"] is True and out["order"] == [True, True, True]
     assert out["kept"] is True  # staying at tick 2: the same slots
     assert out["probes"] <= 2 * 2000, out["probes"]
+
+
+# VIZ.appearance is pure: it needs util.js and agents.js loaded, and nothing else.
+_APPEARANCE_CHECK = r"""
+const fs = require("fs");
+const [util, agentsJs] = process.argv.slice(2);
+global.window = { vizTest: {} };
+global.document = { createElement: () => ({}) };
+eval(fs.readFileSync(util, "utf8") + "\n" + fs.readFileSync(agentsJs, "utf8") + "; global.VIZ = VIZ;");
+const agents = Array.from({ length: 200 }, (_, a) => ({ id: "agent_" + a, name: "Agent " + a, household: a % 5, mood: 0 }));
+const looks = agents.map((g, a) => VIZ.appearance(g, a));
+const out = { keys: Object.keys(looks[0]).sort() };
+out.distinct = Object.fromEntries(out.keys.map((k) => [k, new Set(looks.map((l) => l[k])).size]));
+out.values = Object.fromEntries(["skin", "hair", "hairStyle", "extra", "trousers", "pattern"].map((k) => [k, [...new Set(looks.map((l) => l[k]))].sort()]));
+out.again = JSON.stringify(looks) === JSON.stringify(agents.map((g, a) => VIZ.appearance(g, a)));
+// only id and index count: household, mood and name change nothing
+out.independent = agents.every((g, a) => JSON.stringify(VIZ.appearance(Object.assign({}, g, { household: 9, mood: 0.7, name: "Someone else" }), a)) === JSON.stringify(looks[a]));
+// the index only stands in for a missing id
+out.byIndex = [VIZ.appearance({}, 3), VIZ.appearance({ id: "" }, 3), VIZ.appearance(null, 3), VIZ.appearance({}, 4)].map((l) => JSON.stringify(l));
+out.idWins = JSON.stringify(VIZ.appearance({ id: "same" }, 1)) === JSON.stringify(VIZ.appearance({ id: "same" }, 99));
+out.hostile = [undefined, 5, "x", [], { id: 7 }].map((g) => { try { return Object.keys(VIZ.appearance(g, 0)).length; } catch (e) { return "error " + e.message; } });
+console.log(JSON.stringify(out));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_people_appearance(tmp_path):
+    """VIZ.appearance in node: pure and seeded by the agent's id (the index stands in for a missing
+    id), so household, mood and name never change a look; 200 agents vary in every field."""
+    script = tmp_path / "appearance_check.js"
+    script.write_text(_APPEARANCE_CHECK, encoding="utf-8")
+    proc = subprocess.run(["node", str(script), str(APP_DIR / "util.js"), str(APP_DIR / "agents.js")], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["keys"] == sorted(["skin", "hair", "hairStyle", "eyes", "mouth", "extra", "trousers", "pattern", "shoes"]), out["keys"]
+    d = out["distinct"]
+    assert all(n >= 4 for k, n in d.items() if k != "extra") and d["extra"] >= 2, d
+    v = out["values"]
+    assert len(v["skin"]) == 6 and len(v["hair"]) == 8 and len(v["trousers"]) == 6, v  # every tone and colour is used
+    assert v["hairStyle"] == sorted(["short", "long", "bun", "spiky", "bald", "cap"]), v["hairStyle"]
+    assert v["extra"] == sorted(["none", "glasses", "beard", "freckles"]), v["extra"]
+    assert v["pattern"] == sorted(["plain", "stripes", "collar", "buttons"]), v["pattern"]
+    assert out["again"] is True and out["independent"] is True and out["idWins"] is True
+    assert len(set(out["byIndex"])) >= 2 and out["byIndex"][0] == out["byIndex"][1] == out["byIndex"][2], out["byIndex"]  # no id: seeded by the index
+    assert out["hostile"] == [9] * 5, out["hostile"]

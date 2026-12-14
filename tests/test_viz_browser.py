@@ -798,6 +798,27 @@ def _extra_evidence(ev: Path, busy: int) -> list[tuple[str, dict]]:
     ]  # fmt: skip
 
 
+# People: seeded looks; the shirt keeps the household colour. Pixels are read from each sprite's
+# canvas in drawing units (x 0-127, y 0-255); the shirt's body is x 34-94, y 128-204.
+PEOPLE_CHECK = """
+(() => {
+  const out = { looks: [], shirt: [], head: [] };
+  for (let a = 0; a < vizTest.agentCount(); a++) {
+    out.looks.push(vizTest.appearance(a));
+    const shirt = [];
+    for (let y = 134; y <= 198; y += 4) for (let x = 38; x <= 90; x += 4) shirt.push(vizTest.texturePixel(a, x, y));
+    out.shirt.push(shirt);
+    const head = [];
+    for (let y = 60; y <= 124; y += 2) for (let x = 36; x <= 92; x += 2) head.push(vizTest.texturePixel(a, x, y));
+    out.head.push(head.join(""));
+  }
+  return JSON.stringify(out);
+})()
+"""
+
+HOUSEHOLD_COLOURS = [0xD9483B, 0x2F7FD6, 0x3AA55D, 0xE39B2D, 0x8E5BD1, 0x1FB3B3, 0xD6589F, 0x7A8F2A, 0xA4642F, 0x4A5BD6, 0xC9B324, 0x2E8F77]
+
+
 @pytest.fixture(scope="module")
 def agents_page(viz_town_run, tmp_path_factory):
     """One Chromium launch on the reference town for the agent, slot, sky and playback checks."""
@@ -845,6 +866,7 @@ def agents_page(viz_town_run, tmp_path_factory):
         ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
         ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
         ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
+        ("people", _eval(PEOPLE_CHECK)),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "t_move": t_move, "first": first, "mixed": mixed, "night": night,
@@ -2531,6 +2553,24 @@ def test_windows_lamps_and_smoke_follow_the_hour(agents_page):
     assert b["beds"] and all(d <= 3.0 for _, d in b["beds"]), b["beds"]  # a bed beside every home's and shop's door
     assert b["bedClear"] >= 0.45 - 1e-9, b["bedClear"]  # and no agent (a sprite 0.9 wide) stands in one
     assert p["raycast"] is True, p  # props and smoke cannot be picked
+
+
+@needs_browser
+def test_people_vary_and_shirts_keep_the_household_colour(agents_page):
+    assert_clean(agents_page["out"])
+    people = json.loads(agents_page["r"]["people"])
+    agents = agents_page["digest"]["agents"]
+    looks = people["looks"]
+    assert len(looks) == len(agents) >= 6
+    assert len({json.dumps(look, sort_keys=True) for look in looks}) >= len(agents) - 1, looks  # people look different
+    assert len(set(people["head"])) >= len(agents) - 1, "heads are drawn differently"  # in the pixels too
+    for a, agent in enumerate(agents):
+        household = HOUSEHOLD_COLOURS[agent["household"] % 12] if isinstance(agent.get("household"), int) and agent["household"] >= 0 else 0x9A9A9A
+        want = (household >> 16 & 255, household >> 8 & 255, household & 255)
+        px = [tuple(int(c[i : i + 2], 16) for i in (1, 3, 5)) for c in people["shirt"][a]]
+        main = sum(1 for p in px if p == want)
+        assert main >= len(px) / 2, (a, want, main, len(px))  # the household colour is the shirt's main colour
+        assert all(p == want or all(p[k] <= want[k] for k in range(3)) for p in px), (a, want, set(px))  # a pattern is a darker shade of it only
 
 
 @needs_browser
