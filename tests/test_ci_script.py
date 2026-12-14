@@ -464,11 +464,13 @@ def test_partition_weighs_the_whole_browser_file_with_browser_full(monkeypatch):
 
 
 def test_partition_adds_the_browser_contention_allowance_to_the_smoke_subset(monkeypatch):
-    """Chromium uses more than its process's core: the split weighs the browser smoke subset at
-    its measured seconds plus BROWSER_CONTENTION_S, 2.0 s: half the median of how much later the
-    browser process ended in the H4 tree's fast --browser runs (3.7-4.5 s, 9 runs), since Chromium's
-    extra CPU slows both processes (4.0 overshot: the browser process then ended 2.5-4.6 s first).
-    The table itself stays as measured; the whole file (--browser-full) gets no allowance."""
+    """The split weighs the browser smoke subset at its measured seconds plus
+    BROWSER_CONTENTION_S, 2.0 s, for the browser process ending 3.2-5.0 s after the other in the
+    H4 tree's fast --browser runs (15 runs, median 4.0; likely Chromium using more than its
+    process's core). 2.0 is fitted: the observed skew moved by about twice the split's table
+    difference, and with 2.0 the processes ended within 0.8 s (4.0 overshot: 2.5-4.6 s the other
+    way). Re-measuring FILE_SECONDS means re-fitting it. The table itself stays as measured; the
+    whole file (--browser-full) gets no allowance."""
     assert ci.BROWSER_CONTENTION_S == 2.0
     browser = ci.VIZ_BROWSER_FILE
     files = [browser, "tests/test_a.py", "tests/test_b.py"]

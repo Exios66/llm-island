@@ -47,11 +47,12 @@ Fast tier budget (spec §7 and §10.7)
   least 25% headroom: the target is under 45 s.
 - The suite runs as n pytest processes (n = one per core, at most FAST_MAX_JOBS = 2), each
   running `python -m pytest -q --durations=15` on whole test files, balanced by the measured
-  FILE_SECONDS (so module fixtures are built once), with the PARALLEL_FILES (the files that start
-  worker processes of their own) spread over the processes first. In one process the suite does
-  not fit. Each process gets a `--basetemp` of its own (in pytest's shared default root the two
-  processes' exit-time cleanups raced), in one directory that is removed after the run when every
-  process passed, inside the time the budget counts, and kept, with its path printed, otherwise.
+  FILE_SECONDS (so module fixtures are built once; the browser smoke subset weighs
+  BROWSER_CONTENTION_S more), with the PARALLEL_FILES (the files that start worker processes of
+  their own) spread over the processes first. In one process the suite does not fit. Each process
+  gets a `--basetemp` of its own (in pytest's shared default root the two processes' exit-time
+  cleanups raced), in one directory that is removed after the run when every process passed,
+  inside the time the budget counts, and kept, with its path printed, otherwise.
   Inside it each process deletes a test's tmp_path at the test's teardown unless the test's call
   failed (`-o tmp_path_retention_policy=failed`), so the two processes share that work as they go
   instead of leaving it all to the final cleanup (Task H4). The root a failing run keeps therefore
@@ -144,12 +145,17 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
   a whole. The smoke subset alone: 9.2, 9.7, 9.3 s against 12.3, 12.3, 12.7 s; the whole browser
   file is unchanged (59.0, 58.6 s against 59.4, 59.0 s). `fast`: 40.5, 41.3, 41.1 s wall (median
   41.1) against 42.6, 43.4, 43.0 s (median 43.0) before; `fast --browser`: 48.2, 47.5, 47.4 s
-  (median 47.5) against 52.9, 53.4, 52.7 s (median 52.9). The goals, fast <= 45 s and fast
-  --browser <= 50 s, were met by every run, in a quick hour of the box: earlier that day the tree
-  before H4 gave `fast --browser` 54.0-58.2 s, and parts of the H4 changes with provisional tables
-  49.7-55.7 s, so on a slow hour `--browser` can still pass 50 s. The process with the browser file
-  still ends 3-3.5 s after the other (47.4-48.1 s against 43.9-44.6 s) where the table expects them
-  even: headless Chromium uses more than its one core.
+  (median 47.5) against 52.9, 53.4, 52.7 s (median 52.9). Those runs, before the review rounds,
+  met the goals, fast <= 45 s and fast --browser <= 50 s, in a quick hour of the box: earlier that
+  day the tree before H4 gave `fast --browser` 54.0-58.2 s, and parts of the H4 changes with
+  provisional tables 49.7-55.7 s. The review rounds added about 0.6 s to the smoke subset (the
+  agents page's frame at High and the sky check's re-scrub) and BROWSER_CONTENTION_S to the split,
+  for the process with the browser file ending 3.2-5.0 s after the other where the table expects
+  them even. Final figures, alternating in the same hour: `fast --browser` 49.2, 51.4, 48.0 s
+  (median 49.2, one run over 50 s) against 51.0, 51.5, 50.7 s at f241f1c, the processes now ending
+  within 0.8 s of each other; `fast` unchanged (the same split; medians 42.3 s at f241f1c, 42.1 and
+  41.0 s at the final tree in an A/A control). On this box the 50 s goal for `fast --browser` is
+  borderline; the 60 s budget holds.
 """
 
 from __future__ import annotations
@@ -181,9 +187,10 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 # (`--durations=0 -vv`), so collection and interpreter start-up, paid once per process, are left
 # out; 0.1 is the floor. A file's session fixtures (the town run of the viz files) count in each
 # file that builds them, as a fresh process builds them. A stale or missing entry only unbalances
-# the processes; every file still runs. Re-measure the whole table together, never one entry: the
-# table holds relative weights, and raising only some entries to a slower box's figures reshuffles
-# the split (Task 9: fast --browser 60.8-65.2 s, with both multi-process chaos files in one process).
+# the processes; every file still runs. Re-measure the whole table together, never one entry, and
+# re-fit BROWSER_CONTENTION_S below with it: the table holds relative weights, and raising only
+# some entries to a slower box's figures reshuffles the split (Task 9: fast --browser 60.8-65.2 s,
+# with both multi-process chaos files in one process).
 # One exception: the browser file's smoke entry was re-measured alone after H4's review round added
 # the agents page's High frame and the sky check's re-scrub (about 0.5 s): 9.53, 9.98, 9.52 s, so
 # 9.5 (the whole file then: 58.4, 57.1, 57.8 s, inside the box's drift of the 59.0 below, kept).
@@ -211,15 +218,17 @@ DEFAULT_FILE_SECONDS = 0.3
 # a third such file on 2 processes it would force a pair, which can then be the two pool files.
 PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"})
 # Seconds `_partition` adds to the browser smoke subset's weight (not to the table, which stays as
-# measured): headless Chromium (SwiftShader) uses more than its process's one core, which a file
-# measured alone on 2 cores does not show. With the table alone, the process holding the browser
-# file ended 3.7-4.5 s after the other in all 9 `fast --browser` runs of the H4 tree (f241f1c and
-# the same code before its last table entry; 2026-12-14, `taskset -c 0,1`), median 4.0 s, where
-# the recorded seconds predicted 0.1 s. Chromium's extra CPU slows both processes, not only its
-# own, so the allowance that evens them is about half that skew: with 4.0 the browser process
-# ended 2.5-4.6 s before the other (6 runs), with 2.0 0.1-0.9 s before it (3 runs, alternating
-# with 4.0: 47.8-48.5 s wall against 49.4-51.4 s). Not added under --browser-full: never
-# measured there, and that run is over the budget on 2 cores anyway.
+# measured). With the table alone, the process holding the browser file ended 3.2-5.0 s after the
+# other in all 15 `fast --browser` runs of the H4 tree (f241f1c and the same code before its last
+# table entry; 2026-12-14, `taskset -c 0,1`), median 4.0 s, where the recorded seconds predicted
+# 0.1 s; likely because headless Chromium (SwiftShader) uses more than its process's one core,
+# which a file measured alone on 2 cores does not show. The value is fitted to the runs: the
+# observed skew moved by about twice the table difference of the split. With 2.0 that difference
+# goes from +0.1 to -2.1 s and the browser process ended 0.8 s before, 0.1 s before and 0.2 s
+# after the other (3 runs at 8c1e5ab, alternating with f241f1c); 4.0 (-3.9 s) overshot, the
+# browser process ending 2.5-4.6 s first (6 runs). Re-measuring FILE_SECONDS means re-fitting
+# this. Not added under --browser-full: never measured there, and that run is over the budget on
+# 2 cores anyway.
 BROWSER_CONTENTION_S = 2.0
 # The whole of tests/test_viz_browser.py, measured as FILE_SECONDS is (a fresh pytest process on
 # the file alone, without the smoke filter, `taskset -c 0,1`, no other pytest running, median of 3
