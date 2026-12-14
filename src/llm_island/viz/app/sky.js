@@ -210,13 +210,14 @@
       });
       mesh.instanceMatrix.needsUpdate = true;
     };
-    // Hidden clouds (low quality) skip the work; sync(camera) brings them to the latest time asked
-    // for and fades them for that camera position. render() calls it before drawing (three uploads
-    // the matrices before onBeforeRender runs), and it only redraws when the frame is drawn anyway
-    // (render on demand): the matrices change only if the time or the camera did.
+    // update(time) only records the time (VIZ.animate calls it); sync(camera) brings the shown
+    // clouds to the latest time asked for, faded for that camera position, so a frame where both
+    // changed computes the matrices once. render() calls it before drawing (three uploads the
+    // matrices before onBeforeRender runs), and it only redraws when the frame is drawn anyway
+    // (render on demand): the matrices change only if the time or the camera did. Hidden clouds
+    // (low quality) skip the work until they are shown.
     const update = (time) => {
       wanted = time;
-      if (mesh.visible) apply(time);
     };
     const sync = (camera) => {
       if (camera && Number.isFinite(camera.x) && Number.isFinite(camera.y) && Number.isFinite(camera.z) && (!seen || !eye.equals(camera))) {

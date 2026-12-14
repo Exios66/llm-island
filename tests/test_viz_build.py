@@ -620,13 +620,14 @@ global.window = {};
 global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
 eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
 import(pathToFileURL(three).href).then((THREE) => {
-  // a town of `homes` households on rings round the square, with one of each other kind
+  // a town of `homes` households on rings round the square, with one of each other kind: 16
+  // buildings 4 x 4 a ring, rings 9 apart from 18 out, so no two footprints meet
   const town = (homes) => {
     const radius = 20 + 2 * Math.sqrt(homes) * 4, locations = {};
     const kinds = ["workplace", "civic", "commercial", "group_venue"];
     const n = homes + kinds.length;
     for (let i = 0; i < n; i++) {
-      const ring = 12 + 9 * Math.floor(i / 24), a = ((i % 24) + 0.5 * Math.floor(i / 24)) * (360 / 24), r = (a * Math.PI) / 180;
+      const ring = 18 + 9 * Math.floor(i / 16), a = ((i % 16) + 0.5 * Math.floor(i / 16)) * (360 / 16), r = (a * Math.PI) / 180;
       const x = Math.cos(r) * ring, z = Math.sin(r) * ring;
       locations["p" + String(i).padStart(3, "0")] = { kind: i < kinds.length ? kinds[i] : "home", x, z, angle: a, w: 4, d: 4, door: [x - Math.cos(r) * 2, z - Math.sin(r) * 2] };
     }
@@ -662,17 +663,26 @@ import(pathToFileURL(three).href).then((THREE) => {
         worst = Math.max(worst, Math.min(Math.abs(v.x - b[0]), Math.abs(v.x - b[3])), Math.min(Math.abs(v.y - b[1]), Math.abs(v.y - b[4])), Math.min(Math.abs(v.z - b[2]), Math.abs(v.z - b[5])));
       }
     }
-    return { island, group, out: { buildings: Object.keys(places).length, draws, triangles, named, worst,
+    // the closest two buildings' centres (a 4 x 4 footprint reaches 2.83 from its centre)
+    const at = Object.values(places);
+    let apart = Infinity;
+    for (let i = 0; i < at.length; i++) for (let j = 0; j < i; j++) apart = Math.min(apart, Math.hypot(at[i].x - at[j].x, at[i].z - at[j].z));
+    return { island, group, out: { buildings: Object.keys(places).length, draws, triangles, named, worst, apart,
       cast: group.children.filter((c) => c.name !== "windows").every((c) => c.castShadow && c.receiveShadow), smoke: island.smoke.count } };
   };
   const small = look(10);
-  // building again disposes the last island's merged building meshes
+  // building again disposes the last island's merged building meshes and its materials
   let disposed = 0;
   for (const mesh of small.group.children) mesh.geometry.addEventListener("dispose", () => (disposed += 1));
+  const materials = new Set(small.group.children.map((c) => c.material));
+  for (const name of ["trunks", "paths"]) materials.add(small.island.root.getObjectByName(name).material);
+  const freed = new Set();
+  for (const m of materials) m.addEventListener("dispose", () => freed.add(m));
   const large = look(60);
   out.small = small.out;
   out.large = large.out;
   out.disposed = [disposed, small.group.children.length];
+  out.materials = [freed.size, materials.size, [...large.group.children].every((c) => !materials.has(c.material))];
   out.missHit = VIZ.buildingAt({ object: large.island.root.getObjectByName("trunks") || new THREE.Object3D(), faceIndex: 0 });
   console.log(JSON.stringify(out));
 });
@@ -685,7 +695,8 @@ def test_building_draw_calls_stay_flat(tmp_path):
     town are the same handful of merged meshes (one per texture plus the windows), so the draw
     calls do not grow with the town; a raycast onto any building still names it (each merged
     mesh maps its triangles to buildings), every part keeps its place in its building's frame, the
-    merged parts cast and receive shadows, and a rebuild disposes the last island's meshes."""
+    merged parts cast and receive shadows, and a rebuild disposes the last island's meshes and
+    materials."""
     from llm_island.viz.vendored import read_three
 
     three = tmp_path / "three.mjs"
@@ -705,6 +716,8 @@ def test_building_draw_calls_stay_flat(tmp_path):
         assert town["worst"] < 1e-4 and town["cast"] is True, town
     assert large["smoke"] > small["smoke"] > 0, out  # chimney smoke stays per chimney
     assert out["disposed"][0] == out["disposed"][1] > 0, out["disposed"]
+    assert out["materials"][0] == out["materials"][1] >= 8 and out["materials"][2] is True, out["materials"]
+    assert small["apart"] >= 6 and large["apart"] >= 6, out  # no two footprints overlap
     assert out["missHit"] is None
 
 
@@ -1312,7 +1325,36 @@ import(pathToFileURL(three).href).then((THREE) => {
   out.hidden = [x0(hid) === before];
   hid.mesh.visible = true;
   hid.sync();
-  out.hidden.push(x0(hid) !== before, x0(hid) === x0((() => { const r = VIZ.makeClouds(THREE, 12); r.update(20); return r; })()));
+  out.hidden.push(x0(hid) !== before, x0(hid) === x0((() => { const r = VIZ.makeClouds(THREE, 12); r.update(20); r.sync(); return r; })()));
+  // the default view of a mid-size to huge island (radius 87 up: zoomed all the way out at the
+  // default tilt): whole cubes, after the fade, whose box centre projects inside the frame (about
+  // the page's stage in a 1280 x 800 viewport, less its bars), and how many shrank or went
+  out.defaultView = [87, 140, 400].map((r) => {
+    const view = VIZ.defaultOrbit(r), cam = new THREE.PerspectiveCamera(45, 1280 / 668, 0.5, 1200);
+    const s = Math.sin(view.polar) * view.distance;
+    cam.position.set(s * Math.cos(view.azimuth), Math.cos(view.polar) * view.distance, s * Math.sin(view.azimuth));
+    cam.lookAt(0, 0, 0); cam.updateMatrixWorld();
+    const c = VIZ.makeClouds(THREE, r), cm = new THREE.Matrix4(), p = new THREE.Vector3();
+    c.sync(cam.position);
+    let whole = 0, faded = 0;
+    for (let i = 0; i < c.mesh.count; i++) {
+      c.mesh.getMatrixAt(i, cm);
+      if (cm.elements[0] < 12) { faded += 1; continue; }
+      p.setFromMatrixPosition(cm).project(cam);
+      if (Math.abs(p.x) < 1 && Math.abs(p.y) < 1 && p.z < 1) whole += 1;
+    }
+    return { r, distance: view.distance, whole, faded, count: c.mesh.count };
+  });
+  // update() only records the time: the matrices move at the next sync(), once
+  const once = VIZ.makeClouds(THREE, 12), x00 = x0(once);
+  let applied = 0;
+  const upload = once.mesh.instanceMatrix;
+  const version = upload.version;
+  once.update(30);
+  out.updateOnly = [x0(once) === x00, upload.version === version];
+  once.sync(new THREE.Vector3(0, 30, 0));
+  applied += upload.version - version;
+  out.updateOnly.push(x0(once) !== x00, applied === 1);
   // the cubes near the camera shrink away: none is drawn within the gap, all are full size far off
   const fc = VIZ.makeClouds(THREE, 12), fm = new THREE.Matrix4();
   const sizes = () => Array.from({ length: fc.mesh.count }, (_, i) => (fc.mesh.getMatrixAt(i, fm), fm.elements[0]));
@@ -1372,6 +1414,11 @@ def test_sky(tmp_path):
     assert out["calls"] == 2
     # a camera inside a cloud: that cube is gone and its neighbours shrink, the far ones stay whole
     assert out["fadeStart"] is True and out["fadeFar"] is True and out["fadeHidden"] == [True, True], out
+    assert out["updateOnly"] == [True, True, True, True], out["updateOnly"]  # time and camera together: one recompute
+    # a mid-size or huge island's default view is zoomed all the way out, near the band: a few cubes
+    # shrink, but plenty of whole ones stay in the frame (53 of 130 at radius 87 and 140, 99 at 400)
+    for view in out["defaultView"]:
+        assert view["distance"] == 200 and view["whole"] >= 30 and view["whole"] >= 4 * view["faded"], view
     fade = out["fade"]
     assert fade["first"] == 0 and fade["smaller"] >= 2 and fade["full"] >= 10 and fade["gap"] == 30, fade
     for r, least, zone, span, most, reach in out["zone"]:

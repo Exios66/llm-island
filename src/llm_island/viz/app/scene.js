@@ -10,6 +10,9 @@
   const DEFAULT_POLAR = 1.31; // 75 degrees from vertical: the horizon about 17% down from the top, the sky a band above it
   // The camera's reach, for scenery that must keep out of its way (the clouds in sky.js).
   VIZ.CAMERA_LIMITS = Object.freeze({ zoomMax: ZOOM_MAX, polar: DEFAULT_POLAR });
+  // The camera a page opens with on an island of `radius`: aimed at the centre from 2.3 x the
+  // radius (within the zoom limits), at the default tilt, from the south-east.
+  VIZ.defaultOrbit = (radius) => ({ target: [0, 0, 0], distance: Math.min(Math.max(radius * 2.3, ZOOM_MIN), ZOOM_MAX), polar: DEFAULT_POLAR, azimuth: Math.PI / 4 });
   const DRAG_SLOP = 5; // CSS px a pointer must move from where it went down before it drags the camera
   const SUN_REACH = 110; // the sun light is placed at most this far from the origin (see setSky)
 
@@ -399,7 +402,7 @@
   // VIZ.setSky calls VIZ.setNightLights with the hour. The state is that of the island built last.
 
   const night = { daylight: 1, glows: new Set(), smoke: null, lamp: null };
-  let liveBuildings = null; // the "buildings" group of the island built last (buildIsland)
+  let liveIsland = null; // the island built last (buildIsland): {buildings group, materials}
 
   function applyNight() {
     for (const m of night.glows) m.emissiveIntensity = 0.9 * (1 - night.daylight);
@@ -1242,9 +1245,14 @@
     });
     const { built, smokeSources, group: buildings } = buildBuildings(root, lay, partColour, partMaterial, partGeometry, windowMaterial);
     for (const g of geometries.values()) g.dispose(); // the part boxes live on in the merged meshes only
-    // One live set of merged building meshes: building an island again frees the last one's.
-    if (liveBuildings) for (const mesh of liveBuildings.children) mesh.geometry.dispose();
-    liveBuildings = buildings;
+    // One live island: building one again frees the last one's merged building geometry and the
+    // materials it made (part, window and instanced-block materials; the textures are look.js's
+    // shared cache and stay).
+    if (liveIsland) {
+      for (const mesh of liveIsland.buildings.children) mesh.geometry.dispose();
+      for (const material of liveIsland.materials) material.dispose();
+    }
+    liveIsland = { buildings, materials: [...materials.values(), windowMaterial, ...lits.values()] };
     const smoke = makeSmoke(smokeSources);
     root.add(smoke.group);
     night.glows = new Set([windowMaterial]);
@@ -1300,11 +1308,12 @@
   // --- orbit camera ------------------------------------------------------------------------
 
   function makeOrbit(camera, element, radius) {
+    const start = VIZ.defaultOrbit(radius);
     const orbit = {
-      target: new THREE.Vector3(0, 0, 0),
-      distance: Math.min(Math.max(radius * 2.3, ZOOM_MIN), ZOOM_MAX),
-      azimuth: Math.PI / 4,
-      polar: DEFAULT_POLAR,
+      target: new THREE.Vector3(...start.target),
+      distance: start.distance,
+      azimuth: start.azimuth,
+      polar: start.polar,
       update() {
         orbit.distance = Math.min(Math.max(orbit.distance, ZOOM_MIN), ZOOM_MAX);
         orbit.polar = Math.min(Math.max(orbit.polar, 0.12), 1.45);

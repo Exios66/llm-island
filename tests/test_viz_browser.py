@@ -619,7 +619,10 @@ CLOUDS_NEAR_CHECK = """
     return { nearest, gone, shrunk, count: mesh.count };
   };
   VIZ.setQuality("medium"); vizTest.setTick(__NOON__); await frames();
-  const out = { gap: clouds.gap, visible: mesh.visible, atDefault: scan() };
+  // the orbit the scan below sees, against the page's opening one
+  const want = VIZ.defaultOrbit(VIZ.digest.layout.radius);
+  const orbitNow = { target: o.target.toArray(), distance: o.distance, polar: o.polar, azimuth: o.azimuth };
+  const out = { gap: clouds.gap, visible: mesh.visible, orbit: [orbitNow, want], atDefault: scan() };
   const lim = 1.2 * VIZ.digest.layout.radius, pans = [-lim, 0, lim].flatMap((x) => [-lim, 0, lim].map((z) => [x, z]));
   let nearest = Infinity, cases = 0, faded = 0, worst = null;
   for (const polar of [0.12, 1.0, 1.15, 1.2, 1.25, 1.31, 1.45]) {
@@ -1158,6 +1161,9 @@ def test_clouds_keep_away_from_the_camera(agents_page):
     assert_clean(agents_page["out"])
     c = json.loads(agents_page["r"]["clouds_near"])
     assert c["visible"] is True and c["gap"] == 30
+    now, want = c["orbit"]
+    assert now["target"] == want["target"] and now["distance"] == pytest.approx(want["distance"]), c["orbit"]  # the scan is at the default view
+    assert now["polar"] == pytest.approx(want["polar"]) and now["azimuth"] == pytest.approx(want["azimuth"]), c["orbit"]
     d = c["atDefault"]
     assert d["count"] >= 10 and d["gone"] == 0 and d["shrunk"] == 0, d  # clouds still show, whole, from the default view
     sweep = c["sweep"]
