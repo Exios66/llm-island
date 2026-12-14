@@ -225,22 +225,23 @@ Notes:
   `,` or `=` that reads as part of another factor's. So are names that differ only in letter case or
   Unicode normalization (compared by canonical caseless matching, so `Straße`/`STRASSE` and a
   precomposed `é`/`e` + U+0301 count as equal: macOS or Windows may store such names as one directory).
-- **Shortened values.** A value is written as `str(value)`, as before, when it is plain (a number, a
-  text, true/false, null, or a list of those such as `[1, 2]`), `key=value` is a portable directory name
-  (see Directory names) and the value itself takes at most 64 bytes of UTF-8. Every other value is
-  shortened to the first 8 hex digits of the SHA-256 of the value as canonical JSON (sorted keys, no
-  spaces; sets and mappings with non-text keys sorted), as in `model=79721fc1`, with more digits only
-  where 8 would give two different values the same text. So names change, compared with earlier
-  versions, only for: mappings and sets (`conversation={'max_turns': 2}` becomes
-  `conversation=1471eaaf`); values whose text has `/`, `\`, any of `<>:"|?*` (an Ollama model such as
-  `llama3.1:8b`), a control or invisible character, or a trailing dot or space; and values longer than
-  64 bytes (a custom shock's text). Runs made earlier keep their directories. `llm-island validate` (and
-  `run --dry-run`, on stderr) prints a `directory part -> key=full value` line, clipped, for each
-  shortened value, the error for an unknown `--condition` lists them, and `--condition` takes either the
-  directory name or the name built from the full values (`--condition model=llama3.1:8b`), so existing
-  scripts keep working; a name that fits more than one condition is an error that asks for the directory
-  name. The full values are logged in `run_start.factor_values`. A condition name longer than 255 bytes
-  (many factors with long values) is a `ConfigError`.
+- **Shortened values.** A value is written as `str(value)`, as before, when it holds no set (sets have
+  no fixed order to print in; numbers, texts and lists or mappings of them such as `[1, 2]` or `{}` are
+  fine), `key=value` is a portable directory name (see Directory names) and the value itself takes at
+  most 64 bytes of UTF-8. Every other value is shortened to the first 8 hex digits of the SHA-256 of the
+  value as canonical JSON (sorted keys, no spaces; sets and mappings with non-text keys sorted), as in
+  `model=79721fc1`, with more digits only where 8 would give two different values the same text. So
+  names change, compared with earlier versions, only for: values holding a set; values whose text has
+  `/`, `\`, any of `<>:"|?*` (an Ollama model such as `llama3.1:8b`, or any non-empty mapping:
+  `conversation={'max_turns': 2}` becomes `conversation=1471eaaf`), a control or invisible character, or
+  a trailing dot or space; and values longer than 64 bytes (a custom shock's text). Runs made earlier
+  keep their directories. `llm-island validate` (and `run --dry-run`, on stderr) prints a `directory
+  part -> key=full value` line, clipped, for each shortened value, the error for an unknown
+  `--condition` lists them, and `--condition` takes either the directory name or the name built from the
+  full values (`--condition model=llama3.1:8b`), so existing scripts keep working; a name that fits more
+  than one condition is an error that asks for the directory name. The full values are logged in
+  `run_start.factor_values`. A condition name longer than 255 bytes (many factors with long values) is a
+  `ConfigError`.
 - **Directory names.** A run is written to `<out>/<name>/<condition>/seed_<n>`, so `name` must be one
   directory name that works on Linux, macOS and Windows alike, or it is a `ConfigError`: not empty, no
   `/` or `\`, no `..`, none of `<>:"|?*` or control characters, no trailing dot or space, not a Windows

@@ -720,29 +720,31 @@ def _digest(value: Any, where: str) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _plain(value: Any) -> bool:
-    """A scalar, or a list of plain values: `str()` of it is stable (unlike a set's, whose order
-    follows PYTHONHASHSEED)."""
-    if value is None or isinstance(value, (bool, int, float, str)):
+def _has_set(value: Any) -> bool:
+    """Whether `value` holds a set anywhere (keys included): only a set makes `str()` depend on
+    PYTHONHASHSEED (its order), so only such a value is never kept as text."""
+    if isinstance(value, (set, frozenset)):
         return True
-    return isinstance(value, (list, tuple)) and all(_plain(v) for v in value)
+    if isinstance(value, dict):
+        return any(_has_set(k) or _has_set(v) for k, v in value.items())
+    return isinstance(value, (list, tuple)) and any(_has_set(v) for v in value)
 
 
 def _value_texts(path: str, key: str, values: list) -> list[str]:
     """How each value of one factor (field `key`) appears in condition names.
 
-    `str(value)` when the value is plain (a scalar or a list of them), `key=str(value)` is a
-    portable directory name (dir_name_problem) and `str(value)` itself is at most
-    MAX_VALUE_BYTES bytes of UTF-8: such names are as they were before values were shortened.
-    Any other value (a mapping or set, or an unsafe or long text) is shortened to the first 8
-    hex digits of its digest, or more where 8 would give two different values (or a kept value)
-    the same text: different values never share one.
+    `str(value)` when the value holds no set (`_has_set`), `key=str(value)` is a portable
+    directory name (dir_name_problem) and `str(value)` itself is at most MAX_VALUE_BYTES bytes
+    of UTF-8: such names are as they were before values were shortened. Any other value (one
+    holding a set, or whose text is unsafe or long, as any non-empty mapping's is, with its ':')
+    is shortened to the first 8 hex digits of its digest, or more where 8 would give two
+    different values (or a kept value) the same text: different values never share one.
     """
     texts: list[str | None] = []
     for v in values:
         text = str(v)
         # (a lone surrogate is not printable, so it fails dir_name_problem before the encode)
-        safe = (_plain(v) and dir_name_problem(f"{key}={text}") is None
+        safe = (not _has_set(v) and dir_name_problem(f"{key}={text}") is None
                 and len(text.encode()) <= MAX_VALUE_BYTES)
         texts.append(text if safe else None)
     kept = {_folded(t) for t in texts if t is not None}  # as macOS and Windows compare names
@@ -800,8 +802,9 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     """Full-factorial product of ``cfg.factors``; one default condition if none.
 
     A condition is named `key=value` for each factor, joined by commas, where `key` is the last
-    field of the factor's path. Plain, short values whose `key=value` is a portable directory name
-    are written as `str(value)`; mappings, sets and unsafe or long values are shortened
+    field of the factor's path. Short values that hold no set and whose `key=value` is a portable
+    directory name are written as `str(value)`; values holding a set, and unsafe or long ones,
+    are shortened
     (`_value_texts`). The full values are in `Condition.factor_values`, and `Condition.label` is the
     name built from them.
     """

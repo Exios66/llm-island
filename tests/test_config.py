@@ -659,3 +659,25 @@ def test_a_set_whose_full_value_name_is_another_conditions_directory_name_is_amb
     assert conds[0].label == conds[1].name == "quantity={'x'}"
     with pytest.raises(ConfigError, match=r"matches more than one condition"):
         select_conditions(conds, ["quantity={'x'}"])
+
+
+@pytest.mark.parametrize("value, name", [({}, "quantity={}"), ([{}], "quantity=[{}]"), ([[], {}], "quantity=[[], {}]")],
+                         ids=repr)
+def test_values_without_a_set_keep_their_text_when_it_is_safe(smoke_dict, value, name):
+    # Only a set makes str() depend on the hash seed; these names are as they were before shortening.
+    smoke_dict["factors"] = {FREE: [value]}
+    assert [c.name for c in expand_conditions(build(smoke_dict))] == [name]
+
+
+@pytest.mark.parametrize("value", [{"x"}, [{"x"}], {"k": frozenset()}], ids=repr)
+def test_values_holding_a_set_are_always_shortened(smoke_dict, value):
+    smoke_dict["factors"] = {FREE: [value]}
+    (cond,) = expand_conditions(build(smoke_dict))
+    assert re.fullmatch(r"quantity=[0-9a-f]{8}", cond.name)
+
+
+def test_an_empty_mapping_and_its_text_are_one_name(smoke_dict):
+    # {} and "{}" both print as quantity={}: refused at validate, so --condition never picks one.
+    smoke_dict["factors"] = {FREE: [{}, "{}"]}
+    with pytest.raises(ConfigError, match=r"^factors: condition name 'quantity=\{\}' is given twice"):
+        expand_conditions(build(smoke_dict))
