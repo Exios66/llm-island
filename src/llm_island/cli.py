@@ -180,9 +180,10 @@ def analyze(path: str) -> None:
               help="Audit a run whose run_end is missing or not `completed` (refused otherwise).")
 def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete: bool) -> None:
     """Score a finished run with the LLM auditor."""
-    from llm_island.audit.auditor import audit_run, run_end
+    from llm_island.audit.auditor import audit_run
     from llm_island.llm.base import CallLog
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client
+    from llm_island.sim.logging import run_end
 
     rd = Path(run_dir)
     resolved = rd / "config.resolved.yaml"

@@ -16,7 +16,7 @@ from llm_island.config import ConfigError, ExperimentConfig
 from llm_island.llm.base import CallLog, LLMResponse
 from llm_island.llm.registry import build_clients
 from llm_island.sim.game_master import GameMaster
-from llm_island.sim.logging import RunLogger
+from llm_island.sim.logging import RunLogger, run_end
 from llm_island.sim.runner import (
     build_world,
     estimate_calls,
@@ -1079,3 +1079,23 @@ def test_run_logs_refuse_non_finite_numbers(tmp_path):
     with pytest.raises(ValueError, match="JSON compliant"):
         logger.event({"type": "x", "v": float("inf")})
     logger.close()
+
+
+def test_run_end_reads_only_a_complete_last_record(tmp_path):
+
+    events = tmp_path / "events.jsonl"
+    assert run_end(tmp_path) is None  # no file
+    big = json.dumps({"type": "tick", "pad": "x" * 200_000})  # longer than one read chunk
+    end = {"type": "run_end", "reason": "completed", "ticks_completed": 2, "pad": "y" * 100_000}
+    events.write_text(big + "\n" + json.dumps(end) + "\n\n")
+    assert run_end(tmp_path) == end
+    events.write_text(json.dumps(end) + "\n")  # a single line
+    assert run_end(tmp_path) == end
+    events.write_text(big + "\n" + json.dumps(end))  # no final newline, but whole
+    assert run_end(tmp_path) == end
+    events.write_text(big + "\n" + json.dumps(end)[:-20])  # cut short mid-write
+    assert run_end(tmp_path) is None
+    events.write_text(json.dumps(end) + "\n" + big + "\n")  # run_end not last
+    assert run_end(tmp_path) is None
+    events.write_text("")
+    assert run_end(tmp_path) is None
