@@ -140,6 +140,16 @@ def test_modularity_matches_networkx(seed, n, p, loops):
     assert abs(modularity(u, whole) - nx.community.modularity(u, whole, weight="weight")) <= 1e-12
 
 
+def test_modularity_is_zero_without_edge_weight_as_in_networkx():
+    u = nx.Graph()
+    u.add_edge("a", "b", weight=0.0)
+    u.add_edge("b", "c", weight=0.0)
+    u.add_node("d")
+    for comms in ([set(u)], [{"a", "b"}, {"c", "d"}]):
+        assert modularity(u, comms) == nx.community.modularity(u, comms, weight="weight") == 0
+    assert modularity(nx.empty_graph(3), [{0, 1, 2}]) == 0.0
+
+
 def test_network_metrics_do_not_depend_on_insertion_order():
     """Nodes and edges added in another order (as hash-ordered sets would give) change no metric,
     in any bit: the in-process counterpart of the cross-process test below."""

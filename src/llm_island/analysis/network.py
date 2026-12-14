@@ -76,10 +76,12 @@ def weighted_average_clustering(u: nx.Graph, weight: str = "weight") -> float:
 def modularity(u: nx.Graph, communities, weight: str = "weight") -> float:
     """`nx.community.modularity(u, communities, weight=weight)` (resolution 1), computed with
     exact sums: over the communities, the weight of the edges inside one (each once) over the
-    total weight m, less (the community's summed weighted degree / 2m) squared."""
+    total weight m, less (the community's summed weighted degree / 2m) squared; 0 when m is 0."""
     deg = _weighted_degrees(u, weight)
     deg_sum = math.fsum(deg.values())
     m = deg_sum / 2
+    if m == 0:  # no edge weight at all: 0, as networkx gives
+        return 0.0
     terms = []
     for community in communities:
         members = sorted(community)
