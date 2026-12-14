@@ -1017,34 +1017,86 @@ def test_skip_completed_reruns_a_run_that_did_not_complete(tmp_path, damage):
     assert json.loads((other / "events.jsonl").read_text().splitlines()[-1])["reason"] == "completed"
 
 
-def test_skip_completed_reruns_a_completed_run_whose_config_changed(tmp_path):
+@pytest.mark.parametrize("edit", [{"days": 2}, {"conversation": {"max_turns": 3}},
+                                  {"models": {"agents": {"backend": "mock", "temperature": 0.2},
+                                              "instruments": {"backend": "mock"}}}],
+                         ids=["days", "conversation", "model-profile"])
+def test_skip_completed_reruns_a_completed_run_whose_config_changed(tmp_path, edit):
     path, out = _two_seed_config(tmp_path), tmp_path / "runs"
     assert _run(path, "--out", out).exit_code == 0
     done, _ = _run_dirs(out)
-    edited = _two_seed_config(tmp_path, days=2)  # the same run directories, another config
+    edited = _two_seed_config(tmp_path, **edit)  # the same run directories, another config
     old_config = (done / "config.resolved.yaml").read_text()
     r = _run(edited, "--out", out, "--skip-completed", "--seed", "1")
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [str(done)]
     assert r.stderr == f"note: {done} completed with a different config; running it again\n"
     assert (done / "config.resolved.yaml").read_text() != old_config
-    assert yaml.safe_load((done / "config.resolved.yaml").read_text())["days"] == 2
 
 
-def test_skip_completed_reruns_a_completed_run_whose_saved_config_cannot_be_read(tmp_path):
+@pytest.mark.parametrize("runtime", [{"concurrency": 4}, {"retry": {"attempts": 3, "retry_after_max_s": 10}},
+                                     {"concurrency": 2, "retry": {"base_s": 1.0, "cap_s": 1.0}}],
+                         ids=["concurrency", "retry", "both"])
+def test_skip_completed_skips_a_completed_run_whose_runtime_settings_differ(tmp_path, runtime):
+    """runtime (concurrency, retry) changes only wall time and llm_calls line order, never what
+    a completed run wrote, so it is left out of the comparison."""
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    before = _snapshot(out / "t" / "default")
+    r = _run(_two_seed_config(tmp_path, runtime=runtime), "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", f"skipped (completed): {other}"]
+    assert r.stderr == "skipped 2 completed run(s)\n"
+    assert _snapshot(out / "t" / "default") == before
+
+
+@pytest.mark.parametrize("drop", ["retry", "runtime"])
+def test_skip_completed_skips_a_run_saved_before_runtime_retry_existed(tmp_path, drop):
+    """A saved config lacking a field added since (here runtime.retry, or the whole runtime block)
+    is read with today's defaults, so a run made before the update is still skipped."""
     path, out = _two_seed_config(tmp_path), tmp_path / "runs"
     assert _run(path, "--out", out, "--seed", "1").exit_code == 0
     done, _ = _run_dirs(out)
-    (done / "config.resolved.yaml").unlink()
+    saved = yaml.safe_load((done / "config.resolved.yaml").read_text())
+    if drop == "retry":
+        del saved["runtime"]["retry"]
+    else:
+        del saved["runtime"]
+    (done / "config.resolved.yaml").write_text(yaml.safe_dump(saved, sort_keys=True))
+    before = _snapshot(done)
+    r = _run(path, "--out", out, "--skip-completed", "--seed", "1")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}"]
+    assert _snapshot(done) == before
+
+
+@pytest.mark.parametrize("damage", ["missing", "not yaml", "not a mapping", "no longer valid", "unknown key"])
+def test_skip_completed_reruns_a_completed_run_whose_saved_config_cannot_be_used(tmp_path, damage):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out, "--seed", "1").exit_code == 0
+    done, _ = _run_dirs(out)
+    saved_path = done / "config.resolved.yaml"
+    saved = yaml.safe_load(saved_path.read_text())
+    if damage == "missing":
+        saved_path.unlink()
+    elif damage == "not yaml":
+        saved_path.write_text("days: [unclosed\n")
+    elif damage == "not a mapping":
+        saved_path.write_text("- 1\n- 2\n")
+    else:
+        saved.update(days=0) if damage == "no longer valid" else saved.update(dayz=1)
+        saved_path.write_text(yaml.safe_dump(saved, sort_keys=True))
     r = _run(path, "--out", out, "--skip-completed", "--seed", "1")
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [str(done)]
-    assert r.stderr == (f"note: {done} completed but its config.resolved.yaml is missing or unreadable; "
-                        "running it again\n")
+    assert r.stderr == (f"note: {done} completed but its config.resolved.yaml is missing, unreadable or no "
+                        "longer valid; running it again\n")
+    assert yaml.safe_load(saved_path.read_text())["days"] == 1
 
 
-def test_skip_completed_ignores_the_seeds_list_like_config_sha(tmp_path):
-    """config_sha leaves out `seeds`: adding a seed to the config does not rerun finished seeds."""
+def test_skip_completed_ignores_the_seeds_list(tmp_path):
+    """`seeds` is left out of the comparison: adding a seed to the config does not rerun finished seeds."""
     path, out = _two_seed_config(tmp_path), tmp_path / "runs"
     assert _run(path, "--out", out).exit_code == 0
     done, other = _run_dirs(out)
