@@ -799,6 +799,26 @@ def test_an_interrupt_while_closing_the_game_master_still_leaves_a_run_end(smoke
     assert not (tmp_path / "smoke" / "default" / "seed_2").exists()
 
 
+def test_an_interrupt_while_writing_run_end_still_closes_the_logger(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    real_event = RunLogger.event
+    loggers = []
+
+    def event(self, record):
+        if record["type"] == "run_end":
+            loggers.append(self)
+            raise KeyboardInterrupt  # a second Ctrl-C, mid-write
+        return real_event(self, record)
+
+    monkeypatch.setattr(RunLogger, "event", event)
+    with pytest.raises(KeyboardInterrupt) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    assert info.value.run_dir == tmp_path / "smoke" / "default" / "seed_1"
+    assert len(loggers) == 1 and loggers[0].closed
+    assert all(f.closed for f in loggers[0]._files.values())
+
+
 def test_cli_run_exits_nonzero_when_a_run_fails(tmp_path, monkeypatch):
     _failing_clients(monkeypatch, fail_seeds={1})
     config = tmp_path / "c.yaml"

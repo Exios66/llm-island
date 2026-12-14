@@ -382,8 +382,10 @@ def run_single_checked(
                     end = {"type": "run_end", "reason": reason, "ticks_completed": done}
                     if error is not None:
                         end["error"] = error
-                    logger.event(end)
-                    logger.close()
+                    try:
+                        logger.event(end)
+                    finally:  # an interrupt mid-write still closes the log files
+                        logger.close()
             finally:
                 if gm is not None:
                     gm.close()
