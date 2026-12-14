@@ -761,7 +761,7 @@ def test_small_islands_keep_a_path_lamp(tmp_path):
     full spacing rule; with no household the spacing would leave none, so the first spot it turned
     down is placed after all (still clear of slots and busy doors). An island with no paths keeps
     only its four corner lamps."""
-    from test_viz_layout import RESOURCES, synthetic
+    from viz_support import RESOURCES, synthetic
 
     from llm_island.viz.layout import build_layout
 

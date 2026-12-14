@@ -5,13 +5,10 @@ import json
 import math
 import random
 
+from viz_support import RESOURCES, synthetic
+
 from llm_island.viz.digest import build_digest, load_run
 from llm_island.viz.layout import build_layout
-
-RESOURCES = [
-    {"id": "food", "name": "food", "scope": "town", "scope_id": None},
-    {"id": "club_fund", "name": "club_fund", "scope": "group", "scope_id": "g00"},
-]
 
 
 def structure_of(run_dir):
@@ -32,17 +29,6 @@ def shuffled(x, rng):
     if isinstance(x, list):
         return [shuffled(v, rng) for v in x]
     return x
-
-
-def synthetic(n_households=60, n_workplaces=6):
-    return {
-        "households": [{"id": f"h{i:02d}", "home_id": f"home_h{i:02d}", "member_ids": []} for i in range(n_households)],
-        "workplaces": [
-            {"id": f"w{i:02d}", "name": f"Work {i}", "location_id": f"work_w{i:02d}", "member_ids": []}
-            for i in range(n_workplaces)
-        ],
-        "groups": [{"id": "g00", "venue_id": "park"}],
-    }
 
 
 def corners(loc):
