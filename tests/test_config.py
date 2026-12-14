@@ -634,13 +634,11 @@ def test_shortened_lines_escape_control_characters(smoke_dict):
     assert line.endswith(" -> quantity=a\\tb")
 
 
-def test_a_readable_name_shared_by_two_conditions_must_be_given_as_a_directory_name(smoke_dict):
+def test_a_mapping_and_a_text_that_print_alike_are_config_error(smoke_dict):
+    # Both are shortened, to different digests, but both read "quantity={1: 'a'}" in full.
     smoke_dict["factors"] = {FREE: [{1: "a"}, "{1: 'a'}"]}  # a mapping, and a text that prints alike
-    conds = expand_conditions(build(smoke_dict))
-    assert conds[0].label == conds[1].label == "quantity={1: 'a'}" and conds[0].name != conds[1].name
-    with pytest.raises(ConfigError, match=r"matches more than one condition .*give its directory name"):
-        select_conditions(conds, ["quantity={1: 'a'}"])
-    assert select_conditions(conds, [conds[1].name]) == conds[1:]
+    with pytest.raises(ConfigError, match=r"two conditions share the full-value name \"quantity=\{1: 'a'\}\""):
+        expand_conditions(build(smoke_dict))
 
 
 def test_a_full_value_name_that_is_another_conditions_directory_name_is_config_error(smoke_dict):
@@ -655,6 +653,23 @@ def test_a_full_value_name_that_is_another_conditions_directory_name_is_config_e
                           "norms=z', is the directory name of another, by factor values ")
     assert f"{{'{FREE}': '{long}', '{NORMS}': 'z'}}" in msg
     assert f"{{'{FREE}': '{'a' * 40}', '{NORMS}': '{'b' * 30},norms=z'}}" in msg
+    assert msg.endswith("change one of the values")
+
+
+def test_two_conditions_sharing_a_full_value_name_is_config_error(smoke_dict):
+    # Both (L, "c"*40) and ("a"*40, B) read "quantity=aaa...,norms=bbb...,norms=ccc..." in full,
+    # though their directory names differ: --condition could select neither by that name.
+    long = "a" * 40 + ",norms=" + "b" * 30
+    other = "b" * 30 + ",norms=" + "c" * 40
+    smoke_dict["factors"] = {FREE: [long, "a" * 40], NORMS: ["c" * 40, other]}
+    with pytest.raises(ConfigError) as e:
+        expand_conditions(build(smoke_dict))
+    msg = str(e.value)
+    shared = f"quantity={'a' * 40},norms={'b' * 30},norms={'c' * 40}"
+    assert msg.startswith(f"factors: two conditions share the full-value name {shared!r}, by factor values ")
+    # both conditions' factor values (each clipped at 160 characters)
+    assert f"by factor values {{'{FREE}': '{long}', '{NORMS}': 'ccc" in msg
+    assert f"characters) and {{'{FREE}': '{'a' * 40}', '{NORMS}': '{'b' * 30},norms=ccc" in msg
     assert msg.endswith("change one of the values")
 
 

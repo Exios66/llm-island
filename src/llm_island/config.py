@@ -840,9 +840,9 @@ def _check_names(named: list[tuple[str, dict[str, Any]]]) -> None:
 
 
 def _check_labels(named: list[tuple[str, str, dict[str, Any]]]) -> None:
-    """No condition's full-value name (label) may be another condition's directory name, or
-    `--condition` could not select the latter by that name. `named` holds each condition's name,
-    label and factor values."""
+    """No condition's full-value name (label) may be another condition's directory name or
+    another condition's label, or `--condition` could not select them by that name. `named`
+    holds each condition's name, label and factor values."""
     by_name = {name: values for name, _, values in named}
     for name, label, values in named:
         other = by_name.get(label)
@@ -852,6 +852,15 @@ def _check_labels(named: list[tuple[str, str, dict[str, Any]]]) -> None:
                 f"by factor values {_clipped(repr(values))} and {_clipped(repr(other))}, so --condition could "
                 "not tell them apart: a value with ',' or '=' reads as part of another factor's, or a "
                 "shortened value prints like another value; change one of the values")
+    by_label: dict[str, dict[str, Any]] = {}
+    for _, label, values in named:
+        other = by_label.setdefault(label, values)
+        if other is not values:
+            raise ConfigError(
+                f"factors: two conditions share the full-value name {label!r}, by factor values "
+                f"{_clipped(repr(other))} and {_clipped(repr(values))}, so --condition could not tell them "
+                "apart: a value with ',' or '=' reads as part of another factor's, or a shortened value "
+                "prints like another value; change one of the values")
 
 
 def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
