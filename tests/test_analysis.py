@@ -4,6 +4,8 @@ import math
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -15,6 +17,8 @@ import yaml
 from conftest import FIXTURES, write_run
 
 from llm_island.analysis.dynamics import (
+    _pearson,
+    _residualise,
     belief_convergence,
     blame_concentration,
     conflict_support_rates,
@@ -32,9 +36,15 @@ from llm_island.analysis.load import (
     read_jsonl,
     shock_cohort,
 )
-from llm_island.analysis.network import network_metrics, within_between_affinity_ratio
+from llm_island.analysis.network import (
+    modularity,
+    network_metrics,
+    weighted_average_clustering,
+    within_between_affinity_ratio,
+)
 from llm_island.analysis.summary import (
     ANALYZER_VERSION,
+    METRIC_TABLES,
     RUN_COLUMNS,
     config_sha,
     experiment_warnings,
@@ -96,6 +106,64 @@ def test_network_metrics_empty_and_edgeless():
     assert m["isolates"] == 3 and m["modularity"] == 0.0 and m["within_between_affinity_ratio"] is None
 
 
+def _random_weighted(seed, n, p, self_loops=False):
+    rng = np.random.default_rng(seed)
+    u = nx.Graph()
+    u.add_nodes_from(f"n{i:02d}" for i in range(n))
+    for i in range(n):
+        for j in range(i if self_loops else i + 1, n):
+            if rng.random() < p:
+                u.add_edge(f"n{i:02d}", f"n{j:02d}", weight=float(rng.uniform(0.01, 1.0)))
+    return u
+
+
+_RANDOM_GRAPHS = [(seed, n, p, loops) for seed, (n, p, loops) in enumerate(
+    [(2, 1.0, False), (3, 1.0, False), (8, 0.5, False), (12, 0.3, True), (20, 0.6, False), (30, 0.15, True),
+     (40, 0.9, False), (25, 0.0, False)])]  # fmt: skip
+
+
+@pytest.mark.parametrize(("seed", "n", "p", "loops"), _RANDOM_GRAPHS)
+def test_weighted_average_clustering_matches_networkx(seed, n, p, loops):
+    u = _random_weighted(seed, n, p, loops)
+    assert abs(weighted_average_clustering(u) - nx.average_clustering(u, weight="weight")) <= 1e-12
+
+
+@pytest.mark.parametrize(("seed", "n", "p", "loops"), _RANDOM_GRAPHS)
+def test_modularity_matches_networkx(seed, n, p, loops):
+    u = _random_weighted(seed, n, p, loops)
+    if not u.number_of_edges():
+        return
+    comms = nx.community.greedy_modularity_communities(u, weight="weight")
+    expected = nx.community.modularity(u, comms, weight="weight")
+    assert abs(modularity(u, comms) - expected) <= 1e-12
+    whole = [set(u)]  # one community: Q = 1 - 1 = 0 up to rounding
+    assert abs(modularity(u, whole) - nx.community.modularity(u, whole, weight="weight")) <= 1e-12
+
+
+def test_modularity_is_zero_without_edge_weight_as_in_networkx():
+    u = nx.Graph()
+    u.add_edge("a", "b", weight=0.0)
+    u.add_edge("b", "c", weight=0.0)
+    u.add_node("d")
+    for comms in ([set(u)], [{"a", "b"}, {"c", "d"}]):
+        assert modularity(u, comms) == nx.community.modularity(u, comms, weight="weight") == 0
+    assert modularity(nx.empty_graph(3), [{0, 1, 2}]) == 0.0
+
+
+def test_network_metrics_do_not_depend_on_insertion_order():
+    """Nodes and edges added in another order (as hash-ordered sets would give) change no metric,
+    in any bit: the in-process counterpart of the cross-process test below."""
+    rng = np.random.default_rng(3)
+    nodes = [f"a{i:02d}" for i in range(16)]
+    edges = [(i, j, float(rng.uniform(-1, 1))) for i in nodes for j in nodes if i != j and rng.random() < 0.6]
+    groups = {"household:h0": nodes[:8], "household:h1": nodes[8:]}
+    ref = network_metrics(_graph(edges, nodes), groups)
+    for k in range(5):
+        order = np.random.default_rng(k).permutation(len(edges))
+        shuffled = _graph([edges[i] for i in order], [nodes[i] for i in np.random.default_rng(k).permutation(16)])
+        assert network_metrics(shuffled, groups) == ref
+
+
 def _contagion_data(seed, coupling=None, n=20, days=10):
     """Random conversation pairs each day; affect independent uniform, or planted contagion:
     own(d+1) = 0.5 * own(d) + 0.5 * partner(d) + noise."""
@@ -127,6 +195,46 @@ def test_contagion_deterministic_and_keys():
     b = emotional_contagion(*_contagion_data(4), n_perm=100, seed=7)
     assert a == b and set(a) == {"r", "p", "null_mean", "n_pairs"}
     assert 1 / 101 <= a["p"] <= 1
+
+
+def test_residualise_and_pearson_match_least_squares_and_corrcoef():
+    """The closed forms used instead of BLAS give OLS residuals on [1, z] and np.corrcoef's r."""
+    rng = np.random.default_rng(5)
+    z = rng.uniform(1, 7, 50)
+    v = rng.uniform(1, 7, (30, 50)) + 0.3 * z
+    design = np.column_stack([np.ones_like(z), z])
+    expected = v - (design @ np.linalg.lstsq(design, v.T, rcond=None)[0]).T
+    assert np.abs(_residualise(v, z) - expected).max() <= 1e-12
+    assert np.abs(_residualise(v[3], z) - expected[3]).max() <= 1e-12
+    assert np.array_equal(_residualise(v, np.full(50, 2.5)), v - v.mean(axis=1, keepdims=True))
+    for row in v[:5]:
+        assert abs(_pearson(row, z) - np.corrcoef(row, z)[0, 1]) <= 1e-12
+    assert _pearson(z, z) == 1.0 and _pearson(z, -z) == -1.0
+    assert _pearson([1, 2], [3, 4]) is None and _pearson([1, 1, 1], [1, 2, 3]) is None
+
+
+def _staging_residualise(v, z):
+    """The residuals as computed before (pinv of the design, whose cutoff treats a z constant up to
+    rounding as constant)."""
+    design = np.column_stack([np.ones_like(z), z])
+    return v - v @ (design @ np.linalg.pinv(design)).T
+
+
+def test_residualise_treats_a_z_constant_up_to_rounding_as_constant():
+    """z equal to 3.0 but for an ulp either way has no slope to fit (it would fit rounding noise):
+    as pinv's cutoff did, z counts as constant while sqrt(sum((z - mean)^2)) <= n eps max|z|."""
+    z = np.array([3.0, np.nextafter(3.0, 4), 3.0, 3.0, np.nextafter(3.0, 2), 3.0, 3.0, 3.0])
+    v = np.random.default_rng(0).uniform(1, 7, (3, z.size))
+    expected = _staging_residualise(v, z)
+    assert np.abs(expected - (v - v.mean(axis=1, keepdims=True))).max() <= 1e-12  # what pinv gave
+    assert np.abs(_residualise(v, z) - expected).max() <= 1e-12
+    assert np.array_equal(_residualise(v, z), v - v.mean(axis=1, keepdims=True))
+    big = z * 1e6  # the cutoff scales with |z|
+    assert np.array_equal(_residualise(v, big), v - v.mean(axis=1, keepdims=True))
+    spread = np.array([3.0, 3.0 + 1e-4, 3.0, 3.0])  # far above rounding: a slope is fitted
+    w = v[:, :4]
+    assert np.abs(_residualise(w, spread) - _staging_residualise(w, spread)).max() <= 1e-8
+    assert not np.allclose(_residualise(w, spread), w - w.mean(axis=1, keepdims=True))
 
 
 def test_contagion_empty_and_degenerate():
@@ -378,6 +486,73 @@ def test_summarize_experiment(smoke_run):
     df = summarize_experiment(out)
     assert (out / "summary.csv").exists()
     assert list(df["condition"]) == ["default"] and list(df["seed"]) == [1]
+
+
+def _write_dense_run(run_dir: Path) -> Path:
+    """A hand-made run big enough for the summation orders that depend on the hash seed (weighted
+    clustering and modularity over triangles of 20 agents) and on the BLAS thread count (the
+    contagion null over 220 pairs, as in the example runs) to show. On staging's code, with
+    OpenBLAS 0.3.34 on x86-64, the affect drawn from seed 0 gave a null_mean differing in its last
+    digit between 1 and 4 threads, and the graphs drawn from seed 1 a clustering differing between
+    hash seeds 0 and 1 (most seeds show neither: summation order seldom changes a rounding)."""
+    rng, other, graphs = np.random.default_rng(0), np.random.default_rng(11), np.random.default_rng(1)
+    agents = [f"a{i:02d}" for i in range(20)]
+    measures, tone = [], []
+    for day in range(1, 13):
+        for a in agents:
+            measures.append({"type": "measure", "agent_id": a, "day": day, "tick": day * 8, "level": "individual",
+                             "instrument": "esm_affect", "scores": {"anger": float(rng.uniform(1, 7))}})
+        order = rng.permutation(agents)
+        for k in range(0, len(agents), 2):
+            tone.append({"conversation_id": f"c{day}_{k}", "tick": day * 8, "day": day, "location_id": "l",
+                         "speaker_id": str(order[k]), "listeners": [str(order[k + 1])], "label": "warm",
+                         "valence": float(other.uniform(-1, 1)), "turn": 0})
+    write_run(run_dir, end=_END, config=_config(), measures="".join(json.dumps(m) + "\n" for m in measures))
+    (run_dir / "tone.jsonl").write_text("".join(json.dumps(t) + "\n" for t in tone))
+    (run_dir / "assignment.json").write_text(json.dumps(dict.fromkeys(agents, "x")))
+    (run_dir / "graph").mkdir()
+    for day in (1, 2, 3):
+        edges = []
+        for i in agents:
+            for j in agents:
+                if i != j:
+                    affinity = float(graphs.uniform(-0.5, 1))
+                    if graphs.random() < 0.5:
+                        edges.append({"source": i, "target": j, "affinity": affinity})
+        (run_dir / "graph" / f"day_{day:02d}.json").write_text(json.dumps({"nodes": agents, "edges": edges}))
+    return run_dir
+
+
+_SUMMARISE = "import sys; from llm_island.analysis.summary import summarize_run; summarize_run(sys.argv[1])"
+
+
+def test_metrics_are_identical_across_hash_seeds_and_blas_threads(tmp_path):
+    """Every metrics/ file of a run is byte for byte the same whatever PYTHONHASHSEED (the order
+    of sets of agent ids) and BLAS thread count (how a matrix product splits its sums) the
+    analysing process has. The three processes run at once."""
+    src = Path(__import__("llm_island").__file__).resolve().parents[1]
+    base = _write_dense_run(tmp_path / "base" / "default" / "seed_1")
+    variants = {"hash0-threads1": ("0", "1"), "hash1-threads1": ("1", "1"), "hash0-threads4": ("0", "4")}
+    procs = {}
+    for name, (hash_seed, threads) in variants.items():
+        run_dir = tmp_path / name
+        shutil.copytree(base, run_dir)  # mtimes kept, so the cache fingerprints agree too
+        env = {**os.environ, "PYTHONHASHSEED": hash_seed, "OPENBLAS_NUM_THREADS": threads,
+               "OMP_NUM_THREADS": threads, "MKL_NUM_THREADS": threads,
+               "PYTHONPATH": os.pathsep.join([str(src), *filter(None, [os.environ.get("PYTHONPATH")])])}
+        procs[name] = (run_dir, subprocess.Popen([sys.executable, "-c", _SUMMARISE, str(run_dir)], env=env,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+    files = {}
+    for name, (run_dir, proc) in procs.items():
+        out = proc.communicate(timeout=120)[0]
+        assert proc.returncode == 0, out.decode()
+        files[name] = {p.name: p.read_bytes() for p in sorted((run_dir / "metrics").iterdir())}
+    ref = files["hash0-threads1"]
+    assert set(ref) == {*(f"{t}.csv" for t in METRIC_TABLES), "summary.json"}
+    contagion = json.loads(ref["summary.json"])["contagion"]
+    assert contagion["n_pairs"] == 220 and contagion["null_mean"] is not None
+    others = ("hash1-threads1", "hash0-threads4")
+    assert {name: [f for f in ref if files[name].get(f) != ref[f]] for name in others} == {name: [] for name in others}
 
 
 def test_summarize_run_on_bare_run(tmp_path):

@@ -21,6 +21,7 @@ from llm_island.sim.runner import (
     Terminated,
     build_world,
     estimate_calls,
+    interrupt_error,
     run_experiment,
     run_single,
     run_single_checked,
@@ -817,6 +818,244 @@ def test_an_interrupt_while_writing_run_end_still_closes_the_logger(smoke_dict, 
     assert info.value.run_dir == tmp_path / "smoke" / "default" / "seed_1"
     assert len(loggers) == 1 and loggers[0].closed
     assert all(f.closed for f in loggers[0]._files.values())
+
+
+class _FailsToClose:
+    """A log stream whose close() closes it, then raises `exc` (as a flush failing on a full disk
+    does); every other attribute is the stream's own."""
+
+    def __init__(self, inner, exc):
+        self.inner, self.exc = inner, exc
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def close(self):
+        self.inner.close()
+        raise self.exc
+
+
+def test_logger_close_closes_every_stream_when_some_fail_and_raises_the_first_error(tmp_path):
+    logger = RunLogger(tmp_path / "run")
+    logger._files["measures"] = _FailsToClose(logger._files["measures"], OSError("disk full"))
+    logger._files["tone"] = _FailsToClose(logger._files["tone"], ValueError("second"))
+    with pytest.raises(OSError, match="disk full"):
+        logger.close()
+    assert logger.closed and all(f.closed for f in logger._files.values())
+    logger.close()  # closed already: nothing more to do, nothing raised
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, Terminated])
+def test_logger_close_raises_an_interrupt_before_an_earlier_error_with_that_error_as_a_note(tmp_path, interrupt):
+    logger = RunLogger(tmp_path / "run")
+    logger._files["measures"] = _FailsToClose(logger._files["measures"], OSError("disk full"))
+    logger._files["tone"] = _FailsToClose(logger._files["tone"], interrupt())
+    logger._files["resources"] = _FailsToClose(logger._files["resources"], ValueError("third"))
+    with pytest.raises(interrupt) as info:
+        logger.close()
+    assert info.value.__notes__ == ["before it, closing a run log failed: OSError: disk full"]
+    assert logger.closed and all(f.closed for f in logger._files.values())
+
+
+def test_logger_close_data_streams_closes_all_but_events_which_it_flushes(tmp_path):
+    logger = RunLogger(tmp_path / "run")
+    logger.event({"type": "tick"})
+    logger.measure({"type": "measure"})
+    logger._files["tone"] = _FailsToClose(logger._files["tone"], OSError("disk full"))
+    with pytest.raises(OSError, match="disk full"):
+        logger.close_data_streams()
+    files = logger._files
+    assert all(files[k].closed for k in ("measures", "tone", "resources")) and not files["events"].closed
+    assert not logger.closed and (tmp_path / "run" / "events.jsonl").read_text() == '{"type": "tick"}\n'
+    logger.event({"type": "run_end"})
+    logger.close()
+    assert logger.closed and files["events"].closed
+    assert events_of(tmp_path / "run")[-1] == {"type": "run_end"}
+
+
+def _stream_fails_to_close(monkeypatch, stream, loggers, exc=None):
+    """Every RunLogger started from now has `stream` raise `exc` (OSError("disk full")) from close()
+    once closed; the loggers are collected in `loggers`."""
+    real = RunLogger.__init__
+
+    def init(self, run_dir):
+        real(self, run_dir)
+        self._files[stream] = _FailsToClose(self._files[stream], exc or OSError("disk full"))
+        loggers.append(self)
+
+    monkeypatch.setattr(RunLogger, "__init__", init)
+
+
+def _all_closed(loggers):
+    return all(lg.closed and all(f.closed for f in lg._files.values()) for lg in loggers)
+
+
+@pytest.mark.parametrize("stream", ["measures", "events"])
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, Terminated])
+def test_a_close_error_while_an_interrupt_unwinds_does_not_replace_it(smoke_dict, tmp_path, monkeypatch, capsys,
+                                                                    exc, stream):
+    """Interrupted, the run still logs its interrupted run_end and raises the interrupt (naming the
+    run); the close error goes with it as a note instead of taking its place."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    _failing_clients(monkeypatch, fail_seeds={1}, n=20, exc=exc)
+    loggers = []
+    _stream_fails_to_close(monkeypatch, stream, loggers)
+    with pytest.raises(exc) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    assert type(info.value) is exc and info.value.run_dir == run_dir and info.value.run_started is True
+    assert info.value.__notes__ == ["closing the run's logs also failed: OSError: disk full"]
+    end = events_of(run_dir)[-1]
+    assert end["reason"] == "interrupted" and end["error"] == interrupt_error(info.value)
+    assert len(loggers) == 1 and _all_closed(loggers)
+    assert not (tmp_path / "smoke" / "default" / "seed_2").exists()
+
+
+def test_a_close_error_while_writing_run_end_fails_does_not_replace_that_error(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    real_event = RunLogger.event
+
+    def event(self, record):
+        if record["type"] == "run_end":
+            raise OSError("no space left for run_end")
+        return real_event(self, record)
+
+    monkeypatch.setattr(RunLogger, "event", event)
+    loggers = []
+    _stream_fails_to_close(monkeypatch, "events", loggers)
+    with pytest.raises(OSError, match="no space left for run_end") as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    assert info.value.__notes__ == ["closing the run's logs also failed: OSError: disk full"]
+    assert len(loggers) == 1 and _all_closed(loggers)
+
+
+def test_an_interrupt_while_the_data_logs_close_is_logged_as_the_runs_interrupt(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    loggers = []
+    _stream_fails_to_close(monkeypatch, "tone", loggers, exc=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    assert info.value.run_dir == run_dir and info.value.run_started is True
+    assert events_of(run_dir)[-1] == {"type": "run_end", "reason": "interrupted", "ticks_completed": 8,
+                                      "error": "interrupted (SIGINT)"}
+    assert len(loggers) == 1 and _all_closed(loggers)
+    assert not (tmp_path / "smoke" / "default" / "seed_2").exists()
+
+
+def test_an_interrupt_while_the_data_logs_close_keeps_the_runs_earlier_error_as_a_note(smoke_dict, tmp_path,
+                                                                                      monkeypatch):
+    """run_end's error stays the exact interrupt text (the chaos outcome invariant reads it); the
+    error the run had already failed with goes with the interrupt as a note."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    _failing_clients(monkeypatch, fail_seeds={1})
+    loggers = []
+    _stream_fails_to_close(monkeypatch, "tone", loggers, exc=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    assert info.value.run_dir == run_dir
+    assert info.value.__notes__ == ["the run had already failed: RuntimeError: provider exploded"]
+    end = events_of(run_dir)[-1]
+    assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGINT)"
+    assert len(loggers) == 1 and _all_closed(loggers)
+
+
+def test_another_base_exception_while_the_data_logs_close_still_logs_run_end_then_is_raised(smoke_dict, tmp_path,
+                                                                                          monkeypatch):
+    """A SystemExit while the logs close ends the run as one in the run's body does (reason error,
+    the error unknown to the run: none logged), run_end is written and every log closed, then the
+    SystemExit goes on and no further run starts."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    loggers = []
+    _stream_fails_to_close(monkeypatch, "tone", loggers, exc=SystemExit(3))
+    with pytest.raises(SystemExit) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    assert info.value.code == 3
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    assert events_of(run_dir)[-1] == {"type": "run_end", "reason": "error", "ticks_completed": 8}
+    assert run_end(run_dir) == events_of(run_dir)[-1]
+    assert len(loggers) == 1 and _all_closed(loggers)
+    assert not (tmp_path / "smoke" / "default" / "seed_2").exists()
+
+
+def test_an_error_writing_run_end_while_an_interrupt_unwinds_does_not_replace_it(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    _failing_clients(monkeypatch, fail_seeds={1}, n=20, exc=KeyboardInterrupt)
+    real_event = RunLogger.event
+
+    def event(self, record):
+        if record["type"] == "run_end":
+            raise OSError("no space left for run_end")
+        return real_event(self, record)
+
+    monkeypatch.setattr(RunLogger, "event", event)
+    loggers = []
+    _stream_fails_to_close(monkeypatch, "events", loggers)
+    with pytest.raises(KeyboardInterrupt) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    assert info.value.run_dir == tmp_path / "smoke" / "default" / "seed_1"
+    assert info.value.__notes__ == ["writing the run's run_end failed: OSError: no space left for run_end",
+                                    "closing the run's logs also failed: OSError: disk full"]
+    assert len(loggers) == 1 and _all_closed(loggers)
+
+
+@pytest.mark.parametrize("stream", ["measures", "tone", "resources"])
+@pytest.mark.parametrize("fails", [False, True], ids=["completed", "failed"])
+def test_a_data_log_that_fails_to_close_ends_the_run_in_error_as_its_run_end_says(smoke_dict, tmp_path, monkeypatch,
+                                                                                fails, stream):
+    """measures, tone and resources are closed before run_end is written: a failure there is the
+    run's error (after its own, if it had one) in its run_end and in what the runner returns,
+    which agree; the next run still starts."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    if fails:
+        _failing_clients(monkeypatch, fail_seeds={1, 2})
+    loggers = []
+    _stream_fails_to_close(monkeypatch, stream, loggers)
+    runs = run_experiment(cfg_of(smoke_dict), tmp_path)
+    assert len(runs) == 2 and len(loggers) == 2 and _all_closed(loggers)
+    own = "RuntimeError: provider exploded; " if fails else ""
+    error = f"{own}closing the run's logs failed: OSError: disk full"
+    assert runs.failed == [(run_dir, error) for run_dir in runs]
+    for run_dir in runs:
+        end = events_of(run_dir)[-1]
+        assert end["type"] == "run_end" and end["reason"] == "error" and end["error"] == error
+        assert run_end(run_dir) == end
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["completed", "failed"])
+def test_events_failing_to_close_after_run_end_warns_and_leaves_the_result(smoke_dict, tmp_path, monkeypatch, capsys,
+                                                                         fails):
+    """events.jsonl is closed last, after run_end is written and flushed: a failure there only
+    warns on stderr, naming the run; the run's result and its run_end stand."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    if fails:
+        _failing_clients(monkeypatch, fail_seeds={1, 2})
+    loggers = []
+    _stream_fails_to_close(monkeypatch, "events", loggers)
+    runs = run_experiment(cfg_of(smoke_dict), tmp_path)
+    assert len(runs) == 2 and _all_closed(loggers)
+    error = "RuntimeError: provider exploded" if fails else None
+    assert runs.failed == ([(run_dir, error) for run_dir in runs] if fails else [])
+    warnings = [line for line in capsys.readouterr().err.splitlines() if line.startswith("warning:")]
+    assert warnings == [f"warning: run {run_dir}: closing events.jsonl after its run_end failed: OSError: disk full"
+                        for run_dir in runs]
+    for run_dir in runs:
+        assert events_of(run_dir)[-1].get("error") == error
+        assert events_of(run_dir)[-1]["reason"] == ("error" if fails else "completed")
 
 
 def test_cli_run_exits_nonzero_when_a_run_fails(tmp_path, monkeypatch):

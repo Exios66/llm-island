@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -289,6 +290,75 @@ def interrupt_error(exc: KeyboardInterrupt) -> str:
     return f"interrupted ({'SIGTERM' if isinstance(exc, Terminated) else 'SIGINT'})"
 
 
+def _end_run(logger: RunLogger, run_dir: Path, reason: str, done: int, error: str | None,
+             unwinding: BaseException | None) -> str | None:
+    """Close the run's logs around its `run_end`; return the run's error, which is always the
+    `error` its run_end logs.
+
+    measures, tone and resources are closed and events.jsonl flushed first: if that fails, the
+    run ends with reason "error" and "closing the run's logs failed: <type>: <message>" (after
+    its own error, if it had one). Then run_end is written; events.jsonl is closed last, and if
+    only that fails a `warning:` on stderr names the run and the result stands.
+    While an exception is on its way out (`unwinding`: an interrupt, say), it keeps its run_end,
+    and an error closing the logs or writing run_end goes with it as a note instead of replacing
+    it (`RunLogger.close_while_raising`). An interrupt while the data logs close is the run's
+    interrupt: its run_end says so (the exact interrupt text; an error the run had already failed
+    with becomes a note on the interrupt), and it is raised once run_end is logged and the logs
+    closed. Another BaseException there (SystemExit) ends the run as one from the run's body does,
+    reason "error" with no error text, and is raised the same way.
+
+    One window is left: a Ctrl-C while the final close of events.jsonl runs, with nothing else
+    unwinding, arrives after run_end is written, so run_end keeps its reason (completed, say)
+    while the interrupt reaches the caller (the CLI reports it).
+    """
+    interrupted: BaseException | None = None  # raised while the logs closed, with nothing else unwinding
+    try:
+        logger.close_data_streams()
+    except Exception as exc:  # noqa: BLE001 - the run's error, logged in its run_end
+        if unwinding is not None:
+            unwinding.add_note(f"closing the run's logs also failed: {type(exc).__name__}: {exc}")
+        else:
+            failed = f"closing the run's logs failed: {type(exc).__name__}: {exc}"
+            reason, error = "error", failed if error is None else f"{error}; {failed}"
+    except BaseException as exc:  # noqa: BLE001 - Ctrl-C, SIGTERM, SystemExit: logged, then raised
+        if unwinding is None:
+            if isinstance(exc, KeyboardInterrupt):
+                if error is not None:  # run_end keeps the exact interrupt text
+                    exc.add_note(f"the run had already failed: {error}")
+                reason, error = "interrupted", interrupt_error(exc)
+            else:  # as one leaving the run's body: reason error, no error text (none is known)
+                reason = "error"
+            unwinding = interrupted = exc
+        # else the exception already unwinding goes on (an interrupt too, as a rule)
+    end = {"type": "run_end", "reason": reason, "ticks_completed": done}
+    if error is not None:
+        end["error"] = error
+    try:
+        logger.event(end)  # line-buffered: written and flushed
+    except Exception as exc:
+        if unwinding is None:  # a full disk, say: this error leaves the run, the logs closed
+            logger.close_while_raising(exc)
+            raise
+        unwinding.add_note(f"writing the run's run_end failed: {type(exc).__name__}: {exc}")
+        logger.close_while_raising(unwinding)
+        if interrupted is not None:
+            raise interrupted from None
+        return error
+    except BaseException as exc:  # an interrupt mid-write: still close the logs
+        logger.close_while_raising(exc)
+        raise
+    try:
+        logger.close()
+    except Exception as exc:  # noqa: BLE001 - run_end is in: the run's result stands
+        print(f"warning: run {run_dir}: closing events.jsonl after its run_end failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr)  # fmt: skip
+        if unwinding is not None:
+            unwinding.add_note(f"closing the run's logs also failed: {type(exc).__name__}: {exc}")
+    if interrupted is not None:
+        raise interrupted
+    return error
+
+
 def run_single(
     cfg: ExperimentConfig,
     condition_name: str,
@@ -321,12 +391,18 @@ def run_single_checked(
     is then raised again, so no further run starts. An interrupt leaving this function carries the
     run directory as `run_dir` and, as `run_started`, whether the run's logger had started (if
     not, the directory still holds whatever an earlier run left there).
+
+    The returned error is always the one the run's `run_end` logs. An error closing the run's
+    measures, tone or resources log (a flush on a full disk) fails the run, appended to its own
+    error if it had one; one closing events.jsonl, after run_end, only warns on stderr. Neither
+    replaces an exception on its way out: it becomes a note on it (`_end_run`).
     """
     validate_run_config(cfg)
     exp_dir = Path(out_dir) / cfg.name
     run_dir = exp_dir / condition_name / f"seed_{seed}"
     cache = persona_cache_path(cfg, out_dir)
     reason, done, error = "error", 0, None
+    unwinding: BaseException | None = None  # an exception leaving the run, for the clean-up below
     logger: RunLogger | None = None
     gm: GameMaster | None = None
     # Everything from here on is inside the try, setting up the directory included: an OSError
@@ -369,23 +445,20 @@ def run_single_checked(
         except BudgetExhausted:
             reason = "budget_exhausted"
         except KeyboardInterrupt as exc:  # Ctrl-C, or Terminated: logged below, then raised again
-            reason, error = "interrupted", interrupt_error(exc)
+            reason, error, unwinding = "interrupted", interrupt_error(exc), exc
             raise
         except Exception as exc:  # noqa: BLE001 - any failure ends this run, not the experiment
             error = f"{type(exc).__name__}: {exc}"
+        except BaseException as exc:  # SystemExit, say: raised again, after the clean-up
+            unwinding = exc
+            raise
         finally:
             # run_end first: shutting the pool down waits for calls in flight, and a second Ctrl-C (or
             # a kill) then must not cost the run its run_end. Only this thread writes the logs, and
             # closing the pool writes nothing, so the order changes no file.
             try:
                 if logger is not None:  # else the directory could not be set up: nothing to log into
-                    end = {"type": "run_end", "reason": reason, "ticks_completed": done}
-                    if error is not None:
-                        end["error"] = error
-                    try:
-                        logger.event(end)
-                    finally:  # an interrupt mid-write still closes the log files
-                        logger.close()
+                    error = _end_run(logger, run_dir, reason, done, error, unwinding)
             finally:
                 if gm is not None:
                     gm.close()

@@ -364,6 +364,11 @@ write the new `config.resolved.yaml` and the rest. So a run that dies after that
 deleting those files, has a `run_end` with reason `error` and never leaves old and new files side
 by side. Other files in the directory, and the shared persona cache, are kept.
 
+A run closes `measures.jsonl`, `tone.jsonl` and `resources.jsonl` (and flushes `events.jsonl`)
+before it writes `run_end`: if that fails (a full disk), `run_end` has reason `error` with that
+error, the same text `run` lists for the failed run. `events.jsonl` is closed last; if only that
+fails, `run` prints a `warning:` naming the run and the run's result stands.
+
 ### Viewer
 
 `llm-island viz RUN_DIR` reads the run's files (only `events.jsonl` is required; a truncated last line or a run that ended in an error still builds) and writes `viz.html`: the run digest, the vendored three.js r170 and the viewer's own JS/CSS in one file, with no network access at view time. The page shows only what the run logged: missing data stays visibly missing, and text is only ever clipped (ending in `…`). The same run directory always gives byte-identical HTML. A very large run is shown with less free text (a notice on the page says which level), never with fewer agents or ticks.
@@ -445,6 +450,10 @@ to its length.
 - **Same config + same seed + mock model gives byte-identical `events.jsonl` and `measures.jsonl`.**
   No wall-clock time is written to those files (latency goes only to `llm_calls.jsonl`). This holds
   for any `runtime.concurrency` (a run with a finite `budget.max_llm_calls` is always sequential).
+- **The same run gives byte-identical `metrics/` files and `summary.csv`** whatever the analysing
+  process's `PYTHONHASHSEED` or BLAS thread count: network metrics visit agents in sorted order and
+  sum with `math.fsum` (exact, so independent of order); clustering and modularity follow networkx's
+  definitions but are computed that way; the contagion and escalation statistics use no matrix products.
 - `population.persona_seed` fixes the population: personas, households/workplaces/groups, initial
   relationships and which agents get which model/logic. These are identical across conditions and
   run seeds, so conditions compare like with like.
