@@ -1,3 +1,4 @@
+import io
 import json
 import math
 import os
@@ -1067,3 +1068,57 @@ def test_summary_status_columns_are_not_cached(tmp_path, monkeypatch):
     df = summarize_experiment(tmp_path / "town")
     assert calls == [] and df["run_end_reason"].tolist() == ["missing"]
     assert df["config_sha"].tolist() == [config_sha(run_dir)] != [""]
+
+
+class _CountingPath(type(Path())):
+    """A path whose binary reads count the bytes taken from the file."""
+
+    read = 0
+
+    def open(self, mode="r", *args, **kwargs):
+        f = super().open("rb", buffering=0)
+        outer = self
+
+        class Raw(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, b):
+                k = f.readinto(b)
+                _CountingPath.read += k
+                return k
+
+            def close(self):
+                f.close()
+                super().close()
+
+        assert mode == "rb", outer
+        return io.BufferedReader(Raw())
+
+
+def test_run_start_is_read_from_the_first_line(tmp_path):
+    from llm_island.analysis.summary import _run_start
+
+    start = {"type": "run_start", "condition": "c", "seed": 3, "experiment": "town"}
+    ev = tmp_path / "events.jsonl"
+    filler = json.dumps({"type": "tick", "pad": "x" * 1000}) + "\n"
+    ev.write_text("\n" + json.dumps(start) + "\n" + filler * 2000)  # about 2 MB
+    _CountingPath.read = 0
+    assert _run_start(_CountingPath(ev)) == start
+    assert _CountingPath.read <= 256 * 1024  # one buffer, not the 2 MB
+
+
+@pytest.mark.parametrize("first", ["{oops", '{"type": "tick", "tick": 0}', "[1, 2]", '{"type": "run_start", "x": NaN}'],
+                         ids=["garbage", "another_record", "not_an_object", "nan"])
+def test_run_start_falls_back_to_a_scan(tmp_path, first):
+    from llm_island.analysis.summary import _run_start
+
+    start = {"type": "run_start", "condition": "c", "seed": 3}
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(first + "\n" + json.dumps({"type": "tick"}) + "\n" + json.dumps(start) + "\n")
+    got = _run_start(ev)
+    if first.endswith("NaN}"):  # json.loads takes NaN, as staging's scan did
+        assert got["type"] == "run_start" and math.isnan(got["x"])
+    else:
+        assert got == start
+    assert _run_start(tmp_path / "missing.jsonl") == {}
