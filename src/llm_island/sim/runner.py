@@ -30,7 +30,12 @@ from llm_island.config import (
     expand_conditions,
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
-from llm_island.llm.registry import build_client, build_clients
+from llm_island.llm.registry import (
+    CLIENT_SETUP_ERRORS,
+    ClientSetupError,
+    build_client,
+    build_clients,
+)
 from llm_island.measures.instruments import due_instruments
 from llm_island.sim.game_master import GameMaster, load_instruments
 from llm_island.sim.logging import RunLogger, dumps
@@ -354,16 +359,24 @@ def preflight_clients(configs) -> None:
     A run builds a client for each of its config's model profiles, so a missing SDK or an unset
     `api_key_env` variable would fail every run in turn, each after clearing its directory.
     Building each distinct (name, profile) here first raises that error (one of the registry's
-    `CLIENT_SETUP_ERRORS`) while nothing is written. The clients are thrown away: building one
-    makes no LLM call and logs nothing.
+    `CLIENT_SETUP_ERRORS`) while nothing is written; any other error from a client's constructor
+    is raised as a ClientSetupError that names the profile. The clients are thrown away:
+    building one makes no LLM call and logs nothing.
     """
     seen: set[tuple[str, str]] = set()
     for cfg in configs:
         for name, profile in cfg.models.items():
             key = (name, profile.model_dump_json())
-            if key not in seen:
-                seen.add(key)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
                 build_client(cfg, name, 0, CallLog(None, None))
+            except CLIENT_SETUP_ERRORS:
+                raise
+            except Exception as exc:
+                raise ClientSetupError(f"model profile {name!r}: its client could not be built: "
+                                       f"{type(exc).__name__}: {exc}") from exc  # fmt: skip
 
 
 class ExperimentRuns(list):

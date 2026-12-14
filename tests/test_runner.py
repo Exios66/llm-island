@@ -765,6 +765,19 @@ def test_run_experiment_preflight_raises_before_any_run_directory(smoke_dict, tm
     assert not (tmp_path / "out").exists()
 
 
+def test_preflight_wraps_any_constructor_error_naming_the_profile(smoke_dict, monkeypatch):
+    from llm_island.llm.registry import CLIENT_SETUP_ERRORS, ClientSetupError
+    from llm_island.sim import runner
+
+    def bad(cfg, name, seed, log):
+        raise ValueError("bad proxy config")
+
+    monkeypatch.setattr(runner, "build_client", bad)
+    with pytest.raises(ClientSetupError, match=r"model profile 'mock'.*ValueError: bad proxy config") as e:
+        runner.preflight_clients([cfg_of(smoke_dict)])
+    assert isinstance(e.value, CLIENT_SETUP_ERRORS) and isinstance(e.value.__cause__, ValueError)
+
+
 def test_preflight_builds_each_distinct_profile_once(smoke_dict, monkeypatch):
     from llm_island.config import expand_conditions
     from llm_island.sim import runner

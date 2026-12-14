@@ -483,3 +483,25 @@ def test_audit_budget_exhausted_run_proceeds_with_a_warning(tmp_path):
     assert "composite:" in r.stdout and "warning:" not in r.stdout
     assert r.stderr.startswith("warning: ") and "budget_exhausted" in r.stderr and "3 tick" in r.stderr
     assert (run_dir / "audit" / "report.md").exists()
+
+
+def test_run_any_client_constructor_error_is_a_setup_error_exit_2(tmp_path, monkeypatch):
+    """Not only a missing SDK or key: whatever a client's constructor raises (here a ValueError
+    from the SDK, say for a bad proxy setting) stops `run` at preflight, naming the profile."""
+    import sys
+    from types import SimpleNamespace
+
+    def bad(**kw):
+        raise ValueError("bad proxy config")
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=bad))
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["models"]["agents"] = {"backend": "anthropic", "model": "m"}
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(tmp_path / "runs")])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and r.output.startswith("error: ")
+    assert "'agents'" in r.output and "ValueError: bad proxy config" in r.output
+    assert not (tmp_path / "runs").exists()

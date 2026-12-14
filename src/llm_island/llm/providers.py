@@ -52,7 +52,12 @@ def _with_backoff(fn, prompt: str, sleep=time.sleep):
             sleep(delays[attempt])
 
 
-class MissingAPIKeyError(RuntimeError):
+class ClientSetupError(RuntimeError):
+    """A model profile's client cannot be built on this machine (see the registry's
+    `CLIENT_SETUP_ERRORS`); the message names the profile."""
+
+
+class MissingAPIKeyError(ClientSetupError):
     """A profile names its key variable (`api_key_env`) but that variable is unset or empty."""
 
 
