@@ -132,11 +132,16 @@ def main() -> None:
 @click.option("--condition", "conditions", multiple=True, help="Run only these conditions (repeatable).")
 @click.option("--dry-run", is_flag=True,
               help="Print the LLM-call estimate per condition and for the experiment; write nothing.")
-def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool) -> None:
+@click.option("--skip-completed", is_flag=True,
+              help="Leave alone each run whose events.jsonl ends in run_end reason completed and whose "
+                   "config.resolved.yaml matches the config it would run with now; run the others.")
+def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool,
+        skip_completed: bool) -> None:
     """Run every (condition, seed) of an experiment CONFIG."""
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS
     from llm_island.sim.runner import (
         estimate_calls,
+        plan_runs,
         run_experiment,
         validate_run_config,
     )
@@ -149,29 +154,46 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         if dry_run:
             for line in shortened_lines(conds):
                 click.echo(f"  {line}", err=True)  # stdout holds the JSON
+            runs = None  # the seeds each condition runs, when --skip-completed leaves some out
+            if skip_completed:
+                plan = plan_runs(cfg, out, seeds=list(seeds) or None, conditions=list(conditions) or None,
+                                 skip_completed=True)  # fmt: skip
+                for p in plan:
+                    if p.skip or p.note:
+                        click.echo(f"skipped (completed): {p.run_dir}" if p.skip else p.note, err=True)
+                skipped = sum(p.skip for p in plan)
+                if skipped:
+                    click.echo(f"skipped {skipped} completed run(s)", err=True)
+                runs = {c.name: [p.seed for p in plan if p.condition.name == c.name and not p.skip]
+                        for c in conds}  # fmt: skip
             # Each condition on its own, plus the whole run (key "experiment"), where conditions
             # that share a persona cache file share or contend for its population.
             estimates = {}
             for c in conds:
                 one = c.config.model_copy(update={"factors": {}})
-                if seeds:
+                if runs is not None:
+                    one = one.model_copy(update={"seeds": runs[c.name]})
+                elif seeds:
                     one = one.model_copy(update={"seeds": list(seeds)})
                 estimates[c.name] = estimate_calls(one, out_dir=out)
             estimates["experiment"] = estimate_calls(cfg, out_dir=out, seeds=list(seeds) or None,
-                                                     conditions=list(conditions) or None)  # fmt: skip
+                                                     conditions=list(conditions) or None, runs=runs)  # fmt: skip
             click.echo(json.dumps(estimates, indent=2, sort_keys=True))
             return
         with _sigterm_interrupts():
             dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
-                                  conditions=list(conditions) or None)
+                                  conditions=list(conditions) or None, skip_completed=skip_completed)
     except ConfigError as e:
         _fail(str(e))
     except CLIENT_SETUP_ERRORS as e:  # from the preflight, before any run directory is touched
         _fail(f"{e}")
     except KeyboardInterrupt as e:  # Ctrl-C, or SIGTERM (Terminated): the run logged it
         _interrupted(e)
+    skipped = set(dirs.skipped)
     for d in dirs:
-        click.echo(str(d))
+        click.echo(f"skipped (completed): {d}" if d in skipped else str(d))
+    if skipped:
+        click.echo(f"skipped {len(skipped)} completed run(s)", err=True)
     if dirs.failed:
         click.echo(f"error: {len(dirs.failed)} run(s) failed:", err=True)
         for d, error in dirs.failed:

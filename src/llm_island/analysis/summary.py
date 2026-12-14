@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import math
 import os
@@ -16,9 +15,8 @@ from pathlib import Path
 import networkx as nx
 import numpy as np
 import pandas as pd
-import yaml
 
-from llm_island.sim.logging import run_end
+from llm_island.sim.logging import run_end, saved_config_digest
 
 from . import dynamics as dyn
 from .load import RunData, cut_short_lines, cut_short_warning, load_run
@@ -30,10 +28,6 @@ ANALYZER_VERSION = 6
 # never cached: a run resumed or cut short since its last summary is reported as it is now).
 LEAD_COLUMNS = ("experiment", "run", "condition", "seed")
 RUN_COLUMNS = ("run_end_reason", "ticks_completed", "config_sha", "error")
-# Fields of config.resolved.yaml that differ between runs of one config: `seeds` (`--seed`
-# replaces the seeds run, and adding a seed is no edit of the configuration). Nothing else does:
-# every run of a condition is written from the same condition config.
-PER_RUN_CONFIG_KEYS = ("seeds",)
 LISTED_RUNS = 3  # runs named per reason in the "did not complete" warning
 # The tables `summarize_run` writes to metrics/<name>.csv, in the order it writes them.
 METRIC_TABLES = ("network", "blame", "ostracism", "contagion", "conflict_support", "rumour_reach",
@@ -247,18 +241,10 @@ def summarize_run(run_dir: str | Path) -> dict:
 
 def config_sha(run_dir: str | Path) -> str:
     """The first 12 hex digits of the SHA-256 of the run's `config.resolved.yaml`, as sorted-key
-    compact JSON without its per-run fields (`PER_RUN_CONFIG_KEYS`): equal for every run of one
-    condition of one config, different once the config is edited. Empty if the file is missing
-    or cannot be read as a mapping."""
-    try:
-        data = yaml.safe_load((Path(run_dir) / "config.resolved.yaml").read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return ""
-        text = json.dumps({k: v for k, v in data.items() if k not in PER_RUN_CONFIG_KEYS},
-                          sort_keys=True, separators=(",", ":"))  # fmt: skip
-    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
-        return ""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+    compact JSON without its per-run fields (`sim.logging.config_digest`):
+    equal for every run of one condition of one config, different once the config is edited.
+    Empty if the file is missing or cannot be read as a mapping."""
+    return (saved_config_digest(Path(run_dir)) or "")[:12]
 
 
 def run_status(run_dir: str | Path) -> dict:

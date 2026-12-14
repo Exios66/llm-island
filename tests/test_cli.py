@@ -947,3 +947,194 @@ def test_analyze_experiment_reuses_cached_summaries_unless_forced(tmp_path, monk
     calls.clear()
     r = CliRunner().invoke(main, ["analyze", str(exp / "default" / "seed_1")])  # a run: always recomputed
     assert r.exit_code == 0 and calls == ["seed_1"], r.output
+
+
+# --- run --skip-completed ---------------------------------------------------------------------
+
+
+def _two_seed_config(tmp_path, **edits) -> Path:
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["seeds"] = [1, 2]
+    cfg.update(edits)
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+def _run(*args):
+    return CliRunner().invoke(main, ["run", *map(str, args)])
+
+
+def _run_dirs(out: Path) -> tuple[Path, Path]:
+    return out / "t" / "default" / "seed_1", out / "t" / "default" / "seed_2"
+
+
+def test_skip_completed_leaves_a_completed_run_untouched_and_reruns_an_interrupted_one(tmp_path):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, cut = _run_dirs(out)
+    _set_run_end(cut, {"type": "run_end", "reason": "interrupted", "ticks_completed": 2,
+                       "error": "interrupted (SIGINT)"})  # fmt: skip
+    before = _snapshot(done)
+    time.sleep(0.01)  # a rewrite would show in the mtimes
+    r = _run(path, "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(cut)]
+    assert r.stderr == "skipped 1 completed run(s)\n"
+    assert _snapshot(done) == before
+    assert json.loads((cut / "events.jsonl").read_text().splitlines()[-1])["reason"] == "completed"
+    r = _run(path, "--out", out, "--skip-completed")  # now both completed: nothing runs
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", f"skipped (completed): {cut}"]
+    assert r.stderr == "skipped 2 completed run(s)\n"
+    assert _snapshot(done) == before
+
+
+@pytest.mark.parametrize("damage", ["interrupted", "budget_exhausted", "error", "no run_end", "cut short",
+                                    "no events", "no directory"])
+def test_skip_completed_reruns_a_run_that_did_not_complete(tmp_path, damage):
+    import shutil
+
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    if damage in ("interrupted", "budget_exhausted", "error"):
+        _set_run_end(other, {"type": "run_end", "reason": damage, "ticks_completed": 1,
+                             "error": "boom" if damage == "error" else None})  # fmt: skip
+    elif damage == "no run_end":
+        _set_run_end(other, None)
+    elif damage == "cut short":
+        _set_run_end(other, {"type": "run_end", "reason": "completed", "ticks_completed": 8}, cut=True)
+    elif damage == "no events":
+        (other / "events.jsonl").unlink()
+    else:
+        shutil.rmtree(other)
+    r = _run(path, "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(other)]
+    assert r.stderr == "skipped 1 completed run(s)\n"
+    assert json.loads((other / "events.jsonl").read_text().splitlines()[-1])["reason"] == "completed"
+
+
+def test_skip_completed_reruns_a_completed_run_whose_config_changed(tmp_path):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, _ = _run_dirs(out)
+    edited = _two_seed_config(tmp_path, days=2)  # the same run directories, another config
+    old_config = (done / "config.resolved.yaml").read_text()
+    r = _run(edited, "--out", out, "--skip-completed", "--seed", "1")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [str(done)]
+    assert r.stderr == f"note: {done} completed with a different config; running it again\n"
+    assert (done / "config.resolved.yaml").read_text() != old_config
+    assert yaml.safe_load((done / "config.resolved.yaml").read_text())["days"] == 2
+
+
+def test_skip_completed_reruns_a_completed_run_whose_saved_config_cannot_be_read(tmp_path):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out, "--seed", "1").exit_code == 0
+    done, _ = _run_dirs(out)
+    (done / "config.resolved.yaml").unlink()
+    r = _run(path, "--out", out, "--skip-completed", "--seed", "1")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [str(done)]
+    assert r.stderr == (f"note: {done} completed but its config.resolved.yaml is missing or unreadable; "
+                        "running it again\n")
+
+
+def test_skip_completed_ignores_the_seeds_list_like_config_sha(tmp_path):
+    """config_sha leaves out `seeds`: adding a seed to the config does not rerun finished seeds."""
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    before = _snapshot(out / "t" / "default")
+    more = _two_seed_config(tmp_path, seeds=[1, 2, 3])
+    r = _run(more, "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output
+    third = out / "t" / "default" / "seed_3"
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", f"skipped (completed): {other}", str(third)]
+    assert {k: v for k, v in _snapshot(out / "t" / "default").items() if not k.startswith("seed_3")} == before
+
+
+def test_without_skip_completed_a_completed_run_is_run_again(tmp_path):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    done, other = _run_dirs(out)
+    before = _snapshot(done)
+    time.sleep(0.01)
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [str(done), str(other)] and r.stderr == ""
+    after = _snapshot(done)
+    assert after.keys() == before.keys()
+    assert all(after[k][1] != before[k][1] for k in ("events.jsonl", "config.resolved.yaml"))
+
+
+def _completed_as(run_dir: Path, cfg: dict) -> None:
+    """Make `run_dir` (a completed run) look like a completed run of `cfg`: its saved config is
+    the one a run of `cfg` would write."""
+    from llm_island.config import ExperimentConfig
+
+    (run_dir / "config.resolved.yaml").write_text(
+        yaml.safe_dump(ExperimentConfig.model_validate(cfg).model_dump(mode="json"), sort_keys=True))
+
+
+def test_skip_completed_builds_no_client_when_every_run_is_skipped(tmp_path, no_anthropic, monkeypatch):
+    monkeypatch.delenv("TEAM_B_KEY", raising=False)
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    remote = yaml.safe_load(path.read_text())
+    remote["models"]["agents"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+    remote_path = tmp_path / "remote.yaml"
+    remote_path.write_text(yaml.safe_dump(remote))
+    done, other = _run_dirs(out)
+    _completed_as(done, remote)
+    _completed_as(other, remote)
+    before = _snapshot(out)
+    r = _run(remote_path, "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output  # no SDK and no key needed: nothing runs
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", f"skipped (completed): {other}"]
+    assert r.stderr == "skipped 2 completed run(s)\n"
+    assert _snapshot(out) == before
+    r = _run(remote_path, "--out", out, "--skip-completed", "--dry-run")
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["experiment"]["runs"] == 0
+    # A run that would execute still needs its client, checked before anything is touched.
+    _set_run_end(other, {"type": "run_end", "reason": "interrupted", "ticks_completed": 0})
+    before = _snapshot(out)
+    r = _run(remote_path, "--out", out, "--skip-completed")
+    assert r.exit_code == 2 and "anthropic SDK is required" in r.output
+    assert _snapshot(out) == before
+    r = _run(remote_path, "--out", out)  # without the flag: the preflight covers every run, as before
+    assert r.exit_code == 2 and _snapshot(out) == before
+
+
+def test_dry_run_skip_completed_estimates_only_the_runs_that_would_execute(tmp_path):
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["seeds"] = [1, 2]
+    cfg["factors"] = {"days": [1, 2]}
+    path = tmp_path / "f.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "runs"
+    full = json.loads(_run(path, "--out", out, "--dry-run").stdout)
+    assert _run(path, "--out", out, "--condition", "days=1").exit_code == 0
+    assert _run(path, "--out", out, "--condition", "days=2", "--seed", "1").exit_code == 0
+    before = _snapshot(out)
+    r = _run(path, "--out", out, "--dry-run", "--skip-completed")
+    assert r.exit_code == 0, r.output
+    est = json.loads(r.stdout)
+    exp = out / "t"
+    assert r.stderr == (f"skipped (completed): {exp / 'days=1' / 'seed_1'}\n"
+                        f"skipped (completed): {exp / 'days=1' / 'seed_2'}\n"
+                        f"skipped (completed): {exp / 'days=2' / 'seed_1'}\n"
+                        "skipped 3 completed run(s)\n")  # fmt: skip
+    assert est["days=1"]["runs"] == est["days=1"]["total"] == 0
+    assert est["days=2"]["runs"] == 1 and est["experiment"]["runs"] == 1
+    per_run = {k: v // 2 for k, v in full["days=2"].items() if k not in ("personas", "total")}
+    assert {k: v for k, v in est["days=2"].items() if k not in ("personas", "total")} == per_run
+    assert est["experiment"]["total"] == est["days=2"]["total"]
+    assert _snapshot(out) == before  # a dry run writes nothing
+    plain = json.loads(_run(path, "--out", out, "--dry-run").stdout)
+    assert plain == full  # without the flag, the estimate is as before

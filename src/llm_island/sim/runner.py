@@ -12,7 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
@@ -41,7 +41,14 @@ from llm_island.llm.registry import (
 )
 from llm_island.measures.instruments import due_instruments
 from llm_island.sim.game_master import GameMaster, load_instruments
-from llm_island.sim.logging import RunLogger, dumps
+from llm_island.sim.logging import (
+    RunLogger,
+    config_digest,
+    dumps,
+    resolved_config_yaml,
+    run_end,
+    saved_config_digest,
+)
 from llm_island.sim.shocks import apply_shock
 from llm_island.sim.world_state import World
 from llm_island.world.clock import Clock
@@ -398,8 +405,7 @@ def run_single_checked(
     replaces an exception on its way out: it becomes a note on it (`_end_run`).
     """
     validate_run_config(cfg)
-    exp_dir = Path(out_dir) / cfg.name
-    run_dir = exp_dir / condition_name / f"seed_{seed}"
+    run_dir = run_dir_of(cfg, condition_name, seed, out_dir)
     cache = persona_cache_path(cfg, out_dir)
     reason, done, error = "error", 0, None
     unwinding: BaseException | None = None  # an exception leaving the run, for the clean-up below
@@ -419,8 +425,7 @@ def run_single_checked(
                           "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
             _clear_run_artifacts(run_dir, cache)
             # Written first, so even a run that fails at once records the config it was started with.
-            (run_dir / "config.resolved.yaml").write_text(
-                yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
+            (run_dir / "config.resolved.yaml").write_text(resolved_config_yaml(cfg), encoding="utf-8")
             # The budget covers the simulation only.
             call_log = CallLog(run_dir / "llm_calls.jsonl", cfg.budget.max_llm_calls)
             persona_calls_path = run_dir / "llm_calls_personas.jsonl"
@@ -490,12 +495,73 @@ def preflight_clients(configs) -> None:
             build_client_checked(cfg, name, 0, CallLog(None, None))
 
 
-class ExperimentRuns(list):
-    """The run directories of an experiment, in order, plus `failed`: (run_dir, error) pairs."""
+def run_dir_of(cfg: ExperimentConfig, condition_name: str, seed: int, out_dir: str | Path) -> Path:
+    """The directory of the run of condition `condition_name` and `seed` under `out_dir`."""
+    return Path(out_dir) / cfg.name / condition_name / f"seed_{seed}"
 
-    def __init__(self, dirs=(), failed=()):
+
+def completed_check(run_dir: Path, digest: str) -> tuple[bool, str | None]:
+    """For `run --skip-completed`: whether `run_dir` holds a run that completed with the config
+    whose `config_digest` is `digest`, so it can be left alone; and, when it completed with
+    another config (or one that cannot be read), a note saying it runs again.
+
+    Completed means the last line of its events.jsonl is a run_end with reason "completed"
+    (`sim.logging.run_end`); the config is compared as `analysis.summary.config_sha` compares
+    runs (`seeds` left out). Any other run (interrupted, error, budget_exhausted, cut short,
+    missing) is simply run again: (False, None).
+    """
+    end = run_end(run_dir)
+    if end is None or end.get("reason") != "completed":
+        return False, None
+    saved = saved_config_digest(run_dir)
+    if saved == digest:
+        return True, None
+    if saved is None:
+        return False, (f"note: {run_dir} completed but its config.resolved.yaml is missing or unreadable; "
+                       "running it again")  # fmt: skip
+    return False, f"note: {run_dir} completed with a different config; running it again"
+
+
+@dataclass
+class PlannedRun:
+    """One (condition, seed) run of an experiment, and whether `--skip-completed` skips it."""
+
+    condition: Condition
+    seed: int
+    run_dir: Path
+    skip: bool = False
+    note: str | None = None  # why a completed run is run again (`completed_check`)
+
+
+def plan_runs(cfg: ExperimentConfig, out_dir: str | Path, *, seeds: list[int] | None = None,
+              conditions: list[str] | None = None, skip_completed: bool = False) -> list[PlannedRun]:
+    """Every (condition, seed) run of `run_experiment`, in order, checked (`validate_run_config`);
+    with `skip_completed`, those that completed with the config they would run with now are
+    marked `skip` (`completed_check`). Reads run directories only to check them; writes nothing."""
+    check_seeds(seeds)
+    conds = _select(cfg, conditions)
+    for c in conds:
+        validate_run_config(c.config)
+    plan = []
+    for c in conds:
+        # What this condition's runs would write, read back the way config_sha reads it.
+        digest = config_digest(yaml.safe_load(resolved_config_yaml(c.config))) if skip_completed else None
+        for seed in (list(seeds) if seeds is not None else c.config.seeds):
+            run = PlannedRun(c, seed, run_dir_of(c.config, c.name, seed, out_dir))
+            if skip_completed:
+                run.skip, run.note = completed_check(run.run_dir, digest)
+            plan.append(run)
+    return plan
+
+
+class ExperimentRuns(list):
+    """The run directories of an experiment, in order, plus `failed`: (run_dir, error) pairs, and
+    `skipped`: the directories `--skip-completed` left alone (also in the list, in order)."""
+
+    def __init__(self, dirs=(), failed=(), skipped=()):
         super().__init__(dirs)
         self.failed: list[tuple[Path, str]] = list(failed)
+        self.skipped: list[Path] = list(skipped)
 
 
 def run_experiment(
@@ -504,27 +570,34 @@ def run_experiment(
     *,
     seeds: list[int] | None = None,
     conditions: list[str] | None = None,
+    skip_completed: bool = False,
 ) -> ExperimentRuns:
     """Every (condition, seed) run in order; `conditions` selects by name, `seeds` replaces the config's.
 
-    Every model client the selected runs need is built first (`preflight_clients`): a missing
+    Every model client the runs need is built first (`preflight_clients`): a missing
     SDK or API key raises before any run directory is touched. A run that fails later is logged
     as such and the experiment goes on; failures are listed in the result's `failed`. An
     interrupt stops the experiment (see `run_single_checked`).
+
+    With `skip_completed`, a run that completed with the config it would run with now is left
+    untouched and listed in `skipped` (`plan_runs`); only the runs that execute need their
+    clients. A completed run whose config changed runs again, after a note on stderr.
     """
-    check_seeds(seeds)
-    conds = _select(cfg, conditions)
-    for c in conds:
-        validate_run_config(c.config)
-    preflight_clients(c.config for c in conds)
+    plan = plan_runs(cfg, out_dir, seeds=seeds, conditions=conditions, skip_completed=skip_completed)
+    preflight_clients(run.condition.config for run in plan if not run.skip)
     runs = ExperimentRuns()
-    for c in conds:
-        for seed in (list(seeds) if seeds is not None else c.config.seeds):
-            run_dir, error = run_single_checked(c.config, c.name, seed, out_dir,
-                                                factor_values=c.factor_values)  # fmt: skip
-            runs.append(run_dir)
-            if error is not None:
-                runs.failed.append((run_dir, error))
+    for run in plan:
+        runs.append(run.run_dir)
+        if run.skip:
+            runs.skipped.append(run.run_dir)
+            continue
+        if run.note:
+            print(run.note, file=sys.stderr)
+        c = run.condition
+        run_dir, error = run_single_checked(c.config, c.name, run.seed, out_dir,
+                                            factor_values=c.factor_values)  # fmt: skip
+        if error is not None:
+            runs.failed.append((run_dir, error))
     return runs
 
 
@@ -588,7 +661,8 @@ def _persona_key(cfg: ExperimentConfig) -> str:
 
 def estimate_calls(cfg: ExperimentConfig, *, out_dir: str | Path = "runs",
                    seeds: list[int] | None = None,
-                   conditions: list[str] | None = None) -> dict[str, int]:  # fmt: skip
+                   conditions: list[str] | None = None,
+                   runs: dict[str, list[int]] | None = None) -> dict[str, int]:  # fmt: skip
     """Rough upper bound of LLM calls for the whole experiment, by category.
 
     `out_dir`, `seeds` and `conditions` are as for `run_experiment` (`out_dir` defaults to the
@@ -597,11 +671,17 @@ def estimate_calls(cfg: ExperimentConfig, *, out_dir: str | Path = "runs",
     population (persona cache key), so they are counted once per (cache file, population); files
     are compared by resolved path. A file used by more than one population is overwritten as
     they take turns, so any run may regenerate: those conditions count persona calls for every run.
+
+    `runs`, when given, maps each selected condition's name to the seeds that will run (in place
+    of `seeds`; `run --dry-run --skip-completed` leaves out the runs it would skip). A condition
+    with none counts nothing, its personas included.
     """
     check_seeds(seeds)
-    selected = [c.config if seeds is None else c.config.model_copy(update={"seeds": list(seeds)})
-                for c in _select(cfg, conditions)]  # fmt: skip
-    caches = [(c, str(persona_cache_path(c, out_dir).resolve()), _persona_key(c)) for c in selected]
+    selected = []
+    for c in _select(cfg, conditions):
+        run_seeds = seeds if runs is None else runs.get(c.name, [])
+        selected.append(c.config if run_seeds is None else c.config.model_copy(update={"seeds": list(run_seeds)}))
+    caches = [(c, str(persona_cache_path(c, out_dir).resolve()), _persona_key(c)) for c in selected if c.seeds]
     keys_by_file: dict[str, set[str]] = {}
     for _, file, key in caches:
         keys_by_file.setdefault(file, set()).add(key)
