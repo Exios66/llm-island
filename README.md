@@ -78,9 +78,10 @@ profile reads `OPENAI_API_KEY`, or sends `EMPTY` for servers that ignore the key
 profile reads `ANTHROPIC_API_KEY`, else the Anthropic SDK looks up credentials its own way.
 Two misconfigurations are not caught before a run starts. One is an `anthropic` profile without
 `api_key_env` for which the SDK finds no credentials. The SDK has other credential sources besides
-`ANTHROPIC_API_KEY` (for example `ANTHROPIC_AUTH_TOKEN` or its own configuration), so only the SDK can
-tell, and it does so when a request is made. The other is a key that is set but wrong, for either backend. Both make each run fail at
-its first LLM call, with `run_end` reason `error`, and `run` exits with code 1.
+`ANTHROPIC_API_KEY` (for example `ANTHROPIC_AUTH_TOKEN` or its own configuration), so only the
+SDK can tell, and it does so when a request is made. The other is a key that is set but wrong,
+for either backend. Both make each run fail at its first LLM call, with `run_end` reason `error`,
+and `run` exits with code 1.
 
 ## CLI
 
