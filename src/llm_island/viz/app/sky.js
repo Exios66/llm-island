@@ -189,6 +189,9 @@
 
   // The sky objects: an inside-out vertex-coloured dome (replacing scene.background), sun and
   // moon discs, 600 stars. All of it is scenery: no fog, no raycast, drawn before the island.
+  // The dome, discs and stars sit in one group, `sky`, that render() moves to the camera before
+  // every frame (a skybox): they are always DOME_RADIUS away, inside the camera's far plane, however
+  // far a big island lets the camera pan and zoom out. The clouds stay anchored to the world.
   VIZ.buildSky = function (three, radius) {
     VIZ.look.use(three); // the discs are look.js sprites
     const geometry = new three.SphereGeometry(DOME_RADIUS, 24, 12);
@@ -231,9 +234,12 @@
     stars.renderOrder = -95;
     stars.frustumCulled = false;
     stars.raycast = noRaycast;
+    const group = new three.Group();
+    group.name = "sky";
+    group.add(dome, sun, moon, stars);
     const clouds = VIZ.makeClouds(three, radius);
     VIZ.onAnimate(clouds.update);
-    return { dome, sun, moon, stars, clouds };
+    return { group, dome, sun, moon, stars, clouds };
   };
 
   // Dome vertex colours: the horizon colour at and below the horizon, rising to the zenith.

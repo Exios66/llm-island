@@ -1110,6 +1110,7 @@
     const sky = world.sky.colour; // the horizon colour, also the fog's
     sky.setHex(colours.horizon);
     world.scene.fog.color.copy(sky);
+    world.renderer.setClearColor(sky); // behind the dome, should anything ever leave a gap in it
     // The sun climbs from the east at 06:00 to overhead at 13:00 and sets in the west at 20:00;
     // at night a dim moonlight comes from high in the sky.
     const lights = world.lights;
@@ -1323,7 +1324,7 @@
     VIZ.orbit = makeOrbit(camera, renderer.domElement, radius);
     VIZ.resetAnimate();
     const objects = VIZ.buildSky(THREE, radius);
-    scene.add(objects.dome, objects.sun, objects.moon, objects.stars, objects.clouds.mesh);
+    scene.add(objects.group, objects.clouds.mesh);
     world.sky.objects = objects;
     VIZ.onAnimate(water.update); // waves and foam move with playback time
     VIZ.onAnimate(smoke.update); // chimney smoke too (hidden by day and at low)
@@ -1364,7 +1365,10 @@
     const same = drawn.matrix.equals(camera.matrixWorld) && drawn.tick === state.tick && drawn.phase === state.phase;
     if (same && !world.dirty) return;
     VIZ.animate(VIZ.playbackTime()); // clouds drift with playback time, never the wall clock
-    if (world.sky.objects) world.sky.objects.clouds.sync(); // shown again after low: catch up before the upload
+    if (world.sky.objects) {
+      world.sky.objects.group.position.copy(camera.position); // the dome, discs and stars follow the camera
+      world.sky.objects.clouds.sync(); // shown again after low: catch up before the upload
+    }
     world.smoke.sync(); // and the smoke, shown again after low or by night
     renderer.render(scene, camera);
     world.dirty = false;

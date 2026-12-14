@@ -544,15 +544,17 @@ ANIMATED_SKY_CHECK = """
     const cam = VIZ.world.camera, V = cam.position.constructor, o = VIZ.world.sky.objects, v = new V();
     VIZ.orbit.update(); cam.updateMatrixWorld();
     const inside = (p) => { v.copy(p).project(cam); return Math.abs(v.x) < 1 && Math.abs(v.y) < 1 && v.z < 1; };
+    // the stars and discs are placed in the sky group, which follows the camera (a skybox)
+    const insideSky = (p) => inside(new V().copy(p).add(cam.position));
     const pos = o.stars.geometry.attributes.position, p = new V();
     let stars = 0;
-    for (let i = 0; i < pos.count; i++) if (inside(p.fromBufferAttribute(pos, i))) stars += 1;
+    for (let i = 0; i < pos.count; i++) if (insideSky(p.fromBufferAttribute(pos, i))) stars += 1;
     const r = VIZ.world.layout.radius;
     let island = true;
     for (let k = 0; k < 16; k++) for (const y of [0, 12]) island = island && inside(p.set(Math.cos(k * Math.PI / 8) * r, y, Math.sin(k * Math.PI / 8) * r));
     const c = cam.position, len = Math.hypot(c.x, c.z);
     v.set(c.x - (c.x / len) * 1000, c.y, c.z - (c.z / len) * 1000).project(cam); // the horizon, straight ahead
-    return { stars, island, horizon: (1 - v.y) / 2, sun: o.sun.visible && inside(o.sun.position), moon: o.moon.visible && inside(o.moon.position) };
+    return { stars, island, horizon: (1 - v.y) / 2, sun: o.sun.visible && insideSky(o.sun.position), moon: o.moon.visible && insideSky(o.moon.position) };
   };
   out.defaultOrbit = [VIZ.orbit.polar, VIZ.world.camera.fov];
   // clouds after low -> tick change -> medium: the first frame draws them at the new time's position
@@ -566,7 +568,7 @@ ANIMATED_SKY_CHECK = """
   clouds.mesh.visible = true; VIZ.requestRender(); await new Promise((r) => requestAnimationFrame(r));
   out.cloudSync = [offA, offset(), tA, VIZ.playbackTime()];
   const sunAt = (h) => { VIZ.setSky(h); return VIZ.world.sky.objects.sun.position.clone(); };
-  out.sunClamp = [sunAt(6), sunAt(20)].map((v) => { const c = VIZ.world.camera.position.clone(); VIZ.orbit.update(); VIZ.world.camera.updateMatrixWorld(); v.project(VIZ.world.camera); return v.x; });
+  out.sunClamp = [sunAt(6), sunAt(20)].map((v) => { const c = VIZ.world.camera.position.clone(); VIZ.orbit.update(); VIZ.world.camera.updateMatrixWorld(); v.add(VIZ.world.camera.position).project(VIZ.world.camera); return v.x; });
   VIZ.setSky(12);
   vizTest.setTick(__NIGHT__); await frames(); out.night = vizTest.sky(); out.nightView = view();
   vizTest.setTick(__NOON__); await frames(); out.noon = vizTest.sky(); out.noonView = view();
@@ -1083,6 +1085,61 @@ def test_dome_matches_fog_seam(agents_page):
     noon = json.loads(agents_page["r"]["sky"])["noon"]
     assert noon["domeToneMapped"] is False and noon["background"] is None
     assert noon["bottom"] == pytest.approx(noon["fog"], abs=1e-6)
+
+
+# The sky on a big island, seen from as far as the camera can get: zoomed all the way out and
+# panned to the corner of the pan limit, looking back across the island (the dome's far side is
+# then furthest away). The clear colour is set to the page's background first, so a dome cut by
+# the far plane would show the page through it; then the canvas's centre column is read back over
+# the top sixth of the view (the sky above the horizon, which is about 18% down). setSky also clears to the horizon colour (a fallback for any gap).
+BIG_SKY_CHECK = """
+(async () => {
+  __FRAMES__ __FRAMES__
+  const out = {}, w = VIZ.world, o = VIZ.orbit, gl = w.renderer.getContext();
+  VIZ.setSky(12);
+  const C = w.renderer.getClearColor(new w.sky.colour.constructor());
+  out.clear = C.getHex() === w.sky.colour.getHex();
+  out.radius = w.layout.radius;
+  o.distance = 1e6; o.target.set(1e6, 0, 1e6); o.pan(0, 0); o.update();
+  out.camera = [o.distance, o.target.x, o.target.z, w.camera.position.length()];
+  w.renderer.setClearColor(0x10161c); // the page's own background
+  w.dirty = true; VIZ.render();
+  const px = new Uint8Array(4), column = [];
+  for (let k = 1; k <= 10; k++) {
+    gl.readPixels(gl.drawingBufferWidth >> 1, Math.round(gl.drawingBufferHeight * (1 - k / 60)), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    column.push(Array.from(px.slice(0, 3)));
+  }
+  out.column = column;
+  out.follows = w.sky.objects.group.position.distanceTo(w.camera.position);
+  VIZ.setSky(12);
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
+
+@needs_browser
+def test_sky_covers_big_island_at_max_zoom(viz_town_run, tmp_path):
+    """Important 1 of the final review: on a big island (radius 130) the camera can sit about 2R
+    + 200 from the origin. The dome, stars and discs follow the camera (a skybox), so the far plane
+    never cuts them: zoomed out and panned to a corner, the upper sky down the centre of the view
+    is the dome, never the page background showing through a hole."""
+    html = write_html(viz_town_run, tmp_path / "town.html")
+    digest = _digest(html)
+    digest["layout"]["radius"] = 130.0  # the same town on a much bigger island
+    big = tmp_path / "big.html"
+    big.write_text(html.read_text(encoding="utf-8"), encoding="utf-8")
+    _rewrite_digest(big, digest)
+    out, r = _run_steps(big, [("ready", {"do": "wait_ready"}), ("sky", _eval(BIG_SKY_CHECK))])
+    assert_clean(out)
+    sky = json.loads(r["sky"])
+    assert sky["radius"] == 130 and sky["clear"] is True, sky
+    distance, tx, tz, from_origin = sky["camera"]
+    assert distance == 200 and tx == pytest.approx(156) and tz == pytest.approx(156), sky["camera"]
+    assert from_origin > 400, sky["camera"]  # the old dome's far side (radius 900) was then past the far plane (1200)
+    assert sky["follows"] == pytest.approx(0, abs=1e-6)
+    page = (0x10, 0x16, 0x1C)
+    for rgb in sky["column"]:
+        assert sum(abs(a - b) for a, b in zip(rgb, page, strict=True)) > 60, sky["column"]  # sky, not the page
 
 
 @needs_browser
