@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -46,6 +47,10 @@ GRAPH_SNAPSHOTS = "graph/day_*.json"
 # `inputs` (`input_fingerprint`), `headline_keys` (the headline's order, which sort_keys loses)
 # and `warnings` (the cut-short lines skipped while reading, printed again on reuse).
 CACHE_KEY = "cache"
+# The temp files `_write_text_atomic` makes in metrics/ (`<file>.<uuid hex>.tmp`), for the tables
+# and summary.json: a recompute removes any a killed earlier write left behind.
+_METRICS_TEMP = re.compile(
+    rf"(?:{'|'.join(re.escape(f'{t}.csv') for t in METRIC_TABLES)}|summary\.json)\.[0-9a-f]{{32}}\.tmp")
 
 
 def _clean(v):
@@ -164,6 +169,9 @@ def summarize_run(run_dir: str | Path) -> dict:
         run = load_run(run_dir)
     out_dir = run_dir / "metrics"
     out_dir.mkdir(exist_ok=True)
+    for leftover in out_dir.iterdir():
+        if _METRICS_TEMP.fullmatch(leftover.name):
+            leftover.unlink(missing_ok=True)
 
     shock_days = [int(e["day"]) for e in run.shock_events]
     first_shock = min(shock_days) if shock_days else None

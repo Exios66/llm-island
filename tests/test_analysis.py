@@ -599,6 +599,22 @@ def test_a_recompute_cut_short_while_writing_tables_is_redone(cached_exp, monkey
     assert {p.name: p.read_bytes() for p in sorted((run_dir / "metrics").glob("*.csv"))} == good
 
 
+def test_a_recompute_removes_its_own_leftover_temp_files(cached_exp):
+    """A kill or power loss mid-write can leave `_write_text_atomic`'s temp files behind; the next
+    recompute removes those (tables and summary.json), and nothing else in metrics/."""
+    exp, run_dir, _ = cached_exp
+    metrics = run_dir / "metrics"
+    stale = [metrics / "conflict_support.csv.0123456789abcdef0123456789abcdef.tmp",
+             metrics / "summary.json.fedcba9876543210fedcba9876543210.tmp"]
+    kept = [metrics / "notes.txt", metrics / "other.csv.0123456789abcdef0123456789abcdef.tmp",
+            metrics / "network.csv.not-a-uuid.tmp", metrics / "network.csv.bak"]
+    for path in stale + kept:
+        path.write_text("x")
+    summarize_experiment(exp, force=True)
+    assert not any(p.exists() for p in stale)
+    assert all(p.read_text() == "x" for p in kept)
+
+
 def test_metrics_tables_are_written_atomically(cached_exp, monkeypatch):
     import os
 
