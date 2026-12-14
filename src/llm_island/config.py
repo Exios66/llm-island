@@ -858,17 +858,15 @@ def shortened_lines(conditions: list[Condition]) -> list[str]:
 def select_conditions(conditions: list[Condition], names: list[str] | None) -> list[Condition]:
     """The conditions named in `names` (all if None), in expansion order. A name is a directory
     name or, for conditions with shortened values, the readable `label` built from the full
-    values (the name before shortening). Unknown or ambiguous names are a ConfigError."""
+    values (the name before shortening). Unknown names, and names that are one condition's
+    directory name and another's label (or two labels), are a ConfigError."""
     if names is None:
         return conditions
     by_name = {c.name: c for c in conditions}
     chosen: set[str] = set()
     unknown = []
     for asked in names:
-        if asked in by_name:
-            chosen.add(asked)
-            continue
-        matches = [c.name for c in conditions if c.label == asked]
+        matches = [c.name for c in conditions if asked in (c.name, c.label)]
         if len(matches) > 1:
             raise ConfigError(f"conditions: {_display(asked)!r} matches more than one condition ({matches}); "
                               "give its directory name")

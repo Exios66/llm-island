@@ -638,3 +638,24 @@ def test_a_readable_name_shared_by_two_conditions_must_be_given_as_a_directory_n
     with pytest.raises(ConfigError, match=r"matches more than one condition .*give its directory name"):
         select_conditions(conds, ["quantity={1: 'a'}"])
     assert select_conditions(conds, [conds[1].name]) == conds[1:]
+
+
+def test_a_name_that_is_one_conditions_directory_and_anothers_full_value_name_is_ambiguous(smoke_dict):
+    # Asked for "quantity=aaa...,norms=bbb...,norms=z": that is the directory name of
+    # ("a"*40, "b"*30 + ",norms=z") and the full-value name of (L, "z"); neither may win silently.
+    long = "a" * 40 + ",norms=" + "b" * 30  # over 64 bytes: shortened
+    smoke_dict["factors"] = {FREE: [long, "a" * 40], NORMS: ["z", "b" * 30 + ",norms=z"]}
+    conds = expand_conditions(build(smoke_dict))
+    asked = f"quantity={'a' * 40},norms={'b' * 30},norms=z"
+    assert [c.name for c in conds if asked in (c.name, c.label)] == [conds[0].name, conds[3].name]
+    with pytest.raises(ConfigError, match=r"matches more than one condition .*give its directory name"):
+        select_conditions(conds, [asked])
+    assert select_conditions(conds, [conds[0].name]) == conds[:1]
+
+
+def test_a_set_whose_full_value_name_is_another_conditions_directory_name_is_ambiguous(smoke_dict):
+    smoke_dict["factors"] = {FREE: [{"x"}, "{'x'}"]}  # the set is shortened, the text is kept
+    conds = expand_conditions(build(smoke_dict))
+    assert conds[0].label == conds[1].name == "quantity={'x'}"
+    with pytest.raises(ConfigError, match=r"matches more than one condition"):
+        select_conditions(conds, ["quantity={'x'}"])
