@@ -839,6 +839,21 @@ def _check_names(named: list[tuple[str, dict[str, Any]]]) -> None:
                               "too long for a directory name; use fewer factors or shorter values")
 
 
+def _check_labels(named: list[tuple[str, str, dict[str, Any]]]) -> None:
+    """No condition's full-value name (label) may be another condition's directory name, or
+    `--condition` could not select the latter by that name. `named` holds each condition's name,
+    label and factor values."""
+    by_name = {name: values for name, _, values in named}
+    for name, label, values in named:
+        other = by_name.get(label)
+        if label != name and other is not None:
+            raise ConfigError(
+                f"factors: the full-value name of one condition, {label!r}, is the directory name of another, "
+                f"by factor values {_clipped(repr(values))} and {_clipped(repr(other))}, so --condition could "
+                "not tell them apart: a value with ',' or '=' reads as part of another factor's, or a "
+                "shortened value prints like another value; change one of the values")
+
+
 def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     """Full-factorial product of ``cfg.factors``; one default condition if none.
 
@@ -870,8 +885,10 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
                       (f"{keys[p]}={_full_text(v)}" for v in vals)))
              for p, vals in paths.items()]  # (directory part, readable part) per value
     combos = list(zip(itertools.product(*paths.values()), itertools.product(*parts)))
-    _check_names([(",".join(d for d, _ in named), {given[p]: v for p, v in zip(paths, combo)})
-                  for combo, named in combos])
+    checked = [(",".join(d for d, _ in named), ",".join(r for _, r in named),
+                {given[p]: v for p, v in zip(paths, combo)}) for combo, named in combos]
+    _check_names([(name, values) for name, _, values in checked])
+    _check_labels(checked)
     conditions = []
     for combo, named in combos:
         data = copy.deepcopy(base)
@@ -903,7 +920,8 @@ def select_conditions(conditions: list[Condition], names: list[str] | None) -> l
     """The conditions named in `names` (all if None), in expansion order. A name is a directory
     name or, for conditions with shortened values, the readable `label` built from the full
     values (the name before shortening). Unknown names, and names that are one condition's
-    directory name and another's label (or two labels), are a ConfigError."""
+    directory name and another's label (or two labels), are a ConfigError; expand_conditions
+    already refuses configs where that could happen, so this is a guard."""
     if names is None:
         return conditions
     by_name = {c.name: c for c in conditions}

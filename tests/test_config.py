@@ -643,25 +643,48 @@ def test_a_readable_name_shared_by_two_conditions_must_be_given_as_a_directory_n
     assert select_conditions(conds, [conds[1].name]) == conds[1:]
 
 
-def test_a_name_that_is_one_conditions_directory_and_anothers_full_value_name_is_ambiguous(smoke_dict):
-    # Asked for "quantity=aaa...,norms=bbb...,norms=z": that is the directory name of
-    # ("a"*40, "b"*30 + ",norms=z") and the full-value name of (L, "z"); neither may win silently.
+def test_a_full_value_name_that_is_another_conditions_directory_name_is_config_error(smoke_dict):
+    # "quantity=aaa...,norms=bbb...,norms=z" is the directory name of ("a"*40, "b"*30 + ",norms=z")
+    # and the full-value name of (L, "z"): --condition could never pick the former by that name.
     long = "a" * 40 + ",norms=" + "b" * 30  # over 64 bytes: shortened
     smoke_dict["factors"] = {FREE: [long, "a" * 40], NORMS: ["z", "b" * 30 + ",norms=z"]}
-    conds = expand_conditions(build(smoke_dict))
-    asked = f"quantity={'a' * 40},norms={'b' * 30},norms=z"
-    assert [c.name for c in conds if asked in (c.name, c.label)] == [conds[0].name, conds[3].name]
-    with pytest.raises(ConfigError, match=r"matches more than one condition .*give its directory name"):
-        select_conditions(conds, [asked])
-    assert select_conditions(conds, [conds[0].name]) == conds[:1]
+    with pytest.raises(ConfigError) as e:
+        expand_conditions(build(smoke_dict))
+    msg = str(e.value)
+    assert msg.startswith(f"factors: the full-value name of one condition, 'quantity={'a' * 40},norms={'b' * 30},"
+                          "norms=z', is the directory name of another, by factor values ")
+    assert f"{{'{FREE}': '{long}', '{NORMS}': 'z'}}" in msg
+    assert f"{{'{FREE}': '{'a' * 40}', '{NORMS}': '{'b' * 30},norms=z'}}" in msg
+    assert msg.endswith("change one of the values")
 
 
-def test_a_set_whose_full_value_name_is_another_conditions_directory_name_is_ambiguous(smoke_dict):
+def test_a_set_printed_like_another_value_kept_as_text_is_config_error(smoke_dict):
     smoke_dict["factors"] = {FREE: [{"x"}, "{'x'}"]}  # the set is shortened, the text is kept
+    with pytest.raises(ConfigError, match=r"full-value name of one condition, \"quantity=\{'x'\}\", is the "
+                                          r"directory name of another"):
+        expand_conditions(build(smoke_dict))
+
+
+def test_select_conditions_still_refuses_a_name_that_fits_two_conditions():
+    # Unreachable from expand_conditions now; select_conditions keeps the check as a guard.
+    from llm_island.config import Condition
+
+    a = Condition("k=1a2b3c4d", None, {}, label="k=x")
+    b = Condition("k=x", None, {})
+    with pytest.raises(ConfigError, match=r"matches more than one condition .*give its directory name"):
+        select_conditions([a, b], ["k=x"])
+
+
+def test_every_condition_with_shortened_values_is_selectable_by_both_names(smoke_dict):
+    smoke_dict["models"]["llama3.1:8b"] = {"backend": "mock"}
+    smoke_dict["factors"] = {"model": ["mock", "llama3.1:8b"], "conversation": [{"max_turns": 2}, {}],
+                             NORMS: ["Members share the harvest equally and settle disputes by a show of hands.",
+                                     "none"]}
     conds = expand_conditions(build(smoke_dict))
-    assert conds[0].label == conds[1].name == "quantity={'x'}"
-    with pytest.raises(ConfigError, match=r"matches more than one condition"):
-        select_conditions(conds, ["quantity={'x'}"])
+    assert len(conds) == 8 and sum(c.name != c.label for c in conds) == 7
+    for c in conds:
+        assert select_conditions(conds, [c.name]) == [c]
+        assert select_conditions(conds, [c.label]) == [c]
 
 
 @pytest.mark.parametrize("value, name", [({}, "quantity={}"), ([{}], "quantity=[{}]"), ([[], {}], "quantity=[[], {}]")],

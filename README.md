@@ -239,9 +239,10 @@ Notes:
   part -> key=full value` line, clipped, for each shortened value, the error for an unknown
   `--condition` lists them, and `--condition` takes either the directory name or the name built from the
   full values, with a set's members printed sorted (`--condition model=llama3.1:8b`), so existing
-  scripts keep working; a name that fits more than one condition is an error that asks for the directory
-  name. The full values are logged in `run_start.factor_values`. A condition name longer than 255 bytes
-  (many factors with long values) is a `ConfigError`.
+  scripts keep working; a config where one condition's full-value name is another's directory name (a
+  value with `,` or `=` that reads as part of another factor's) is a `ConfigError`, so every condition
+  can be selected both ways. The full values are logged in `run_start.factor_values`. A condition name
+  longer than 255 bytes (many factors with long values) is a `ConfigError`.
 - **Directory names.** A run is written to `<out>/<name>/<condition>/seed_<n>`, so `name` must be one
   directory name that works on Linux, macOS and Windows alike, or it is a `ConfigError`: not empty, no
   `/` or `\`, no `..`, none of `<>:"|?*` or control characters, no trailing dot or space, not a Windows
