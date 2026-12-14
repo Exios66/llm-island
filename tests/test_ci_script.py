@@ -457,9 +457,31 @@ def test_partition_weighs_the_whole_browser_file_with_browser_full(monkeypatch):
     files = [browser, "tests/test_a.py", "tests/test_b.py"]
     monkeypatch.setattr(ci, "FILE_SECONDS", {browser: 7.0, "tests/test_a.py": 10.0, "tests/test_b.py": 6.0})
     monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 20.0)
+    monkeypatch.setattr(ci, "BROWSER_CONTENTION_S", 0.0)  # its own test below
     # smoke: 10 | 7 + 6; whole file: 20 | 10 + 6
     assert ci._partition(files, 2) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
     assert ci._partition(files, 2, full=True) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
+
+
+def test_partition_adds_the_browser_contention_allowance_to_the_smoke_subset(monkeypatch):
+    """Chromium uses more than its process's core: the split weighs the browser smoke subset at
+    its measured seconds plus BROWSER_CONTENTION_S, 4.0 s, the median of how much later the browser
+    process ended in the H4 tree's fast --browser runs (3.7-4.5 s, 9 runs). The table itself stays
+    as measured; the whole file (--browser-full) gets no allowance."""
+    assert ci.BROWSER_CONTENTION_S == 4.0
+    browser = ci.VIZ_BROWSER_FILE
+    files = [browser, "tests/test_a.py", "tests/test_b.py"]
+    monkeypatch.setattr(ci, "FILE_SECONDS", {browser: 7.0, "tests/test_a.py": 10.0, "tests/test_b.py": 6.0})
+    monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 20.0)
+    # smoke: 7 + 4 = 11 | 10 + 6 (without the allowance: 10 | 7 + 6)
+    assert ci._partition(files, 2) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
+    assert ci.FILE_SECONDS[browser] == 7.0  # the table is not changed
+    # whole file: 20 + 0 | 10 + 6, the same as without the allowance
+    assert ci._partition(files, 2, full=True) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
+    monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 9.0)  # 10 | 9 + 6; with 4 more it would be 13 | 10 + 6
+    assert ci._partition(files, 2, full=True) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
+    monkeypatch.setattr(ci, "BROWSER_CONTENTION_S", 0.0)
+    assert ci._partition(files, 2) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
 
 
 @pytest.mark.parametrize(("flag", "full"), [("--browser", False), ("--browser-full", True)])

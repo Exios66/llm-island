@@ -210,6 +210,14 @@ DEFAULT_FILE_SECONDS = 0.3
 # test_viz_browser.py (Chromium, 1.2) is left to the balance by seconds: it starts no pool, and as
 # a third such file on 2 processes it would force a pair, which can then be the two pool files.
 PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"})
+# Seconds `_partition` adds to the browser smoke subset's weight (not to the table, which stays as
+# measured): headless Chromium (SwiftShader) uses more than its process's one core, which a file
+# measured alone on 2 cores does not show. With the table alone, the process holding the browser
+# file ended 3.7-4.5 s after the other in all 9 `fast --browser` runs of the H4 tree (f241f1c and
+# the same code before its last table entry; 2026-12-14, `taskset -c 0,1`), median 4.0 s, where
+# the recorded seconds predicted 0.1 s; so 4.0. Not added under --browser-full: never measured
+# there, and that run is over the budget on 2 cores anyway.
+BROWSER_CONTENTION_S = 4.0
 # The whole of tests/test_viz_browser.py, measured as FILE_SECONDS is (a fresh pytest process on
 # the file alone, without the smoke filter, `taskset -c 0,1`, no other pytest running, median of 3
 # runs of the summed durations): what `_partition` weighs it with under --browser-full, where the whole file runs.
@@ -279,15 +287,15 @@ def _partition(files: list[str], jobs: int, full: bool = False) -> list[list[str
     least loaded process; ties by name). A file stays in one process, so its module and session
     fixtures are built once. Every file lands in exactly one part; each part is sorted. With
     `full` (--browser-full) the browser file weighs BROWSER_FULL_SECONDS, the whole file's cost,
-    instead of the smoke subset's.
+    instead of the smoke subset's; otherwise its smoke seconds plus BROWSER_CONTENTION_S.
 
     The PARALLEL_FILES among them go first, each to the process holding the fewest of them
     (then the least loaded): each crowds the other process's core while it runs, two in one
     process crowd it for the length of both, and a split by seconds alone can pair them."""
 
     def weight(f: str) -> float:
-        if full and f == VIZ_BROWSER_FILE:
-            return BROWSER_FULL_SECONDS
+        if f == VIZ_BROWSER_FILE:
+            return BROWSER_FULL_SECONDS if full else FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS) + BROWSER_CONTENTION_S
         return FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS)
 
     parts: list[list[str]] = [[] for _ in range(jobs)]
