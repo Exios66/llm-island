@@ -814,6 +814,39 @@ def _fail_at_startup(monkeypatch, where):
     monkeypatch.setattr(runner, where, boom)
 
 
+def test_an_os_error_setting_up_a_run_directory_fails_only_that_run(smoke_dict, tmp_path):
+    """A directory where config.resolved.yaml should go (or a locked file, a full disk) is that
+    run's recorded error; the experiment goes on and `run` lists it and exits 1."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    (tmp_path / "smoke" / "default" / "seed_1" / "config.resolved.yaml").mkdir(parents=True)
+    runs = run_experiment(cfg_of(smoke_dict), tmp_path)
+    bad, good = runs
+    assert [d for d, _ in runs.failed] == [bad]
+    assert runs.failed[0][1].startswith("IsADirectoryError")
+    assert [e["type"] for e in events_of(bad)] == ["run_start", "run_end"]
+    assert events_of(bad)[-1]["reason"] == "error"
+    assert events_of(good)[-1]["reason"] == "completed"
+    config = tmp_path / "c.yaml"
+    config.write_text(yaml.safe_dump(smoke_dict))
+    r = CliRunner().invoke(main, ["run", str(config), "--out", str(tmp_path)])
+    assert r.exit_code == 1 and "1 run(s) failed" in r.output and "IsADirectoryError" in r.output
+
+
+def test_an_error_clearing_old_artifacts_is_the_runs_recorded_error(smoke_dict, tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    def locked(run_dir, cache):
+        raise PermissionError("personas.json is locked")
+
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    monkeypatch.setattr(runner, "_clear_run_artifacts", locked)
+    _, error = run_single_checked(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert error == "PermissionError: personas.json is locked"
+
+
 @pytest.mark.parametrize("where", ["build_clients", "build_world"])
 def test_run_dying_at_startup_leaves_no_file_of_an_earlier_run(smoke_dict, tmp_path, monkeypatch, where):
     """Every per-run artifact of an earlier run is removed or replaced before the new run writes

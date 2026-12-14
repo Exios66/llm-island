@@ -295,23 +295,27 @@ def run_single_checked(
     validate_run_config(cfg)
     exp_dir = Path(out_dir) / cfg.name
     run_dir = exp_dir / condition_name / f"seed_{seed}"
-    run_dir.mkdir(parents=True, exist_ok=True)
     cache = persona_cache_path(cfg, out_dir)
-    _clear_run_artifacts(run_dir, cache)
-    logger = RunLogger(run_dir)  # truncates the streams, deletes metrics/, audit/ and viz.html
-    # Written first, so even a run that fails at once records the config it was started with.
-    (run_dir / "config.resolved.yaml").write_text(
-        yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
-    calls_path = run_dir / "llm_calls.jsonl"
-    call_log = CallLog(calls_path, cfg.budget.max_llm_calls)  # the budget covers the simulation only
-    persona_calls_path = run_dir / "llm_calls_personas.jsonl"
-    persona_calls_path.write_text("", encoding="utf-8")
-    persona_log = CallLog(persona_calls_path, None)
-    logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
-                  "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
     reason, done, error = "error", 0, None
+    logger: RunLogger | None = None
     gm: GameMaster | None = None
+    # Everything from here on is inside the try, setting up the directory included: an OSError
+    # there (a directory or a locked file of an artifact's name, a full disk) is this run's
+    # recorded error, and the experiment goes on.
     try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        _clear_run_artifacts(run_dir, cache)
+        logger = RunLogger(run_dir)  # truncates the streams, deletes metrics/, audit/ and viz.html
+        logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
+                      "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
+        # Written first, so even a run that fails at once records the config it was started with.
+        (run_dir / "config.resolved.yaml").write_text(
+            yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
+        # The budget covers the simulation only.
+        call_log = CallLog(run_dir / "llm_calls.jsonl", cfg.budget.max_llm_calls)
+        persona_calls_path = run_dir / "llm_calls_personas.jsonl"
+        persona_calls_path.write_text("", encoding="utf-8")
+        persona_log = CallLog(persona_calls_path, None)
         clients = build_clients(cfg, seed, call_log)
         # Personas come from the instrument model seeded by persona_seed, so the same
         # population is generated whichever run happens to fill the cache. Their calls are
@@ -335,11 +339,12 @@ def run_single_checked(
     finally:
         if gm is not None:
             gm.close()
-        end = {"type": "run_end", "reason": reason, "ticks_completed": done}
-        if error is not None:
-            end["error"] = error
-        logger.event(end)
-        logger.close()
+        if logger is not None:  # else the directory could not be set up: nothing to log into
+            end = {"type": "run_end", "reason": reason, "ticks_completed": done}
+            if error is not None:
+                end["error"] = error
+            logger.event(end)
+            logger.close()
     return run_dir, error
 
 
