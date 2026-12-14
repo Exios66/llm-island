@@ -930,15 +930,32 @@ def _counting_summarize_run(monkeypatch):
     return calls
 
 
-@pytest.fixture
-def cached_exp(smoke_run, tmp_path, monkeypatch):
-    """An experiment of one smoke run, summarised once; then summarize_run calls are counted."""
-    exp = tmp_path / "exp"
-    run_dir = exp / "default" / "seed_1"
-    shutil.copytree(smoke_run[1], run_dir)
-    shutil.rmtree(run_dir / "metrics", ignore_errors=True)
+@pytest.fixture(scope="module")
+def _summarised_exp(tmp_path_factory):
+    """A small run with every input file, summarised."""
+    exp = tmp_path_factory.mktemp("summarised") / "exp"
+    run_dir = write_run(exp / "default" / "seed_1", end=_END, config=_config(), measures="")
+    for name, data in (("assignment.json", {"a0": "x", "a1": "y"}), ("structure.json", {}), ("personas.json", [])):
+        (run_dir / name).write_text(json.dumps(data))
+    utterance = {"conversation_id": "c0", "tick": 0, "day": 1, "location_id": "l", "speaker_id": "a0",
+                 "listeners": ["a1"], "label": "warm", "valence": 1}
+    (run_dir / "tone.jsonl").write_text(json.dumps(utterance) + "\n")
+    (run_dir / "resources.jsonl").write_text("")
+    (run_dir / "graph").mkdir()
+    for day in (1, 2):
+        snapshot = {"nodes": ["a0", "a1"], "edges": [{"source": "a0", "target": "a1", "affinity": 0.5}]}
+        (run_dir / "graph" / f"day_{day:02d}.json").write_text(json.dumps(snapshot))
     summarize_experiment(exp)
-    return exp, run_dir, _counting_summarize_run(monkeypatch)
+    return exp
+
+
+@pytest.fixture
+def cached_exp(_summarised_exp, tmp_path, monkeypatch):
+    """An experiment of one smoke run with a current summary (copied with its mtimes, so the
+    cache holds); summarize_run calls are counted."""
+    exp = tmp_path / "exp"
+    shutil.copytree(_summarised_exp, exp)
+    return exp, exp / "default" / "seed_1", _counting_summarize_run(monkeypatch)
 
 
 def _metrics_state(run_dir):
@@ -966,20 +983,19 @@ INPUTS = ["events.jsonl", "measures.jsonl", "tone.jsonl", "resources.jsonl", "st
           "personas.json", "assignment.json", "config.resolved.yaml", "graph/day_01.json"]
 
 
-@pytest.mark.parametrize("change", ["touch", "edit"])
 @pytest.mark.parametrize("name", INPUTS)
-def test_summary_cache_notices_each_input_file(cached_exp, name, change):
+def test_summary_cache_notices_each_input_file(cached_exp, name):
     exp, run_dir, calls = cached_exp
     path = run_dir / name
-    if change == "touch":
-        st = path.stat()
-        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns - 1_000_000_000))  # not into the future
-    else:
-        _append_newline(path)
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns - 1_000_000_000))  # touched (not into the future)
     summarize_experiment(exp)
     assert calls == [run_dir]
     summarize_experiment(exp)
     assert calls == [run_dir]  # then fresh again
+    _append_newline(path)  # edited, its mtime kept
+    summarize_experiment(exp)
+    assert calls == [run_dir, run_dir]
 
 
 @pytest.mark.parametrize("change", ["new_snapshot", "removed_snapshot", "new_log", "removed_log",

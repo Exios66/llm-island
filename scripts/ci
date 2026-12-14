@@ -216,13 +216,15 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 # 87.2 s (test_cli.py 11.2 to 8.8 s). PR #53 (analyze trust) added tests to two files; measured the same way
 # against staging 34102de in the same hour, test_cli.py went from 8.2 to 9.3 s (a real `run` sent SIGTERM)
 # and test_analysis.py from 1.2 to 1.7 s, so those entries carry the same rises (8.8 to 9.9, 1.4 to 1.9);
-# the other files it touched moved by less than their run-to-run spread.
+# the other files it touched moved by less than their run-to-run spread. PR #54 (analyze cache) added
+# cache tests: against staging 2ac429e in the same hour, test_analysis.py went from 2.0 to 2.7 s, so
+# its entry carries the same rise (1.9 to 2.6); test_cli.py moved by less than its spread.
 FILE_SECONDS = {
     "tests/test_chaos_runner.py": 14.2, "tests/test_viz_browser.py": 11.5, "tests/test_cli.py": 9.9,
     "tests/test_chaos.py": 8.5, "tests/test_ci_script.py": 7.3, "tests/test_check_pr_body.py": 5.6,
     "tests/test_viz_build.py": 5.5, "tests/test_chaos_invariants.py": 4.7, "tests/test_viz_digest.py": 4.5,
     "tests/test_chaos_stats.py": 4.2, "tests/test_runner.py": 3.3, "tests/test_persona_memory.py": 1.7,
-    "tests/test_viz_layout.py": 1.6, "tests/test_analysis.py": 1.9, "tests/test_chaos_scenario.py": 1.4,
+    "tests/test_viz_layout.py": 1.6, "tests/test_analysis.py": 2.6, "tests/test_chaos_scenario.py": 1.4,
     "tests/test_audit.py": 1.2, "tests/test_chaos_model.py": 0.7, "tests/test_config.py": 0.1,
     "tests/test_conversation.py": 0.1, "tests/test_instruments.py": 0.1, "tests/test_llm.py": 0.1,
     "tests/test_logics.py": 0.1, "tests/test_relationships.py": 0.1, "tests/test_render_log.py": 0.1,
