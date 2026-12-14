@@ -251,6 +251,13 @@ class PopulationConfig(_Strict):
     mix: list[PopulationSlice]
     personas: list[dict] = []
 
+    @field_validator("persona_seed")
+    @classmethod
+    def _seed_range(cls, value: int) -> int:
+        if not 0 <= value <= MAX_SEED:  # numpy takes no negative seed
+            raise ValueError(f"{value} is outside 0..{MAX_SEED}")
+        return value
+
     @model_validator(mode="after")
     def _check(self) -> PopulationConfig:
         if self.size < 1:

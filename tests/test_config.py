@@ -487,3 +487,11 @@ def test_literal_value_differing_from_a_digest_only_in_case_is_told_apart(smoke_
     smoke_dict["factors"] = {FREE: ["a/16989", "EF55723307B6"[:8]]}
     names = [c.name for c in expand_conditions(build(smoke_dict))]
     assert names == ["quantity=ef55723307b6", "quantity=EF557233"]
+
+
+@pytest.mark.parametrize("seed", [-1, 2**64])
+def test_persona_seed_outside_range_is_config_error(smoke_dict, seed):
+    # A negative one made numpy raise a traceback at validate (the shocks' dry-run builds the town).
+    smoke_dict["population"]["persona_seed"] = seed
+    with pytest.raises(ConfigError, match=rf"^population\.persona_seed: {seed} is outside 0\.\.{2**64 - 1}"):
+        build(smoke_dict)

@@ -612,3 +612,12 @@ def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_lo
     start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
     assert start["condition"] == names[1]
     assert start["factor_values"] == {"shocks": [shock], "conversation": {"max_turns": 1}}
+
+
+def test_validate_rejects_a_negative_persona_seed_without_a_traceback(tmp_path, smoke_dict):
+    smoke_dict["population"]["persona_seed"] = -1
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    r = CliRunner().invoke(main, ["validate", str(path)])
+    assert r.exit_code == 2, r.output
+    assert "population.persona_seed: -1 is outside 0.." in r.output

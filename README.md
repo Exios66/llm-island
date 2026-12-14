@@ -126,11 +126,11 @@ model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unk
 explicit schedule day after `days`, `ticks_per_day` or `tick_minutes` below 1, `start_hour` outside
 `0..23`, `max_participants` below 2, an unknown shock type or instrument, an unknown factor path, an
 empty factor value list, two factors that set the same path (`logic` and `population.mix[*].logic`) or a
-`[*]` factor over an empty list, factors that give two conditions one name (see Condition names), a
-seed given twice or outside `0..2**64-1`, a resource name or attitude-probe `id` given twice, or a
-`name` that is not a portable directory name; the message names the field. (The free-form entries of
-`population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before any LLM
-call, every shock is also dry-applied (in firing order) to the run's structure, built from
+`[*]` factor over an empty list, factors that give two conditions one name (see Condition names), a seed
+given twice or outside `0..2**64-1` (also `persona_seed`), a resource name or attitude-probe `id` given
+twice, or a `name` that is not a portable directory name; the message names the field. (The free-form
+entries of `population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before
+any LLM call, every shock is also dry-applied (in firing order) to the run's structure, built from
 `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys, malformed
 custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
 
@@ -154,7 +154,7 @@ instrument_model: instruments    # profile for personas, tone rating, narration,
 
 population:
   size: 20
-  persona_seed: 0                # drives personas, structure, initial graph, slice assignment
+  persona_seed: 0                # drives personas, structure, initial graph, slice assignment; 0..2**64-1
   persona_cache: personas/demo.json   # optional; default <out>/<name>/personas.json
   mix:                           # fractions must sum to 1
     - {fraction: 0.5, model: agents, logic: esa}      # logic: minimal | rational | esa
