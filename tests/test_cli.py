@@ -817,3 +817,75 @@ def test_run_sigterm_mid_run_logs_interrupted_and_exits_143(tmp_path):
     assert 0 <= end["ticks_completed"] < 50 * 8
     assert not (out / "smoke_mock" / "default" / "seed_2").exists()
 
+
+# --- analyze: run status, damaged logs, stale configs -------------------------------------
+
+_COMPLETED = {"type": "run_end", "reason": "completed", "ticks_completed": 1}
+
+
+def test_analyze_experiment_warns_about_unfinished_broken_and_stale_runs(tmp_path):
+    from conftest import write_run
+
+    exp = tmp_path / "town"
+    cfg = {"name": "town", "days": 1, "seeds": [1]}
+    write_run(exp / "logic=esa" / "seed_1", condition="logic=esa", end=_COMPLETED, config=cfg)
+    write_run(exp / "logic=esa" / "seed_2", condition="logic=esa", seed=2, config=cfg,
+              end={"type": "run_end", "reason": "interrupted", "ticks_completed": 0, "error": "interrupted (SIGTERM)"})
+    write_run(exp / "logic=esa" / "seed_3", condition="logic=esa", seed=3, config={**cfg, "days": 2}, end=_COMPLETED)
+    write_run(exp / "logic=min" / "seed_1", condition="logic=min", end=_COMPLETED, config=cfg,
+              measures="garbage\n{}\n")
+    for k in range(4, 9):  # killed runs: the list is clipped
+        write_run(exp / "logic=min" / f"seed_{k}", condition="logic=min", seed=k, config=cfg)
+    r = CliRunner().invoke(main, ["analyze", str(exp)])
+    assert r.exit_code == 1, r.output
+    assert r.stdout == f"{exp / 'summary.csv'} (9 rows)\n"
+    lines = r.stderr.splitlines()
+    assert len(lines) == 3 and all(line.startswith("warning: ") for line in lines)
+    assert lines[0].startswith("warning: run logic=min/seed_1 could not be summarised: ValueError: ")
+    assert f"{exp / 'logic=min' / 'seed_1' / 'measures.jsonl'} line 1" in lines[0]
+    assert lines[1] == ("warning: 6 of 9 runs did not complete: 1 interrupted (logic=esa/seed_2), "
+                        "5 missing (logic=min/seed_4, logic=min/seed_5, logic=min/seed_6, +2 more)")
+    assert re.fullmatch(r"warning: condition logic=esa has runs from 2 different configs "
+                        r"\(config_sha [0-9a-f]{12}, [0-9a-f]{12}\); rerun or move the stale runs", lines[2])
+    assert len((exp / "summary.csv").read_text().splitlines()) == 10
+
+
+def test_analyze_experiment_of_finished_runs_is_quiet(tmp_path):
+    from conftest import write_run
+
+    for seed in (1, 2):
+        write_run(tmp_path / "town" / "default" / f"seed_{seed}", seed=seed, end=_COMPLETED,
+                  config={"name": "town", "seeds": [seed]})
+    r = CliRunner().invoke(main, ["analyze", str(tmp_path / "town")])
+    assert r.exit_code == 0 and r.stderr == "", r.output
+
+
+@pytest.mark.parametrize("end, tail, says", [
+    ({"type": "run_end", "reason": "interrupted", "ticks_completed": 0, "error": "interrupted (SIGINT)"}, "",
+     "did not complete (run_end reason 'interrupted': interrupted (SIGINT))"),
+    ({"type": "run_end", "reason": "budget_exhausted", "ticks_completed": 1}, "",
+     "did not complete (run_end reason 'budget_exhausted')"),
+    (None, "", "has no run_end event"),
+    (_COMPLETED, '{"type": "x', "has no run_end event"),  # a line written after the run_end, cut short
+], ids=["interrupted", "budget", "missing", "cut-short"])
+def test_analyze_run_warns_when_the_run_did_not_complete(tmp_path, end, tail, says):
+    from conftest import write_run
+
+    run_dir = write_run(tmp_path / "run", end=end, tail=tail)
+    r = CliRunner().invoke(main, ["analyze", str(run_dir)])
+    assert r.exit_code == 0, r.output
+    assert r.stdout.startswith(f"metrics written to {run_dir / 'metrics'}")
+    assert f"warning: {run_dir} {says}" in r.stderr
+
+
+def test_analyze_run_of_a_completed_run_is_quiet_and_a_garbage_line_is_an_error(tmp_path):
+    from conftest import write_run
+
+    run_dir = write_run(tmp_path / "run", end=_COMPLETED)
+    r = CliRunner().invoke(main, ["analyze", str(run_dir)])
+    assert r.exit_code == 0 and r.stderr == "", r.output
+    events = run_dir / "events.jsonl"
+    events.write_text("{oops\n" + events.read_text())
+    r = CliRunner().invoke(main, ["analyze", str(run_dir)])
+    assert r.exit_code == 1 and r.stdout == ""
+    assert r.stderr == f"error: {events} line 1: not valid JSON (Expecting property name enclosed in double quotes: line 1 column 2 (char 1))\n"

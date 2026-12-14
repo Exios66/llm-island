@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -12,13 +13,25 @@ from pathlib import Path
 import networkx as nx
 import numpy as np
 import pandas as pd
+import yaml
+
+from llm_island.sim.logging import run_end
 
 from . import dynamics as dyn
-from .load import RunData, load_run, read_jsonl
+from .load import RunData, load_run
 from .network import network_metrics
 
 # Bump when summary.json's content changes, so cached summaries are recomputed.
 ANALYZER_VERSION = 5
+# summary.csv: the leading columns, then the headline keys, then these (computed afresh each time,
+# never cached: a run resumed or cut short since its last summary is reported as it is now).
+LEAD_COLUMNS = ("experiment", "run", "condition", "seed")
+RUN_COLUMNS = ("run_end_reason", "ticks_completed", "config_sha", "error")
+# Fields of config.resolved.yaml that differ between runs of one config: `seeds` (`--seed`
+# replaces the seeds run, and adding a seed is no edit of the configuration). Nothing else does:
+# every run of a condition is written from the same condition config.
+PER_RUN_CONFIG_KEYS = ("seeds",)
+LISTED_RUNS = 3  # runs named per reason in the "did not complete" warning
 
 
 def _clean(v):
@@ -178,31 +191,101 @@ def summarize_run(run_dir: str | Path) -> dict:
     return summary
 
 
+def config_sha(run_dir: str | Path) -> str:
+    """The first 12 hex digits of the SHA-256 of the run's `config.resolved.yaml`, as sorted-key
+    compact JSON without its per-run fields (`PER_RUN_CONFIG_KEYS`): equal for every run of one
+    condition of one config, different once the config is edited. Empty if the file is missing
+    or cannot be read as a mapping."""
+    try:
+        data = yaml.safe_load((Path(run_dir) / "config.resolved.yaml").read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return ""
+        text = json.dumps({k: v for k, v in data.items() if k not in PER_RUN_CONFIG_KEYS},
+                          sort_keys=True, separators=(",", ":"))  # fmt: skip
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def run_status(run_dir: str | Path) -> dict:
+    """`run_end_reason` and `ticks_completed` from the last line of the run's events.jsonl, read
+    afresh (`sim.logging.run_end`), and its `config_sha`.
+
+    The reason is `missing` when that line is not a complete run_end (the run was killed or is
+    still going), `unreadable` when the file cannot be opened or the run_end has no reason.
+    """
+    try:
+        with (Path(run_dir) / "events.jsonl").open("rb"):
+            pass
+    except OSError:
+        end, reason = None, "unreadable"
+    else:
+        end = run_end(run_dir)
+        reason = "missing" if end is None else end.get("reason")
+        if not isinstance(reason, str) or not reason:
+            reason = "unreadable"
+    ticks = end.get("ticks_completed") if end is not None else None
+    return {"run_end_reason": reason,
+            "ticks_completed": ticks if isinstance(ticks, int) and not isinstance(ticks, bool) else None,
+            "config_sha": config_sha(run_dir)}  # fmt: skip
+
+
+def _run_start(events: Path) -> dict:
+    """The first `run_start` record of an events.jsonl; lines that do not parse are passed over
+    (summarising the run reports them), and {} if there is none or the file cannot be read."""
+    try:
+        with events.open("rb") as fh:
+            for raw in fh:
+                try:
+                    record = json.loads(raw)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(record, dict) and record.get("type") == "run_start":
+                    return record
+    except OSError:
+        pass
+    return {}
+
+
+def _cached_or_new_summary(run_dir: Path, force: bool) -> dict:
+    ev = run_dir / "events.jsonl"
+    sj = run_dir / "metrics" / "summary.json"
+    if not force and sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime:
+        cached = _read_cached_summary(sj)
+        if (cached is not None and cached.get("analyzer_version") == ANALYZER_VERSION
+                and isinstance(cached.get("headline"), dict)):
+            return cached
+    return summarize_run(run_dir)
+
+
 def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.DataFrame:
     """One row per run below `exp_dir`, written to `summary.csv`.
 
     Rows lead with `experiment` (logged in `run_start`, else the run directory's grand-parent
     name, else empty) and `run` (the run directory relative to `exp_dir`, POSIX), then
-    `condition`, `seed` and the headline keys; they are sorted by experiment, condition, seed, run.
+    `condition`, `seed`, the headline keys and `RUN_COLUMNS`: `run_end_reason`,
+    `ticks_completed` and `config_sha` (`run_status`) and `error`. They are sorted by
+    experiment, condition, seed, run.
 
     A run's `metrics/summary.json` is reused unless it is missing, unreadable, older than the
     run's `events.jsonl`, written by another `ANALYZER_VERSION`, or `force` is set; then the
-    run is summarised again.
+    run is summarised again. A run that cannot be summarised (a log line that does not parse,
+    say) still gets a row: its condition and seed as far as known, empty headline values and
+    the exception in `error` ("<type>: <message>"; empty for the other runs). The other runs
+    are summarised as usual and summary.csv is always written.
     """
     exp_dir = Path(exp_dir).resolve()  # so `.` and `..` still give real directory names
     rows = []
+    headline_keys: dict[str, None] = {}  # in order of first appearance
     for ev in sorted(exp_dir.rglob("events.jsonl")):
         run_dir = ev.parent
-        sj = run_dir / "metrics" / "summary.json"
-        summary = None
-        if not force and sj.exists() and sj.stat().st_mtime >= ev.stat().st_mtime:
-            cached = _read_cached_summary(sj)
-            if (cached is not None and cached.get("analyzer_version") == ANALYZER_VERSION
-                    and isinstance(cached.get("headline"), dict)):
-                summary = cached
-        if summary is None:
-            summary = summarize_run(run_dir)
-        start = next((r for r in read_jsonl(ev) if r.get("type") == "run_start"), {})
+        error, headline = "", {}
+        try:
+            headline = _cached_or_new_summary(run_dir, force)["headline"]
+        except Exception as e:  # noqa: BLE001 - this run's row says why; the others go on
+            error = f"{type(e).__name__}: {e}"
+        headline_keys.update(dict.fromkeys(headline))
+        start = _run_start(ev)
         condition = start.get("condition", run_dir.parent.name)
         seed = start.get("seed")
         if seed is None:
@@ -215,10 +298,42 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
             # too shallow for a grand-parent inside the analysed directory.
             experiment = run_dir.parent.parent.name if len(rel.parts) >= 2 else ""
         rows.append({"experiment": experiment, "run": rel.as_posix(), "condition": condition,
-                     "seed": seed, **summary["headline"]})
+                     "seed": seed, **headline, **run_status(run_dir), "error": error})
     rows.sort(key=lambda r: (r["experiment"], str(r["condition"]),
                              (r["seed"] is None, r["seed"] if isinstance(r["seed"], int) else 0),
                              r["run"]))
-    df = pd.DataFrame(rows, columns=["experiment", "run", "condition", "seed"] if not rows else None)
+    columns = [*LEAD_COLUMNS, *headline_keys, *RUN_COLUMNS]
+    df = pd.DataFrame(rows, columns=columns)
+    # A failed row's empty headline values must not turn the others' whole numbers into floats.
+    summarised = pd.DataFrame([r for r in rows if not r["error"]], columns=columns)
+    for key in [*headline_keys, "ticks_completed"]:
+        if key == "ticks_completed" or pd.api.types.is_integer_dtype(summarised[key].dtype):
+            df[key] = df[key].astype("Int64")
     df.to_csv(exp_dir / "summary.csv", index=False)
     return df
+
+
+def _clipped(items: list[str]) -> str:
+    shown = items[:LISTED_RUNS]
+    return ", ".join(shown + ([f"+{len(items) - len(shown)} more"] if len(items) > len(shown) else []))
+
+
+def experiment_warnings(df: pd.DataFrame) -> list[str]:
+    """The `warning:` lines for a `summarize_experiment` frame: one per run that could not be
+    summarised; one counting the runs whose `run_end_reason` is not `completed`, by reason (runs
+    listed, clipped); one per condition whose runs come from more than one config."""
+    lines = [f"warning: run {r['run']} could not be summarised: {r['error']}"
+             for r in df.to_dict("records") if r["error"]]  # fmt: skip
+    unfinished = df[df["run_end_reason"] != "completed"]
+    if len(unfinished):
+        by_reason = unfinished.groupby("run_end_reason", sort=True)["run"]
+        parts = [f"{len(runs)} {reason} ({_clipped(list(runs))})" for reason, runs in by_reason]
+        lines.append(f"warning: {len(unfinished)} of {len(df)} runs did not complete: {', '.join(parts)}")
+    several = df["experiment"].nunique() > 1
+    for (experiment, condition), shas in df.groupby(["experiment", "condition"], sort=True)["config_sha"]:
+        distinct = list(dict.fromkeys(x for x in shas if x))
+        if len(distinct) > 1:
+            name = f"{experiment}/{condition}" if several else condition
+            lines.append(f"warning: condition {name} has runs from {len(distinct)} different configs "
+                         f"(config_sha {', '.join(distinct)}); rerun or move the stale runs")
+    return lines

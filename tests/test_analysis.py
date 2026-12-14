@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import yaml
-from conftest import FIXTURES
+from conftest import FIXTURES, write_run
 
 from llm_island.analysis.dynamics import (
     belief_convergence,
@@ -32,11 +32,14 @@ from llm_island.analysis.load import (
 from llm_island.analysis.network import network_metrics, within_between_affinity_ratio
 from llm_island.analysis.summary import (
     ANALYZER_VERSION,
+    RUN_COLUMNS,
+    config_sha,
+    experiment_warnings,
     summarize_experiment,
     summarize_run,
 )
 from llm_island.config import ExperimentConfig, load_config
-from llm_island.sim.runner import run_single
+from llm_island.sim.runner import run_experiment, run_single
 
 
 def _graph(edges, nodes=()):
@@ -658,8 +661,9 @@ def test_summary_rows_sorted_deterministically(tmp_path):
 
 def test_summary_empty_directory_has_new_header(tmp_path):
     df = summarize_experiment(tmp_path)
-    assert list(df.columns) == ["experiment", "run", "condition", "seed"]
-    assert (tmp_path / "summary.csv").read_text().strip() == "experiment,run,condition,seed"
+    header = ["experiment", "run", "condition", "seed", "run_end_reason", "ticks_completed", "config_sha", "error"]
+    assert list(df.columns) == header
+    assert (tmp_path / "summary.csv").read_text().strip() == ",".join(header)
 
 
 def test_summary_empty_logged_experiment_uses_directory_name(tmp_path):
@@ -680,6 +684,9 @@ def test_summary_depth_two_boundary_and_single_run(tmp_path, monkeypatch):
 
 
 # -- damaged logs, run status and stale configs -------------------------------------------------
+
+_END = {"type": "run_end", "reason": "completed", "ticks_completed": 1}
+
 
 @pytest.mark.parametrize("tail", ['{"type": "tick", "ti', '{"type": "ti\n', '{"type": "ti\n\n \n'],
                          ids=["no-newline", "newline", "trailing-blank-lines"])
@@ -719,3 +726,103 @@ def test_summarize_run_with_a_truncated_last_event(smoke_run, tmp_path):
     events.write_bytes(events.read_bytes()[:-25])  # the run_end line cut short mid-write
     assert summarize_run(run_dir)["headline"] == summarize_run(smoke_run[1])["headline"]
 
+
+def _config(days=1, seeds=(1,), **extra):
+    return {"name": "town", "days": days, "seeds": list(seeds), "population": {"size": 4}, **extra}
+
+
+def test_summary_reports_run_status_and_isolates_a_broken_run(tmp_path, capsys):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_config(seeds=[1, 2]))
+    write_run(exp / "default" / "seed_2", seed=2, config=_config(seeds=[1, 2]),
+              end={"type": "run_end", "reason": "interrupted", "ticks_completed": 0, "error": "interrupted (SIGINT)"})
+    write_run(exp / "default" / "seed_3", seed=3, config=_config(seeds=[3]))  # killed: no run_end
+    write_run(exp / "default" / "seed_4", seed=4, end=_END, config=_config(seeds=[1, 2]),
+              measures='{"type": "measure"}\ngarbage\n{"type": "measure"}\n')
+    write_run(exp / "default" / "seed_5", seed=5, end=_END, config=_config(days=2))  # an edited config
+    write_run(exp / "other" / "seed_1", condition="other", seed=1, tail='{"type": "run_e')  # cut short; no config
+    df = summarize_experiment(exp, force=True)
+    assert (exp / "summary.csv").exists()
+    assert list(df.columns[-4:]) == list(RUN_COLUMNS)
+    csv = pd.read_csv(exp / "summary.csv", dtype=str, keep_default_na=False)  # the text as written
+    rows = {r["run"]: r for r in csv.to_dict("records")}
+    assert {k: r["run_end_reason"] for k, r in rows.items()} == {
+        "default/seed_1": "completed", "default/seed_2": "interrupted", "default/seed_3": "missing",
+        "default/seed_4": "completed", "default/seed_5": "completed", "other/seed_1": "missing"}
+    assert {k: r["ticks_completed"] for k, r in rows.items()} == {
+        "default/seed_1": "1", "default/seed_2": "0", "default/seed_3": "", "default/seed_4": "1",
+        "default/seed_5": "1", "other/seed_1": ""}
+    sha = {k: r["config_sha"] for k, r in rows.items()}
+    assert re.fullmatch(r"[0-9a-f]{12}", sha["default/seed_1"])
+    assert sha["default/seed_1"] == sha["default/seed_2"] == sha["default/seed_3"] == sha["default/seed_4"]
+    assert sha["default/seed_5"] != sha["default/seed_1"] and sha["other/seed_1"] == ""
+    broken = rows["default/seed_4"]
+    assert broken["condition"] == "default" and broken["seed"] == "4" and broken["blame_gini"] == ""
+    assert broken["error"].startswith("ValueError: ") and f"{exp / 'default' / 'seed_4' / 'measures.jsonl'} line 2" in broken["error"]
+    assert all(r["error"] == "" for k, r in rows.items() if k != "default/seed_4")
+    assert rows["default/seed_1"]["blame_gini"] != "" and rows["default/seed_1"]["parse_failures"] == "0"
+    assert "parse_failures" in df.columns and str(df["parse_failures"].dtype) == "Int64"  # no 0.0 for a failed row
+    assert f"{exp / 'other' / 'seed_1' / 'events.jsonl'} line 3" in capsys.readouterr().err
+    assert experiment_warnings(df) == [
+        "warning: run default/seed_4 could not be summarised: " + broken["error"],
+        ("warning: 3 of 6 runs did not complete: 1 interrupted (default/seed_2), "
+         "2 missing (default/seed_3, other/seed_1)"),
+        (f"warning: condition default has runs from 2 different configs (config_sha {sha['default/seed_1']}, "
+         f"{sha['default/seed_5']}); rerun or move the stale runs"),
+    ]
+
+
+def test_summary_status_columns_are_not_cached(tmp_path):
+    """A run resumed or cut short after it was summarised is reported as it is now."""
+    run_dir = write_run(tmp_path / "town" / "default" / "seed_1", end=_END, config=_config())
+    assert summarize_experiment(tmp_path / "town")["run_end_reason"].tolist() == ["completed"]
+    events = run_dir / "events.jsonl"
+    events.write_text("\n".join(events.read_text().splitlines()[:-1]) + "\n")
+    os.utime(run_dir / "metrics" / "summary.json", (events.stat().st_mtime + 10,) * 2)  # cache stays fresh
+    df = summarize_experiment(tmp_path / "town")
+    assert df["run_end_reason"].tolist() == ["missing"] and df["ticks_completed"].isna().all()
+
+
+def test_summary_status_of_an_unreadable_run(tmp_path):
+    (tmp_path / "town" / "default" / "seed_1" / "events.jsonl").mkdir(parents=True)  # cannot be read
+    df = summarize_experiment(tmp_path / "town")
+    assert df["run_end_reason"].tolist() == ["unreadable"] and df["error"].str.startswith("IsADirectoryError").all()
+    assert df["condition"].tolist() == ["default"] and df["seed"].tolist() == [1]
+
+
+def test_summary_column_order_is_unchanged(smoke_run, tmp_path):
+    """The new columns come after every existing one, whichever row comes first."""
+    exp = tmp_path / "exp"
+    shutil.copytree(smoke_run[1], exp / "b" / "seed_1")
+    headline = list(summarize_run(exp / "b" / "seed_1")["headline"])
+    base = ["experiment", "run", "condition", "seed"]
+    assert list(summarize_experiment(exp, force=True).columns) == base + headline + list(RUN_COLUMNS)
+    write_run(exp / "a" / "seed_1", condition="a", end=_END, measures="garbage\n{}\n")  # fails; sorted first
+    df = summarize_experiment(exp, force=True)
+    assert df["condition"].tolist() == ["a", "default"] and df["error"].iloc[0]
+    assert list(df.columns) == base + headline + list(RUN_COLUMNS)
+
+
+def test_config_sha_ignores_seeds_and_follows_edits(smoke_dict, tmp_path, monkeypatch):
+    """Equal for every run of one config, whether its seeds come from the config or `--seed`
+    (`seeds=`); different once the config is edited. Runs stop at once (no simulation)."""
+    from llm_island.sim import runner
+
+    def boom(*a, **k):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(runner, "build_clients", boom)
+    smoke_dict["seeds"] = [1, 2]
+    runs = run_experiment(ExperimentConfig.model_validate(smoke_dict), tmp_path)
+    runs += run_experiment(ExperimentConfig.model_validate(smoke_dict), tmp_path, seeds=[3])
+    smoke_dict["seeds"] = [4, 5]  # more seeds: the same configuration
+    runs += run_experiment(ExperimentConfig.model_validate(smoke_dict), tmp_path, seeds=[4])
+    smoke_dict["days"] = 3
+    runs += run_experiment(ExperimentConfig.model_validate(smoke_dict), tmp_path, seeds=[6])
+    shas = [config_sha(d) for d in runs]
+    assert len(set(shas[:4])) == 1 and shas[4] != shas[0] and re.fullmatch(r"[0-9a-f]{12}", shas[0])
+    df = summarize_experiment(tmp_path / "smoke")
+    assert df["config_sha"].tolist() == shas and set(df["run_end_reason"]) == {"error"}
+    (runs[0] / "config.resolved.yaml").write_text("[unclosed")
+    (runs[1] / "config.resolved.yaml").unlink()
+    assert config_sha(runs[0]) == config_sha(runs[1]) == ""

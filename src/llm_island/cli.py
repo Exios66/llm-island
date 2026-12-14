@@ -103,6 +103,17 @@ def _interrupted(exc: KeyboardInterrupt) -> None:
     sys.exit(EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT)
 
 
+def _end_problem(end: dict | None) -> str | None:
+    """What is wrong with a run whose last event is `end` (`sim.logging.run_end`), or None if it
+    completed: it has no run_end, or its reason is not "completed" (then with its error)."""
+    if end is None:
+        return "has no run_end event (still running, killed, or its events.jsonl is cut short)"
+    if end.get("reason") == "completed":
+        return None
+    return (f"did not complete (run_end reason {end.get('reason')!r}"
+            + (f": {end['error']}" if end.get("error") else "") + ")")  # fmt: skip
+
+
 @click.group()
 def main() -> None:
     """LLM Island: LLM agents in a simulated town, for studying group dynamics."""
@@ -210,11 +221,23 @@ def viz(run_dir: str, out: str | None) -> None:
 @click.argument("path", type=click.Path(exists=True))
 def analyze(path: str) -> None:
     """Compute metrics for a run directory, or summarise every run of an experiment directory."""
-    from llm_island.analysis.summary import summarize_experiment, summarize_run
+    from llm_island.analysis.summary import (
+        experiment_warnings,
+        summarize_experiment,
+        summarize_run,
+    )
+    from llm_island.sim.logging import run_end
 
     p = Path(path)
     if (p / "events.jsonl").exists():
-        summary = summarize_run(p)
+        try:
+            summary = summarize_run(p)
+        except (OSError, ValueError) as e:  # e.g. a line in the middle of a log that does not parse
+            click.echo(f"error: {e}", err=True)
+            sys.exit(EXIT_RUN_FAILED)
+        problem = _end_problem(run_end(p))
+        if problem:
+            click.echo(f"warning: {p} {problem}; its metrics cover only what it logged", err=True)
         click.echo(f"metrics written to {p / 'metrics'}")
         click.echo(json.dumps(summary["headline"], indent=2, sort_keys=True))
         return
@@ -222,6 +245,10 @@ def analyze(path: str) -> None:
         _fail(f"{p} is neither a run directory nor an experiment directory (no events.jsonl found)")
     df = summarize_experiment(p, force=True)
     click.echo(f"{p / 'summary.csv'} ({len(df)} rows)")
+    for line in experiment_warnings(df):
+        click.echo(line, err=True)
+    if (df["error"] != "").any():  # those runs still have a row, with their error
+        sys.exit(EXIT_RUN_FAILED)
 
 
 @main.command()
@@ -247,11 +274,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         click.echo(f"warning: {rd} stopped when its LLM call budget ran out, after "
                    f"{end.get('ticks_completed')} tick(s) (run_end reason 'budget_exhausted'); "
                    "auditing the days it ran", err=True)  # fmt: skip
-    elif end is None or end.get("reason") != "completed":
-        why = ("has no run_end event (still running, killed, or its events.jsonl is cut short)"
-               if end is None else
-               f"did not complete (run_end reason {end.get('reason')!r}"
-               + (f": {end['error']}" if end.get("error") else "") + ")")  # fmt: skip
+    elif (why := _end_problem(end)) is not None:
         if not allow_incomplete:
             _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
         click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)

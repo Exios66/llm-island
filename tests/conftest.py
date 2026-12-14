@@ -71,3 +71,21 @@ def viz_hostile_run(tmp_path_factory) -> Path:
     first["intent"]["text"] = "]]></script><!--"
     path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in events), encoding="utf-8")
     return run
+
+
+def write_run(run_dir: Path, *, condition: str = "default", seed: int = 1, end: dict | None = None,
+              config: dict | None = None, measures: str | None = None, tail: str = "") -> Path:
+    """A hand-made run directory: run_start, one tick, then `end` (a run_end record; none if
+    None) in events.jsonl, followed by the raw text `tail`; `config` as config.resolved.yaml;
+    `measures` as the raw text of measures.jsonl."""
+    import json
+
+    run_dir.mkdir(parents=True)
+    events = [{"type": "run_start", "condition": condition, "seed": seed},
+              {"type": "tick", "tick": 0, "day": 1, "locations": {}}] + ([end] if end else [])
+    (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events) + tail)
+    if config is not None:
+        (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(config, sort_keys=True))
+    if measures is not None:
+        (run_dir / "measures.jsonl").write_text(measures)
+    return run_dir
