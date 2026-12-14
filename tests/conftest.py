@@ -74,14 +74,18 @@ def viz_hostile_run(tmp_path_factory) -> Path:
 
 
 def write_run(run_dir: Path, *, condition: str = "default", seed: int = 1, end: dict | None = None,
-              config: dict | None = None, measures: str | None = None, tail: str = "") -> Path:
-    """A hand-made run directory: run_start, one tick, then `end` (a run_end record; none if
-    None) in events.jsonl, followed by the raw text `tail`; `config` as config.resolved.yaml;
-    `measures` as the raw text of measures.jsonl."""
+              config: dict | None = None, measures: str | None = None, tail: str = "",
+              experiment: str | None = None) -> Path:
+    """A hand-made run directory: run_start (with `experiment` if given), one tick, then `end` (a
+    run_end record; none if None) in events.jsonl, followed by the raw text `tail`; `config` as
+    config.resolved.yaml; `measures` as the raw text of measures.jsonl."""
     import json
 
     run_dir.mkdir(parents=True)
-    events = [{"type": "run_start", "condition": condition, "seed": seed},
+    start = {"type": "run_start", "condition": condition, "seed": seed}
+    if experiment is not None:
+        start["experiment"] = experiment
+    events = [start,
               {"type": "tick", "tick": 0, "day": 1, "locations": {}}] + ([end] if end else [])
     (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events) + tail)
     if config is not None:

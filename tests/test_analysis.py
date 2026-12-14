@@ -803,6 +803,22 @@ def test_summary_column_order_is_unchanged(smoke_run, tmp_path):
     assert list(df.columns) == base + headline + list(RUN_COLUMNS)
 
 
+def test_summary_column_order_follows_the_sorted_rows_as_before(smoke_run, tmp_path):
+    """Headline keys are taken in the order of the sorted rows, as staging did, not in directory
+    order: a run without graph snapshots sorted first puts the net_* keys after its own."""
+    exp = tmp_path / "exp"
+    shutil.copytree(smoke_run[1], exp / "default" / "seed_1")  # logged seed 1, net_* keys
+    write_run(exp / "default" / "zz", experiment="smoke", seed=0,  # sorted first, listed last
+              end={"type": "run_end", "reason": "error", "ticks_completed": 0, "error": "X: y"})
+    df = summarize_experiment(exp, force=True)
+    assert df["run"].tolist() == ["default/zz", "default/seed_1"]
+    bare = summarize_run(exp / "default" / "zz")["headline"]
+    full = summarize_run(exp / "default" / "seed_1")["headline"]
+    staging = list(pd.DataFrame([{"experiment": 0, "run": 0, "condition": 0, "seed": 0, **h} for h in (bare, full)]).columns)
+    assert list(df.columns) == staging + list(RUN_COLUMNS)
+    assert list(df.columns).index("blame_gini") < list(df.columns).index("net_first_density")
+
+
 def test_config_sha_ignores_seeds_and_follows_edits(smoke_dict, tmp_path, monkeypatch):
     """Equal for every run of one config, whether its seeds come from the config or `--seed`
     (`seeds=`); different once the config is edited. Runs stop at once (no simulation)."""

@@ -276,7 +276,6 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     """
     exp_dir = Path(exp_dir).resolve()  # so `.` and `..` still give real directory names
     rows = []
-    headline_keys: dict[str, None] = {}  # in order of first appearance
     for ev in sorted(exp_dir.rglob("events.jsonl")):
         run_dir = ev.parent
         error, headline = "", {}
@@ -284,7 +283,6 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
             headline = _cached_or_new_summary(run_dir, force)["headline"]
         except Exception as e:  # noqa: BLE001 - this run's row says why; the others go on
             error = f"{type(e).__name__}: {e}"
-        headline_keys.update(dict.fromkeys(headline))
         start = _run_start(ev)
         condition = start.get("condition", run_dir.parent.name)
         seed = start.get("seed")
@@ -302,6 +300,10 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     rows.sort(key=lambda r: (r["experiment"], str(r["condition"]),
                              (r["seed"] is None, r["seed"] if isinstance(r["seed"], int) else 0),
                              r["run"]))
+    # Headline keys in order of first appearance over the sorted rows, as the frame built from
+    # those rows always had them.
+    fixed = {*LEAD_COLUMNS, *RUN_COLUMNS}
+    headline_keys = list(dict.fromkeys(k for r in rows for k in r if k not in fixed))
     columns = [*LEAD_COLUMNS, *headline_keys, *RUN_COLUMNS]
     df = pd.DataFrame(rows, columns=columns)
     # A failed row's empty headline values must not turn the others' whole numbers into floats.
