@@ -594,6 +594,58 @@ ANIMATED_SKY_CHECK = """
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
 
+# Clouds and the camera at Medium, noon: at the default view every cube is whole; then at every
+# extreme of the orbit (zoomed all the way out, each polar limit and the tilts between where the
+# camera reaches the band, 32 azimuths, the target at the pan corners, edges and centre) the cloud
+# matrices synced for that camera position; then the camera where the most cubes were faded, drawn
+# by render() itself (its sync); the camera and Low are restored. A cube's distance is to its drawn box.
+CLOUDS_NEAR_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const o = VIZ.orbit, w = VIZ.world, cam = w.camera, clouds = w.sky.objects.clouds, mesh = clouds.mesh;
+  const saved = [o.target.clone(), o.distance, o.polar, o.azimuth];
+  const m = new cam.matrix.constructor();
+  const scan = () => {
+    const c = cam.position;
+    let nearest = Infinity, gone = 0, shrunk = 0;
+    for (let i = 0; i < mesh.count; i++) {
+      mesh.getMatrixAt(i, m);
+      const e = m.elements; // no rotation: the diagonal is the drawn size
+      if (e[0] === 0) { gone += 1; continue; }
+      if (e[0] < 12) shrunk += 1;
+      nearest = Math.min(nearest, Math.hypot(Math.max(Math.abs(c.x - e[12]) - e[0] / 2, 0), Math.max(Math.abs(c.y - e[13]) - e[5] / 2, 0), Math.max(Math.abs(c.z - e[14]) - e[10] / 2, 0)));
+    }
+    return { nearest, gone, shrunk, count: mesh.count };
+  };
+  VIZ.setQuality("medium"); vizTest.setTick(__NOON__); await frames();
+  const out = { gap: clouds.gap, visible: mesh.visible, atDefault: scan() };
+  const lim = 1.2 * VIZ.digest.layout.radius, pans = [-lim, 0, lim].flatMap((x) => [-lim, 0, lim].map((z) => [x, z]));
+  let nearest = Infinity, cases = 0, faded = 0, worst = null;
+  for (const polar of [0.12, 1.0, 1.15, 1.2, 1.25, 1.31, 1.45]) {
+    for (let k = 0; k < 32; k++) {
+      for (const [x, z] of pans) {
+        o.target.set(x, 0, z); o.distance = 200; o.polar = polar; o.azimuth = (k * Math.PI) / 16; o.update();
+        clouds.sync(cam.position);
+        const s = scan();
+        cases += 1; nearest = Math.min(nearest, s.nearest);
+        if (s.gone + s.shrunk > 0) faded += 1;
+        if (!worst || s.gone > worst.gone) worst = { gone: s.gone, polar, azimuth: o.azimuth, x, z };
+      }
+    }
+  }
+  out.sweep = { cases, nearest, faded, worst, distance: o.distance };
+  // render() fades them itself, before it draws
+  o.target.set(worst.x, 0, worst.z); o.polar = worst.polar; o.azimuth = worst.azimuth; o.update();
+  clouds.sync({ x: 0, y: 30, z: 0 }); // a far camera position first: every cube whole again
+  out.whole = scan().gone;
+  w.dirty = true; VIZ.render();
+  out.rendered = scan();
+  o.target.copy(saved[0]); o.distance = saved[1]; o.polar = saved[2]; o.azimuth = saved[3]; o.update();
+  VIZ.setQuality("low"); await frames();
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
 # The water and foam: still at low (also across a tick change), moving at medium only when the
 # time changes, unchanged while paused, and tinted by the sky (dark at night).
 WATER_CHECK = """
@@ -882,6 +934,7 @@ def agents_page(viz_town_run, tmp_path_factory):
                          " (_, a) => VIZ.agentPositionAt(a, i, 1))))")),
         ("toward", _eval(TOWARD_CHECK)),
         ("sky", _eval(ANIMATED_SKY_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
+        ("clouds_near", _eval(CLOUDS_NEAR_CHECK.replace("__NOON__", str(noon)))),
         ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
         ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
         ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
@@ -1090,6 +1143,26 @@ def test_animated_sky(agents_page):
     assert all(abs(x) < 1 for x in sky["sunClamp"]), sky["sunClamp"]  # the sun's whole sweep is inside the view
     assert 10 <= noon["cloudCount"]
     assert noon["raycast"] is True  # sky scenery is excluded from picking
+
+
+@needs_browser
+def test_clouds_keep_away_from_the_camera(agents_page):
+    """No cloud cube is drawn within the gap (30) of the camera anywhere the orbit can put it:
+    zoomed all the way out at either polar limit or a tilt that reaches the band, at every pan
+    corner; the cubes there shrink away instead. render() fades them itself, and the default view
+    keeps every cube whole."""
+    assert_clean(agents_page["out"])
+    c = json.loads(agents_page["r"]["clouds_near"])
+    assert c["visible"] is True and c["gap"] == 30
+    d = c["atDefault"]
+    assert d["count"] >= 10 and d["gone"] == 0 and d["shrunk"] == 0, d  # clouds still show, whole, from the default view
+    sweep = c["sweep"]
+    assert sweep["cases"] == 7 * 32 * 9 and sweep["distance"] == 200, sweep
+    assert sweep["nearest"] >= 30 - 1e-6, sweep  # no drawn cube within the gap of any extreme camera
+    assert sweep["faded"] > 0 and sweep["worst"]["gone"] > 0, sweep  # the sweep did reach the band
+    assert c["whole"] == 0, c
+    r = c["rendered"]
+    assert r["gone"] == sweep["worst"]["gone"] and r["nearest"] >= 30 - 1e-6, (r, sweep["worst"])
 
 
 @needs_browser

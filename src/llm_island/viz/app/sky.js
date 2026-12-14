@@ -34,6 +34,11 @@
   const BASE_SPAN = 2 * (MIN_CLOUD_ZONE + CLOUD_DEPTH); // the x span of the smallest islands' bands (600)
   const CLOUD_RISE = 15; // cluster centres are CLOUD_FLOOR + CLOUD_CELL / 6 + [0, CLOUD_RISE) up
   const CLOUD_CLEARANCE = 4; // the clouds' undersides stay this far above the highest default camera
+  // The camera can still reach the band (zoomed out, tilted lower than the default, panned to an
+  // edge), so the cubes near it shrink away: a cube whose full box is within CLOUD_GAP + CLOUD_FADE
+  // of the camera is drawn smaller, down to nothing at CLOUD_GAP. No cloud is ever drawn nearer.
+  const CLOUD_GAP = 30;
+  const CLOUD_FADE = 40;
   const DOME_RADIUS = 900;
   const SKY_DISC_DISTANCE = 850; // the sun and moon discs sit on the dome, a little inside it
   const CLOUD_SPEED = 0.6; // x units per unit of playback time (one tick)
@@ -124,7 +129,8 @@
   };
 
   // The height the clouds' undersides keep above: the camera zoomed all the way out at the default
-  // tilt (about 52) plus CLOUD_CLEARANCE, so that camera never sits inside a cloud.
+  // tilt (about 52) plus CLOUD_CLEARANCE, so that camera never sits inside a cloud. A lower tilt
+  // lifts the camera into the band: the cubes near it shrink away (CLOUD_GAP, CLOUD_FADE).
   function cloudFloor() {
     const limits = VIZ.CAMERA_LIMITS || { zoomMax: 200, polar: 1.31 };
     return Math.ceil(limits.zoomMax * Math.cos(limits.polar) + CLOUD_CLEARANCE);
@@ -173,31 +179,55 @@
     const wrap = (x) => ((((x + ext) % span) + span) % span) - ext;
     const centres = (time) => clusters.map((c) => [wrap(c.x + CLOUD_SPEED * time), c.y, c.z]);
     const m = new three.Matrix4();
-    const scale = new three.Vector3(CLOUD_CELL, CLOUD_CELL / 3, CLOUD_CELL);
+    const size = [CLOUD_CELL, CLOUD_CELL / 3, CLOUD_CELL];
+    const scale = new three.Vector3();
     const quat = new three.Quaternion();
     const pos = new three.Vector3();
     let applied = null; // the time the instance matrices show
     let wanted = 0; // the latest time asked for
+    const eye = new three.Vector3(); // the camera position the matrices were faded for
+    let seen = false; // whether there is one (none before the first frame: nothing fades)
+    let stale = false; // the camera moved since the matrices were set
+    // The size factor of a cube centred at pos: 1 beyond CLOUD_GAP + CLOUD_FADE from the camera
+    // (measured to its full box), 0 within CLOUD_GAP, linear between.
+    const fade = () => {
+      if (!seen) return 1;
+      const d = Math.hypot(
+        Math.max(Math.abs(eye.x - pos.x) - size[0] / 2, 0),
+        Math.max(Math.abs(eye.y - pos.y) - size[1] / 2, 0),
+        Math.max(Math.abs(eye.z - pos.z) - size[2] / 2, 0)
+      );
+      return Math.min(Math.max((d - CLOUD_GAP) / CLOUD_FADE, 0), 1);
+    };
     const apply = (time) => {
       applied = time;
+      stale = false;
       const at = centres(time);
       cells.forEach(([i, p], n) => {
         pos.set(at[i][0] + p[0], at[i][1], at[i][2] + p[1]);
-        mesh.setMatrixAt(n, m.compose(pos, quat, scale));
+        const f = fade();
+        mesh.setMatrixAt(n, m.compose(pos, quat, scale.set(size[0] * f, size[1] * f, size[2] * f)));
       });
       mesh.instanceMatrix.needsUpdate = true;
     };
-    // Hidden clouds (low quality) skip the work; sync() brings them to the latest time asked for.
-    // render() calls it before drawing (three uploads the matrices before onBeforeRender runs).
+    // Hidden clouds (low quality) skip the work; sync(camera) brings them to the latest time asked
+    // for and fades them for that camera position. render() calls it before drawing (three uploads
+    // the matrices before onBeforeRender runs), and it only redraws when the frame is drawn anyway
+    // (render on demand): the matrices change only if the time or the camera did.
     const update = (time) => {
       wanted = time;
       if (mesh.visible) apply(time);
     };
-    const sync = () => {
-      if (mesh.visible && applied !== wanted) apply(wanted);
+    const sync = (camera) => {
+      if (camera && Number.isFinite(camera.x) && Number.isFinite(camera.y) && Number.isFinite(camera.z) && (!seen || !eye.equals(camera))) {
+        eye.copy(camera);
+        seen = true;
+        stale = true;
+      }
+      if (mesh.visible && (applied !== wanted || stale)) apply(wanted);
     };
     apply(0);
-    return { mesh, centres, update, sync, span, zone, reach, floor };
+    return { mesh, centres, update, sync, span, zone, reach, floor, gap: CLOUD_GAP };
   };
 
   // The sky objects: an inside-out vertex-coloured dome (replacing scene.background), sun and

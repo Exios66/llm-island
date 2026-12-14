@@ -1425,7 +1425,7 @@
     VIZ.animate(VIZ.playbackTime()); // clouds drift with playback time, never the wall clock
     if (world.sky.objects) {
       world.sky.objects.group.position.copy(camera.position); // the dome, discs and stars follow the camera
-      world.sky.objects.clouds.sync(); // shown again after low: catch up before the upload
+      world.sky.objects.clouds.sync(camera.position); // shown again after low: catch up, and fade the cubes near the camera, before the upload
     }
     world.smoke.sync(); // and the smoke, shown again after low or by night
     renderer.render(scene, camera);

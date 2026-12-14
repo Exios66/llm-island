@@ -1136,6 +1136,24 @@ import(pathToFileURL(three).href).then((THREE) => {
   hid.mesh.visible = true;
   hid.sync();
   out.hidden.push(x0(hid) !== before, x0(hid) === x0((() => { const r = VIZ.makeClouds(THREE, 12); r.update(20); return r; })()));
+  // the cubes near the camera shrink away: none is drawn within the gap, all are full size far off
+  const fc = VIZ.makeClouds(THREE, 12), fm = new THREE.Matrix4();
+  const sizes = () => Array.from({ length: fc.mesh.count }, (_, i) => (fc.mesh.getMatrixAt(i, fm), fm.elements[0]));
+  out.fadeStart = sizes().every((s) => s === 12);
+  fc.mesh.getMatrixAt(0, fm);
+  const inCloud = new THREE.Vector3().setFromMatrixPosition(fm);
+  fc.sync(inCloud);
+  const near = sizes();
+  out.fade = { first: near[0], smaller: near.filter((s) => s < 12).length, full: near.filter((s) => s === 12).length, gap: fc.gap };
+  fc.sync(new THREE.Vector3(0, 30, 0));
+  out.fadeFar = sizes().every((s) => s === 12);
+  // hidden: the camera move is kept, and applied when the clouds are drawn again
+  fc.mesh.visible = false;
+  fc.sync(inCloud);
+  out.fadeHidden = [sizes().every((s) => s === 12)];
+  fc.mesh.visible = true;
+  fc.sync();
+  out.fadeHidden.push(sizes()[0] === 0);
   // animate registry: runs only when time changed
   let calls = 0;
   VIZ.onAnimate(() => (calls += 1));
@@ -1175,6 +1193,10 @@ def test_sky(tmp_path):
     small, huge = out["density"]
     assert out["bigSpan"] > 1000 and huge == pytest.approx(small, rel=0.2), out["density"]  # a huge island does not spread the clouds thin
     assert out["calls"] == 2
+    # a camera inside a cloud: that cube is gone and its neighbours shrink, the far ones stay whole
+    assert out["fadeStart"] is True and out["fadeFar"] is True and out["fadeHidden"] == [True, True], out
+    fade = out["fade"]
+    assert fade["first"] == 0 and fade["smaller"] >= 2 and fade["full"] >= 10 and fade["gap"] == 30, fade
     for r, least, zone, span, most, reach in out["zone"]:
         assert least >= zone >= 150, (r, least, zone)  # no cluster ever drifts through the camera's orbit
         assert zone == max(170, r + 30) and reach == zone + 130 and span == 2 * reach, (r, zone, reach, span)  # the zone scales with the radius
