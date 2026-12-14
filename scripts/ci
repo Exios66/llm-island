@@ -156,6 +156,21 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
   within 0.8 s of each other; `fast` unchanged (the same split; medians 42.3 s at f241f1c, 42.1 and
   41.0 s at the final tree in an A/A control). On this box the 50 s goal for `fast --browser` is
   borderline; the 60 s budget holds.
+- Task H5 (a margin under 50 s for `fast --browser`), measured 2026-12-14 with `taskset -c 0,1`,
+  no other pytest running, the tree before H5 (f234988) and the H5 tree run alternately, three runs
+  each. No test, check, sample or seed was removed: the same simulation work got cheaper, with every
+  run's files byte-identical (the examples on the mock backend, and events, measures and every other
+  file of the 43 fast chaos scenarios' runs, re-runs and concurrent runs). The mock LLM memoises
+  three pure functions it evaluated thousands of times per run (a questionnaire item's noise, about
+  113,000 seeded generators per run of the examples; its wording check; option parsing), and memory
+  retrieval counts the Jaccard union instead of building it and takes the k best with nlargest. The
+  examples run 19% less CPU, a fast chaos scenario about 5%; the fast selection without browser
+  tests, in one process, 70.0 and 71.9 s CPU against 75.0 and 77.2 s. FILE_SECONDS re-measured as a
+  whole (test_cli.py 11.2 to 8.8 s in the same hour); BROWSER_CONTENTION_S re-checked and kept.
+  `fast --browser`: 48.6, 47.7, 49.0 s wall (median 48.6; the processes 48.6 + 47.3, 47.7 + 46.3,
+  48.9 + 47.5 s) against 52.2, 49.4, 50.4 s (median 50.4; 51.2 + 52.1, 49.4 + 48.8, 50.3 + 49.1 s);
+  `fast`: 41.6, 39.0, 42.0 s (median 41.6) against 43.0, 41.5, 44.2 s (median 43.0). Summed over
+  both processes that is about 4.9 s less work with --browser, and 2.9 s less without.
 """
 
 from __future__ import annotations
@@ -178,33 +193,36 @@ FAST_BUDGET_S = 60
 FAST_MAX_JOBS = 2
 FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its durations
 # Seconds per test file inside the fast tier, to balance the processes: re-measured as a whole on
-# 2026-12-14 for Task H4 (before it on 2026-12-13, after the test driver's device pixel ratio went from 2 to 1; before
-# that on 6212cf1, after the terrain walls were culled in 2e43c16, and before that Task 4 and Task H3) for every test
+# 2026-12-14 for Task H5 (before it for Task H4 the same day, and on 2026-12-13, after the test driver's device pixel
+# ratio went from 2 to 1; before that on 6212cf1, after the terrain walls were culled in 2e43c16, and before that Task
+# 4 and Task H3) for every test
 # file, each in a fresh pytest process with the fast tier's options (`-m "browser_smoke or not viz_browser"`: the
 # browser file is its smoke subset only; `-o tmp_path_retention_policy=failed` since Task H4, which puts the deletion
 # of a passed test's tmp_path in its teardown), pinned with `taskset -c 0,1`, no other pytest running; the value is the
 # median of 3 runs of the summed setup, call and teardown durations of its tests
 # (`--durations=0 -vv`), so collection and interpreter start-up, paid once per process, are left
 # out; 0.1 is the floor. A file's session fixtures (the town run of the viz files) count in each
-# file that builds them, as a fresh process builds them. A stale or missing entry only unbalances
+# file that builds them, as a fresh process builds them; so does the scipy.stats import (lazy since
+# #49), paid by the first test in each file that samples persona traits. A stale or missing entry only unbalances
 # the processes; every file still runs. Re-measure the whole table together, never one entry, and
 # re-fit BROWSER_CONTENTION_S below with it: the table holds relative weights, and raising only
 # some entries to a slower box's figures reshuffles the split (Task 9: fast --browser 60.8-65.2 s,
 # with both multi-process chaos files in one process).
-# One exception: the browser file's smoke entry was re-measured alone after H4's review round added
-# the agents page's High frame and the sky check's re-scrub (about 0.6 s): 9.53, 9.98, 9.52 s, so
-# 9.5 (the whole file then: 58.4, 57.1, 57.8 s, inside the box's drift of the 59.0 below, kept).
+# The tree before H5 (f234988), measured the same way in the same hour as the H5 table, summed
+# 91.2 s against H4's 77.1 s. Much of the rise is #49, which made the scipy.stats import lazy: it
+# now lands in the first test that samples traits in each file (test_persona_memory.py 0.4 to 1.6 s,
+# test_audit.py 0.5 to 1.2, test_analysis.py 0.8 to 1.5, test_viz_layout.py 0.9 to 1.5); the rest
+# is the box's drift (test_viz_browser.py, which neither touches, 9.5 to 11.9 s). The H5 tree sums
+# 87.2 s (test_cli.py 11.2 to 8.8 s).
 FILE_SECONDS = {
-    "tests/test_chaos_runner.py": 13.1, "tests/test_cli.py": 9.5, "tests/test_viz_browser.py": 9.5,
-    "tests/test_ci_script.py": 8.5, "tests/test_chaos.py": 7.0, "tests/test_check_pr_body.py": 5.3,
-    "tests/test_viz_build.py": 4.5, "tests/test_chaos_stats.py": 3.9,
-    "tests/test_chaos_invariants.py": 3.7, "tests/test_viz_digest.py": 3.1,
-    "tests/test_runner.py": 2.7, "tests/test_chaos_scenario.py": 1.4,
-    "tests/test_chaos_model.py": 1.2, "tests/test_viz_layout.py": 0.9,
-    "tests/test_analysis.py": 0.8, "tests/test_audit.py": 0.5, "tests/test_persona_memory.py": 0.4,
-    "tests/test_config.py": 0.1, "tests/test_conversation.py": 0.1,
-    "tests/test_instruments.py": 0.1, "tests/test_llm.py": 0.1, "tests/test_logics.py": 0.1,
-    "tests/test_relationships.py": 0.1, "tests/test_render_log.py": 0.1,
+    "tests/test_chaos_runner.py": 14.2, "tests/test_viz_browser.py": 11.5, "tests/test_cli.py": 8.8,
+    "tests/test_chaos.py": 8.5, "tests/test_ci_script.py": 7.3, "tests/test_check_pr_body.py": 5.6,
+    "tests/test_viz_build.py": 5.5, "tests/test_chaos_invariants.py": 4.7, "tests/test_viz_digest.py": 4.5,
+    "tests/test_chaos_stats.py": 4.2, "tests/test_runner.py": 3.3, "tests/test_persona_memory.py": 1.7,
+    "tests/test_viz_layout.py": 1.6, "tests/test_analysis.py": 1.4, "tests/test_chaos_scenario.py": 1.4,
+    "tests/test_audit.py": 1.2, "tests/test_chaos_model.py": 0.7, "tests/test_config.py": 0.1,
+    "tests/test_conversation.py": 0.1, "tests/test_instruments.py": 0.1, "tests/test_llm.py": 0.1,
+    "tests/test_logics.py": 0.1, "tests/test_relationships.py": 0.1, "tests/test_render_log.py": 0.1,
     "tests/test_resources.py": 0.1, "tests/test_shocks.py": 0.1, "tests/test_viz_vendor.py": 0.1,
     "tests/test_world.py": 0.1,
 }  # fmt: skip
@@ -226,8 +244,12 @@ PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"}
 # observed skew moved by about twice the table difference of the split. With 2.0 that difference
 # goes from +0.1 to -2.1 s and the browser process ended 0.8 s before, 0.1 s before and 0.2 s
 # after the other (3 runs at 8c1e5ab, alternating with f241f1c); 4.0 (-3.9 s) overshot, the
-# browser process ending 2.5-4.6 s first (6 runs). Re-measuring FILE_SECONDS means re-fitting
-# this. Not added under --browser-full: never measured there, and that run is over the budget on
+# browser process ending 2.5-4.6 s first (6 runs). Re-checked with the H5 table (2026-12-14): with
+# 2.0 the browser process ended 1.3, 1.4 and 1.4 s first (fast --browser 48.6, 47.7, 49.0 s); 1.3,
+# which by the fit above should even them, picks a different split, and the browser process still
+# ended 0.7-2.2 s first, at 50.2-51.9 s wall (3 runs; each had one failure, the test that pins
+# this value at 2.0, a negligible cost to the timing): 2.0 kept. Re-measuring FILE_SECONDS means
+# re-fitting this. Not added under --browser-full: never measured there, and that run is over the budget on
 # 2 cores anyway.
 BROWSER_CONTENTION_S = 2.0
 # The whole of tests/test_viz_browser.py, measured as FILE_SECONDS is (a fresh pytest process on

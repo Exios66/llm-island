@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import re
 from dataclasses import dataclass
 
@@ -44,15 +45,18 @@ class AssociativeMemory:
 
     def retrieve(self, query: str, k: int, now_tick: int) -> list[MemoryEntry]:
         q = _tokens(query)
+        nq = len(q)
         scored = []
         for idx, (e, toks) in enumerate(zip(self._entries, self._tokens)):
-            union = q | toks
-            relevance = len(q & toks) / len(union) if q and union else 0.0
+            # Jaccard relevance |q & toks| / |q | toks|, the union's size counted rather than built
+            shared = len(q & toks) if q else 0
+            relevance = shared / (nq + len(toks) - shared) if shared else 0.0
             recency = RECENCY_DECAY ** (now_tick - e.tick)
             score = 0.4 * recency + 0.3 * e.importance + 0.3 * relevance
             scored.append((score, e.tick, idx, e))
-        scored.sort(key=lambda s: (s[0], s[1], s[2]), reverse=True)
-        return [s[3] for s in scored[: max(k, 0)]]
+        # (score, tick, idx) is unique by idx, so the k largest come in the order a full
+        # descending sort on it gives
+        return [s[3] for s in heapq.nlargest(max(k, 0), scored, key=lambda s: (s[0], s[1], s[2]))]
 
     def recent(self, n: int) -> list[MemoryEntry]:
         return self._entries[-n:] if n > 0 else []
