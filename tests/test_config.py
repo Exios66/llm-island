@@ -359,3 +359,38 @@ def test_duplicate_attitude_probe_ids_are_config_errors(smoke_dict):
     with pytest.raises(ConfigError,
                        match=r"^measurement\.attitude_probes: id\(s\) \['trust'\] given more than once"):
         build(smoke_dict)
+
+
+@pytest.mark.parametrize("name, why", [
+    ("../escape", "path separator"),
+    ("runs/demo", "path separator"),
+    ("runs\\demo", "path separator"),
+    ("/abs", "path separator"),
+    ("..", r"'\.\.'"),
+    ("a..b", r"'\.\.'"),
+    (".", r"'\.'"),
+    ("", "empty"),
+    ("C:demo", "not allowed in Windows file names"),
+    ("what?", "not allowed in Windows file names"),
+    ("tab\there", "control"),
+    ("nul\x00here", "control"),
+    ("trailing.", "end with a dot or a space"),
+    ("padded ", "end with a dot or a space"),
+    ("con", "reserved"),
+    ("LPT1.log", "reserved"),
+    ("x" * 256, "longer than 255 bytes"),
+    ("ö" * 128, "longer than 255 bytes"),
+], ids=lambda v: v[:12] if isinstance(v, str) and len(v) > 12 else None)
+def test_unsafe_experiment_name_is_config_error(smoke_dict, name, why):
+    # `name` is the experiment's directory under --out: it must be one portable directory name.
+    smoke_dict["name"] = name
+    with pytest.raises(ConfigError, match=rf"^name: .*{why}"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("name", ["smoke_mock", "my experiment", "kök 2", "v1.2", "x" * 255, "ö" * 127,
+                                  "console", "a=b,c", " leading space"],
+                         ids=lambda v: v[:12])
+def test_safe_experiment_names_stay_valid(smoke_dict, name):
+    smoke_dict["name"] = name
+    assert build(smoke_dict).name == name

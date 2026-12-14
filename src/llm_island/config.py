@@ -35,6 +35,43 @@ FRACTION_TOLERANCE = 0.01
 MAX_SEED = 2**64 - 1  # numpy takes no negative seed; the bound keeps `seed_<n>` a short name
 
 
+# --- directory names ----------------------------------------------------------------------
+
+MAX_NAME_BYTES = 255  # a file name's limit: bytes on Linux, UTF-16 units (never more) on macOS/Windows
+_SEPARATORS = frozenset("/\\")
+_NOT_ON_WINDOWS = frozenset('<>:"|?*')
+_WINDOWS_DEVICES = frozenset(["CON", "PRN", "AUX", "NUL", *(f"{d}{i}" for d in ("COM", "LPT") for i in range(1, 10))])
+
+
+def _shown(text: str, most: int = 40) -> str:
+    return repr(text) if len(text) <= most else f"{text[:most]!r}... ({len(text)} characters)"
+
+
+def dir_name_problem(name: str) -> str | None:
+    """Why `name` is not a single directory name that works the same on Linux, macOS and
+    Windows, or None: no path separator, `.` or `..`, character Windows refuses (or any
+    control or invisible one), trailing dot or space (Windows drops them), Windows device
+    name, or more than MAX_NAME_BYTES bytes of UTF-8."""
+    if not name:
+        return "is empty"
+    if name in (".", ".."):
+        return f"is {name!r}"
+    if _SEPARATORS & set(name):
+        return "contains a path separator ('/' or '\\')"
+    bad = "".join(sorted(_NOT_ON_WINDOWS & set(name)))
+    if bad:
+        return f"contains {bad!r}, not allowed in Windows file names"
+    if not name.isprintable():
+        return "contains a control or other non-printable character"
+    if name[-1] in " .":
+        return "must not end with a dot or a space (Windows drops them)"
+    if name.split(".")[0].rstrip(" ").upper() in _WINDOWS_DEVICES:
+        return "is a reserved device name on Windows"
+    if len(name.encode()) > MAX_NAME_BYTES:
+        return f"is longer than {MAX_NAME_BYTES} bytes"
+    return None
+
+
 def _repeated(values: list) -> list:
     """The values that occur more than once in `values`, sorted (each listed once)."""
     return sorted(v for v, n in Counter(values).items() if n > 1)
@@ -395,6 +432,15 @@ class ExperimentConfig(_Strict):
     runtime: RuntimeConfig = RuntimeConfig()
     rumours: list[dict] = []
     factors: dict[str, list] = {}
+
+    @field_validator("name")
+    @classmethod
+    def _one_directory(cls, name: str) -> str:
+        """The experiment's directory under --out: one portable name, so output stays inside it."""
+        problem = dir_name_problem(name) or ("contains '..'" if ".." in name else None)
+        if problem:
+            raise ValueError(f"{_shown(name)} {problem}; it names the experiment's directory under --out")
+        return name
 
     def __init__(self, **data: Any) -> None:
         try:

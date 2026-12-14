@@ -126,15 +126,15 @@ model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unk
 explicit schedule day after `days`, `ticks_per_day` or `tick_minutes` below 1, `start_hour` outside
 `0..23`, `max_participants` below 2, an unknown shock type or instrument, an unknown factor path, an
 empty factor value list, two factors that set the same path (`logic` and `population.mix[*].logic`) or a
-`[*]` factor over an empty list, a seed given twice or outside `0..2**64-1`, or a resource name or
-attitude-probe `id` given twice; the message names the field. (The free-form entries of
-`population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before any
-LLM call, every shock is also dry-applied (in firing order) to the run's structure,
-built from `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys,
-malformed custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
+`[*]` factor over an empty list, a seed given twice or outside `0..2**64-1`, a resource name or
+attitude-probe `id` given twice, or a `name` that is not a portable directory name; the message names
+the field. (The free-form entries of `population.personas` are not checked for unknown keys; planted
+`id`s must be unique.) Before any LLM call, every shock is also dry-applied (in firing order) to the
+run's structure, built from `persona_seed`: unknown agent, group or resource ids, unknown `params` or
+`targets` keys, malformed custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
 
 ```yaml
-name: scarcity_demo              # output directory name
+name: scarcity_demo              # output directory name (<out>/<name>); see Directory names below
 seeds: [1, 2, 3]                 # one run per seed per condition; each once, in 0..2**64-1
 days: 10
 ticks_per_day: 8                 # default 8
@@ -219,6 +219,11 @@ Notes:
   last day), or an explicit list of days (last tick of each listed day).
 - **Condition names** are `key=value` joined by commas (`logic=esa`); with no `factors` the single
   condition is `default`.
+- **Directory names.** A run is written to `<out>/<name>/<condition>/seed_<n>`, so `name` must be one
+  directory name that works on Linux, macOS and Windows alike, or it is a `ConfigError`: not empty, no
+  `/` or `\`, no `..`, none of `<>:"|?*` or control characters, no trailing dot or space, not a
+  Windows device name (`CON`, `NUL`, `COM1`, ...) and at most 255 bytes of UTF-8. This keeps every run
+  inside `--out`.
 - **Planted agents**: personas are numbered by order, so `population.personas[0]` is `a00` unless it
   sets `id` (an `id` that repeats another agent's id is a ConfigError). Reference
   them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.
