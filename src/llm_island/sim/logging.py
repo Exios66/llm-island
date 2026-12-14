@@ -74,8 +74,8 @@ class RunLogger:
             self.graph_dir.mkdir(exist_ok=True)
             for old in self.graph_dir.glob("day_*.json"):
                 old.unlink()
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            self.close_while_raising(exc)
             raise
 
     def _write(self, stream: str, record: dict) -> None:
@@ -98,11 +98,29 @@ class RunLogger:
         path.write_text(dumps(snapshot, indent=2) + "\n", encoding="utf-8")
 
     def close(self) -> None:
+        """Close every stream, even when closing one fails (its flush on a full disk, say), and
+        mark the logger closed; then raise the first error, if any. Closing it again does nothing."""
         if self.closed:
             return
-        for f in self._files.values():
-            f.close()
         self.closed = True
+        first: BaseException | None = None
+        for f in self._files.values():
+            try:
+                f.close()
+            except BaseException as exc:  # noqa: BLE001 - raised below, once every stream is closed
+                if first is None:
+                    first = exc
+        if first is not None:
+            raise first
+
+    def close_while_raising(self, exc: BaseException) -> None:
+        """`close`, while `exc` is on its way out: an error closing the logs is added to `exc` as a
+        note instead of replacing it, so the caller still sees `exc`. An interrupt while closing
+        is not caught."""
+        try:
+            self.close()
+        except Exception as close_exc:  # noqa: BLE001 - recorded on the exception that goes on
+            exc.add_note(f"closing the run's logs also failed: {type(close_exc).__name__}: {close_exc}")
 
 
 def run_end(run_dir: Path) -> dict | None:

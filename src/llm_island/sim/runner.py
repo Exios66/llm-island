@@ -289,6 +289,29 @@ def interrupt_error(exc: KeyboardInterrupt) -> str:
     return f"interrupted ({'SIGTERM' if isinstance(exc, Terminated) else 'SIGINT'})"
 
 
+def _log_end_and_close(logger: RunLogger, end: dict, unwinding: BaseException | None) -> str | None:
+    """Log the run's `end` and close its logs, which is tried even if logging `end` fails.
+
+    An error closing them never takes the place of an exception already on its way out (`unwinding`,
+    an interrupt say, or one from logging `end`): it is added to that one as a note
+    (`RunLogger.close_while_raising`). With nothing on its way out it is returned, as "closing the
+    run's logs failed: <type>: <message>", for the run's error: its logs may be incomplete.
+    """
+    try:
+        logger.event(end)
+    except BaseException as exc:  # an interrupt mid-write, or a full disk: still close the logs
+        logger.close_while_raising(exc)
+        raise
+    if unwinding is not None:
+        logger.close_while_raising(unwinding)
+        return None
+    try:
+        logger.close()
+    except Exception as exc:  # noqa: BLE001 - this run's failure, not the experiment's
+        return f"closing the run's logs failed: {type(exc).__name__}: {exc}"
+    return None
+
+
 def run_single(
     cfg: ExperimentConfig,
     condition_name: str,
@@ -321,12 +344,17 @@ def run_single_checked(
     is then raised again, so no further run starts. An interrupt leaving this function carries the
     run directory as `run_dir` and, as `run_started`, whether the run's logger had started (if
     not, the directory still holds whatever an earlier run left there).
+
+    An error closing the run's logs (a flush on a full disk) never replaces an exception on its
+    way out (it becomes a note on it); otherwise it fails the run, its message appended to the
+    run's own error if it had one (`_log_end_and_close`).
     """
     validate_run_config(cfg)
     exp_dir = Path(out_dir) / cfg.name
     run_dir = exp_dir / condition_name / f"seed_{seed}"
     cache = persona_cache_path(cfg, out_dir)
     reason, done, error = "error", 0, None
+    unwinding: BaseException | None = None  # an exception leaving the run, for the clean-up below
     logger: RunLogger | None = None
     gm: GameMaster | None = None
     # Everything from here on is inside the try, setting up the directory included: an OSError
@@ -369,10 +397,13 @@ def run_single_checked(
         except BudgetExhausted:
             reason = "budget_exhausted"
         except KeyboardInterrupt as exc:  # Ctrl-C, or Terminated: logged below, then raised again
-            reason, error = "interrupted", interrupt_error(exc)
+            reason, error, unwinding = "interrupted", interrupt_error(exc), exc
             raise
         except Exception as exc:  # noqa: BLE001 - any failure ends this run, not the experiment
             error = f"{type(exc).__name__}: {exc}"
+        except BaseException as exc:  # SystemExit, say: raised again, after the clean-up
+            unwinding = exc
+            raise
         finally:
             # run_end first: shutting the pool down waits for calls in flight, and a second Ctrl-C (or
             # a kill) then must not cost the run its run_end. Only this thread writes the logs, and
@@ -382,10 +413,9 @@ def run_single_checked(
                     end = {"type": "run_end", "reason": reason, "ticks_completed": done}
                     if error is not None:
                         end["error"] = error
-                    try:
-                        logger.event(end)
-                    finally:  # an interrupt mid-write still closes the log files
-                        logger.close()
+                    close_error = _log_end_and_close(logger, end, unwinding)
+                    if close_error is not None:
+                        error = f"{error}; {close_error}" if error is not None else close_error
             finally:
                 if gm is not None:
                     gm.close()
