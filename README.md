@@ -320,12 +320,16 @@ One directory per run: `runs/<name>/<condition>/seed_<n>/`. Experiment-level fil
 | `<analysed dir>/summary.csv` | After `analyze` on a directory that is not a run: written in that analysed directory itself, which is `runs/<name>/` for a single experiment, or the parent directory when it holds several experiments; one row per run. Columns: `experiment` (the experiment name logged in `run_start`; else the run directory's grand-parent name; empty if neither exists), `run` (the run directory relative to the analysed directory, `/`-separated), `condition`, `seed`, then the headline keys. Rows are sorted by experiment, condition, seed, run |
 | `runs/<name>/personas.json` | Shared persona cache (unless `persona_cache` is set) |
 
-Rerunning into the same run directory first clears the earlier run. It empties the logs and
-`graph/`, and deletes the old `metrics/`, `audit/` and `viz.html`. Then it logs `run_start` and
-deletes the old `personas.json`, `assignment.json`, `structure.json` and `llm_calls*.jsonl`. Only
-then does it write the new `config.resolved.yaml` and the rest. So a run that dies early, even
-while clearing, has a `run_end` with reason `error`, and never leaves old and new files side by
-side. Other files in the directory, and the shared persona cache, are kept.
+Rerunning into the same run directory first clears the earlier run. The run's logger empties the
+logs, `events.jsonl` first, and then deletes the old `metrics/`, `audit/`, `viz.html` and `graph/`
+snapshots. If the logger fails while doing so (a locked file, say), the run is listed as failed and
+`run` exits with code 1. If `events.jsonl` could not even be opened, nothing has been cleared;
+otherwise `events.jsonl` is left empty, with no `run_end`, so no old `completed` can be read as
+this run's. Once the logger has started, the run logs `run_start` and deletes the old
+`personas.json`, `assignment.json`, `structure.json` and `llm_calls*.jsonl`. Only then does it
+write the new `config.resolved.yaml` and the rest. So a run that dies after that point, even while
+deleting those files, has a `run_end` with reason `error` and never leaves old and new files side
+by side. Other files in the directory, and the shared persona cache, are kept.
 
 ### Viewer
 

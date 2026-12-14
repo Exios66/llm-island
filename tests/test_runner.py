@@ -876,6 +876,49 @@ def test_clearing_that_fails_partway_leaves_no_completed_run_end(smoke_dict, tmp
     assert not (run_dir / "metrics").exists()
 
 
+def test_a_logger_that_fails_while_clearing_leaves_no_completed_run_end(smoke_dict, tmp_path, monkeypatch):
+    """The RunLogger truncates events.jsonl before it deletes anything else: if its own clean-up
+    then fails (a locked viz.html), the earlier run's `completed` run_end is already gone, and
+    the run is listed as failed (exit 1)."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    (run_dir / "viz.html").write_text("<html></html>")
+    assert events_of(run_dir)[-1]["reason"] == "completed"
+    real = Path.unlink
+
+    def locked(self, *a, **k):
+        if self.name == "viz.html" and self.parent == run_dir:
+            raise PermissionError("viz.html is locked")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    config = tmp_path / "c.yaml"
+    config.write_text(yaml.safe_dump(smoke_dict))
+    r = CliRunner().invoke(main, ["run", str(config), "--out", str(tmp_path / "out")])
+    assert r.exit_code == 1, r.output
+    assert "1 run(s) failed" in r.output and "PermissionError: viz.html is locked" in r.output
+    assert "completed" not in (run_dir / "events.jsonl").read_text()
+
+
+def test_a_logger_that_fails_to_open_a_log_closes_the_ones_it_opened(tmp_path, monkeypatch):
+    opened = []
+    real = Path.open
+
+    def flaky(self, *a, **k):
+        if self.name == "tone.jsonl":
+            raise OSError("disk full")
+        f = real(self, *a, **k)
+        opened.append(f)
+        return f
+
+    monkeypatch.setattr(Path, "open", flaky)
+    with pytest.raises(OSError, match="disk full"):
+        RunLogger(tmp_path / "run")
+    assert [Path(f.name).name for f in opened] == ["events.jsonl", "measures.jsonl"]
+    assert all(f.closed for f in opened)
+
+
 def test_an_error_clearing_old_artifacts_is_the_runs_recorded_error(smoke_dict, tmp_path, monkeypatch):
     from llm_island.sim import runner
 
