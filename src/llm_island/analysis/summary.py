@@ -359,11 +359,12 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     `ticks_completed` and `config_sha` (`run_status`) and `error`. They are sorted by
     experiment, condition, seed, run.
 
-    A run's `metrics/summary.json` is reused unless `force` is set, or it is missing, unreadable,
-    older than the run's `events.jsonl`, written by another `ANALYZER_VERSION`, or written for
-    other input files (one of INPUT_FILES or a graph snapshot added, removed or changed in size
-    or mtime since: `input_fingerprint`; a summary.json without that record, as written before
-    it existed, counts as stale), or a metrics table is missing; then the run is summarised again.
+    Unless `force` is set, a run's `metrics/summary.json` is reused when its key matches: its
+    `analyzer_version` is ANALYZER_VERSION, its `cache.inputs` equals the run's
+    `input_fingerprint` (size and mtime_ns of each of INPUT_FILES and graph snapshots, none
+    added or removed), and every metrics table (METRIC_TABLES) is present. Otherwise (missing,
+    unreadable or malformed, as is a summary.json written before the record existed) the run is
+    summarised again.
     Reused or not, the row is the same. A run that cannot be summarised (a log line that does not parse,
     say) still gets a row: its condition and seed as far as known, empty headline values and
     the exception in `error` ("<type>: <message>"; empty for the other runs). The other runs
