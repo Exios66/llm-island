@@ -457,9 +457,34 @@ def test_partition_weighs_the_whole_browser_file_with_browser_full(monkeypatch):
     files = [browser, "tests/test_a.py", "tests/test_b.py"]
     monkeypatch.setattr(ci, "FILE_SECONDS", {browser: 7.0, "tests/test_a.py": 10.0, "tests/test_b.py": 6.0})
     monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 20.0)
+    monkeypatch.setattr(ci, "BROWSER_CONTENTION_S", 0.0)  # its own test below
     # smoke: 10 | 7 + 6; whole file: 20 | 10 + 6
     assert ci._partition(files, 2) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
     assert ci._partition(files, 2, full=True) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
+
+
+def test_partition_adds_the_browser_contention_allowance_to_the_smoke_subset(monkeypatch):
+    """The split weighs the browser smoke subset at its measured seconds plus
+    BROWSER_CONTENTION_S, 2.0 s, for the browser process ending 3.2-5.0 s after the other in the
+    H4 tree's fast --browser runs (15 runs, median 4.0; likely Chromium using more than its
+    process's core). 2.0 is fitted: the observed skew moved by about twice the split's table
+    difference, and with 2.0 the processes ended within 0.8 s (4.0 overshot: 2.5-4.6 s the other
+    way). Re-measuring FILE_SECONDS means re-fitting it. The table itself stays as measured; the
+    whole file (--browser-full) gets no allowance."""
+    assert ci.BROWSER_CONTENTION_S == 2.0
+    browser = ci.VIZ_BROWSER_FILE
+    files = [browser, "tests/test_a.py", "tests/test_b.py"]
+    monkeypatch.setattr(ci, "FILE_SECONDS", {browser: 9.0, "tests/test_a.py": 10.0, "tests/test_b.py": 6.0})
+    monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 20.0)
+    # smoke: 9 + 2 = 11 | 10 + 6 (without the allowance: 10 | 9 + 6)
+    assert ci._partition(files, 2) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
+    assert ci.FILE_SECONDS[browser] == 9.0  # the table is not changed
+    # whole file: 20 + 0 | 10 + 6, the same as without the allowance
+    assert ci._partition(files, 2, full=True) == [[browser], ["tests/test_a.py", "tests/test_b.py"]]
+    monkeypatch.setattr(ci, "BROWSER_FULL_SECONDS", 9.0)  # 10 | 9 + 6; with 2 more it would be 11 | 10 + 6
+    assert ci._partition(files, 2, full=True) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
+    monkeypatch.setattr(ci, "BROWSER_CONTENTION_S", 0.0)
+    assert ci._partition(files, 2) == [["tests/test_a.py"], ["tests/test_b.py", browser]]
 
 
 @pytest.mark.parametrize(("flag", "full"), [("--browser", False), ("--browser-full", True)])
@@ -785,6 +810,24 @@ def test_fast_gives_each_process_its_own_basetemp(monkeypatch, cores):
     assert not any(a != b and (a.is_relative_to(b) or b.is_relative_to(a)) for a in temps for b in temps)
     assert roots_during == [True] * cores
     assert not any(t.parent.exists() for t in temps)  # removed after the run
+
+
+@pytest.mark.parametrize("cores", [1, 2])
+def test_fast_command_line_carries_the_tmp_retention_ini_key(monkeypatch, pytestconfig, cores):
+    """Every fast-tier pytest command carries `-o tmp_path_retention_policy=failed`, so each
+    process deletes a test's tmp_path at its teardown unless its call failed, as it goes, not all
+    at the end (Task H4); and tmp_path_retention_policy is an ini key this pytest knows."""
+    seen = []
+    monkeypatch.setattr(ci, "_cpus", lambda: cores)
+    monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
+    monkeypatch.setattr(ci, "run_processes", _capture_run(seen))
+    assert ci.main(["fast"]) == 0
+    assert len(seen) == cores
+    assert ci.TMP_RETENTION == "tmp_path_retention_policy=failed"
+    for cmd in seen:
+        assert any(cmd[k:k + 2] == ["-o", ci.TMP_RETENTION] for k in range(len(cmd) - 1)), cmd
+    key = ci.TMP_RETENTION.split("=")[0]
+    assert pytestconfig.getini(key) in {"all", "failed", "none"}  # getini raises on an unknown key
 
 
 def _tmp_roots(cmds):

@@ -75,11 +75,13 @@ _SCRUB = "const scrub = async (t) => { const s = document.getElementById('scrub'
          " s.dispatchEvent(new Event('input')); " + _FRAMES + " };"
 
 # The sky follows the shown tick's logged hour: a 21:00 tick is darker than a 13:00 one; a tick
-# whose hour is null leaves the sky at noon. Night and noon ticks are found in the digest.
+# whose hour is null leaves the sky at noon. Night and noon ticks are found in the digest. It
+# starts from tick 0, as a fresh page does: the sky is set when the shown tick changes.
 SKY_CHECK = """
 (async () => {
   __SCRUB__
   const ticks = VIZ.digest.ticks, out = {};
+  await scrub(0);
   VIZ.setSky(12); out.noonRef = vizTest.skyLuminance();
   const night = ticks.findIndex((r) => r.hour >= 21 || r.hour <= 5);
   const noon = ticks.findIndex((r) => r.hour >= 12 && r.hour <= 14);
@@ -87,8 +89,13 @@ SKY_CHECK = """
   await scrub(noon); out.noon = [ticks[noon].hour, vizTest.skyLuminance()];
   await scrub(night);
   const blank = ticks.findIndex((r, i) => i !== night && i !== noon);
+  const hour = ticks[blank].hour;
   ticks[blank].hour = null;
   await scrub(blank); out.nullHour = vizTest.skyLuminance();
+  // the digest as loaded again, and the shown tick's sky and summary recomputed with it (they
+  // follow a change of the shown tick), for the steps after this one
+  ticks[blank].hour = hour;
+  await scrub(night); await scrub(blank);
   return JSON.stringify(out);
 })()
 """.replace("__SCRUB__", _SCRUB)
@@ -220,9 +227,7 @@ def test_page_loads_clean(viz_town_run, tmp_path):
                        {"do": "eval", "js": "document.querySelectorAll('#stage canvas').length"},
                        {"do": "eval", "js": "document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]').content"},
                        {"do": "eval", "js": ORBIT_CHECK},
-                       {"do": "eval", "js": SKY_CHECK},
                        {"do": "eval", "js": KEY_CHECK},
-                       {"do": "eval", "js": A11Y_CHECK},
                        {"do": "eval", "js": "[typeof VIZ.renderSocial, document.getElementById('fatal').hidden, typeof VIZ.openPanel]"},
                        {"do": "eval", "js": "vizTest.look()"},
                        {"do": "eval", "js": QUALITY_CONTROL},
@@ -239,9 +244,9 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert r[-4]["dpr"] == 2 and r[-4]["bufferW"] == 2 * r[-4]["cssW"] and r[-4]["bufferH"] == 2 * r[-4]["cssH"] > 0
     assert r[-1] == 3  # and a click on an agent's screen position (CSS px) picks it at dpr 2
     # opened at #quality=low (the driver's default): no shadows, no scatter
-    assert r[15] == {"quality": "low", "shadows": False, "textured": True, "scatterCount": 0}
-    assert r[16] == {"label": "Quality", "value": "low", "options": ["low", "medium", "high"], "inControls": True}
-    assert r[17] == ROOF_TEXTURE_HASH  # the generated pixels are the same in the browser as in node
+    assert r[13] == {"quality": "low", "shadows": False, "textured": True, "scatterCount": 0}
+    assert r[14] == {"label": "Quality", "value": "low", "options": ["low", "medium", "high"], "inControls": True}
+    assert r[15] == ROOF_TEXTURE_HASH  # the generated pixels are the same in the browser as in node
     assert r[-5] == [SUN_SPRITE_HASH, MOON_SPRITE_HASH]
     assert r[0] is True
     assert r[1] == "170" and r[2] > 1000 and "completed" in r[3]
@@ -254,12 +259,7 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert orbit["rotated"] == pytest.approx([50 * 0.008, -30 * 0.006])
     assert orbit["panned"] > 0
     assert max(abs(v) for v in orbit["panFar"]) == pytest.approx(orbit["clamp"])
-    sky = json.loads(r[11])
-    assert sky["night"][0] >= 21 or sky["night"][0] <= 5
-    assert sky["night"][1] < sky["noon"][1]  # scrubbing to a night tick darkens the sky
-    assert sky["noon"][1] == pytest.approx(sky["noonRef"])
-    assert sky["nullHour"] == pytest.approx(sky["noonRef"])  # no logged hour: noon, nothing invented
-    keys = json.loads(r[12])
+    keys = json.loads(r[11])
     assert keys["tabindex"] == "0" and keys["focused"] is True and keys["unfocused"] is True
     assert keys["plus"] is True and keys["zoomIn"] is True and keys["zoomMin"] == 15
     assert keys["minus"] is True and keys["zoomMax"] == 200
@@ -269,31 +269,7 @@ def test_page_loads_clean(viz_town_run, tmp_path):
     assert keys["panFar"] == pytest.approx(keys["clamp"])
     assert keys["other"] == [False, False, False]  # Tab, space and letters keep their default
     # the social layer and the panel loaded, and the viewer is still running
-    assert r[14] == ["function", True, "function"]
-    a11y = json.loads(r[13])
-    assert a11y["role"] == "img" and "island" in a11y["label"]
-    # visually hidden: one clipped 1px box, kept on one line (.logtext must not make it wrap)
-    assert a11y["cls"] == "sr-only logtext" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden", "nowrap"]
-    layout = _layout(html)
-    for kind in {loc["kind"] for loc in layout["locations"].values()}:
-        n = sum(1 for loc in layout["locations"].values() if loc["kind"] == kind)
-        assert f"{n} {kind}" in a11y["at0"]
-    assert "12 agents" in a11y["at0"] and "32 ticks" in a11y["at0"]
-    assert "Day 1, 07:00" in a11y["at0"] and "Day 2, 09:00" in a11y["at9"] and "Day 1, 07:00" not in a11y["at9"]
-    # the agents at the shown tick, from the tick's logged locations
-    ticks = _digest(html)["ticks"]
-    for key, row in (("at0", ticks[0]), ("at9", ticks[9])):
-        counts = Counter(x for x in row["loc"] if x is not None)
-        busiest, most = max(sorted(counts.items()), key=lambda kv: kv[1])
-        name = layout["locations"][busiest]["name"]
-        expected = f"{sum(counts.values())} agents at {len(counts)} locations, most at {name} ({most})."
-        assert expected in a11y[key], (expected, a11y[key])
-        # and, place by place, who is there (12 agents: all named)
-        agents = _digest(html)["agents"]
-        for loc_id in counts:
-            here = ", ".join(agents[a]["name"] for a, x in enumerate(row["loc"]) if x == loc_id)
-            assert f"At {layout['locations'][loc_id]['name']}: {here}." in a11y[key], (loc_id, a11y[key])
-        assert "more." not in a11y[key]
+    assert r[12] == ["function", True, "function"]
 
 
 # One quality switch while playing, then two frames drawn at the new level: what it reports.
@@ -780,6 +756,25 @@ SCENERY_CHECK = """
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
 
+# Always run, smoke run included (Task H4): the page at High, the only level that shows everything
+# (shadows from a 2048 map, scatter, clouds, smoke), drawn for two frames, then back at the level
+# before and drawn again, with one call each into the clouds, water, night lights and people. It
+# reads little: the point is that a throw or console error at High fails every smoke test of the
+# page (assert_clean), now that the scene checks that drew at High run only in the full tier.
+HIGH_FRAME_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const before = VIZ.quality(), w = VIZ.world;
+  VIZ.setQuality("high"); await frames();
+  const high = vizTest.look();
+  w.sky.objects.clouds.sync(w.camera.position);
+  const water = vizTest.water(), lights = vizTest.nightLights(), look = vizTest.appearance(0);
+  VIZ.setQuality(before); await frames();
+  return JSON.stringify({ before, high: [high.quality, high.shadows, high.scatterCount > 0], after: [VIZ.quality(), vizTest.look().shadows],
+                          water: water.count > 0, glows: lights.glows.length > 0, look: typeof look === "object" && look !== null });
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
 # Pause mid-walk at tick T (phase 0.2): the paused view is phase 1 (positions and, after a frame,
 # sprites at the tick's slots); the next play resumes at 0.2.
 PAUSE_MID_CHECK = """
@@ -897,9 +892,25 @@ PEOPLE_CHECK = """
 HOUSEHOLD_COLOURS = [0xD9483B, 0x2F7FD6, 0x3AA55D, 0xE39B2D, 0x8E5BD1, 0x1FB3B3, 0xD6589F, 0x7A8F2A, 0xA4642F, 0x4A5BD6, 0xC9B324, 0x2E8F77]
 
 
+def _full_tier_test_selected(request: pytest.FixtureRequest, fixture: str) -> bool:
+    """Whether this session runs a test that uses `fixture` and is not in the smoke subset (a test
+    deep and --browser-full run, or one picked by hand); never in the fast tier's smoke run."""
+    return any(fixture in getattr(item, "fixturenames", ()) and item.get_closest_marker("browser_smoke") is None
+               for item in request.session.items)  # fmt: skip
+
+
 @pytest.fixture(scope="module")
-def agents_page(viz_town_run, tmp_path_factory):
-    """One Chromium launch on the reference town for the agent, slot, sky and playback checks."""
+def agents_page(viz_town_run, tmp_path_factory, request):
+    """One Chromium launch on the reference town for the agent, slot, sky and playback checks.
+
+    The scene checks that only full-tier tests read (the cloud sweep, the water, the buildings at
+    night, the scenery at High and the people: about 2.9 s of the page on 2 cores) come after
+    every other step, in the same launch, and run only when a selected test needs them (Task H4):
+    deep and --browser-full run them and their assertions; the smoke run (scripts/ci fast) does
+    not. The smoke run still draws the page at High and back (high_frame, about 0.3 s), with one
+    call into the clouds, water, night lights and people, under every smoke test's assert_clean,
+    but it no longer checks what the scene checks assert. The steps before them see the same page
+    either way."""
     tmp = tmp_path_factory.mktemp("agents")
     html = write_html(viz_town_run, tmp / "town.html")
     digest = _digest(html)
@@ -941,12 +952,17 @@ def agents_page(viz_town_run, tmp_path_factory):
                          " (_, a) => VIZ.agentPositionAt(a, i, 1))))")),
         ("toward", _eval(TOWARD_CHECK)),
         ("sky", _eval(ANIMATED_SKY_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
-        ("clouds_near", _eval(CLOUDS_NEAR_CHECK.replace("__NOON__", str(noon)))),
-        ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
-        ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
-        ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
-        ("people", _eval(PEOPLE_CHECK)),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
+        ("scrub_sky", _eval(SKY_CHECK)),
+        ("a11y", _eval(A11Y_CHECK)),
+        ("high_frame", _eval(HIGH_FRAME_CHECK)),
+        *([
+            ("clouds_near", _eval(CLOUDS_NEAR_CHECK.replace("__NOON__", str(noon)))),
+            ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
+            ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
+            ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
+            ("people", _eval(PEOPLE_CHECK)),
+        ] if _full_tier_test_selected(request, request.fixturename) else []),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "t_move": t_move, "first": first, "mixed": mixed, "night": night,
             "noon": noon, "ticks": {int(k): v for k, v in json.loads(r["ticks"]).items()}}
@@ -960,6 +976,9 @@ def test_agent_count(agents_page):
     assert r["ready"] is True
     assert r["counts"][0] == 12 == len(agents_page["digest"]["agents"])
     assert r["counts"][1] == len(agents_page["digest"]["ticks"])
+    # the page drew at High and came back to Low without a throw or console error (assert_clean)
+    assert json.loads(r["high_frame"]) == {"before": "low", "high": ["high", True, True], "after": ["low", False],
+                                           "water": True, "glows": True, "look": True}  # fmt: skip
 
 
 @needs_browser
@@ -1272,6 +1291,46 @@ def test_mood_tint(agents_page):
                 assert (r, g, b) == (255, 255, 255)
     assert signs == {True, False}  # the reference run has both signs at the mixed tick
     assert seen[agents_page["first"]]["tints"][0][1] is not None  # sprite colours were read at that tick
+
+
+@needs_browser
+@pytest.mark.browser_smoke
+def test_scrub_moves_the_sky_and_the_text_summary(agents_page):
+    """Scrubbing to a night tick darkens the sky, a tick with no logged hour shows noon, and the
+    canvas's accessible name and text summary (digest data only) follow the shown tick. On this
+    DPR 1 page since Task H4: in the page-load test, at DPR 2, its frames cost about 1 s more."""
+    assert_clean(agents_page["out"])
+    r = agents_page["r"]
+    sky = json.loads(r["scrub_sky"])
+    assert sky["night"][0] >= 21 or sky["night"][0] <= 5
+    assert sky["night"][1] < sky["noon"][1]  # scrubbing to a night tick darkens the sky
+    assert sky["noon"][1] == pytest.approx(sky["noonRef"])
+    assert sky["nullHour"] == pytest.approx(sky["noonRef"])  # no logged hour: noon, nothing invented
+    a11y = json.loads(r["a11y"])
+    assert a11y["role"] == "img" and "island" in a11y["label"]
+    # visually hidden: one clipped 1px box, kept on one line (.logtext must not make it wrap)
+    assert a11y["cls"] == "sr-only logtext" and a11y["hidden"] == ["absolute", "1px", "1px", "hidden", "nowrap"]
+    digest = agents_page["digest"]
+    layout = digest["layout"]
+    for kind in {loc["kind"] for loc in layout["locations"].values()}:
+        n = sum(1 for loc in layout["locations"].values() if loc["kind"] == kind)
+        assert f"{n} {kind}" in a11y["at0"]
+    assert "12 agents" in a11y["at0"] and "32 ticks" in a11y["at0"]
+    assert "Day 1, 07:00" in a11y["at0"] and "Day 2, 09:00" in a11y["at9"] and "Day 1, 07:00" not in a11y["at9"]
+    # the agents at the shown tick, from the tick's logged locations
+    ticks = digest["ticks"]
+    for key, row in (("at0", ticks[0]), ("at9", ticks[9])):
+        counts = Counter(x for x in row["loc"] if x is not None)
+        busiest, most = max(sorted(counts.items()), key=lambda kv: kv[1])
+        name = layout["locations"][busiest]["name"]
+        expected = f"{sum(counts.values())} agents at {len(counts)} locations, most at {name} ({most})."
+        assert expected in a11y[key], (expected, a11y[key])
+        # and, place by place, who is there (12 agents: all named)
+        agents = digest["agents"]
+        for loc_id in counts:
+            here = ", ".join(agents[a]["name"] for a, x in enumerate(row["loc"]) if x == loc_id)
+            assert f"At {layout['locations'][loc_id]['name']}: {here}." in a11y[key], (loc_id, a11y[key])
+        assert "more." not in a11y[key]
 
 
 @needs_browser
