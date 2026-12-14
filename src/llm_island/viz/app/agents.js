@@ -183,8 +183,16 @@
     // Yard props (fences, flower beds, lamp posts), placed once the slots are known so none stands
     // where an agent can.
     if (world && world.root && typeof VIZ.placeProps === "function") {
-      world.props = VIZ.placeProps(layout, VIZ.agentClearPoints());
+      const clearPoints = VIZ.agentClearPoints();
+      world.props = VIZ.placeProps(layout, clearPoints);
       world.root.add(world.props);
+      // Scenery scatter (High only), clear of the same slots and of the props just placed.
+      if (typeof VIZ.buildScatter === "function" && world.optional) {
+        world.scatter = VIZ.buildScatter(layout, clearPoints, world.props);
+        world.root.add(world.scatter);
+        world.optional.set("scatter", { object: world.scatter, minLevel: "high" });
+        VIZ.setQuality(VIZ.quality());
+      }
     }
 
     // Each agent's slot at tick i ([x, z] or null). Kept for the last SLOT_CACHE_TICKS ticks
@@ -368,6 +376,29 @@
     });
     world.scene.add(group);
 
+    // One soft dark disc under each agent (instance a follows agent a), at every quality level: it
+    // keeps a figure readable where there are no sun shadows. Scale 0 while hidden or unplaced.
+    // Transparent, no depth write, drawn before the sprites, never picked.
+    const groundTop = typeof VIZ.groundTops === "function" ? VIZ.groundTops(layout) : () => 0.03;
+    const blobGeometry = new THREE.CircleGeometry(0.45, 16);
+    blobGeometry.rotateX(-Math.PI / 2);
+    const blobs = new THREE.InstancedMesh(
+      blobGeometry,
+      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.28, depthWrite: false, toneMapped: false }),
+      Math.max(n, 1)
+    );
+    blobs.name = "blob-shadows";
+    blobs.count = n;
+    blobs.renderOrder = -1;
+    blobs.raycast = () => {};
+    blobs.frustumCulled = false;
+    const blobAt = new Array(n).fill(null); // the [x, y, z] each blob was last set to, or null (scale 0)
+    let blobOn = 0;
+    const blobMatrix = new THREE.Matrix4();
+    for (let a = 0; a < n; a++) blobs.setMatrixAt(a, blobMatrix.makeScale(0, 0, 0));
+    world.scene.add(blobs);
+    world.blobs = blobs;
+
     // --- production accessors ----------------------------------------------------------------
 
     VIZ.agentWorld = function (a) {
@@ -477,14 +508,25 @@
     test.labelTextureSize = () => (sprites.length ? [sprites[0].material.map.image.width, sprites[0].material.map.image.height] : null);
     test.slotCacheSize = () => slotCache.size;
     test.slotProbes = () => slotProbes;
+    test.blobCount = () => blobOn;
 
     // Each frame: place every sprite; on a tick change, re-tint. Ask for a render when anything moved.
     let tinted = null;
     VIZ.frameHooks.push((i, phase) => {
       let changed = false;
+      let blobsMoved = false;
       sprites.forEach((sprite, a) => {
         const p = VIZ.agentPositionAt(a, i, phase);
         const visible = p !== null;
+        const was = blobAt[a];
+        if (p === null ? was !== null : was === null || was[0] !== p[0] || was[2] !== p[2]) {
+          if (p === null) blobMatrix.makeScale(0, 0, 0);
+          else blobMatrix.makeTranslation(p[0], groundTop(p[0], p[2]), p[2]);
+          blobs.setMatrixAt(a, blobMatrix);
+          blobOn += (p === null ? 0 : 1) - (was === null ? 0 : 1);
+          blobAt[a] = p === null ? null : [p[0], p[1], p[2]];
+          blobsMoved = true;
+        }
         if (sprite.visible !== visible) {
           sprite.visible = visible;
           changed = true;
@@ -494,6 +536,10 @@
           changed = true;
         }
       });
+      if (blobsMoved) {
+        blobs.instanceMatrix.needsUpdate = true;
+        changed = true;
+      }
       if (tinted !== i) {
         tinted = i;
         sprites.forEach((sprite, a) => {

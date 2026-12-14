@@ -645,6 +645,47 @@ BUILDINGS_CHECK = """
 })()
 """.replace("__FRAMES__", _AWAIT_FRAMES)
 
+SCENERY_CHECK = """
+(async () => {
+  const frames = async () => { __FRAMES__ __FRAMES__ };
+  const out = {};
+  const placed = () => Array.from({ length: vizTest.agentCount() }, (_, a) => vizTest.agentWorld(a)).filter((p) => p).length;
+  VIZ.setQuality("low");
+  vizTest.setTick(__BUSY__); await frames();
+  const blobs = VIZ.world.blobs, scatter = VIZ.world.optional.get("scatter");
+  out.busy = [vizTest.blobCount(), placed()];
+  vizTest.setTick(0); await frames();
+  out.first = [vizTest.blobCount(), placed()];
+  vizTest.setTick(__BUSY__); await frames();
+  out.low = [vizTest.look().scatterCount, vizTest.look().quality];
+  VIZ.setQuality("high"); await frames();
+  const high = vizTest.look();
+  out.high = [high.scatterCount, high.quality, scatter.minLevel, scatter.object.children.reduce((n, c) => n + c.count, 0), vizTest.blobCount()];
+  out.blob = {
+    depthWrite: blobs.material.depthWrite, opacity: blobs.material.opacity, transparent: blobs.material.transparent, colour: blobs.material.color.getHex(),
+    order: blobs.renderOrder, raycast: blobs.raycast.length === 0 && blobs.raycast() === undefined, inScene: Boolean(blobs.parent), visible: blobs.visible,
+    spriteOrder: VIZ.world.scene.getObjectByName("agents").children[0].renderOrder, count: blobs.count,
+  };
+  out.scatter = {
+    raycast: scatter.object.children.every((c) => c.raycast.length === 0 && c.raycast() === undefined),
+    shadows: scatter.object.children.map((c) => [c.castShadow, c.receiveShadow]),
+    inScene: scatter.object.parent === VIZ.world.root,
+  };
+  // each blob sits under its agent
+  const M = blobs.instanceMatrix.constructor, m = new (VIZ.world.drawn.matrix.constructor)();
+  const under = [];
+  for (let a = 0; a < vizTest.agentCount(); a++) {
+    const p = vizTest.agentWorld(a);
+    blobs.getMatrixAt(a, m);
+    under.push(p ? [Math.hypot(m.elements[12] - p[0], m.elements[14] - p[2]) < 1e-6, m.elements[13] >= 0.03 - 1e-9 && m.elements[13] < 0.2, m.elements[0] > 0] : [m.elements[0] === 0]);
+  }
+  out.under = under;
+  VIZ.setQuality("low"); await frames();
+  out.backLow = [vizTest.look().scatterCount, vizTest.blobCount()];
+  return JSON.stringify(out);
+})()
+""".replace("__FRAMES__", _AWAIT_FRAMES)
+
 # Pause mid-walk at tick T (phase 0.2): the paused view is phase 1 (positions and, after a frame,
 # sprites at the tick's slots); the next play resumes at 0.2.
 PAUSE_MID_CHECK = """
@@ -786,6 +827,7 @@ def agents_page(viz_town_run, tmp_path_factory):
         ("sky", _eval(ANIMATED_SKY_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
         ("water", _eval(WATER_CHECK.replace("__NIGHT__", str(night)).replace("__NOON__", str(noon)))),
         ("buildings", _eval(BUILDINGS_CHECK.replace("__NIGHT__", str(night)).replace("__NIGHT2__", str(night2)).replace("__NOON__", str(noon)))),
+        ("scenery", _eval(SCENERY_CHECK.replace("__BUSY__", str(busy)))),
         ("ticks", _eval(TICKS_CHECK.replace("__TICKS__", json.dumps([[t, t in (0, first, night, noon)] for t in sorted({0, first - 1, first, night, noon, mixed})])))),
     ])  # fmt: skip
     return {"out": out, "r": r, "digest": digest, "t_move": t_move, "first": first, "mixed": mixed, "night": night,
@@ -2468,6 +2510,24 @@ def test_windows_lamps_and_smoke_follow_the_hour(agents_page):
     assert b["beds"] and all(d <= 3.0 for _, d in b["beds"]), b["beds"]  # a bed beside every home's and shop's door
     assert b["bedClear"] >= 0.65 - 1e-9, b["bedClear"]  # and no agent stands in one
     assert p["raycast"] is True, p  # props and smoke cannot be picked
+
+
+@needs_browser
+def test_scatter_and_blob_shadows(agents_page):
+    assert_clean(agents_page["out"])
+    s = json.loads(agents_page["r"]["scenery"])
+    assert s["busy"][0] == s["busy"][1] > 0 and s["first"][0] == s["first"][1], s  # one blob per placed agent
+    assert s["low"] == [0, "low"], s["low"]  # no scatter at low
+    count, quality, minimum, total, blobs = s["high"]
+    assert count > 0 and count == total and quality == "high" and minimum == "high" and blobs == s["busy"][0], s["high"]
+    b = s["blob"]
+    assert b["depthWrite"] is False and b["transparent"] is True and b["opacity"] == pytest.approx(0.28) and b["colour"] == 0, b
+    assert b["order"] < b["spriteOrder"] and b["raycast"] and b["inScene"] and b["visible"], b  # drawn before the sprites, never picked
+    assert b["count"] == agents_page["r"]["counts"][0], b
+    assert s["scatter"]["raycast"] is True and s["scatter"]["inScene"] is True, s["scatter"]
+    assert all(sh == [False, True] for sh in s["scatter"]["shadows"]), s["scatter"]
+    assert all(u == [True] * 3 or u == [True] for u in s["under"]), s["under"]  # each blob follows its agent; hidden ones scale to 0
+    assert s["backLow"] == [0, s["busy"][0]], s["backLow"]
 
 
 @needs_browser

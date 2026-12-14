@@ -622,6 +622,176 @@
     return group;
   };
 
+  // Tree shapes: trunk [width, height]; tiers [centre y, width, height] of leaf blocks; two greens.
+  const TREE_SHAPES = {
+    round: { trunk: [0.5, 1.6], tiers: [[2.1, 1.9, 1.54], [3.2, 1.1, 1.06]], colours: [0x2f7d3a, 0x3b8f45] },
+    conifer: { trunk: [0.4, 1.2], tiers: [[1.6, 1.7, 0.5], [2.2, 1.2, 0.5], [2.8, 0.7, 0.5], [3.25, 0.35, 0.4]], colours: [0x24663a, 0x2b7240] },
+    tall: { trunk: [0.4, 2.4], tiers: [[3.0, 1.3, 1.2], [3.95, 0.9, 0.9]], colours: [0x3f8f3a, 0x4a9a3e] },
+  };
+  const TREE_KINDS = ["round", "conifer", "tall"];
+
+  // The shape of the tree at (x, z): "round" | "conifer" | "tall", seeded by the cell alone.
+  VIZ.treeKind = (x, z) => TREE_KINDS[Math.min(Math.floor(cellHash(Math.floor(x) + 211, Math.floor(z) - 97) * 3), 2)];
+
+  // VIZ.groundTops(layout) -> (x, z) -> the height of the ground an agent's blob shadow rests on:
+  // grass 0.03, a path tile 0.10, the square 0.14 (so the disc is not hidden under the tile).
+  VIZ.groundTops = function (layout) {
+    const lay = isObject(layout) ? layout : {};
+    const sq = lay.square;
+    const square = isObject(sq) && finite(sq.x) && finite(sq.z) && positive(sq.size) ? sq : null;
+    const cells = new Set(pathCells(lay).map(([x, z]) => x + "," + z));
+    return (x, z) => {
+      if (square && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= square.size / 2) return 0.14;
+      return cells.has(Math.round(x) + "," + Math.round(z)) ? 0.1 : 0.03;
+    };
+  };
+
+  // --- scenery scatter: flowers, grass tufts, rocks -----------------------------------------
+  // VIZ.buildScatter(layout, clearPoints, props) -> Group "scatter" (shown from High up). Seeded
+  // from the layout alone. Only on grass cells inside radius - 3, at least 2 cells (Chebyshev) from
+  // paths, the square, building footprints, trees and every prop (`props`: the group placeProps
+  // returned, default the world's), at least 1.0 from every clear point; about 1 per 6 eligible
+  // cells, at most SCATTER_MAX. The cells are drawn per row, so a huge island costs about the cap.
+  const SCATTER_MAX = 2000;
+  const ROCK_SHADES = [0x8d8a84, 0x9a968e, 0x7c7a75];
+
+  VIZ.buildScatter = function (layout, clearPoints, props) {
+    const lay = isObject(layout) ? layout : {};
+    const radius = positive(lay.radius) ? lay.radius : 0;
+    const group = new THREE.Group();
+    group.name = "scatter";
+    const sq = lay.square;
+    const square = isObject(sq) && finite(sq.x) && finite(sq.z) && positive(sq.size) ? sq : null;
+    const pathSet = new Set(pathCells(lay).map(([x, z]) => x + "," + z));
+    const treeSet = new Set((Array.isArray(lay.trees) ? lay.trees : []).filter(point).map(([x, z]) => Math.round(x) + "," + Math.round(z)));
+    const propSet = new Set();
+    const source = props || (world && world.props) || null;
+    const m4 = new THREE.Matrix4();
+    if (source) {
+      for (const mesh of source.children) {
+        if (!mesh.isInstancedMesh) continue;
+        for (let i = 0; i < mesh.count; i++) {
+          mesh.getMatrixAt(i, m4);
+          propSet.add(Math.round(m4.elements[12]) + "," + Math.round(m4.elements[14]));
+        }
+      }
+    }
+    const feet = [];
+    const locations = isObject(lay.locations) ? lay.locations : {};
+    for (const id of Object.keys(locations).sort()) {
+      const loc = locations[id];
+      if (!isObject(loc) || !finite(loc.x) || !finite(loc.z) || !finite(loc.angle) || !positive(loc.w) || !positive(loc.d)) continue;
+      const a = THREE.MathUtils.degToRad(loc.angle);
+      feet.push({ loc, cos: Math.cos(a), sin: Math.sin(a), reach: Math.hypot(loc.w, loc.d) / 2 + 2 });
+    }
+    const blockedCell = (cx, cz) => {
+      const key = cx + "," + cz;
+      if (pathSet.has(key) || propSet.has(key) || treeSet.has(key)) return true;
+      if (square && Math.max(Math.abs(cx - square.x), Math.abs(cz - square.z)) <= square.size / 2 + 0.5) return true;
+      for (const f of feet) {
+        if (Math.abs(cx - f.loc.x) > f.reach || Math.abs(cz - f.loc.z) > f.reach) continue;
+        const lx = (cx - f.loc.x) * f.cos + (cz - f.loc.z) * f.sin;
+        const lz = -(cx - f.loc.x) * f.sin + (cz - f.loc.z) * f.cos;
+        if (Math.abs(lx) <= f.loc.d / 2 + 0.5 && Math.abs(lz) <= f.loc.w / 2 + 0.5) return true;
+      }
+      return false;
+    };
+    const clear = new Map();
+    for (const c of Array.isArray(clearPoints) ? clearPoints : []) {
+      if (!point(c)) continue;
+      const key = Math.floor(c[0]) + "," + Math.floor(c[1]);
+      if (!clear.has(key)) clear.set(key, []);
+      clear.get(key).push(c);
+    }
+    const nearClear = (x, z) => {
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const list = clear.get(Math.floor(x) + dx + "," + (Math.floor(z) + dz));
+          if (list && list.some((c) => Math.hypot(c[0] - x, c[1] - z) < 1.0)) return true;
+        }
+      }
+      return false;
+    };
+
+    // Candidate cells: per row, about 1 in 6 of the grass cells (fewer on a huge island).
+    const r = Math.floor(radius);
+    const inner = [];
+    let total = 0;
+    for (let z = -r; z <= r; z++) {
+      const w = radius > 3 ? halfWidth(radius - 3, z) : -1;
+      inner.push(w);
+      if (w >= 0) total += 2 * w + 1;
+    }
+    const rate = total > 0 ? Math.min(1 / 6, (SCATTER_MAX * 0.8) / total) : 0;
+    const seen = new Set();
+    let picks = [];
+    for (let row = 0; row < inner.length; row++) {
+      const w = inner[row];
+      if (w < 0) continue;
+      const z = row - r;
+      const width = 2 * w + 1;
+      const k = Math.floor(width * rate + cellHash(z * 7 + 1, 13));
+      for (let j = 0; j < k; j++) {
+        const x = -w + Math.min(Math.floor(cellHash(j * 131 + z, z * 17 + j + 5) * width), width - 1);
+        const key = x + "," + z;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        let bad = false;
+        for (let dx = -1; dx <= 1 && !bad; dx++) for (let dz = -1; dz <= 1 && !bad; dz++) bad = blockedCell(x + dx, z + dz);
+        if (bad) continue;
+        const px = x + (cellHash(x * 3 + 1, z * 5 + 2) - 0.5) * 0.6;
+        const pz = z + (cellHash(x * 5 + 3, z * 3 + 4) - 0.5) * 0.6;
+        if (nearClear(px, pz)) continue;
+        picks.push([x, z, px, pz]);
+      }
+    }
+    if (picks.length > SCATTER_MAX) {
+      const step = picks.length / SCATTER_MAX;
+      picks = Array.from({ length: SCATTER_MAX }, (_, i) => picks[Math.floor(i * step)]);
+    }
+
+    const kinds = { flowers: [], "grass-tufts": [], rocks: [] };
+    for (const [x, z, px, pz] of picks) {
+      const h = cellHash(x * 3 + 7, z * 5 - 11);
+      const spin = cellHash(x + 31, z + 17) * Math.PI;
+      if (h < 0.4) {
+        const pick = cellHash(x * 11 + 5, z * 7 + 3);
+        kinds.flowers.push({ x: px, z: pz, spin, colour: FLOWER_COLOURS[Math.min(Math.floor(pick * FLOWER_COLOURS.length), FLOWER_COLOURS.length - 1)] });
+      } else if (h < 0.8) {
+        kinds["grass-tufts"].push({ x: px, z: pz, spin, colour: cellHash(x + 9, z + 2) < 0.5 ? 0x4f9a3c : 0x5aa844, jitter: VIZ.look.jitter(x, 0.2, z) });
+      } else {
+        kinds.rocks.push({ x: px, z: pz, spin, s: 0.8 + 0.5 * cellHash(x - 4, z + 6), colour: ROCK_SHADES[Math.min(Math.floor(cellHash(x + 2, z - 8) * 3), 2)], jitter: VIZ.look.jitter(x, 0.4, z) });
+      }
+    }
+    const up = new THREE.Vector3(0, 1, 0);
+    const quat = new THREE.Quaternion();
+    const place = new THREE.Vector3();
+    const scale = new THREE.Vector3();
+    const material = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+    const parts = [
+      ["flowers", box(0.16, 0.34, 0.16), 0.17, () => 1],
+      ["grass-tufts", box(0.3, 0.2, 0.3), 0.1, () => 1],
+      ["rocks", box(0.34, 0.2, 0.28), 0.1, (c) => c.s],
+    ];
+    let count = 0;
+    for (const [name, geometry, lift, size] of parts) {
+      const mesh = instanced(geometry, material, kinds[name], (c, mat) => {
+        const k = size(c);
+        mat.compose(place.set(c.x, lift * k, c.z), quat.setFromAxisAngle(up, c.spin), scale.set(k, k, k));
+      });
+      mesh.name = name;
+      mesh.raycast = noRaycast;
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      count += mesh.count;
+      group.add(mesh);
+    }
+    group.userData = { count };
+    return group;
+  };
+
   // --- ground ------------------------------------------------------------------------------
 
   const GRASS_SHADES = [0x6fb04f, 0x67a649, 0x77b957];
@@ -781,20 +951,22 @@
       .map(([x, z]) => ({ x, z, colour: cellHash(x, z) < 0.5 ? 0xc9a46b : 0xbf9a62, jitter: VIZ.look.jitter(x, 0, z) }));
     named("paths", instanced(cube, lit("path"), dirt, (c, m) => m.makeScale(1, 0.08, 1).setPosition(c.x, 0.04, c.z)));
 
-    // Trees: a trunk and two stacked leaf blocks each.
+    // Trees: three shapes by VIZ.treeKind, each inside its tree's cell (no leaf block wider than 1.9):
+    // round (trunk and two stacked blocks), conifer (short trunk, four narrowing tiers) and tall
+    // (a long thin trunk under two small blocks).
     const trees = (Array.isArray(layout.trees) ? layout.trees : []).filter(point);
-    const trunks = trees.map(([x, z]) => ({ x, z, colour: 0x7a5232, jitter: VIZ.look.jitter(x, 0.8, z) }));
-    named("trunks", instanced(cube, lit("bark"), trunks, (c, m) => m.makeScale(0.5, 1.6, 0.5).setPosition(c.x, 0.8, c.z))).castShadow = true;
+    const trunks = [];
     const leaves = [];
     for (const [x, z] of trees) {
+      const kind = VIZ.treeKind(x, z);
+      const shape = TREE_SHAPES[kind];
       const v = cellHash(x + 101, z - 57);
-      const colour = v < 0.5 ? 0x2f7d3a : 0x3b8f45;
-      leaves.push(
-        { x, z, y: 2.1, s: 1.9, colour, jitter: VIZ.look.jitter(x, 2.1, z) },
-        { x, z, y: 3.2, s: 1.1, colour, jitter: VIZ.look.jitter(x, 3.2, z) }
-      );
+      const colour = shape.colours[v < 0.5 ? 0 : 1];
+      trunks.push({ x, z, w: shape.trunk[0], h: shape.trunk[1], colour: 0x7a5232, jitter: VIZ.look.jitter(x, 0.8, z) });
+      for (const [y, s, sy] of shape.tiers) leaves.push({ x, z, y, s, sy, colour, jitter: VIZ.look.jitter(x, y, z) });
     }
-    named("leaves", instanced(cube, lit("leaves"), leaves, (c, m) => m.makeScale(c.s, c.s * 0.6 + 0.4, c.s).setPosition(c.x, c.y, c.z))).castShadow = true;
+    named("trunks", instanced(cube, lit("bark"), trunks, (c, m) => m.makeScale(c.w, c.h, c.w).setPosition(c.x, c.h / 2, c.z))).castShadow = true;
+    named("leaves", instanced(cube, lit("leaves"), leaves, (c, m) => m.makeScale(c.s, c.sy, c.s).setPosition(c.x, c.y, c.z))).castShadow = true;
 
     // Water and shore foam (water.js), on the terrain's own land/water boundary.
     const sea = VIZ.buildWater(THREE, radius, (z) => halfWidth(radius, z));

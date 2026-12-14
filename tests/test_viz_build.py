@@ -791,6 +791,128 @@ def test_buildings_and_props(viz_town_run, tmp_path):
     assert out["sync"] == [True, True]  # shown again after being hidden, the puffs catch up before a frame
 
 
+_SCENERY_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three, layoutPath] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  const out = {};
+  const layout = JSON.parse(fs.readFileSync(layoutPath, "utf8"));
+  const m4 = new THREE.Matrix4(), v3 = new THREE.Vector3(), sc = new THREE.Vector3();
+  const at = (mesh) => Array.from({ length: mesh.count }, (_, i) => (mesh.getMatrixAt(i, m4), v3.setFromMatrixPosition(m4).toArray()));
+  // --- tree shapes
+  const kinds = layout.trees.map(([x, z]) => VIZ.treeKind(x, z));
+  out.kinds = [...new Set(kinds)].sort();
+  out.kindsAgain = JSON.stringify(kinds) === JSON.stringify(layout.trees.map(([x, z]) => VIZ.treeKind(x, z)));
+  out.trees = layout.trees.length;
+  const island = VIZ.buildIsland(THREE, layout);
+  const trunks = island.root.getObjectByName("trunks"), leaves = island.root.getObjectByName("leaves");
+  const perTree = new Map();
+  layout.trees.forEach(([x, z], i) => perTree.set(x + "," + z, { kind: kinds[i], top: 0, w: 0 }));
+  const off = [];
+  for (const mesh of [leaves, trunks]) {
+    for (let i = 0; i < mesh.count; i++) {
+      mesh.getMatrixAt(i, m4);
+      v3.setFromMatrixPosition(m4); sc.setFromMatrixScale(m4);
+      const t = perTree.get(v3.x + "," + v3.z);
+      if (!t) { off.push([v3.x, v3.z]); continue; }
+      t.top = Math.max(t.top, v3.y + sc.y / 2); t.w = Math.max(t.w, sc.x, sc.z);
+    }
+  }
+  const tops = {}, width = {};
+  for (const t of perTree.values()) { (tops[t.kind] = tops[t.kind] || new Set()).add(t.top.toFixed(3)); width[t.kind] = Math.max(width[t.kind] || 0, t.w); }
+  out.shape = { tops: Object.fromEntries(Object.entries(tops).map(([k, s]) => [k, [...s]])), width, off: off.length };
+  out.leafCount = [leaves.count, trunks.count];
+  // --- scatter on the reference layout
+  const props = VIZ.placeProps(layout, []);
+  const clear = [];
+  for (const l of Object.values(layout.locations)) for (let k = 0; k < 6; k++) clear.push([l.door[0] + 1.2 * Math.cos(k), l.door[1] + 1.2 * Math.sin(k)]);
+  const a = VIZ.buildScatter(layout, clear, props), b = VIZ.buildScatter(layout, clear, props);
+  const dump = (g) => JSON.stringify(g.children.map((c) => [c.name, c.count, Array.from(c.instanceMatrix.array.slice(0, c.count * 16)), c.instanceColor ? Array.from(c.instanceColor.array.slice(0, c.count * 3)) : null]));
+  out.deterministic = dump(a) === dump(b);
+  out.names = a.children.map((c) => [c.name, c.count]);
+  out.group = [a.name, a.userData.count, a.children.every((c) => c.castShadow === false && c.receiveShadow === true && c.isInstancedMesh)];
+  const pts = a.children.flatMap((c) => at(c).map((p) => [c.name, p]));
+  const cell = (p) => [Math.round(p[0]), Math.round(p[2])];
+  const blocked = new Set();
+  const sq = layout.square, half = sq.size / 2;
+  for (let x = Math.floor(sq.x - half) - 1; x <= Math.ceil(sq.x + half) + 1; x++) for (let z = Math.floor(sq.z - half) - 1; z <= Math.ceil(sq.z + half) + 1; z++) if (Math.max(Math.abs(x - sq.x), Math.abs(z - sq.z)) <= half + 0.5) blocked.add(x + "," + z);
+  at(island.root.getObjectByName("paths")).forEach((p) => blocked.add(Math.round(p[0]) + "," + Math.round(p[2])));
+  for (const l of Object.values(layout.locations)) {
+    const an = (l.angle * Math.PI) / 180, cs = Math.cos(an), sn = Math.sin(an);
+    for (let x = Math.floor(l.x - 8); x <= l.x + 8; x++) for (let z = Math.floor(l.z - 8); z <= l.z + 8; z++) {
+      const lx = (x - l.x) * cs + (z - l.z) * sn, lz = -(x - l.x) * sn + (z - l.z) * cs;
+      if (Math.abs(lx) <= l.d / 2 + 0.5 && Math.abs(lz) <= l.w / 2 + 0.5) blocked.add(x + "," + z);
+    }
+  }
+  for (const c of props.children.flatMap((c) => at(c).map((p) => cell(p)))) blocked.add(c[0] + "," + c[1]);
+  const near = (cx, cz) => { for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) if (blocked.has(cx + dx + "," + (cz + dz))) return true; return false; };
+  out.bad = {
+    near: pts.filter(([, p]) => near(...cell(p))).length,
+    edge: pts.filter(([, p]) => { const [cx, cz] = cell(p); return cx * cx + cz * cz > (layout.radius - 3) ** 2; }).length,
+    clear: pts.filter(([, p]) => clear.some((c) => Math.hypot(c[0] - p[0], c[1] - p[2]) < 1.0)).length,
+  };
+  out.total = pts.length;
+  const flowers = a.children.find((c) => c.name === "flowers");
+  out.flowerColours = new Set(Array.from({ length: flowers.count }, (_, i) => [0, 1, 2].map((k) => flowers.instanceColor.array[i * 3 + k].toFixed(3)).join(","))).size;
+  const ray = new THREE.Raycaster();
+  let hits = 0;
+  for (const [, p] of pts.slice(0, 80)) { ray.set(new THREE.Vector3(p[0], p[1] + 5, p[2]), new THREE.Vector3(0, -1, 0)); hits += ray.intersectObject(a, true).length; }
+  out.hits = hits;
+  // --- a plain island: about 1 per 6 eligible cells
+  const plain = { radius: 20, square: { x: 0, z: 0, size: 2 }, paths: [], trees: [], locations: {} };
+  let eligible = 0;
+  for (let x = -17; x <= 17; x++) for (let z = -17; z <= 17; z++) if (x * x + z * z <= 17 * 17 && !(Math.abs(x) <= 2 && Math.abs(z) <= 2)) eligible++;
+  out.plain = [VIZ.buildScatter(plain, []).userData.count, eligible];
+  // --- a huge island: capped and quick; a tiny one and hostile ones do not throw
+  const t0 = Date.now();
+  const huge = VIZ.buildScatter({ radius: 2000, square: { x: 0, z: 0, size: 4 }, paths: [], trees: [], locations: {} }, []);
+  out.huge = [huge.userData.count, huge.children.reduce((n, c) => n + c.count, 0), Date.now() - t0];
+  out.tiny = VIZ.buildScatter({ radius: 3 }, []).userData.count;
+  out.hostile = [null, {}, { radius: "x" }, { radius: 9, locations: { a: null }, paths: [1], square: "x", trees: [[NaN, 1]] }].map((l) => { try { return VIZ.buildScatter(l, [[1, 1], null, "x"]).userData.count; } catch (e) { return "error " + e.message; } });
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_trees_and_scatter(viz_town_run, tmp_path):
+    """scene.js in node with the real three.js: the reference layout has all three tree shapes
+    (seeded by cell, each within its tree's footprint and of its own height); the scenery scatter
+    is seeded, keeps 2 cells off paths, the square, buildings and props, 1.0 off agent slots and
+    out of the sand, is about 1 per 6 cells, capped at 2,000 on a huge island, and cannot be hit."""
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    digest = json.loads(build_html(viz_town_run).split('id="viz-digest">', 1)[1].split("</script>", 1)[0])
+    layout = tmp_path / "layout.json"
+    layout.write_text(json.dumps(digest["layout"]), encoding="utf-8")
+    script = tmp_path / "scenery_check.js"
+    script.write_text(_SCENERY_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three), str(layout)], capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["kinds"] == ["conifer", "round", "tall"] and out["kindsAgain"] is True, out["kinds"]
+    shape = out["shape"]
+    assert shape["off"] == 0 and out["leafCount"][1] == out["trees"], shape  # every part is on its tree
+    assert all(len(t) == 1 for t in shape["tops"].values()) and len({t[0] for t in shape["tops"].values()}) == 3, shape  # three heights
+    assert max(shape["width"].values()) <= 1.9 + 1e-9, shape  # no wider than a round tree used to be
+    assert out["deterministic"] is True
+    assert [n for n, _ in out["names"]] == ["flowers", "grass-tufts", "rocks"] and all(c > 0 for _, c in out["names"]), out["names"]
+    assert out["group"][0] == "scatter" and out["group"][1] == out["total"] and out["group"][2] is True, out["group"]
+    assert out["bad"] == {"near": 0, "edge": 0, "clear": 0}, out["bad"]
+    assert out["flowerColours"] == 5, out["flowerColours"]
+    assert out["hits"] == 0
+    count, eligible = out["plain"]
+    assert eligible / 9 <= count <= eligible / 4, out["plain"]  # about 1 per 6
+    assert 0 < out["huge"][0] <= 2000 and out["huge"][1] == out["huge"][0] and out["huge"][2] < 2000, out["huge"]
+    assert out["tiny"] == 0 and out["hostile"][:3] == [0, 0, 0], (out["tiny"], out["hostile"])
+    assert isinstance(out["hostile"][3], int), out["hostile"]  # a valid radius with junk around it still scatters
+
+
 _SKY_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");

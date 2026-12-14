@@ -88,11 +88,17 @@
     if (select) select.addEventListener("change", () => VIZ.setQuality(select.value));
     VIZ.setQuality(VIZ.parseQualityHash(location.hash) ?? VIZ.defaultQuality(rendererName(world.renderer)));
 
+    // the scatter instances being drawn: none while the group is hidden (below High)
+    const visibleScatter = () => {
+      const scatter = world.optional.get("scatter");
+      return scatter && scatter.object.visible ? scatter.object.userData.count : 0;
+    };
+
     window.vizTest.look = () => ({
       quality: current,
       shadows: world.renderer.shadowMap.enabled,
       textured: world.textured === true,
-      scatterCount: 0,
+      scatterCount: visibleScatter(),
     });
   });
 })();
