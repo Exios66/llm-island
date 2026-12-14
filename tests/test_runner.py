@@ -926,6 +926,41 @@ def test_run_start_removes_a_symlinked_artifact_but_never_its_target(smoke_dict,
     assert not (run_dir / "structure.json").is_symlink() and outside.read_text() == "[]"
 
 
+def test_run_start_keeps_a_run_file_that_is_the_persona_cache_under_another_name(smoke_dict, tmp_path,
+                                                                                monkeypatch):  # fmt: skip
+    """The same file as the persona cache under another name is kept. On a case-insensitive
+    filesystem `Personas.json` can be the run's personas.json; a hard link tests that branch."""
+    import os
+
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    cache = tmp_path / "cache" / "pop.json"
+    smoke_dict["population"]["persona_cache"] = str(cache)
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    (run_dir / "personas.json").unlink()
+    os.link(cache, run_dir / "personas.json")
+    _fail_at_startup(monkeypatch, "build_clients")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    assert (run_dir / "personas.json").exists() and (run_dir / "personas.json").samefile(cache)
+    assert not (run_dir / "structure.json").exists()  # the other artifacts are still cleared
+
+
+def test_run_start_unlinks_a_symlink_to_a_directory_and_leaves_the_directory(smoke_dict, tmp_path,
+                                                                             monkeypatch):  # fmt: skip
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    target = tmp_path / "keep"
+    target.mkdir()
+    (target / "inside.txt").write_text("kept")
+    (run_dir / "assignment.json").unlink()
+    (run_dir / "assignment.json").symlink_to(target, target_is_directory=True)
+    _fail_at_startup(monkeypatch, "build_clients")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    assert not (run_dir / "assignment.json").is_symlink() and not (run_dir / "assignment.json").exists()
+    assert [p.name for p in target.iterdir()] == ["inside.txt"] and (target / "inside.txt").read_text() == "kept"
+
+
 # --- review fixes: job loss, estimates, structured tokens, budget --------------------------
 
 

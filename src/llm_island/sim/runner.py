@@ -262,14 +262,18 @@ RUN_ARTIFACTS = ("config.resolved.yaml", "personas.json", "assignment.json", "st
 def _clear_run_artifacts(run_dir: Path, persona_cache: Path) -> None:
     """Remove the `RUN_ARTIFACTS` of an earlier run in `run_dir`, so a run that dies early never
     leaves old files next to new ones. Only files directly in `run_dir`: a symlink is removed,
-    never its target; a directory of such a name is not ours and stays; and a persona cache
-    that `population.persona_cache` places in the run directory is kept."""
+    never its target; a directory of such a name is not ours and stays; and the persona cache,
+    when `population.persona_cache` places it in the run directory, is kept. That is checked by
+    path and, for a regular file, by identity (`samefile`), which also catches another spelling of
+    its name on a case-insensitive filesystem, or a hard link."""
     cache = persona_cache.parent.resolve() / persona_cache.name
     for name in RUN_ARTIFACTS:
         path = run_dir / name
         if path.parent.resolve() / path.name == cache:
             continue
-        if path.is_symlink() or not path.is_dir():
+        if path.is_symlink():
+            path.unlink()  # the link, never its target
+        elif not path.is_dir() and not (path.exists() and cache.exists() and path.samefile(cache)):
             path.unlink(missing_ok=True)
 
 
