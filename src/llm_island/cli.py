@@ -21,6 +21,10 @@ from llm_island.config import (
     ExperimentConfig,
     expand_conditions,
     load_config,
+    models_config,
+    seeds_problem,
+    select_conditions,
+    shortened_lines,
 )
 
 EXIT_USAGE = 2
@@ -44,6 +48,15 @@ def _bounded(most: float, why: str):
     return check
 
 
+def _unique_seeds(ctx: click.Context, param: click.Parameter, value: tuple[int, ...]) -> tuple[int, ...]:
+    """A click callback: repeated `--seed`s are refused (not merged), like repeated `seeds` in a
+    config, since both runs would write one directory; so is a seed a run cannot use."""
+    problem = seeds_problem(list(value))
+    if problem:
+        raise click.BadParameter(problem)
+    return value
+
+
 def _load(path: str) -> ExperimentConfig:
     try:
         return load_config(path)
@@ -60,7 +73,8 @@ def main() -> None:
 @main.command()
 @click.argument("config", type=click.Path(exists=True, dir_okay=False))
 @click.option("--out", default="runs", show_default=True, help="Output directory.")
-@click.option("--seed", "seeds", type=int, multiple=True, help="Run only these seeds (repeatable).")
+@click.option("--seed", "seeds", type=int, multiple=True, callback=_unique_seeds,
+              help="Run only these seeds (repeatable; each at most once).")
 @click.option("--condition", "conditions", multiple=True, help="Run only these conditions (repeatable).")
 @click.option("--dry-run", is_flag=True,
               help="Print the LLM-call estimate per condition and for the experiment; write nothing.")
@@ -75,16 +89,12 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
 
     cfg = _load(config)
     try:
-        conds = expand_conditions(cfg)
-        if conditions:
-            known = [c.name for c in conds]
-            unknown = [n for n in conditions if n not in known]
-            if unknown:
-                raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
-            conds = [c for c in conds if c.name in conditions]
+        conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
         for c in conds:
             validate_run_config(c.config)
         if dry_run:
+            for line in shortened_lines(conds):
+                click.echo(f"  {line}", err=True)  # stdout holds the JSON
             # Each condition on its own, plus the whole run (key "experiment"), where conditions
             # that share a persona cache file share or contend for its population.
             estimates = {}
@@ -205,7 +215,9 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
             _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
         click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)
     try:
-        cfg = ExperimentConfig.model_validate(yaml.safe_load(resolved.read_text()))
+        cfg, note = models_config(yaml.safe_load(resolved.read_text()), resolved)  # may predate today's checks
+        if note:
+            click.echo(note, err=True)
         profile = model or cfg.instrument_model
         if profile not in cfg.models:
             raise ConfigError(f"--model: unknown model profile {profile!r}; known: {sorted(cfg.models)}")
@@ -241,6 +253,8 @@ def validate(config: str) -> None:
     except ConfigError as e:
         _fail(str(e))
     click.echo(f"{config}: OK, {len(conds)} condition(s): {', '.join(c.name for c in conds)}")
+    for line in shortened_lines(conds):
+        click.echo(f"  {line}")
 
 
 @main.group()

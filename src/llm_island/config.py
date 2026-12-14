@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import itertools
+import json
 import math
 import numbers
 import re
-from dataclasses import dataclass
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import UnionType
 from typing import Any, Literal, Union, get_args, get_origin
@@ -31,6 +35,70 @@ class ConfigError(ValueError):
 
 SCHEDULE_NAMES = ("daily", "twice_daily", "pre_post")
 FRACTION_TOLERANCE = 0.01
+MAX_SEED = 2**64 - 1  # numpy takes no negative seed; the bound keeps `seed_<n>` a short name
+
+
+# --- directory names ----------------------------------------------------------------------
+
+MAX_NAME_BYTES = 255  # a file name's limit: bytes on Linux, UTF-16 units (never more) on macOS/Windows
+_SEPARATORS = frozenset("/\\")
+_NOT_ON_WINDOWS = frozenset('<>:"|?*')
+# Device names Windows reserves, with any extension: COM and LPT take 0-9 and the superscripts 1-3.
+_WINDOWS_DEVICES = frozenset(["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+                              *(f"{d}{i}" for d in ("COM", "LPT") for i in "0123456789\u00b9\u00b2\u00b3")])
+
+
+def _shown(text: str, most: int = 40) -> str:
+    return repr(text) if len(text) <= most else f"{text[:most]!r}... ({len(text)} characters)"
+
+
+def dir_name_problem(name: str) -> str | None:
+    """Why `name` is not a single directory name that works the same on Linux, macOS and
+    Windows, or None: no path separator, `.` or `..`, character Windows refuses (or any
+    control or invisible one), trailing dot or space (Windows drops them), Windows device
+    name, or more than MAX_NAME_BYTES bytes of UTF-8."""
+    if not name:
+        return "is empty"
+    if name in (".", ".."):
+        return f"is {name!r}"
+    if _SEPARATORS & set(name):
+        return "contains a path separator ('/' or '\\')"
+    bad = "".join(sorted(_NOT_ON_WINDOWS & set(name)))
+    if bad:
+        return f"contains {bad!r}, not allowed in Windows file names"
+    if not name.isprintable():
+        return "contains a control or other non-printable character"
+    if name[-1] in " .":
+        return "must not end with a dot or a space (Windows drops them)"
+    if name.split(".")[0].rstrip(" ").upper() in _WINDOWS_DEVICES:
+        return "is a reserved device name on Windows"
+    if len(name.encode()) > MAX_NAME_BYTES:
+        return f"is longer than {MAX_NAME_BYTES} bytes"
+    return None
+
+
+def _repeated(values: list) -> list:
+    """The values that occur more than once in `values`, sorted (each listed once)."""
+    return sorted(v for v, n in Counter(values).items() if n > 1)
+
+
+def seeds_problem(seeds: list[int]) -> str | None:
+    """Why a list of run seeds cannot be run, or None. Each seed is one run directory
+    (`seed_<n>`), so a seed given twice would run, and be paid for, twice into one directory."""
+    for seed in seeds:
+        if not 0 <= seed <= MAX_SEED:
+            return f"seed {seed} is outside 0..{MAX_SEED}"
+    repeated = _repeated(seeds)
+    if repeated:
+        return f"seed(s) {repeated} given more than once; each seed is one run directory (seed_<n>)"
+    return None
+
+
+def check_seeds(seeds: list[int] | None) -> None:
+    """A ConfigError if `seeds` (when given, e.g. to replace a config's) could not be run."""
+    problem = None if seeds is None else seeds_problem(list(seeds))
+    if problem:
+        raise ConfigError(f"seeds: {problem}")
 
 
 def _check_schedule(value: Any, where: str) -> None:
@@ -191,6 +259,13 @@ class PopulationConfig(_Strict):
     persona_cache: str | None = None
     mix: list[PopulationSlice]
     personas: list[dict] = []
+
+    @field_validator("persona_seed")
+    @classmethod
+    def _seed_range(cls, value: int) -> int:
+        if not 0 <= value <= MAX_SEED:  # numpy takes no negative seed
+            raise ValueError(f"{value} is outside 0..{MAX_SEED}")
+        return value
 
     @model_validator(mode="after")
     def _check(self) -> PopulationConfig:
@@ -377,6 +452,15 @@ class ExperimentConfig(_Strict):
     rumours: list[dict] = []
     factors: dict[str, list] = {}
 
+    @field_validator("name")
+    @classmethod
+    def _one_directory(cls, name: str) -> str:
+        """The experiment's directory under --out: one portable name, so output stays inside it."""
+        problem = dir_name_problem(name) or ("contains '..'" if ".." in name else None)
+        if problem:
+            raise ValueError(f"{_shown(name)} {problem}; it names the experiment's directory under --out")
+        return name
+
     def __init__(self, **data: Any) -> None:
         try:
             super().__init__(**data)
@@ -416,8 +500,18 @@ class ExperimentConfig(_Strict):
                 _check_days(sched, self.days, f"measurement.{section}.{name}")
         for probe in self.measurement.attitude_probes:
             _check_days(probe.schedule, self.days, f"measurement.attitude_probes[{probe.id}].schedule")
+        # Both are keyed by name or id in the run, so a repeated one would silently replace another.
+        repeated = _repeated([p.id for p in self.measurement.attitude_probes])
+        if repeated:
+            raise ValueError(f"measurement.attitude_probes: id(s) {repeated} given more than once")
+        repeated = _repeated([r.name for r in self.resources])
+        if repeated:
+            raise ValueError(f"resources: name(s) {repeated} given more than once")
         if not self.seeds:
             raise ValueError("seeds must not be empty")
+        problem = seeds_problem(self.seeds)
+        if problem:
+            raise ValueError(f"seeds: {problem}")
         if self.instrument_model not in self.models:
             raise ValueError(f"instrument_model: unknown model profile {self.instrument_model!r}")
         for i, s in enumerate(self.population.mix):
@@ -466,6 +560,30 @@ def _format_errors(e: ValidationError) -> str:
     return "; ".join(parts)
 
 
+def models_config(raw: Any, path: str | Path) -> tuple[ExperimentConfig, str | None]:
+    """The config saved with a finished run (`path`, parsed as `raw`), for reading the run with
+    its own model profiles (the audit), and None; or, if it no longer passes the current checks
+    (it may predate them), a config holding only its validated `models` and `instrument_model`,
+    with a note that says why. Broken models or instrument_model are still a ConfigError."""
+    try:
+        return ExperimentConfig.model_validate(raw), None
+    except ConfigError as e:
+        reason = str(e)
+    if not isinstance(raw, dict) or not isinstance(raw.get("models"), dict) or not raw["models"]:
+        raise ConfigError("models: needs a mapping of model profiles")
+    profiles = {}
+    for name, spec in raw["models"].items():
+        try:
+            profiles[str(name)] = ModelProfile.model_validate(spec)
+        except ValidationError as e:
+            raise ConfigError("; ".join(f"models.{name}.{part}" for part in _format_errors(e).split("; "))) from e
+    instrument = raw.get("instrument_model")
+    if instrument not in profiles:
+        raise ConfigError(f"instrument_model: unknown model profile {instrument!r}")
+    note = f"note: {path} no longer validates ({_display(reason, 300)}); audit uses only its model profiles"
+    return ExperimentConfig.model_construct(models=profiles, instrument_model=instrument), note
+
+
 def load_config(path: str | Path) -> ExperimentConfig:
     path = Path(path)
     try:
@@ -489,9 +607,20 @@ _SEGMENT = re.compile(r"^([A-Za-z_]\w*)(?:\[(\*|\d+)\])?$")
 
 @dataclass
 class Condition:
+    """One combination of factor values. `name` is its directory name (`key=value,...`, with
+    values shortened where needed); `label` is the same built from the full values (`str(value)`,
+    with a set's members sorted), the name before values were shortened, which `--condition` also
+    accepts. `shortened` maps each shortened `key=<digest>` part of `name` to its full `key=value`
+    part."""
+
     name: str
     config: ExperimentConfig
     factor_values: dict[str, Any]
+    label: str = ""
+    shortened: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.label = self.label or self.name
 
 
 def _parse_path(path: str) -> list[tuple[str, str | None]]:
@@ -549,8 +678,201 @@ def _set_path(data: Any, segs: list[tuple[str, str | None]], value: Any, path: s
             _set_path(seq[i], segs[1:], value, path)
 
 
+MAX_VALUE_BYTES = 64  # UTF-8 bytes of str(value) itself (not of `key=value`) above which a value is shortened
+MIN_DIGEST, DIGEST_STEP = 8, 4  # hex digits of a shortened value: 8, more only to tell two apart
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _order(x: Any) -> tuple[str, str]:
+    """Sort key for members of a set or keys of a mixed mapping: (type name, canonical JSON)."""
+    return type(x).__name__, _json(_canonical(x))
+
+
+_TAG = "\ud800"  # starts every tag key: a lone surrogate, which no accepted user value holds
+
+
+def _canonical(value: Any) -> Any:
+    """`value` as plain JSON data that does not depend on order or on PYTHONHASHSEED.
+
+    Mappings with text keys stay JSON objects (their keys are sorted when written). Anything JSON
+    would conflate or could not order is tagged: a mapping with other keys becomes
+    `{TAG + "mapping": [[key, value], ...]}`, a set `{TAG + "set": [...]}`, both sorted by
+    `_order`; any other non-JSON value `{TAG + type name: str(value)}`. TAG is a lone surrogate,
+    which user values may not contain (`_lone_surrogate`), so no user mapping looks like a tag.
+    """
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_canonical(v) for v in value]
+    if isinstance(value, dict):
+        if all(isinstance(k, str) for k in value):
+            return {k: _canonical(v) for k, v in value.items()}
+        return {f"{_TAG}mapping": [[_canonical(k), _canonical(value[k])] for k in sorted(value, key=_order)]}
+    if isinstance(value, (set, frozenset)):
+        return {f"{_TAG}set": [_canonical(v) for v in sorted(value, key=_order)]}
+    return {f"{_TAG}{type(value).__name__}": str(value)}
+
+
+def _lone_surrogate(value: Any) -> str | None:
+    """The first lone surrogate in `value` (texts, mapping keys, set members, and the text of
+    any other value), or None."""
+    if isinstance(value, dict):
+        items: Any = [x for kv in value.items() for x in kv]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+    else:
+        text = value if isinstance(value, str) else str(value)
+        return next((c for c in text if "\ud800" <= c <= "\udfff"), None)
+    return next((found for x in items if (found := _lone_surrogate(x)) is not None), None)
+
+
+def _digest(value: Any, where: str) -> str:
+    """SHA-256 (hex) of `value` as canonical JSON (`_canonical`; sorted keys, no spaces, UTF-8,
+    the tags' lone surrogates written as `surrogatepass` does). A lone surrogate in the value
+    itself cannot be written as UTF-8 (a name, the logs) and is a ConfigError."""
+    found = _lone_surrogate(value)
+    if found is not None:
+        raise ConfigError(f"{where}: value {_shown(str(value))} contains a lone surrogate "
+                          f"({found!r}), which cannot be written as UTF-8")
+    return hashlib.sha256(_json(_canonical(value)).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _sorted_repr(value: Any) -> str:
+    """repr(value) with every set's members in `_order`, so it does not follow PYTHONHASHSEED."""
+    if isinstance(value, (set, frozenset)):
+        inner = ", ".join(_sorted_repr(v) for v in sorted(value, key=_order))
+        if isinstance(value, frozenset):
+            return f"frozenset({{{inner}}})" if value else "frozenset()"
+        return f"{{{inner}}}" if value else "set()"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_sorted_repr(k)}: {_sorted_repr(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_sorted_repr(v) for v in value) + "]"
+    if isinstance(value, tuple):
+        return "(" + ", ".join(_sorted_repr(v) for v in value) + ("," if len(value) == 1 else "") + ")"
+    return repr(value)
+
+
+def _full_text(value: Any) -> str:
+    """How a value reads in a condition's full-value name: `str(value)`, with sets sorted."""
+    return _sorted_repr(value) if _has_set(value) else str(value)
+
+
+def _has_set(value: Any) -> bool:
+    """Whether `value` holds a set anywhere (keys included): only a set makes `str()` depend on
+    PYTHONHASHSEED (its order), so only such a value is never kept as text."""
+    if isinstance(value, (set, frozenset)):
+        return True
+    if isinstance(value, dict):
+        return any(_has_set(k) or _has_set(v) for k, v in value.items())
+    return isinstance(value, (list, tuple)) and any(_has_set(v) for v in value)
+
+
+def _value_texts(path: str, key: str, values: list) -> list[str]:
+    """How each value of one factor (field `key`) appears in condition names.
+
+    `str(value)` when the value holds no set (`_has_set`), `key=str(value)` is a portable
+    directory name (dir_name_problem) and `str(value)` itself is at most MAX_VALUE_BYTES bytes
+    of UTF-8: such names are as they were before values were shortened. Any other value (one
+    holding a set, or whose text is unsafe or long, as any non-empty mapping's is, with its ':')
+    is shortened to the first 8 hex digits of its digest, or more where 8 would give two
+    different values (or a kept value) the same text: different values never share one.
+    """
+    texts: list[str | None] = []
+    for v in values:
+        text = str(v)
+        # (a lone surrogate is not printable, so it fails dir_name_problem before the encode)
+        safe = (not _has_set(v) and dir_name_problem(f"{key}={text}") is None
+                and len(text.encode()) <= MAX_VALUE_BYTES)
+        texts.append(text if safe else None)
+    kept = {_folded(t) for t in texts if t is not None}  # as macOS and Windows compare names
+    where = f"factors.{path}"
+    digests = {_digest(v, where) for v, t in zip(values, texts) if t is None}
+    out = []
+    for v, text in zip(values, texts):
+        if text is None:
+            full, n = _digest(v, where), MIN_DIGEST
+            while n < len(full) and (full[:n] in kept
+                                     or any(d != full and d[:n] == full[:n] for d in digests)):
+                n += DIGEST_STEP
+            text = full[:n]
+        out.append(text)
+    return out
+
+
+def _folded(name: str) -> str:
+    """`name` for canonical caseless matching (Unicode D145: NFD, full case folding, NFD), the
+    strictest of the ways macOS and Windows compare names: two names equal here may be stored as
+    one directory (Straße and STRASSE, é and e + U+0301)."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+
+def _clipped(text: str, most: int = 160) -> str:
+    return text if len(text) <= most else f"{text[:most]}... ({len(text)} characters)"
+
+
+def _check_names(named: list[tuple[str, dict[str, Any]]]) -> None:
+    """Every condition is its own directory: no name twice (letter case and Unicode
+    normalization aside, see `_folded`), none too long. `named` holds each condition's name and
+    factor values (keyed as the config gives the factors), which the errors show."""
+    seen: dict[str, tuple[str, dict[str, Any]]] = {}
+    for name, values in named:
+        other, other_values = seen.setdefault(_folded(name), (name, values))
+        if other_values is values:
+            continue
+        both = f"{_clipped(repr(other_values))} and {_clipped(repr(values))}"
+        if other == name:
+            raise ConfigError(
+                f"factors: condition name {name!r} is given twice, by factor values {both} (each condition "
+                "is one directory): a factor repeats a value, two values print alike, or a value with ',' "
+                "or '=' reads as part of another factor's; remove the repeat or change one of the values")
+        raise ConfigError(
+            f"factors: condition names {other!r} and {name!r}, from factor values {both}, differ only in "
+            "letter case or Unicode normalization, so macOS and Windows may write them to one directory; "
+            "rename or change one of the values")
+    for name, _ in named:
+        if len(name.encode()) > MAX_NAME_BYTES:
+            raise ConfigError(f"factors: condition name {_shown(name)} is longer than {MAX_NAME_BYTES} bytes, "
+                              "too long for a directory name; use fewer factors or shorter values")
+
+
+def _check_labels(named: list[tuple[str, str, dict[str, Any]]]) -> None:
+    """No condition's full-value name (label) may be another condition's directory name or
+    another condition's label, or `--condition` could not select them by that name. `named`
+    holds each condition's name, label and factor values."""
+    by_name = {name: values for name, _, values in named}
+    for name, label, values in named:
+        other = by_name.get(label)
+        if label != name and other is not None:
+            raise ConfigError(
+                f"factors: the full-value name of one condition, {label!r}, is the directory name of another, "
+                f"by factor values {_clipped(repr(values))} and {_clipped(repr(other))}, so --condition could "
+                "not tell them apart: a value with ',' or '=' reads as part of another factor's, or a "
+                "shortened value prints like another value; change one of the values")
+    by_label: dict[str, dict[str, Any]] = {}
+    for _, label, values in named:
+        other = by_label.setdefault(label, values)
+        if other is not values:
+            raise ConfigError(
+                f"factors: two conditions share the full-value name {label!r}, by factor values "
+                f"{_clipped(repr(other))} and {_clipped(repr(values))}, so --condition could not tell them "
+                "apart: a value with ',' or '=' reads as part of another factor's, or a shortened value "
+                "prints like another value; change one of the values")
+
+
 def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
-    """Full-factorial product of ``cfg.factors``; one default condition if none."""
+    """Full-factorial product of ``cfg.factors``; one default condition if none.
+
+    A condition is named `key=value` for each factor, joined by commas, where `key` is the last
+    field of the factor's path. Short values that hold no set and whose `key=value` is a portable
+    directory name are written as `str(value)`; values holding a set, and unsafe or long ones,
+    are shortened
+    (`_value_texts`). The full values are in `Condition.factor_values`, and `Condition.label` is the
+    name built from them.
+    """
     if not cfg.factors:
         return [Condition("default", cfg, {})]
     paths: dict[str, list] = {}
@@ -567,12 +889,65 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
         paths[path], given[path], parsed[path] = vals, key, segs
     base = cfg.model_dump(mode="python")
     base["factors"] = {}
+    keys = {p: parsed[p][-1][0] for p in paths}
+    parts = [list(zip((f"{keys[p]}={t}" for t in _value_texts(given[p], keys[p], vals)),
+                      (f"{keys[p]}={_full_text(v)}" for v in vals)))
+             for p, vals in paths.items()]  # (directory part, readable part) per value
+    combos = list(zip(itertools.product(*paths.values()), itertools.product(*parts)))
+    checked = [(",".join(d for d, _ in named), ",".join(r for _, r in named),
+                {given[p]: v for p, v in zip(paths, combo)}) for combo, named in combos]
+    _check_names([(name, values) for name, _, values in checked])
+    _check_labels(checked)
     conditions = []
-    for combo in itertools.product(*paths.values()):
+    for combo, named in combos:
         data = copy.deepcopy(base)
         values = dict(zip(paths, combo))
         for path, value in values.items():
             _set_path(data, parsed[path], value, path)
-        name = ",".join(f"{parsed[p][-1][0]}={v}" for p, v in values.items())
-        conditions.append(Condition(name, ExperimentConfig.model_validate(data), values))
+        conditions.append(Condition(",".join(d for d, _ in named), ExperimentConfig.model_validate(data), values,
+                                    label=",".join(r for _, r in named),
+                                    shortened={d: r for d, r in named if d != r}))
     return conditions
+
+
+def _display(text: str, most: int = 60) -> str:
+    """`text` on one line for a message: control and invisible characters escaped, clipped."""
+    shown = "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+    return shown if len(shown) <= most else f"{shown[:most]}... ({len(shown)} characters)"
+
+
+def shortened_lines(conditions: list[Condition]) -> list[str]:
+    """`<directory part> -> <full key=value>` for each shortened factor value, in order."""
+    seen: dict[str, str] = {}
+    for c in conditions:
+        for d, r in c.shortened.items():
+            seen.setdefault(d, r)
+    return [f"{d} -> {_display(r)}" for d, r in seen.items()]
+
+
+def select_conditions(conditions: list[Condition], names: list[str] | None) -> list[Condition]:
+    """The conditions named in `names` (all if None), in expansion order. A name is a directory
+    name or, for conditions with shortened values, the readable `label` built from the full
+    values (the name before shortening). Unknown names, and names that are one condition's
+    directory name and another's label (or two labels), are a ConfigError; expand_conditions
+    already refuses configs where that could happen, so this is a guard."""
+    if names is None:
+        return conditions
+    by_name = {c.name: c for c in conditions}
+    chosen: set[str] = set()
+    unknown = []
+    for asked in names:
+        matches = [c.name for c in conditions if asked in (c.name, c.label)]
+        if len(matches) > 1:
+            raise ConfigError(f"conditions: {_display(asked)!r} matches more than one condition ({matches}); "
+                              "give its directory name")
+        if matches:
+            chosen.add(matches[0])
+        else:
+            unknown.append(asked)
+    if unknown:
+        mapping = shortened_lines(conditions)
+        raise ConfigError(f"conditions: unknown condition(s) {unknown} (give a directory name, or the full value, "
+                          f"which validate prints for each shortened one); known: {list(by_name)}"
+                          + (f"; shortened: {', '.join(mapping)}" if mapping else ""))
+    return [c for c in conditions if c.name in chosen]

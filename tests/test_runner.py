@@ -1262,3 +1262,17 @@ def test_run_end_ignores_trailing_whitespace(tmp_path, trail):
     assert run_end(tmp_path) == end
     (tmp_path / "events.jsonl").write_text(json.dumps(end) + trail, newline="")  # one line only
     assert run_end(tmp_path) == end
+
+
+@pytest.mark.parametrize("call", ["run_experiment", "estimate_calls"])
+@pytest.mark.parametrize("seeds, why", [([1, 1], r"seed\(s\) \[1\] given more than once"),
+                                        ([-1], r"seed -1 is outside 0\.\.")])
+def test_api_seeds_are_checked_like_the_configs(tmp_path, smoke_dict, call, seeds, why):
+    # `seeds=` replaces the config's seeds without validating them: a repeat ran (and counted) twice.
+    cfg = ExperimentConfig.model_validate(smoke_dict)
+    with pytest.raises(ConfigError, match=rf"^seeds: {why}"):
+        if call == "run_experiment":
+            run_experiment(cfg, tmp_path / "runs", seeds=seeds)
+        else:
+            estimate_calls(cfg, out_dir=tmp_path / "runs", seeds=seeds)
+    assert not (tmp_path / "runs").exists()

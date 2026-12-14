@@ -87,15 +87,15 @@ and `run` exits with code 1.
 
 | Command | What it does |
 |---|---|
-| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. Before any run starts, it builds the client of every model profile the selected runs use, which are those of `population.mix` and `instrument_model`. Other profiles are never built by a run. If this finds a missing provider SDK, an `api_key_env` variable that is unset or empty, or any other error from a client's constructor, `run` prints `error: <message naming the profile or the SDK>` on stderr and exits with code 2, and no run directory is created or changed. A run that fails later (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
+| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones; `--condition` takes a condition's directory name or, for one with [shortened values](#experiment-config-reference), the name built from its full values). `--seed` replaces the config's seeds; a seed given twice is refused (exit 2), not merged, since both runs would write one directory. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. Before any run starts, it builds the client of every model profile the selected runs use, which are those of `population.mix` and `instrument_model`. Other profiles are never built by a run. If this finds a missing provider SDK, an `api_key_env` variable that is unset or empty, or any other error from a client's constructor, `run` prints `error: <message naming the profile or the SDK>` on stderr and exits with code 2, and no run directory is created or changed. A run that fails later (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). If the `instrument_model` client cannot be built (a missing SDK, an `api_key_env` variable that is unset or empty, or any other error from its constructor), it prints `error:` and exits with code 2, before writing anything. |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
-| `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N] [--allow-incomplete]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. A run that stopped cleanly on its budget (`run_end` reason `budget_exhausted`) is audited, with a warning on stderr that it covers fewer days than planned. Any other run that did not finish is refused with `error:` and exit code 2 before any LLM call, since its logs are partial: the last line of `events.jsonl` is a `run_end` with reason `error` (or another reason that is not `completed`), or it is not a `run_end` at all (the run was killed or is still going, or that line is cut short). `--allow-incomplete` audits such a run anyway, with a warning on stderr. If the client of `PROFILE` cannot be built, it prints `error:` naming the profile or the SDK and exits with code 2, leaving `audit/` as it was. |
+| `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N] [--allow-incomplete]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. A run that stopped cleanly on its budget (`run_end` reason `budget_exhausted`) is audited, with a warning on stderr that it covers fewer days than planned. Any other run that did not finish is refused with `error:` and exit code 2 before any LLM call, since its logs are partial: the last line of `events.jsonl` is a `run_end` with reason `error` (or another reason that is not `completed`), or it is not a `run_end` at all (the run was killed or is still going, or that line is cut short). `--allow-incomplete` audits such a run anyway, with a warning on stderr. If the client of `PROFILE` cannot be built, it prints `error:` naming the profile or the SDK and exits with code 2, leaving `audit/` as it was. A run whose saved config no longer passes today's checks (it may predate them, for example a repeated seed or a `name` with `:`) is still audited: a note on stderr says why, and only its `models` and `instrument_model` are used. |
 | `llm-island viz RUN_DIR [--out PATH]` | Writes one self-contained, offline HTML file (default `RUN_DIR/viz.html`) that replays the run on a three.js voxel island, and prints its path. A directory without `events.jsonl` gives `error:` and exit code 2. |
 | `llm-island chaos run --tier fast\|deep (--n N \| --budget-minutes M) [--seed N] [--workers N] [--scenario-timeout S] [--out chaos-out]` | Runs generated chaos scenarios `seed`, `seed + 1`, ... through the real runner and checks every invariant; failures are shrunk and written to `OUT/failures/`. With more than one worker, a scenario that takes longer than `--scenario-timeout` seconds (default 300) is stopped and reported as a harness error of its seed; when a worker process dies, the scenarios it took with it run again one at a time, and only one whose worker dies again is a harness error. The batch goes on either way. With `--workers 1` scenarios run in-process with no time limit, and `--scenario-timeout` is refused. `--budget-minutes` may be at most 10080 (one week) and `--scenario-timeout` at most 86400 (one day): a longer budget would keep a batch running practically forever, and the per-scenario watchdog overflows on longer limits. Prints a report and exits with code 1 unless the batch is ok. See [Testing](#testing). |
 | `llm-island chaos replay PATH...` | Replays failure or regression files (a directory means its `*.json`); exits with code 1 if any still fails. |
 | `llm-island chaos promote FAILURES_DIR [--corpus DIR]` | Copies fixed failure files into the regression corpus (default `tests/chaos/regressions/`); refuses, with exit code 1, while any still fails or when the corpus replay would outgrow its share of the fast tier's budget. |
-| `llm-island validate CONFIG` | Checks the config (schema, instruments, venues, factors, explicit members and leaders, resource scopes, rumours, and every shock dry-applied to the town's structure) without any LLM call, and prints the conditions. `run` makes the same checks first. |
+| `llm-island validate CONFIG` | Checks the config (schema, instruments, venues, factors, explicit members and leaders, resource scopes, rumours, and every shock dry-applied to the town's structure) without any LLM call, and prints the conditions, then a `directory part -> full value` line for each shortened factor value. `run` makes the same checks first. |
 
 An invalid config prints `error: <message naming the field>` on stderr and exits with code 2.
 
@@ -126,15 +126,17 @@ model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unk
 explicit schedule day after `days`, `ticks_per_day` or `tick_minutes` below 1, `start_hour` outside
 `0..23`, `max_participants` below 2, an unknown shock type or instrument, an unknown factor path, an
 empty factor value list, two factors that set the same path (`logic` and `population.mix[*].logic`) or a
-`[*]` factor over an empty list; the message names the field. (The free-form entries of
-`population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before any
-LLM call, every shock is also dry-applied (in firing order) to the run's structure,
-built from `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys,
-malformed custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
+`[*]` factor over an empty list, factors that give two conditions one name (see Condition names), a seed
+given twice or outside `0..2**64-1` (also `persona_seed`), a resource name or attitude-probe `id` given
+twice, or a `name` that is not a portable directory name; the message names the field. (The free-form
+entries of `population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before
+any LLM call, every shock is also dry-applied (in firing order) to the run's structure, built from
+`persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys, malformed
+custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
 
 ```yaml
-name: scarcity_demo              # output directory name
-seeds: [1, 2, 3]                 # one run per seed per condition
+name: scarcity_demo              # output directory name (<out>/<name>); see Directory names below
+seeds: [1, 2, 3]                 # one run per seed per condition; each once, in 0..2**64-1
 days: 10
 ticks_per_day: 8                 # default 8
 start_hour: 7                    # default 7
@@ -152,7 +154,7 @@ instrument_model: instruments    # profile for personas, tone rating, narration,
 
 population:
   size: 20
-  persona_seed: 0                # drives personas, structure, initial graph, slice assignment
+  persona_seed: 0                # drives personas, structure, initial graph, slice assignment; 0..2**64-1
   persona_cache: personas/demo.json   # optional; default <out>/<name>/personas.json
   mix:                           # fractions must sum to 1
     - {fraction: 0.5, model: agents, logic: esa}      # logic: minimal | rational | esa
@@ -183,6 +185,7 @@ structure:
 resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
   - {name: club_fund, scope: group, scope_id: g00, quantity: 100}   # scope: household|workplace|group|town
+  # names are unique, whatever the scope (a run keys resources by name);
   # quantity and regen_per_day are finite and >= 0; capacity (optional) is finite, > 0 and >= quantity;
   # a shock that sets the stock above capacity (or capacity below the stock) leaves the stock at capacity;
   # a clamped resource_scarcity shock logs the applied `quantity` and the `requested_quantity`
@@ -195,6 +198,7 @@ measurement:
   group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: pre_post, sociometric: pre_post}
   attitude_probes:
     - {id: fairness, question: "How fair is the current arrangement?", scale: [1, 7], schedule: daily}
+    # ids are unique (a run keys probes by id)
   sociometric_k: 5               # most familiar others rated, besides fellow group members
   sociometric_max_targets: 10
 
@@ -214,8 +218,36 @@ Notes:
 - **Schedules** (instruments and probes): `daily` (last tick of each day), `twice_daily` (mid-day
   tick and last tick), `pre_post` (last tick of the day before the first shock, if any, and of the
   last day), or an explicit list of days (last tick of each listed day).
-- **Condition names** are `key=value` joined by commas (`logic=esa`); with no `factors` the single
-  condition is `default`.
+- **Condition names** are `key=value` joined by commas (`logic=esa`), `key` being the last field of the
+  factor's path; with no `factors` the single condition is `default`. Each condition is one directory,
+  so two conditions with the same name are a `ConfigError` that shows both conditions' factor values: a
+  factor that repeats a value (`days: [2, 2]`), values that print alike (`2` and `"2"`), or a value with
+  `,` or `=` that reads as part of another factor's. So are names that differ only in letter case or
+  Unicode normalization (compared by canonical caseless matching, so `Straße`/`STRASSE` and a
+  precomposed `é`/`e` + U+0301 count as equal: macOS or Windows may store such names as one directory).
+- **Shortened values.** A value is written as `str(value)`, as before, when it holds no set (sets have
+  no fixed order to print in; numbers, texts and lists or mappings of them such as `[1, 2]` or `{}` are
+  fine), `key=value` is a portable directory name (see Directory names) and the value itself takes at
+  most 64 bytes of UTF-8. Every other value is shortened to the first 8 hex digits of the SHA-256 of the
+  value as canonical JSON (sorted keys, no spaces; sets and mappings with non-text keys sorted), as in
+  `model=79721fc1`, with more digits only where 8 would give two different values the same text. So
+  names change, compared with earlier versions, only for: values holding a set; values whose text has
+  `/`, `\`, any of `<>:"|?*` (an Ollama model such as `llama3.1:8b`, or any non-empty mapping:
+  `conversation={'max_turns': 2}` becomes `conversation=1471eaaf`), a control or invisible character, or
+  a trailing dot or space; and values longer than 64 bytes (a custom shock's text). Runs made earlier
+  keep their directories. `llm-island validate` (and `run --dry-run`, on stderr) prints a `directory
+  part -> key=full value` line, clipped, for each shortened value, the error for an unknown
+  `--condition` lists them, and `--condition` takes either the directory name or the name built from the
+  full values, with a set's members printed sorted (`--condition model=llama3.1:8b`), so existing
+  scripts keep working; a config where one condition's full-value name is another's directory name or
+  full-value name (a value with `,` or `=` that reads as part of another factor's) is a `ConfigError`,
+  so every condition can be selected both ways. The full values are logged in `run_start.factor_values`.
+  A condition name longer than 255 bytes (many factors with long values) is a `ConfigError`.
+- **Directory names.** A run is written to `<out>/<name>/<condition>/seed_<n>`, so `name` must be one
+  directory name that works on Linux, macOS and Windows alike, or it is a `ConfigError`: not empty, no
+  `/` or `\`, no `..`, none of `<>:"|?*` or control characters, no trailing dot or space, not a Windows
+  device name (`CON`, `NUL`, `CONIN$`, `COM0`-`COM9`, `LPT¹`, ..., with or without an extension) and at
+  most 255 bytes of UTF-8. This keeps every run inside `--out`.
 - **Planted agents**: personas are numbered by order, so `population.personas[0]` is `a00` unless it
   sets `id` (an `id` that repeats another agent's id is a ConfigError). Reference
   them by those ids in `structure.groups[*].members` / `leader` and in shock `params` / `targets`.

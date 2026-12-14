@@ -5,8 +5,11 @@ import pytest
 from llm_island.config import (
     ConfigError,
     ExperimentConfig,
+    dir_name_problem,
     expand_conditions,
     load_config,
+    select_conditions,
+    shortened_lines,
 )
 
 
@@ -307,3 +310,442 @@ def test_non_finite_number_in_yaml_is_config_error(smoke_path, tmp_path):
     (tmp_path / "c.yaml").write_text(text)
     with pytest.raises(ConfigError, match=r"rumours\[0\]\.about: expected a finite number"):
         load_config(tmp_path / "c.yaml")
+
+
+# --- names and duplicates that become directories or keys -----------------------------------
+
+
+@pytest.mark.parametrize("seeds, shown", [([1, 1], "[1]"), ([3, 1, 2, 1, 3], "[1, 3]")])
+def test_duplicate_seeds_are_config_errors(smoke_dict, seeds, shown):
+    smoke_dict["seeds"] = seeds  # each would write (and pay for) the same seed_<n> directory twice
+    with pytest.raises(ConfigError, match=rf"^seeds: seed\(s\) {re.escape(shown)} given more than once"):
+        build(smoke_dict)
+
+
+def test_duplicate_seeds_set_by_a_factor_are_config_errors(smoke_dict):
+    smoke_dict["factors"] = {"seeds": [[1, 2], [4, 4]]}
+    with pytest.raises(ConfigError, match=r"seeds: seed\(s\) \[4\] given more than once"):
+        expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("seed", [-1, 2**64])
+def test_seed_outside_range_is_config_error(smoke_dict, seed):
+    # numpy refuses a negative seed mid-run; a huge one makes seed_<n> longer than a file name may be
+    smoke_dict["seeds"] = [1, seed]
+    with pytest.raises(ConfigError, match=rf"^seeds: seed {seed} is outside 0\.\.{2**64 - 1}"):
+        build(smoke_dict)
+
+
+def test_seed_range_bounds_are_valid(smoke_dict):
+    smoke_dict["seeds"] = [0, 2**64 - 1]
+    assert build(smoke_dict).seeds == [0, 2**64 - 1]
+
+
+def test_duplicate_resource_names_are_config_errors(smoke_dict):
+    # The run keys resources by name, so the second would silently replace the first.
+    smoke_dict["resources"] = [
+        {"name": "food", "scope": "town", "quantity": 100},
+        {"name": "water", "scope": "town", "quantity": 10},
+        {"name": "food", "scope": "group", "scope_id": "g00", "quantity": 5},
+    ]
+    with pytest.raises(ConfigError, match=r"^resources: name\(s\) \['food'\] given more than once"):
+        build(smoke_dict)
+
+
+def test_duplicate_attitude_probe_ids_are_config_errors(smoke_dict):
+    # Probes are keyed by id, so the first question would never be asked.
+    probe = {"scale": [1, 7], "schedule": "daily"}
+    smoke_dict["measurement"]["attitude_probes"] = [
+        {"id": "trust", "question": "Do you trust your neighbours?", **probe},
+        {"id": "trust", "question": "Do you trust the council?", **probe},
+    ]
+    with pytest.raises(ConfigError,
+                       match=r"^measurement\.attitude_probes: id\(s\) \['trust'\] given more than once"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("name, why", [
+    ("../escape", "path separator"),
+    ("runs/demo", "path separator"),
+    ("runs\\demo", "path separator"),
+    ("/abs", "path separator"),
+    ("..", r"'\.\.'"),
+    ("a..b", r"'\.\.'"),
+    (".", r"'\.'"),
+    ("", "empty"),
+    ("C:demo", "not allowed in Windows file names"),
+    ("what?", "not allowed in Windows file names"),
+    ("tab\there", "control"),
+    ("nul\x00here", "control"),
+    ("trailing.", "end with a dot or a space"),
+    ("padded ", "end with a dot or a space"),
+    ("con", "reserved"),
+    ("LPT1.log", "reserved"),
+    ("x" * 256, "longer than 255 bytes"),
+    ("ö" * 128, "longer than 255 bytes"),
+], ids=lambda v: v[:12] if isinstance(v, str) and len(v) > 12 else None)
+def test_unsafe_experiment_name_is_config_error(smoke_dict, name, why):
+    # `name` is the experiment's directory under --out: it must be one portable directory name.
+    smoke_dict["name"] = name
+    with pytest.raises(ConfigError, match=rf"^name: .*{why}"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("name", ["smoke_mock", "my experiment", "kök 2", "v1.2", "x" * 255, "ö" * 127,
+                                  "console", "a=b,c", " leading space"],
+                         ids=lambda v: v[:12])
+def test_safe_experiment_names_stay_valid(smoke_dict, name):
+    smoke_dict["name"] = name
+    assert build(smoke_dict).name == name
+
+
+FREE = "shocks[0].params.quantity"  # free-form until the shocks are dry-applied: any value expands
+NORMS = "structure.groups[0].norms"  # a free-text field
+
+
+@pytest.mark.parametrize("factors, name, values", [
+    ({"days": [2, 2]}, "days=2", "{'days': 2} and {'days': 2}"),
+    ({"logic": ["minimal", "esa", "minimal"]}, "logic=minimal",
+     "{'logic': 'minimal'} and {'logic': 'minimal'}"),
+    ({"days": [2, "2"]}, "days=2", "{'days': 2} and {'days': '2'}"),  # different values that print alike
+    ({FREE: [{"a": 1, "b": 2}, {"b": 2, "a": 1}]}, None,  # equal mappings, shortened alike
+     "{'shocks[0].params.quantity': {'a': 1, 'b': 2}} and {'shocks[0].params.quantity': {'b': 2, 'a': 1}}"),
+    # A ',' or '=' in a value reads as part of another factor's: both are quantity=1,resource=2,resource=3
+    ({FREE: ["1,resource=2", "1"], "shocks[0].params.resource": ["3", "2,resource=3"]},
+     "quantity=1,resource=2,resource=3",
+     ("{'shocks[0].params.quantity': '1,resource=2', 'shocks[0].params.resource': '3'} and "
+      "{'shocks[0].params.quantity': '1', 'shocks[0].params.resource': '2,resource=3'}")),
+])
+def test_repeated_condition_names_are_config_errors_that_show_the_values(smoke_dict, factors, name, values):
+    # Both conditions would run into one directory, the second overwriting the first.
+    smoke_dict["factors"] = factors
+    shown = re.escape(repr(name)) if name else r"'quantity=[0-9a-f]{8}'"
+    with pytest.raises(ConfigError) as e:
+        expand_conditions(build(smoke_dict))
+    assert re.match(rf"^factors: condition name {shown} is given twice, by factor values ", str(e.value))
+    assert values in str(e.value)
+    assert "a value with ',' or '=' reads as part of another factor's" in str(e.value)
+    assert str(e.value).endswith("remove the repeat or change one of the values")
+
+
+def test_condition_names_differing_only_in_case_are_config_errors(smoke_dict):
+    # macOS and Windows treat them as one directory by default.
+    smoke_dict["factors"] = {FREE: ["Calm", "calm"]}
+    with pytest.raises(ConfigError, match=r"^factors: condition names 'quantity=Calm' and 'quantity=calm', "
+                                          r"from factor values .*'Calm'.*'calm'.*, differ only in letter case.*; "
+                                          r"rename or change one of the values$"):
+        expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("values", [
+    ["minimal", "esa"], [2, 3], ["budget cuts", "kök"], ["x" * 64, ""], [[1, 2], 0.5], ["a..b", " lead"],
+], ids=lambda v: str(v)[:20])
+def test_safe_condition_names_are_unchanged(smoke_dict, values):
+    # Names that already make portable directory names keep exactly the form `key=str(value)`.
+    smoke_dict["factors"] = {FREE: values}
+    assert [c.name for c in expand_conditions(build(smoke_dict))] == [f"quantity={v}" for v in values]
+
+
+@pytest.mark.parametrize("value", [
+    "x" * 65, "meta/llama", "a\\b", "a:b", 'say "hi"', "why?", "tab\there", "dot.", "space ", "ö" * 33,
+    {"max_turns": 2}, [{"type": "custom", "day": 1}],
+], ids=lambda v: str(v)[:12])
+def test_unsafe_factor_values_are_shortened_to_a_digest(smoke_dict, value):
+    smoke_dict["factors"] = {FREE: [value, "plain"]}
+    unsafe, plain = expand_conditions(build(smoke_dict))
+    assert re.fullmatch(r"quantity=[0-9a-f]{8}", unsafe.name), unsafe.name
+    assert plain.name == "quantity=plain"
+    assert unsafe.factor_values == {FREE: value}  # the full value, logged in run_start
+
+
+def test_shortened_names_are_stable_and_come_from_the_whole_value(smoke_dict):
+    smoke_dict["factors"] = {"conversation": [{"max_turns": 2}, {"max_turns": 4}]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    # sha256 of the value as canonical JSON (sorted keys, no spaces), first 8 hex digits
+    assert names == ["conversation=1471eaaf", "conversation=9156c083"]
+
+
+def test_slash_in_a_model_profile_name_does_not_nest_directories(smoke_dict):
+    smoke_dict["models"]["meta/llama"] = {"backend": "mock"}
+    smoke_dict["factors"] = {"model": ["mock", "meta/llama"]}
+    assert [c.name for c in expand_conditions(build(smoke_dict))] == ["model=mock", "model=135e6dc2"]
+
+
+def test_different_unsafe_values_never_share_a_name(smoke_dict):
+    # "a/16989" and "a/112890" share the first 8 hex digits of their digest (ef557233); the
+    # names take as many more digits as it needs to tell them apart. A literal value equal to a
+    # digest is told apart too, and other digests keep their 8 digits.
+    smoke_dict["factors"] = {FREE: ["a/16989", "a/112890", "ef557233", "c/d"]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    assert names[:3] == ["quantity=ef55723307b6", "quantity=ef557233a4d7", "quantity=ef557233"]
+    assert re.fullmatch(r"quantity=[0-9a-f]{8}", names[3])
+
+
+def test_literal_value_equal_to_a_digest_is_told_apart(smoke_dict):
+    smoke_dict["factors"] = {"conversation": [{"max_turns": 2}]}
+    (digest,) = [c.name.split("=")[1] for c in expand_conditions(build(smoke_dict))]
+    smoke_dict["factors"] = {FREE: [{"max_turns": 2}, digest]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    assert names[1] == f"quantity={digest}" and names[0].startswith(f"quantity={digest}") and len(names[0]) > len(names[1])
+
+
+def test_condition_name_longer_than_a_file_name_is_config_error(smoke_dict):
+    long = "y" * 60  # each part stays short enough to keep; four together are too long
+    smoke_dict["factors"] = {NORMS: [long], "structure.groups[0].name": [long],
+                             "structure.workplaces[0].name": [long], "structure.groups[0].kind": [long]}
+    with pytest.raises(ConfigError, match=r"^factors: condition name 'norms=y+.*\(\d+ characters\) is longer "
+                                          r"than 255 bytes"):
+        expand_conditions(build(smoke_dict))
+
+
+def test_literal_value_differing_from_a_digest_only_in_case_is_told_apart(smoke_dict):
+    smoke_dict["factors"] = {FREE: ["a/16989", "EF55723307B6"[:8]]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    assert names == ["quantity=ef55723307b6", "quantity=EF557233"]
+
+
+@pytest.mark.parametrize("seed", [-1, 2**64])
+def test_persona_seed_outside_range_is_config_error(smoke_dict, seed):
+    # A negative one made numpy raise a traceback at validate (the shocks' dry-run builds the town).
+    smoke_dict["population"]["persona_seed"] = seed
+    with pytest.raises(ConfigError, match=rf"^population\.persona_seed: {seed} is outside 0\.\.{2**64 - 1}"):
+        build(smoke_dict)
+
+
+@pytest.mark.parametrize("name", ["COM0", "lpt0", "COM¹", "LPT².txt", "com³", "CONIN$", "conout$.log",
+                                  "Con .txt", "nul.tar.gz", "AUX"])
+def test_every_windows_device_name_is_refused(name):
+    assert dir_name_problem(name) == "is a reserved device name on Windows"
+
+
+@pytest.mark.parametrize("name", ["COM10", "LPT⁴", "CONIN", "console", "auxiliary", "nul_"])
+def test_names_that_only_look_like_device_names_are_kept(name):
+    assert dir_name_problem(name) is None
+
+
+@pytest.mark.parametrize("a, b", [
+    ("caf\u00e9", "cafe\u0301"),  # precomposed e-acute vs e + combining acute: equal once normalized
+    ("Stra\u00dfe", "STRASSE"),  # full case folding: sharp s is ss
+    ("\u0390", "\u0399\u0308\u0301"),  # small vs capital iota with marks: equal only once NFD comes first
+    ("\u03b1\u0345\u0301", "\u03b1\u0301\u0345"),  # marks in either order: equal only if NFD precedes casefold
+])
+def test_condition_names_equal_under_canonical_caseless_matching_are_config_errors(smoke_dict, a, b):
+    # macOS and Windows may store such names as one directory; refuse them rather than guess.
+    smoke_dict["factors"] = {FREE: [a, b]}
+    with pytest.raises(ConfigError, match=r"differ only in letter case or Unicode normalization"):
+        expand_conditions(build(smoke_dict))
+
+
+_NAMES_SCRIPT = """
+import json, sys, yaml
+from llm_island.config import ExperimentConfig, expand_conditions
+d = yaml.safe_load(open(sys.argv[1]))
+d["factors"] = {"shocks[0].params.quantity": [{"x", "y", "z", "w"}, {3: "a", "b": 2, (1, 2): 0}, {"q": {"s", "t", "u"}}]}
+from llm_island.config import shortened_lines
+conds = expand_conditions(ExperimentConfig.model_validate(d))
+print(json.dumps([[c.name, c.label] for c in conds] + shortened_lines(conds)))
+"""
+
+
+def test_shortened_names_do_not_depend_on_the_hash_seed(smoke_path):
+    # Sets and mappings with keys of mixed types have no order of their own: the digest, the
+    # full-value name and the mapping line must not follow iteration order, which changes with
+    # PYTHONHASHSEED.
+    import os
+    import subprocess
+    import sys
+
+    names = set()
+    for seed in ("0", "1", "2"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        out = subprocess.run([sys.executable, "-c", _NAMES_SCRIPT, str(smoke_path)], env=env,
+                             capture_output=True, text=True, check=True).stdout
+        names.add(out)
+    assert len(names) == 1, names
+
+
+def test_mapping_key_order_does_not_change_a_shortened_name(smoke_dict):
+    def name(value):
+        smoke_dict["factors"] = {FREE: [value]}
+        return expand_conditions(build(smoke_dict))[0].name
+
+    assert name({1: "a", "b": 2}) == name({"b": 2, 1: "a"})
+    assert name({"b": 2, "a": 1}) == name({"a": 1, "b": 2})
+
+
+@pytest.mark.parametrize("a, b", [({1: "a"}, {"1": "a"}), ({True: 0}, {1: 0}), ({"s", "t"}, ["s", "t"])],
+                         ids=["int-vs-str-key", "bool-vs-int-key", "set-vs-list"])
+def test_values_json_would_conflate_get_different_names(smoke_dict, a, b):
+    smoke_dict["factors"] = {FREE: [a, b]}
+    first, second = (c.name for c in expand_conditions(build(smoke_dict)))
+    assert first != second
+
+
+@pytest.mark.parametrize("value", ["\ud800", "a\udfffb", {"k": "\ud800"}, ["\udc00"]], ids=repr)
+def test_lone_surrogate_in_a_factor_value_is_config_error(smoke_dict, value):
+    # It cannot be written as UTF-8 (a file name, the logs): refuse it, do not crash.
+    smoke_dict["factors"] = {FREE: [value, "x"]}
+    with pytest.raises(ConfigError, match=r"^factors\.shocks\[0\]\.params\.quantity: .*lone surrogate"):
+        expand_conditions(build(smoke_dict))
+
+
+def _ollama(smoke_dict):
+    smoke_dict["models"]["llama3.1:8b"] = {"backend": "mock"}  # an Ollama-style model name
+    smoke_dict["factors"] = {"model": ["mock", "llama3.1:8b"]}
+    return expand_conditions(build(smoke_dict))
+
+
+def test_a_condition_keeps_its_readable_name_beside_its_directory_name(smoke_dict):
+    conds = _ollama(smoke_dict)
+    assert [(c.name, c.label) for c in conds] == [("model=mock", "model=mock"),
+                                                  ("model=79721fc1", "model=llama3.1:8b")]
+    assert shortened_lines(conds) == ["model=79721fc1 -> model=llama3.1:8b"]
+
+
+@pytest.mark.parametrize("asked", ["model=79721fc1", "model=llama3.1:8b"])
+def test_select_conditions_takes_the_directory_name_or_the_readable_one(smoke_dict, asked):
+    conds = _ollama(smoke_dict)
+    assert [c.name for c in select_conditions(conds, [asked])] == ["model=79721fc1"]
+
+
+def test_unknown_condition_error_lists_the_shortened_values(smoke_dict):
+    conds = _ollama(smoke_dict)
+    with pytest.raises(ConfigError, match=re.escape(
+            "conditions: unknown condition(s) ['model=llama3'] (give a directory name, or the full "
+            "value, which validate prints for each shortened one); known: ['model=mock', "
+            "'model=79721fc1']; shortened: model=79721fc1 -> model=llama3.1:8b")):
+        select_conditions(conds, ["model=llama3"])
+
+
+def test_long_free_text_is_shortened_but_selectable_by_its_full_text(smoke_dict):
+    text = "Members share the harvest equally and settle disputes by a show of hands."  # > 64 bytes
+    smoke_dict["factors"] = {NORMS: [text, "none"]}
+    conds = expand_conditions(build(smoke_dict))
+    assert re.fullmatch(r"norms=[0-9a-f]{8}", conds[0].name) and conds[0].label == f"norms={text}"
+    assert select_conditions(conds, [f"norms={text}"]) == conds[:1]
+    (line,) = shortened_lines(conds)
+    full = f"norms={text}"
+    assert line == f"{conds[0].name} -> {full[:60]}... ({len(full)} characters)"  # clipped
+
+
+def test_shortened_lines_escape_control_characters(smoke_dict):
+    smoke_dict["factors"] = {FREE: ["a\tb"]}
+    (line,) = shortened_lines(expand_conditions(build(smoke_dict)))
+    assert line.endswith(" -> quantity=a\\tb")
+
+
+def test_a_mapping_and_a_text_that_print_alike_are_config_error(smoke_dict):
+    # Both are shortened, to different digests, but both read "quantity={1: 'a'}" in full.
+    smoke_dict["factors"] = {FREE: [{1: "a"}, "{1: 'a'}"]}  # a mapping, and a text that prints alike
+    with pytest.raises(ConfigError, match=r"two conditions share the full-value name \"quantity=\{1: 'a'\}\""):
+        expand_conditions(build(smoke_dict))
+
+
+def test_a_full_value_name_that_is_another_conditions_directory_name_is_config_error(smoke_dict):
+    # "quantity=aaa...,norms=bbb...,norms=z" is the directory name of ("a"*40, "b"*30 + ",norms=z")
+    # and the full-value name of (L, "z"): --condition could never pick the former by that name.
+    long = "a" * 40 + ",norms=" + "b" * 30  # over 64 bytes: shortened
+    smoke_dict["factors"] = {FREE: [long, "a" * 40], NORMS: ["z", "b" * 30 + ",norms=z"]}
+    with pytest.raises(ConfigError) as e:
+        expand_conditions(build(smoke_dict))
+    msg = str(e.value)
+    assert msg.startswith(f"factors: the full-value name of one condition, 'quantity={'a' * 40},norms={'b' * 30},"
+                          "norms=z', is the directory name of another, by factor values ")
+    assert f"{{'{FREE}': '{long}', '{NORMS}': 'z'}}" in msg
+    assert f"{{'{FREE}': '{'a' * 40}', '{NORMS}': '{'b' * 30},norms=z'}}" in msg
+    assert msg.endswith("change one of the values")
+
+
+def test_two_conditions_sharing_a_full_value_name_is_config_error(smoke_dict):
+    # Both (L, "c"*40) and ("a"*40, B) read "quantity=aaa...,norms=bbb...,norms=ccc..." in full,
+    # though their directory names differ: --condition could select neither by that name.
+    long = "a" * 40 + ",norms=" + "b" * 30
+    other = "b" * 30 + ",norms=" + "c" * 40
+    smoke_dict["factors"] = {FREE: [long, "a" * 40], NORMS: ["c" * 40, other]}
+    with pytest.raises(ConfigError) as e:
+        expand_conditions(build(smoke_dict))
+    msg = str(e.value)
+    shared = f"quantity={'a' * 40},norms={'b' * 30},norms={'c' * 40}"
+    assert msg.startswith(f"factors: two conditions share the full-value name {shared!r}, by factor values ")
+    # both conditions' factor values (each clipped at 160 characters)
+    assert f"by factor values {{'{FREE}': '{long}', '{NORMS}': 'ccc" in msg
+    assert f"characters) and {{'{FREE}': '{'a' * 40}', '{NORMS}': '{'b' * 30},norms=ccc" in msg
+    assert msg.endswith("change one of the values")
+
+
+def test_a_set_printed_like_another_value_kept_as_text_is_config_error(smoke_dict):
+    smoke_dict["factors"] = {FREE: [{"x"}, "{'x'}"]}  # the set is shortened, the text is kept
+    with pytest.raises(ConfigError, match=r"full-value name of one condition, \"quantity=\{'x'\}\", is the "
+                                          r"directory name of another"):
+        expand_conditions(build(smoke_dict))
+
+
+def test_select_conditions_still_refuses_a_name_that_fits_two_conditions():
+    # Unreachable from expand_conditions now; select_conditions keeps the check as a guard.
+    from llm_island.config import Condition
+
+    a = Condition("k=1a2b3c4d", None, {}, label="k=x")
+    b = Condition("k=x", None, {})
+    with pytest.raises(ConfigError, match=r"matches more than one condition .*give its directory name"):
+        select_conditions([a, b], ["k=x"])
+
+
+def test_every_condition_with_shortened_values_is_selectable_by_both_names(smoke_dict):
+    smoke_dict["models"]["llama3.1:8b"] = {"backend": "mock"}
+    smoke_dict["factors"] = {"model": ["mock", "llama3.1:8b"], "conversation": [{"max_turns": 2}, {}],
+                             NORMS: ["Members share the harvest equally and settle disputes by a show of hands.",
+                                     "none"]}
+    conds = expand_conditions(build(smoke_dict))
+    assert len(conds) == 8 and sum(c.name != c.label for c in conds) == 7
+    for c in conds:
+        assert select_conditions(conds, [c.name]) == [c]
+        assert select_conditions(conds, [c.label]) == [c]
+
+
+@pytest.mark.parametrize("value, name", [({}, "quantity={}"), ([{}], "quantity=[{}]"), ([[], {}], "quantity=[[], {}]")],
+                         ids=repr)
+def test_values_without_a_set_keep_their_text_when_it_is_safe(smoke_dict, value, name):
+    # Only a set makes str() depend on the hash seed; these names are as they were before shortening.
+    smoke_dict["factors"] = {FREE: [value]}
+    assert [c.name for c in expand_conditions(build(smoke_dict))] == [name]
+
+
+@pytest.mark.parametrize("value", [{"x"}, [{"x"}], {"k": frozenset()}], ids=repr)
+def test_values_holding_a_set_are_always_shortened(smoke_dict, value):
+    smoke_dict["factors"] = {FREE: [value]}
+    (cond,) = expand_conditions(build(smoke_dict))
+    assert re.fullmatch(r"quantity=[0-9a-f]{8}", cond.name)
+
+
+def test_an_empty_mapping_and_its_text_are_one_name(smoke_dict):
+    # {} and "{}" both print as quantity={}: refused at validate, so --condition never picks one.
+    smoke_dict["factors"] = {FREE: [{}, "{}"]}
+    with pytest.raises(ConfigError, match=r"^factors: condition name 'quantity=\{\}' is given twice"):
+        expand_conditions(build(smoke_dict))
+
+
+@pytest.mark.parametrize("value, label", [
+    ({"b", "a", "c"}, "quantity={'a', 'b', 'c'}"),
+    ([frozenset({2, 1}), set()], "quantity=[frozenset({1, 2}), set()]"),
+    ({"k": {"y", "x"}, 1: ("t",)}, "quantity={'k': {'x', 'y'}, 1: ('t',)}"),
+], ids=["set", "frozenset-in-list", "set-in-mapping"])
+def test_a_set_values_full_value_name_is_printed_sorted(smoke_dict, value, label):
+    smoke_dict["factors"] = {FREE: [value]}
+    (cond,) = expand_conditions(build(smoke_dict))
+    assert cond.label == label
+    assert shortened_lines([cond]) == [f"{cond.name} -> {label}"]
+
+
+def test_a_mapping_shaped_like_a_tag_does_not_collide_with_a_set(smoke_dict):
+    # A set is digested as a tagged mapping; a user mapping of that shape (the tag's old spelling,
+    # "<set>") must not share its digest. The tag key now holds a lone surrogate, which user
+    # values cannot (they are refused), so no user value can be shaped like a tag.
+    smoke_dict["factors"] = {FREE: [{"s", "t"}, {"<set>": ["s", "t"]}]}
+    first, second = (c.name for c in expand_conditions(build(smoke_dict)))
+    assert first != second
+
+
+def test_a_mapping_key_with_a_lone_surrogate_is_refused(smoke_dict):
+    smoke_dict["factors"] = {FREE: [{"\ud800set": ["s", "t"]}]}
+    with pytest.raises(ConfigError, match="lone surrogate"):
+        expand_conditions(build(smoke_dict))

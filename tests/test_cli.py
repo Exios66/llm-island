@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -557,3 +558,161 @@ def test_audit_any_client_constructor_error_is_a_setup_error_exit_2(tmp_path, an
     assert r.output.count("\n") == 1 and r.output.startswith("error: ")
     assert "'team_b'" in r.output and "ValueError: bad proxy config" in r.output
     assert old.read_text() == '{"old": true}\n'
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_run_rejects_a_seed_given_twice(tmp_path, extra):
+    # Both runs would write the same seed_1 directory, and --dry-run would count it twice.
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(CONFIGS / "smoke_mock.yaml"), "--out", str(out),
+                                  "--seed", "1", "--seed", "2", "--seed", "1", *extra])
+    assert r.exit_code == 2, r.output
+    assert "--seed" in r.output and "seed(s) [1] given more than once" in r.output
+    assert not out.exists()
+
+
+def test_run_rejects_a_seed_outside_range(tmp_path):
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(CONFIGS / "smoke_mock.yaml"), "--out", str(out),
+                                  "--seed", "-1", "--dry-run"])
+    assert r.exit_code == 2, r.output
+    assert "seed -1 is outside 0.." in r.output
+    assert not out.exists()
+
+
+def test_validate_rejects_repeated_condition_names(tmp_path, smoke_dict):
+    smoke_dict["factors"] = {"days": [2, 2]}
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    for args in (["validate", str(path)], ["run", str(path), "--out", str(tmp_path / "runs"), "--dry-run"]):
+        r = CliRunner().invoke(main, args)
+        assert r.exit_code == 2, r.output
+        assert "factors: condition name 'days=2' is given twice" in r.output
+    assert not (tmp_path / "runs").exists()
+
+
+def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_logged(tmp_path, smoke_dict):
+    # A custom shock's text in a condition name gave a file name too long (OSError mid-run); a
+    # mapping put ':' and quotes in it (invalid on Windows).
+    shock = {"type": "custom", "day": 1, "tick": 0, "params": {"text": "A long notice. " * 20}}
+    smoke_dict.update(days=1, shocks=[], factors={"shocks": [[], [shock]], "conversation": [{"max_turns": 1}]})
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    r = CliRunner().invoke(main, ["validate", str(path)])
+    assert r.exit_code == 0, r.output
+    names = [c.name for c in expand_conditions(load_config(path))]
+    assert r.output.splitlines()[0].endswith(f"2 condition(s): {', '.join(names)}")
+    assert r.output.splitlines()[1:] == [  # each shortened value, clipped
+        f"  {names[0].split(',')[0]} -> conversation={{'max_turns': 1}}",
+        f"  {names[1].split(',')[1]} -> shocks=[{{'day': 1, 'params': {{'text': 'A long notice. A long... (372 characters)"]
+    assert re.fullmatch(r"conversation=[0-9a-f]{8},shocks=\[\]", names[0])  # factors in key order
+    assert re.fullmatch(r"conversation=[0-9a-f]{8},shocks=[0-9a-f]{8}", names[1])
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(out), "--condition", names[1]])
+    assert r.exit_code == 0, r.output
+    run_dir = out / smoke_dict["name"] / names[1] / "seed_1"
+    assert r.output.split() == [str(run_dir)]
+    start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
+    assert start["condition"] == names[1]
+    assert start["factor_values"] == {"shocks": [shock], "conversation": {"max_turns": 1}}
+
+
+def test_validate_rejects_a_negative_persona_seed_without_a_traceback(tmp_path, smoke_dict):
+    smoke_dict["population"]["persona_seed"] = -1
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    r = CliRunner().invoke(main, ["validate", str(path)])
+    assert r.exit_code == 2, r.output
+    assert "population.persona_seed: -1 is outside 0.." in r.output
+
+
+def _ollama_config(tmp_path, smoke_dict):
+    smoke_dict["models"]["llama3.1:8b"] = {"backend": "mock"}  # an Ollama-style model name: ':' is not portable
+    smoke_dict["factors"] = {"model": ["mock", "llama3.1:8b"]}
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    return path
+
+
+def test_validate_prints_each_shortened_value(tmp_path, smoke_dict):
+    r = CliRunner().invoke(main, ["validate", str(_ollama_config(tmp_path, smoke_dict))])
+    assert r.exit_code == 0, r.output
+    assert r.output.splitlines()[1:] == ["  model=79721fc1 -> model=llama3.1:8b"]
+
+
+@pytest.mark.parametrize("asked", ["model=llama3.1:8b", "model=79721fc1"])
+def test_run_condition_takes_the_old_readable_name_or_the_directory_name(tmp_path, smoke_dict, asked):
+    path = _ollama_config(tmp_path, smoke_dict)
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(tmp_path / "runs"), "--dry-run",
+                                  "--condition", asked])
+    assert r.exit_code == 0, r.output
+    assert set(json.loads(r.stdout)) == {"model=79721fc1", "experiment"}
+    assert json.loads(r.stdout)["experiment"]["runs"] == 1
+    assert r.stderr == "  model=79721fc1 -> model=llama3.1:8b\n"  # the JSON on stdout stays parseable
+
+
+def test_run_unknown_condition_lists_the_shortened_values(tmp_path, smoke_dict):
+    path = _ollama_config(tmp_path, smoke_dict)
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(tmp_path / "runs"), "--condition", "llama"])
+    assert r.exit_code == 2
+    assert "shortened: model=79721fc1 -> model=llama3.1:8b" in r.output
+    assert not (tmp_path / "runs").exists()
+
+
+def test_run_by_readable_name_writes_the_shortened_directory(tmp_path, smoke_dict):
+    text = "Members share the harvest equally and settle disputes by a show of hands."  # > 64 bytes
+    smoke_dict.update(days=1, shocks=[], factors={"structure.groups[0].norms": [text, "none"]})
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(out), "--condition", f"norms={text}"])
+    assert r.exit_code == 0, r.output
+    (run_dir,) = [Path(line) for line in r.stdout.split()]
+    assert re.fullmatch(r"norms=[0-9a-f]{8}", run_dir.parent.name) and run_dir.name == "seed_1"
+    start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
+    assert start["factor_values"] == {"structure.groups[0].norms": text}
+
+
+@pytest.mark.parametrize("edit, reason", [
+    (lambda c: c.update(seeds=[1, 1]), "seeds: seed(s) [1] given more than once"),
+    (lambda c: c.update(name="exp:v2"), "name: 'exp:v2' contains ':'"),
+    (lambda c: c.update(resources=[{"name": "food", "scope": "town", "quantity": 1}] * 2),
+     "resources: name(s) ['food'] given more than once"),
+], ids=["seeds", "name", "resources"])
+def test_audit_reads_an_old_run_whose_config_no_longer_validates(tmp_path, edit, reason):
+    # A run finished before the current checks existed must still be auditable: audit needs only
+    # the saved model profiles, so it says why the config fails and goes on with those.
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    edit(resolved)
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert "composite:" in r.stdout
+    (note,) = r.stderr.splitlines()
+    assert note.startswith(f"note: {run_dir / 'config.resolved.yaml'} no longer validates ({reason}")
+    assert note.endswith("); audit uses only its model profiles")
+
+
+@pytest.mark.parametrize("edit, error", [
+    (lambda c: c.update(instrument_model="gone"), "instrument_model: unknown model profile 'gone'"),
+    (lambda c: c["models"]["instruments"].update(backend="nope"), "models.instruments.backend: Input should be"),
+], ids=["instrument_model", "backend"])
+def test_audit_still_refuses_a_saved_config_whose_models_are_broken(tmp_path, edit, error):
+    from llm_island.config import ExperimentConfig
+
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    run_dir = run_single(ExperimentConfig.model_validate(cfg), "default", 1, tmp_path)
+    resolved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    edit(resolved)
+    resolved["seeds"] = [1, 1]  # the full config fails too, so audit falls back, then fails on the models
+    (run_dir / "config.resolved.yaml").write_text(yaml.safe_dump(resolved))
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2
+    assert error in r.output
+    assert not (run_dir / "audit").exists()

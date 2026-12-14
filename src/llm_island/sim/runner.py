@@ -27,7 +27,9 @@ from llm_island.config import (
     ConfigError,
     ExperimentConfig,
     PopulationSlice,
+    check_seeds,
     expand_conditions,
+    select_conditions,
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
 from llm_island.llm.registry import (
@@ -403,6 +405,7 @@ def run_experiment(
     SDK or API key raises before any run directory is touched. A run that fails later is logged
     as such and the experiment goes on; failures are listed in the result's `failed`.
     """
+    check_seeds(seeds)
     conds = _select(cfg, conditions)
     for c in conds:
         validate_run_config(c.config)
@@ -468,15 +471,8 @@ def persona_cache_path(cfg: ExperimentConfig, out_dir: str | Path) -> Path:
 
 
 def _select(cfg: ExperimentConfig, conditions: list[str] | None) -> list[Condition]:
-    """The conditions of `cfg`, or those named in `conditions` (an unknown name is a ConfigError)."""
-    conds = expand_conditions(cfg)
-    if conditions is not None:
-        known = [c.name for c in conds]
-        unknown = [n for n in conditions if n not in known]
-        if unknown:
-            raise ConfigError(f"conditions: unknown condition(s) {unknown}; known: {known}")
-        conds = [c for c in conds if c.name in conditions]
-    return conds
+    """The conditions of `cfg`, or those named in `conditions` (see `select_conditions`)."""
+    return select_conditions(expand_conditions(cfg), conditions)
 
 
 def _persona_key(cfg: ExperimentConfig) -> str:
@@ -495,6 +491,7 @@ def estimate_calls(cfg: ExperimentConfig, *, out_dir: str | Path = "runs",
     are compared by resolved path. A file used by more than one population is overwritten as
     they take turns, so any run may regenerate: those conditions count persona calls for every run.
     """
+    check_seeds(seeds)
     selected = [c.config if seeds is None else c.config.model_copy(update={"seeds": list(seeds)})
                 for c in _select(cfg, conditions)]  # fmt: skip
     caches = [(c, str(persona_cache_path(c, out_dir).resolve()), _persona_key(c)) for c in selected]
