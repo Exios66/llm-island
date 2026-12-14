@@ -424,7 +424,9 @@
         rect(look.skin, 54, 112, 20, 2);
       }
       if (look.extra === "freckles") {
-        for (const [fx, fy] of [[48, 106], [52, 110], [56, 106], [68, 106], [72, 110], [76, 106]]) rect(darker(0xc58c5e), fx, fy, 2, 2);
+        // a darker shade of this face's own skin, so they show on every skin tone
+        const freckle = darker(parseInt(look.skin.slice(1), 16));
+        for (const [fx, fy] of [[48, 106], [52, 110], [56, 106], [68, 106], [72, 110], [76, 106]]) rect(freckle, fx, fy, 2, 2);
       }
       // eyes: a coloured pupil with a white glint
       for (const ex of [52, 70]) {
@@ -516,7 +518,7 @@
     blobs.name = "blob-shadows";
     blobs.count = n;
     blobs.renderOrder = -1;
-    blobs.raycast = () => {};
+    blobs.raycast = VIZ.noRaycast;
     blobs.frustumCulled = false;
     const blobAt = new Array(n).fill(null); // the [x, y, z] each blob was last set to, or null (scale 0)
     let blobOn = 0;

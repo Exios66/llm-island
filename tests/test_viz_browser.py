@@ -820,9 +820,10 @@ def _extra_evidence(ev: Path, busy: int) -> list[tuple[str, dict]]:
 # canvas in drawing units (x 0-127, y 0-255); the shirt's body is x 34-94, y 128-204.
 PEOPLE_CHECK = """
 (() => {
-  const out = { looks: [], shirt: [], head: [] };
+  const out = { looks: [], shirt: [], head: [], freckle: [] };
   for (let a = 0; a < vizTest.agentCount(); a++) {
     out.looks.push(vizTest.appearance(a));
+    out.freckle.push(vizTest.texturePixel(a, 49, 107)); // inside the first freckle, when there are freckles
     const shirt = [];
     for (let y = 134; y <= 198; y += 4) for (let x = 38; x <= 90; x += 4) shirt.push(vizTest.texturePixel(a, x, y));
     out.shirt.push(shirt);
@@ -2644,6 +2645,13 @@ def test_people_vary_and_shirts_keep_the_household_colour(agents_page):
         main = sum(1 for p in px if p == want)
         assert main >= len(px) / 2, (a, want, main, len(px))  # the household colour is the shirt's main colour
         assert all(p == want or all(p[k] <= want[k] for k in range(3)) for p in px), (a, want, set(px))  # a pattern is a darker shade of it only
+    # freckles are a darker shade (75%) of each face's own skin, so they show on every skin tone
+    freckled = [a for a, look in enumerate(looks) if look["extra"] == "freckles"]
+    assert freckled, looks  # the reference town has someone with freckles
+    for a in freckled:
+        skin = _hex(looks[a]["skin"][1:])
+        got = _hex(people["freckle"][a][1:])
+        assert all(abs(g - round(c * 0.75)) <= 2 for g, c in zip(got, skin, strict=True)), (a, looks[a]["skin"], people["freckle"][a])
 
 
 @needs_browser

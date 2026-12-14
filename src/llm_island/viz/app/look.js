@@ -20,6 +20,12 @@
     return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
   }
 
+  // sRGB hex mix of two 0xrrggbb colours (t in [0, 1]), channel by channel, rounded.
+  function mixHex(a, b, t) {
+    const ch = (shift) => Math.round(((a >> shift) & 255) * (1 - t) + ((b >> shift) & 255) * t);
+    return (ch(16) << 16) | (ch(8) << 8) | ch(0);
+  }
+
   // Seeded noise in [0, 1) for a texel of a named texture.
   function noise(seed, x, y, salt) {
     return cellHash(Math.imul(seed, 31) + x * 7 + (salt | 0) * 101, y * 13 + seed);
@@ -251,6 +257,8 @@
   VIZ.look = {
     NAMES,
     SPRITES,
+    JITTER,
+    mixHex,
     spritePixels,
     spriteHash,
     // A sun or moon sprite as a texture: nearest-filtered, no mipmaps, clamped at the edge.

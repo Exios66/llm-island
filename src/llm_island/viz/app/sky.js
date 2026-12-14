@@ -5,9 +5,12 @@
 // clock or Math.random. scene.js builds it into the scene and calls VIZ.setSky.
 (function () {
   const cellHash = VIZ.look.cellHash;
+  const mixHex = VIZ.look.mixHex;
+  const noRaycast = VIZ.noRaycast;
   const finite = (v) => typeof v === "number" && Number.isFinite(v);
   const SKY_NIGHT = 0x0b1230;
   const SKY_DAY = 0x8fd0f0;
+  VIZ.SKY_DAY = SKY_DAY; // the noon horizon (and fog) colour: chimney smoke fades into it
   const SKY_TWILIGHT = 0xf2a65a;
   const EXPOSURE_NIGHT = 0.85;
   const EXPOSURE_DAY = 1.1;
@@ -43,11 +46,6 @@
     return hour < 12 ? hour - 5 : 21 - hour;
   });
 
-  // sRGB hex mix of two colours (t in [0, 1]).
-  function mixHex(a, b, t) {
-    const ch = (shift) => Math.round(((a >> shift) & 255) * (1 - t) + ((b >> shift) & 255) * t);
-    return (ch(16) << 16) | (ch(8) << 8) | ch(0);
-  }
 
   // Golden-hour weight: 1 from 05:00 to 06:30 and 19:30 to 21:00, easing to 0 by 08:30 and 17:30
   // (0.75 at 07:00 and 19:00).
@@ -99,7 +97,6 @@
     for (const fn of animGroups) fn(time);
   };
 
-  const noRaycast = () => {};
 
   // Where the sun and moon discs sit (unit vectors from the camera: the sky group follows it). They
   // are scenery, not the lights: the default orbit, tilted 15 degrees down, sees only the lowest 7.5

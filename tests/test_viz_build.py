@@ -345,6 +345,22 @@ def test_viewer_nits_in_source():
     assert "@media" in (APP_DIR / "viz.css").read_text(encoding="utf-8")
 
 
+def test_look_helpers_written_once():
+    """mixHex and the scenery raycast stub are written once (look.js and util.js, both loaded
+    before scene, sky, water and agents), the jitter steps read VIZ.look.JITTER, and the smoke
+    fades from the sky's own SKY_DAY constant, not a copy of it."""
+    src = {name: (APP_DIR / name).read_text(encoding="utf-8") for name in APP_FILES}
+    defs = {name: len(re.findall(r"function mixHex|mixHex = \(", text)) for name, text in src.items()}
+    assert defs == {name: int(name == "look.js") for name in APP_FILES}, defs
+    stubs = {name: len(re.findall(r"raycast = \(\) => \{\}|noRaycast = \(\) => \{\}|noRaycast = function", text)) for name, text in src.items()}
+    assert stubs == {name: int(name == "util.js") for name in APP_FILES}, stubs
+    scene = src["scene.js"]
+    assert "0.94" not in scene.replace("c.len * 0.94", "") and "/ 0.12)" not in scene  # the jitter range is VIZ.look.JITTER
+    assert "VIZ.look.JITTER" in scene and "JITTER," in src["look.js"]
+    assert "0x8fd0f0" not in scene and "VIZ.SKY_DAY" in scene
+    assert scene.count("isObject(sq) && finite(sq.x)") == 1 and scene.count("bucketPoints(clearPoints)") == 2
+
+
 _SCENE_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");

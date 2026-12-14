@@ -12,7 +12,7 @@
   const MAX_FOAM = 6000;
   const cellHash = VIZ.look.cellHash;
   const finite = (v) => typeof v === "number" && Number.isFinite(v);
-  const noRaycast = () => {};
+  const noRaycast = VIZ.noRaycast;
 
   // Three travelling sines: [amplitude, x frequency, z frequency, speed, phase]. The amplitudes
   // sum to 0.08.
@@ -39,10 +39,7 @@
   const SPECULAR_NOON = 0x9fd4ff;
   const SPECULAR_GOLD = 0xffb070;
   const ch = (hex, shift) => (hex >> shift) & 255;
-  const mixHex = (a, b, t) => {
-    const c = (shift) => Math.round(ch(a, shift) * (1 - t) + ch(b, shift) * t);
-    return (c(16) << 16) | (c(8) << 8) | c(0);
-  };
+  const mixHex = VIZ.look.mixHex;
   const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
   VIZ.waterTint = function (colours) {
     const noon = VIZ.skyColours(12).horizon;

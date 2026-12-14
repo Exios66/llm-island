@@ -39,6 +39,26 @@
     return v !== null && typeof v === "object" && !Array.isArray(v);
   }
 
+  const noRaycast = VIZ.noRaycast;
+
+  // The layout's square when it has a finite position and a positive size, else null (not drawn).
+  function squareOf(layout) {
+    const sq = isObject(layout) ? layout.square : null;
+    return isObject(sq) && finite(sq.x) && finite(sq.z) && positive(sq.size) ? sq : null;
+  }
+
+  // The valid [x, z] points of a list in 1 x 1 buckets: "floor(x),floor(z)" -> [points].
+  function bucketPoints(points) {
+    const buckets = new Map();
+    for (const c of Array.isArray(points) ? points : []) {
+      if (!point(c)) continue;
+      const key = Math.floor(c[0]) + "," + Math.floor(c[1]);
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(c);
+    }
+    return buckets;
+  }
+
   // Boxes are drawn as instances of one unit cube, one InstancedMesh per material.
   function instanced(geometry, material, cells, place) {
     const mesh = new THREE.InstancedMesh(geometry, material, Math.max(cells.length, 1));
@@ -88,6 +108,12 @@
   const ROLE_TEXTURE = { roof: "roof", trim: "plank", door: "door", awning: "plaster", window: "window", knob: "plaster" };
   const UNTILED = new Set(["door", "window"]); // drawn once over a face, not once per unit
   const JITTER_BUCKETS = 5;
+
+  // Building parts take their colour's jitter (VIZ.look.jitter, 1 +- JITTER) in JITTER_BUCKETS
+  // steps: the step of a jitter factor, and the factor of a step.
+  const JITTER = VIZ.look.JITTER;
+  const jitterStep = (factor) => Math.round(((factor - (1 - JITTER)) / (2 * JITTER)) * (JITTER_BUCKETS - 1));
+  const stepFactor = (step) => 1 - JITTER + (2 * JITTER * step) / (JITTER_BUCKETS - 1);
 
   // A detailed door on the -x face at x = f (z = 0): a frame, a panel in front of it and a knob.
   function doorSet(p, f, w, h, y0 = 0) {
@@ -252,7 +278,7 @@
         const texture = role === "main" ? MAIN_TEXTURE[kind] : ROLE_TEXTURE[role];
         const colour = role === "awning" ? AWNING_COLOUR : role === "knob" ? KNOB_COLOUR : palette[role];
         // a seeded lightness per part, in a few steps (as when each step had a material of its own)
-        const bucket = Math.round(((VIZ.look.jitter(loc.x + cx, cy, loc.z + cz) - 0.94) / 0.12) * (JITTER_BUCKETS - 1));
+        const bucket = jitterStep(VIZ.look.jitter(loc.x + cx, cy, loc.z + cz));
         if (!byTexture.has(texture)) byTexture.set(texture, []);
         byTexture.get(texture).push({ geometry: partGeometry(sx, sy, sz, !UNTILED.has(texture)), at: [cx, cy, cz], colour: partColour(colour, bucket) });
       }
@@ -326,7 +352,6 @@
   // VIZ.setSky calls VIZ.setNightLights with the hour. The state is that of the island built last.
 
   const night = { daylight: 1, glows: new Set(), smoke: null, lamp: null };
-  const noRaycast = () => {};
 
   function applyNight() {
     for (const m of night.glows) m.emissiveIntensity = 0.9 * (1 - night.daylight);
@@ -387,7 +412,7 @@
     const place = new THREE.Vector3();
     const none = new THREE.Quaternion();
     const colour = new THREE.Color();
-    const fade = new THREE.Color(0x8fd0f0);
+    const fade = new THREE.Color(VIZ.SKY_DAY); // until tint() gives it the hour's horizon
     let applied = null;
     let wanted = 0;
     const apply = (time) => {
@@ -452,16 +477,9 @@
     const scale = new THREE.Vector3();
 
     // The things a prop must keep off.
-    const sq = lay.square;
-    const square = isObject(sq) && finite(sq.x) && finite(sq.z) && positive(sq.size) ? sq : null;
+    const square = squareOf(lay);
     const pathSet = new Set(pathCells(lay).map(([x, z]) => x + "," + z));
-    const clear = new Map(); // 1 x 1 buckets of the clear points
-    for (const c of Array.isArray(clearPoints) ? clearPoints : []) {
-      if (!point(c)) continue;
-      const key = Math.floor(c[0]) + "," + Math.floor(c[1]);
-      if (!clear.has(key)) clear.set(key, []);
-      clear.get(key).push(c);
-    }
+    const clear = bucketPoints(clearPoints); // 1 x 1 buckets of the clear points
     const trees = (Array.isArray(lay.trees) ? lay.trees : []).filter(point);
     const places = []; // the valid locations: {id, loc, cos, sin, door frame}
     const locations = isObject(lay.locations) ? lay.locations : {};
@@ -707,8 +725,7 @@
   // grass 0.03, a path tile 0.10, the square 0.14 (so the disc is not hidden under the tile).
   VIZ.groundTops = function (layout) {
     const lay = isObject(layout) ? layout : {};
-    const sq = lay.square;
-    const square = isObject(sq) && finite(sq.x) && finite(sq.z) && positive(sq.size) ? sq : null;
+    const square = squareOf(lay);
     const cells = new Set(pathCells(lay).map(([x, z]) => x + "," + z));
     return (x, z) => {
       if (square && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= square.size / 2) return 0.14;
@@ -730,8 +747,7 @@
     const radius = positive(lay.radius) ? lay.radius : 0;
     const group = new THREE.Group();
     group.name = "scatter";
-    const sq = lay.square;
-    const square = isObject(sq) && finite(sq.x) && finite(sq.z) && positive(sq.size) ? sq : null;
+    const square = squareOf(lay);
     const pathSet = new Set(pathCells(lay).map(([x, z]) => x + "," + z));
     const treeSet = new Set((Array.isArray(lay.trees) ? lay.trees : []).filter(point).map(([x, z]) => Math.round(x) + "," + Math.round(z)));
     const propSet = new Set();
@@ -773,13 +789,7 @@
       }
       return false;
     };
-    const clear = new Map();
-    for (const c of Array.isArray(clearPoints) ? clearPoints : []) {
-      if (!point(c)) continue;
-      const key = Math.floor(c[0]) + "," + Math.floor(c[1]);
-      if (!clear.has(key)) clear.set(key, []);
-      clear.get(key).push(c);
-    }
+    const clear = bucketPoints(clearPoints);
     const nearClear = (x, z) => {
       for (let dx = -1; dx <= 1; dx++) {
         for (let dz = -1; dz <= 1; dz++) {
@@ -985,8 +995,7 @@
   // Terrain, square, paths, trees and water. `radius` was checked by buildIsland; a square
   // without a finite position and a positive size is not drawn.
   function buildGround(root, layout, cube, radius, lit) {
-    const sq = layout.square;
-    const square = isObject(sq) && finite(sq.x) && finite(sq.z) && positive(sq.size) ? sq : null;
+    const square = squareOf(layout);
     const half = square ? square.size / 2 : 0;
     const onSquare = (x, z) => square !== null && Math.max(Math.abs(x - square.x), Math.abs(z - square.z)) <= half;
 
@@ -1086,7 +1095,7 @@
       const step = Math.min(Math.max(bucket, 0), JITTER_BUCKETS - 1);
       const key = colour + "|" + step;
       if (!colours.has(key)) {
-        const c = new THREE.Color(colour).multiplyScalar(0.94 + (0.12 * step) / (JITTER_BUCKETS - 1));
+        const c = new THREE.Color(colour).multiplyScalar(stepFactor(step));
         colours.set(key, c.set(Math.min(c.r, 1), Math.min(c.g, 1), Math.min(c.b, 1)));
       }
       return colours.get(key);
