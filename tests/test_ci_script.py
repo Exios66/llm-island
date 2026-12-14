@@ -5,11 +5,11 @@ from __future__ import annotations
 import ast
 import importlib.machinery
 import importlib.util
-import inspect
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -107,8 +107,9 @@ class _Clock:
     interrupted is exact, whatever the load. `fired_at` is the real time the clock started;
     `interrupted_at` the clock readings at which `_interrupt` was called."""
 
-    def __init__(self, files, finishing):
-        self.files, self.finishing = files, set(finishing)
+    def __init__(self, files, finishing, exiting=()):
+        self.files, self.finishing, self.exiting = files, set(finishing), set(exiting)
+        self.interrupted_real = None
         self.started, self.fired_at, self.now = time.monotonic(), None, 0.0
         self.interrupted_at: list[float] = []
         self.after = None  # real seconds from the clock's start to the return of the run
@@ -133,20 +134,28 @@ class _Clock:
     def sleep(self, seconds):
         time.sleep(seconds)  # looked up at call time, so patching `time.sleep` is seen
         self._start_if_ready()
-        if self.fired_at is not None:
+        if self.fired_at is not None and not self._waiting_for_exits():
             self.now += seconds
 
+    def _waiting_for_exits(self):
+        """After the interrupt, the grace period is not counted while a child that exits on
+        SIGINT has not yet (capped, so a child that never exits fails rather than hangs)."""
+        if self.interrupted_real is None or time.monotonic() - self.interrupted_real > _START_LIMIT_S:
+            return False
+        return any(_alive(int(self.files[i].read_text())) for i in self.exiting)
 
-def _run_staged(monkeypatch, tmp_path, scripts, finishing=(), grace_s=_GRACE_S):
+
+def _run_staged(monkeypatch, tmp_path, scripts, finishing=(), exiting=(), grace_s=_GRACE_S):
     """`run_processes` over the stand-in `scripts` (indices in `finishing` end on their own).
     Returns the result and the `_Clock` of the run."""
     files = [tmp_path / f"ready-{i}" for i in range(len(scripts))]
     cmds = [[sys.executable, "-c", _PRELUDE + code, str(f)] for code, f in zip(scripts, files)]
-    clock = _Clock(files, finishing)
+    clock = _Clock(files, finishing, exiting)
     real_interrupt = ci._interrupt
 
     def interrupt(proc):
         clock.interrupted_at.append(clock.now)
+        clock.interrupted_real = time.monotonic()
         real_interrupt(proc)
 
     with monkeypatch.context() as m:
@@ -185,7 +194,8 @@ def test_a_process_that_ignores_sigint_is_killed_after_the_grace_period(monkeypa
 def test_exiting_ignoring_and_finished_processes_are_told_apart_in_one_run(monkeypatch, tmp_path):
     """One child exits on SIGINT inside the grace period while another ignores it and is killed
     at its end, and a third has finished before the budget."""
-    res, _ = _run_staged(monkeypatch, tmp_path, [_HANGS, _IGNORES_SIGINT, _QUICK_READY], finishing=[2], grace_s=3)
+    res, _ = _run_staged(monkeypatch, tmp_path, [_HANGS, _IGNORES_SIGINT, _QUICK_READY],
+                         finishing=[2], exiting=[0], grace_s=0.5)  # fmt: skip
     assert res["stopped"] == [1, 2]
     assert res["codes"][0] == 2 and res["codes"][1] < 0 and res["codes"][2] == 0
     assert "tests/test_a.py::test_hangs" in res["outputs"][0]
@@ -237,10 +247,28 @@ _JOIN_S = _GRACE_S + 1
 _READER_FREE_S = _JOIN_S - 3
 
 
-def test_the_reader_bound_matches_the_readers_join_in_run_processes():
-    source = inspect.getsource(ci.run_processes)
-    assert "r.join(timeout=grace_s + 1)" in source  # _JOIN_S; a join of 0 would also lose output
-    assert _READER_FREE_S < _JOIN_S - 1 and _READER_FREE_S > _BUDGET_S + 1
+def test_the_reader_bound_matches_the_readers_join_in_run_processes(monkeypatch):
+    """run_processes joins each reader for `grace_s + 1` s (what a blocked reader costs); a join
+    of 0 would also lose output still in the pipe."""
+    timeouts, readers = [], set()
+    real_start, real_join = threading.Thread.start, threading.Thread.join
+
+    def start(self):
+        if getattr(self._target, "__name__", "") == "pump":  # `_target` is gone once it has run
+            readers.add(self)
+        return real_start(self)
+
+    def join(self, *args, **kwargs):
+        if self in readers:
+            timeouts.append(kwargs.get("timeout", args[0] if args else None))
+        return real_join(self, *args, **kwargs)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(threading.Thread, "join", join)
+    cmd = [sys.executable, "-c", _QUICK]
+    ci.run_processes([cmd, cmd], budget_s=60, grace_s=_GRACE_S)
+    assert timeouts == [_JOIN_S, _JOIN_S]
+    assert _BUDGET_S + 1 < _READER_FREE_S < _JOIN_S - 1
 
 
 @_needs_proc
