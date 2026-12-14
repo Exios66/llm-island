@@ -95,12 +95,13 @@ def test_base_scenario_exercises_every_invariant(base, tmp_path):
     assert ctx.unexercised == frozenset()
     assert ctx.checks["locality.comparisons"] > 0
     assert ctx.checks["resources.conservation_checks"] > 0
+    assert ctx.checks["resources.pending_rule_checks"] > 0  # its run ends with a rule pending
 
 
 def test_scenario_result_reports_check_counts(tmp_path):
     result = run_scenario(generate(BASE_SEED, "fast"), tmp_path, only={"locality", "resources"})
     assert set(result.checks) == {"locality.comparisons", "resources.cap_checks",
-                                  "resources.conservation_checks"}  # fmt: skip
+                                  "resources.conservation_checks", "resources.pending_rule_checks"}  # fmt: skip
     assert result.checks["locality.comparisons"] > 0
     assert result.checks["resources.cap_checks"] == 0  # no rule is ever adopted in this run
 
@@ -878,6 +879,78 @@ def test_resources_skip_days_a_shock_sets_the_stock(tmp_path, shock):
     event = {"type": "shock", "day": 2, "tick": 2, "targets": [], "controls": [], **shock}
     assert inv.check_resources(_resource_run(tmp_path, 0.0)) != []
     assert inv.check_resources(_resource_run(tmp_path / "s", 0.0, [event])) == []
+
+
+def _rule_event(event, rule_id, tick):
+    return {"type": "rule", "event": event, "day": 1, "tick": tick, "location_id": "park",
+            "status": "pending" if event == "proposed" else event, **_pending_record(rule_id)}  # fmt: skip
+
+
+def _pending_record(rule_id):
+    return {"rule_id": rule_id, "resource": "food", "max_take_per_agent_per_day": 2.0,
+            "proposer_id": "a00", "votes": {"a00": True}, "status": "pending"}  # fmt: skip
+
+
+PENDING_AT = 6  # the index of rules_pending in `_pending_run`'s events
+
+
+def _pending_run(tmp_path, change=None, reason="completed"):
+    """A run directory without resource records: r00 and r01 proposed, r01 adopted, then
+    rules_pending listing r00 just before run_end; `change(events)` edits the events first."""
+    tick = {"type": "tick", "day": 1, "time": "Monday, 07:00", "locations": {}}
+    events = [
+        {"type": "run_start", "experiment": "x", "condition": "default", "seed": 1, "factor_values": {}},
+        {**tick, "tick": 0},
+        _rule_event("proposed", "r00", 0),
+        _rule_event("proposed", "r01", 0),
+        {**tick, "tick": 1},
+        _rule_event("adopted", "r01", 1),
+        {"type": "rules_pending", "day": 1, "tick": 1, "rules": [_pending_record("r00")]},
+        {"type": "run_end", "reason": reason, "ticks_completed": 2},
+    ]  # fmt: skip
+    if change is not None:
+        change(events)
+    run_dir = tmp_path / "synthetic"
+    run_dir.mkdir(parents=True)
+    _write(run_dir / "events.jsonl", events)
+    return RunContext(scenario=generate(BASE_SEED, "fast"), run_dir=run_dir)
+
+
+def _listed(events):
+    return events[PENDING_AT]["rules"]
+
+
+@pytest.mark.parametrize("reason", ["completed", "budget_exhausted", "error", "interrupted"])
+def test_resources_accepts_rules_pending_as_the_product_writes_it(tmp_path, reason):
+    ctx = _pending_run(tmp_path, reason=reason)
+    assert inv.check_resources(ctx) == []
+    assert "resources" not in ctx.unexercised  # pending rules are checked without resource records
+    assert ctx.checks["resources.pending_rule_checks"] == 1
+    ctx = _pending_run(tmp_path / "none", lambda ev: ev.pop(PENDING_AT), reason="error")
+    assert inv.check_resources(ctx) == []  # an error or interrupted run never lists its pending rules
+
+
+@pytest.mark.parametrize("change, expect", [
+    (lambda ev: _listed(ev)[0].update(status="adopted"), "lists 'r00' with status 'adopted', not 'pending'"),
+    (lambda ev: _listed(ev).append(_pending_record("r05")), "lists 'r05', which was never proposed"),
+    (lambda ev: _listed(ev).append(_pending_record("r01")), "lists 'r01', which was already adopted"),
+    (lambda ev: _listed(ev)[0].update(max_take_per_agent_per_day=3.0), "lists 'r00' unlike its proposal"),
+    (lambda ev: ev.insert(PENDING_AT, dict(ev[PENDING_AT])), "rules_pending logged 2 times"),
+    (lambda ev: ev.insert(4, ev.pop(PENDING_AT)), "(event 5 of the log) is not just before run_end"),
+    (lambda ev: ev[PENDING_AT].update(tick=0), "at day 1 tick 0, but the last tick started was day 1 tick 1"),
+    (lambda ev: ev[PENDING_AT].update(rules="r00"), "rules_pending without a list of rule records"),
+    (lambda ev: ev.pop(PENDING_AT), "['r00'] still pending at run_end 'completed' but not listed"),
+])  # fmt: skip
+def test_resources_flags_each_bad_rules_pending(tmp_path, change, expect):
+    found = inv.check_resources(_pending_run(tmp_path, change))
+    assert {v.invariant for v in found} == {"resources"}
+    assert any(expect in v.detail for v in found), [v.detail for v in found]
+
+
+def test_resources_flags_pending_rules_a_budget_exhausted_run_does_not_list(tmp_path):
+    found = inv.check_resources(_pending_run(tmp_path, lambda ev: ev.pop(PENDING_AT), "budget_exhausted"))
+    assert [v.detail for v in found] == [
+        "rule(s) ['r00'] still pending at run_end 'budget_exhausted' but not listed in rules_pending"]
 
 
 # --- measures ------------------------------------------------------------------------------
