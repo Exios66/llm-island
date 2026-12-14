@@ -286,9 +286,9 @@ def conflict_support_rates(tone_df: pd.DataFrame) -> pd.DataFrame:
                               dtype=bool)  # fmt: skip
         # Each row's place in utterance order: a group's rows taken in that order are the group
         # sorted on its own (a stable sort keeps tied rows in row order either way).
+        order = tone_df.reset_index(drop=True).sort_values(_UTTERANCE_ORDER, kind="stable").index.to_numpy()
         rank = np.empty(len(tone_df), dtype=np.int64)
-        rank[tone_df.reset_index(drop=True).sort_values(_UTTERANCE_ORDER, kind="stable").index.to_numpy()] = \
-            np.arange(len(tone_df))
+        rank[order] = np.arange(len(tone_df))
         speakers, listeners = tone_df["speaker_id"].tolist(), tone_df["listeners"].tolist()
         valences = tone_df["valence"].tolist()
 
