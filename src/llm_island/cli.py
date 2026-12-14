@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import signal
 import sys
+import threading
 from pathlib import Path
 
 import click
@@ -29,6 +32,8 @@ from llm_island.config import (
 
 EXIT_USAGE = 2
 EXIT_RUN_FAILED = 1
+EXIT_SIGINT = 130  # 128 + the signal's number, as a shell reports a process the signal killed
+EXIT_SIGTERM = 143
 
 
 def _fail(message: str) -> None:
@@ -63,6 +68,39 @@ def _load(path: str) -> ExperimentConfig:
     except ConfigError as e:
         _fail(str(e))
         raise  # unreachable
+
+
+@contextlib.contextmanager
+def _sigterm_interrupts():
+    """While the block runs, SIGTERM raises `Terminated` (a KeyboardInterrupt), so the run going
+    on logs its `run_end` with reason interrupted as on Ctrl-C. Further SIGTERMs are ignored
+    while that unwinds. The handler found is restored afterwards (the default one if it was not
+    set from Python). Outside the main thread, where no handler can be set, nothing changes."""
+    from llm_island.sim.runner import Terminated
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def terminate(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise Terminated
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
+def _interrupted(exc: KeyboardInterrupt) -> None:
+    """Report an interrupted `run` on stderr and exit 130 (SIGINT) or 143 (SIGTERM)."""
+    from llm_island.sim.runner import Terminated, interrupt_error
+
+    run_dir = getattr(exc, "run_dir", None)
+    where = f" during run {run_dir}; no further run was started" if run_dir is not None else ""
+    click.echo(f"{interrupt_error(exc)}{where}", err=True)
+    sys.exit(EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT)
 
 
 @click.group()
@@ -107,12 +145,15 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
                                                      conditions=list(conditions) or None)  # fmt: skip
             click.echo(json.dumps(estimates, indent=2, sort_keys=True))
             return
-        dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
-                              conditions=list(conditions) or None)
+        with _sigterm_interrupts():
+            dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
+                                  conditions=list(conditions) or None)
     except ConfigError as e:
         _fail(str(e))
     except CLIENT_SETUP_ERRORS as e:  # from the preflight, before any run directory is touched
         _fail(f"{e}")
+    except KeyboardInterrupt as e:  # Ctrl-C, or SIGTERM (Terminated): the run logged it
+        _interrupted(e)
     for d in dirs:
         click.echo(str(d))
     if dirs.failed:

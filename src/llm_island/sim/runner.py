@@ -279,6 +279,16 @@ def _clear_run_artifacts(run_dir: Path, persona_cache: Path) -> None:
             path.unlink(missing_ok=True)
 
 
+class Terminated(KeyboardInterrupt):
+    """SIGTERM, raised by the handler the `run` command installs while its runs go, so a run
+    stops on it as on Ctrl-C (one `except KeyboardInterrupt` covers both)."""
+
+
+def interrupt_error(exc: KeyboardInterrupt) -> str:
+    """The `error` of an interrupted run's `run_end`: "interrupted (SIGINT)" or "(SIGTERM)"."""
+    return f"interrupted ({'SIGTERM' if isinstance(exc, Terminated) else 'SIGINT'})"
+
+
 def run_single(
     cfg: ExperimentConfig,
     condition_name: str,
@@ -290,7 +300,8 @@ def run_single(
     """Run one condition with one seed into `<out_dir>/<experiment>/<condition>/seed_<n>`.
 
     A run that fails part-way is not raised: it ends with a `run_end` event whose `reason`
-    is "error" and whose `error` names the exception (see `run_single_checked`).
+    is "error" and whose `error` names the exception (see `run_single_checked`). An interrupt
+    (KeyboardInterrupt, or `Terminated`) is: the run first ends with reason "interrupted".
     """
     return run_single_checked(cfg, condition_name, seed, out_dir, factor_values=factor_values)[0]
 
@@ -303,7 +314,13 @@ def run_single_checked(
     *,
     factor_values: dict | None = None,
 ) -> tuple[Path, str | None]:
-    """Like `run_single`, also returning the error ("<type>: <message>") if the run failed."""
+    """Like `run_single`, also returning the error ("<type>: <message>") if the run failed.
+
+    A KeyboardInterrupt (Ctrl-C) or `Terminated` (SIGTERM under the `run` command) ends the run
+    with a `run_end` whose reason is "interrupted" and whose error is `interrupt_error(exc)`, and
+    is then raised again, with the run directory as its `run_dir` attribute, so no further run
+    starts.
+    """
     validate_run_config(cfg)
     exp_dir = Path(out_dir) / cfg.name
     run_dir = exp_dir / condition_name / f"seed_{seed}"
@@ -349,6 +366,10 @@ def run_single_checked(
         reason = "completed"
     except BudgetExhausted:
         reason = "budget_exhausted"
+    except KeyboardInterrupt as exc:  # Ctrl-C, or Terminated: logged below, then raised again
+        reason, error = "interrupted", interrupt_error(exc)
+        exc.run_dir = run_dir
+        raise
     except Exception as exc:  # noqa: BLE001 - any failure ends this run, not the experiment
         error = f"{type(exc).__name__}: {exc}"
     finally:
@@ -403,7 +424,8 @@ def run_experiment(
 
     Every model client the selected runs need is built first (`preflight_clients`): a missing
     SDK or API key raises before any run directory is touched. A run that fails later is logged
-    as such and the experiment goes on; failures are listed in the result's `failed`.
+    as such and the experiment goes on; failures are listed in the result's `failed`. An
+    interrupt stops the experiment (see `run_single_checked`).
     """
     check_seeds(seeds)
     conds = _select(cfg, conditions)

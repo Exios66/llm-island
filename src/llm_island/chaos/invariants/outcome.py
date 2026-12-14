@@ -20,7 +20,10 @@ from llm_island.chaos.scenario import MUTATION_REASONS, mutation_kind
 from llm_island.llm.base import _extract_object
 from llm_island.sim.runner import estimate_calls
 
-RUN_END_REASONS = ("completed", "budget_exhausted", "error")
+RUN_END_REASONS = ("completed", "budget_exhausted", "error", "interrupted")
+# The error of an interrupted run (`sim.runner.interrupt_error`). A scenario run is never
+# interrupted: run_single_checked raises the interrupt, so one logged here was swallowed.
+INTERRUPTED_ERRORS = ("interrupted (SIGINT)", "interrupted (SIGTERM)")
 # Error types a run may end with: injected provider failures (transient ones after retries).
 CHAOS_ERROR_TYPES = ("ChaosPermanentError", "ChaosTransientError")
 CALL_LOGS = ("llm_calls.jsonl", "llm_calls_personas.jsonl")
@@ -98,6 +101,8 @@ def check_robustness(ctx: RunContext) -> list[Violation]:
 
     - `reason == "error"` is accepted only for an injected provider error (permanent, or
       transient after retries) that the call logs recorded, and then `run_end.error` is non-empty.
+    - `reason == "interrupted"` must carry one of `INTERRUPTED_ERRORS`; since run_single_checked
+      raises the interrupt instead of returning, it never agrees with what that returned.
     - Parse failures (weaker sound check, completed runs only, since an interrupted tick may
       lose events): for each (purpose, agent) of a parse-checked purpose, the number of
       `parse_failure` events is at least the number of calls `complete_json` certainly gave up
@@ -142,6 +147,10 @@ def check_robustness(ctx: RunContext) -> list[Violation]:
             logged = [r.get("error") for name in CALL_LOGS for r in call_records(ctx.run_dir, name)]
             if error not in logged:
                 bad(f"run ended with {snippet(error)} but the call logs hold no error record of it")
+    elif reason == "interrupted":
+        if error not in INTERRUPTED_ERRORS:
+            bad(f"run_end.reason is interrupted but run_end.error is {snippet(repr(error))}, "
+                f"not one of {list(INTERRUPTED_ERRORS)}")  # fmt: skip
     elif error is not None:
         bad(f"run_end.reason is {reason!r} but run_end.error is set: {snippet(str(error))}")
     if ctx.error != error:

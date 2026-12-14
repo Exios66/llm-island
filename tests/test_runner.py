@@ -18,6 +18,7 @@ from llm_island.llm.registry import build_clients
 from llm_island.sim.game_master import GameMaster
 from llm_island.sim.logging import RunLogger, run_end
 from llm_island.sim.runner import (
+    Terminated,
     build_world,
     estimate_calls,
     run_experiment,
@@ -692,10 +693,12 @@ def test_concurrency_must_be_positive(smoke_dict):
 
 
 class FailsAt:
-    """Wraps a client and raises once the n-th narration call is reached."""
+    """Wraps a client and raises (`exc()`, default a RuntimeError) once the n-th narration call
+    is reached."""
 
-    def __init__(self, inner, n):
+    def __init__(self, inner, n, exc=None):
         self.inner, self.n, self.name = inner, n, inner.name
+        self.exc = exc or (lambda: RuntimeError("provider exploded"))
         self.seen = 0
         self._lock = threading.Lock()  # runs with concurrency > 1 call from several threads
 
@@ -705,12 +708,12 @@ class FailsAt:
                 self.seen += 1
                 explode = self.seen >= self.n
             if explode:
-                raise RuntimeError("provider exploded")
+                raise self.exc()
         return self.inner.complete(prompt, system=system, purpose=purpose, agent_id=agent_id,
                                    max_tokens=max_tokens)  # fmt: skip
 
 
-def _failing_clients(monkeypatch, fail_seeds, n=3):
+def _failing_clients(monkeypatch, fail_seeds, n=3, exc=None):
     from llm_island.sim import runner
 
     real = runner.build_clients
@@ -718,7 +721,7 @@ def _failing_clients(monkeypatch, fail_seeds, n=3):
     def build(cfg, seed, log):
         clients = real(cfg, seed, log)
         if seed in fail_seeds:
-            clients = {k: FailsAt(c, n) for k, c in clients.items()}
+            clients = {k: FailsAt(c, n, exc) for k, c in clients.items()}
         return clients
 
     monkeypatch.setattr(runner, "build_clients", build)
@@ -739,6 +742,28 @@ def test_run_error_logged_and_experiment_continues(smoke_dict, tmp_path, monkeyp
     assert end["error"] == "RuntimeError: provider exploded"
     assert events_of(good)[-1]["reason"] == "completed"
     assert runs.failed == [(bad, "RuntimeError: provider exploded")]
+
+
+@pytest.mark.parametrize("exc, error", [(KeyboardInterrupt, "interrupted (SIGINT)"),
+                                        (Terminated, "interrupted (SIGTERM)")])
+def test_an_interrupt_logs_an_interrupted_run_end_and_stops_the_experiment(smoke_dict, tmp_path,
+                                                                           monkeypatch, exc, error):
+    """Ctrl-C (or SIGTERM under `run`, raised as Terminated) ends the run with reason
+    interrupted, its tick count and the signal, then stops the experiment: no later run starts."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    smoke_dict["seeds"] = [1, 2]
+    _failing_clients(monkeypatch, fail_seeds={1}, n=20, exc=exc)
+    with pytest.raises(exc) as info:
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    assert info.value.run_dir == run_dir  # for the CLI's message
+    end = events_of(run_dir)[-1]
+    ticks = len(events_of(run_dir, "tick"))
+    assert ticks >= 1 and end == {"type": "run_end", "reason": "interrupted", "ticks_completed": ticks - 1,
+                                  "error": error}
+    assert run_end(run_dir) == end
+    assert not (tmp_path / "smoke" / "default" / "seed_2").exists()
 
 
 def test_cli_run_exits_nonzero_when_a_run_fails(tmp_path, monkeypatch):
