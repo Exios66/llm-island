@@ -246,6 +246,26 @@ def _write_json(path: Path, data) -> None:
 
 # --- running ------------------------------------------------------------------------------
 
+# Per-run files the runner writes besides the RunLogger's streams. A new run in the same
+# directory removes them before it writes anything (`_clear_run_artifacts`); the RunLogger
+# truncates the streams and graph snapshots and deletes the derived metrics/, audit/ and viz.html.
+RUN_ARTIFACTS = ("config.resolved.yaml", "personas.json", "assignment.json", "structure.json",
+                 "llm_calls.jsonl", "llm_calls_personas.jsonl")  # fmt: skip
+
+
+def _clear_run_artifacts(run_dir: Path, persona_cache: Path) -> None:
+    """Remove the `RUN_ARTIFACTS` of an earlier run in `run_dir`, so a run that dies early never
+    leaves old files next to new ones. Only files directly in `run_dir`: a symlink is removed,
+    never its target; a directory of such a name is not ours and stays; and a persona cache
+    that `population.persona_cache` places in the run directory is kept."""
+    cache = persona_cache.parent.resolve() / persona_cache.name
+    for name in RUN_ARTIFACTS:
+        path = run_dir / name
+        if path.parent.resolve() / path.name == cache:
+            continue
+        if path.is_symlink() or not path.is_dir():
+            path.unlink(missing_ok=True)
+
 
 def run_single(
     cfg: ExperimentConfig,
@@ -276,13 +296,17 @@ def run_single_checked(
     exp_dir = Path(out_dir) / cfg.name
     run_dir = exp_dir / condition_name / f"seed_{seed}"
     run_dir.mkdir(parents=True, exist_ok=True)
+    cache = persona_cache_path(cfg, out_dir)
+    _clear_run_artifacts(run_dir, cache)
+    logger = RunLogger(run_dir)  # truncates the streams, deletes metrics/, audit/ and viz.html
+    # Written first, so even a run that fails at once records the config it was started with.
+    (run_dir / "config.resolved.yaml").write_text(
+        yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
     calls_path = run_dir / "llm_calls.jsonl"
-    calls_path.unlink(missing_ok=True)
     call_log = CallLog(calls_path, cfg.budget.max_llm_calls)  # the budget covers the simulation only
     persona_calls_path = run_dir / "llm_calls_personas.jsonl"
     persona_calls_path.write_text("", encoding="utf-8")
     persona_log = CallLog(persona_calls_path, None)
-    logger = RunLogger(run_dir)
     logger.event({"type": "run_start", "experiment": cfg.name, "condition": condition_name,
                   "seed": seed, "factor_values": factor_values or {}})  # fmt: skip
     reason, done, error = "error", 0, None
@@ -294,11 +318,8 @@ def run_single_checked(
         # logged apart and not budgeted, so a cold or warm cache leaves the simulation unchanged.
         persona_client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed,
                                       persona_log)  # fmt: skip
-        cache = persona_cache_path(cfg, out_dir)
         world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,
                                                   persona_cache=cache)  # fmt: skip
-        (run_dir / "config.resolved.yaml").write_text(
-            yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
         _write_json(run_dir / "personas.json", [p.to_dict() for p in personas])
         _write_json(run_dir / "assignment.json", assignment)
         _write_json(run_dir / "structure.json", _structure_dict(world.structure))

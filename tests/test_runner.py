@@ -22,6 +22,7 @@ from llm_island.sim.runner import (
     estimate_calls,
     run_experiment,
     run_single,
+    run_single_checked,
 )
 
 RUN_FILES = (
@@ -801,6 +802,81 @@ def test_rerun_clears_stale_metrics_and_audit(smoke_dict, tmp_path):
     os.utime(sj, (ev.stat().st_mtime - 100, ev.stat().st_mtime - 100))
     assert summarize_experiment(tmp_path / "smoke")["blame_gini"].tolist() == \
         first["blame_gini"].tolist()  # older than events.jsonl: recomputed
+
+
+def _fail_at_startup(monkeypatch, where):
+    """Make the next run die before its first tick: building clients, or building the world."""
+    from llm_island.sim import runner
+
+    def boom(*a, **k):
+        raise ImportError("startup failed")
+
+    monkeypatch.setattr(runner, where, boom)
+
+
+@pytest.mark.parametrize("where", ["build_clients", "build_world"])
+def test_run_dying_at_startup_leaves_no_file_of_an_earlier_run(smoke_dict, tmp_path, monkeypatch, where):
+    """Every per-run artifact of an earlier run is removed or replaced before the new run writes
+    anything, so a run that dies early never leaves old files next to new ones."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    summarize_run(run_dir)
+    (run_dir / "audit").mkdir()
+    (run_dir / "audit" / "report.json").write_text("{}")
+    (run_dir / "viz.html").write_text("<html></html>")
+    (run_dir / "notes.txt").write_text("mine")  # not a run artifact: left alone
+    sibling = run_single(cfg_of(smoke_dict), "default", 2, tmp_path)
+    sibling_files = {p: p.read_bytes() for p in sibling.rglob("*") if p.is_file()}
+    cache = tmp_path / "smoke" / "personas.json"  # the experiment's shared persona cache
+    cached = cache.read_bytes()
+
+    _fail_at_startup(monkeypatch, where)
+    smoke_dict["population"]["persona_seed"] = 7  # a different config, so stale files would show
+    smoke_dict["days"] = 2
+    new_cfg = cfg_of(smoke_dict)
+    _, error = run_single_checked(new_cfg, "default", 1, tmp_path)
+    assert error == "ImportError: startup failed"
+
+    left = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*"))
+    assert left == ["config.resolved.yaml", "events.jsonl", "graph", "llm_calls_personas.jsonl",
+                    "measures.jsonl", "notes.txt", "resources.jsonl", "tone.jsonl"]
+    assert yaml.safe_load((run_dir / "config.resolved.yaml").read_text()) == new_cfg.model_dump(mode="json")
+    assert [e["type"] for e in events_of(run_dir)] == ["run_start", "run_end"]
+    for name in ("measures.jsonl", "tone.jsonl", "resources.jsonl", "llm_calls_personas.jsonl"):
+        assert (run_dir / name).read_text() == ""
+    assert (run_dir / "notes.txt").read_text() == "mine"
+    assert cache.read_bytes() == cached
+    assert {p: p.read_bytes() for p in sibling.rglob("*") if p.is_file()} == sibling_files
+
+
+def test_run_start_keeps_a_persona_cache_configured_inside_the_run_directory(smoke_dict, tmp_path,
+                                                                               monkeypatch):  # fmt: skip
+    """Clearing old artifacts never deletes the shared persona cache, even when
+    `population.persona_cache` points at the run directory's own personas.json."""
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    smoke_dict["population"]["persona_cache"] = str(run_dir / "personas.json")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    cache = run_dir / "personas.json"
+    cached = cache.read_bytes()
+    _fail_at_startup(monkeypatch, "build_clients")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert cache.read_bytes() == cached
+
+
+def test_run_start_removes_a_symlinked_artifact_but_never_its_target(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"] = 1
+    smoke_dict["shocks"] = []
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    outside = tmp_path / "elsewhere.json"
+    outside.write_text("[]")
+    (run_dir / "structure.json").unlink()
+    (run_dir / "structure.json").symlink_to(outside)
+    _fail_at_startup(monkeypatch, "build_clients")
+    run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "out")
+    assert not (run_dir / "structure.json").is_symlink() and outside.read_text() == "[]"
 
 
 # --- review fixes: job loss, estimates, structured tokens, budget --------------------------
