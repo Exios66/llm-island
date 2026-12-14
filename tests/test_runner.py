@@ -751,6 +751,33 @@ def test_cli_run_exits_nonzero_when_a_run_fails(tmp_path, monkeypatch):
     assert "1 run(s) failed" in r.output and "RuntimeError: provider exploded" in r.output
 
 
+def test_run_experiment_preflight_raises_before_any_run_directory(smoke_dict, tmp_path, monkeypatch):
+    """A client that cannot be built fails the whole experiment up front: no run directory is
+    made, instead of every run failing in turn (and wiping its directory) with the same error."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    smoke_dict["models"]["late"] = {"backend": "anthropic", "model": "m"}  # built by every run
+    smoke_dict["seeds"] = [1, 2]
+    with pytest.raises(ImportError, match="anthropic SDK"):
+        run_experiment(cfg_of(smoke_dict), tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_preflight_builds_each_distinct_profile_once(smoke_dict, monkeypatch):
+    from llm_island.config import expand_conditions
+    from llm_island.sim import runner
+
+    built = []
+    real = runner.build_client
+    monkeypatch.setattr(runner, "build_client",
+                        lambda cfg, name, seed, log: built.append(name) or real(cfg, name, seed, log))
+    smoke_dict["factors"] = {"days": [2, 3], "models.mock.temperature": [0.1, 0.2]}
+    conds = expand_conditions(cfg_of(smoke_dict))
+    runner.preflight_clients([c.config for c in conds])
+    assert sorted(built) == ["mock", "mock"]  # two distinct mock profiles, not four
+
+
 def test_rerun_clears_stale_metrics_and_audit(smoke_dict, tmp_path):
     smoke_dict["days"] = 1
     smoke_dict["shocks"] = []

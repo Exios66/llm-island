@@ -322,6 +322,24 @@ def run_single_checked(
     return run_dir, error
 
 
+def preflight_clients(configs) -> None:
+    """Build, once, every model client the runs of `configs` will build, before any of them starts.
+
+    A run builds a client for each of its config's model profiles, so a missing SDK or an unset
+    `api_key_env` variable would fail every run in turn, each after clearing its directory.
+    Building each distinct (name, profile) here first raises that error (one of the registry's
+    `CLIENT_SETUP_ERRORS`) while nothing is written. The clients are thrown away: building one
+    makes no LLM call and logs nothing.
+    """
+    seen: set[tuple[str, str]] = set()
+    for cfg in configs:
+        for name, profile in cfg.models.items():
+            key = (name, profile.model_dump_json())
+            if key not in seen:
+                seen.add(key)
+                build_client(cfg, name, 0, CallLog(None, None))
+
+
 class ExperimentRuns(list):
     """The run directories of an experiment, in order, plus `failed`: (run_dir, error) pairs."""
 
@@ -339,12 +357,14 @@ def run_experiment(
 ) -> ExperimentRuns:
     """Every (condition, seed) run in order; `conditions` selects by name, `seeds` replaces the config's.
 
-    A run that fails is logged as such and the experiment goes on; failures are listed in
-    the result's `failed`.
+    Every model client the selected runs need is built first (`preflight_clients`): a missing
+    SDK or API key raises before any run directory is touched. A run that fails later is logged
+    as such and the experiment goes on; failures are listed in the result's `failed`.
     """
     conds = _select(cfg, conditions)
     for c in conds:
         validate_run_config(c.config)
+    preflight_clients(c.config for c in conds)
     runs = ExperimentRuns()
     for c in conds:
         for seed in (list(seeds) if seeds is not None else c.config.seeds):

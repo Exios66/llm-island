@@ -340,3 +340,82 @@ def test_audit_api_key_env_unset_exit_2_before_touching_old_logs(tmp_path, fake_
     assert "TEAM_B_KEY" in r.output
     assert fake_anthropic == [] and old.read_text() == '{"old": true}\n'
 
+
+
+def _snapshot(root: Path) -> dict[str, tuple[bytes, int]]:
+    """Every file below `root`: its bytes and mtime (ns), to prove a command left it untouched."""
+    return {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in sorted(root.rglob("*")) if p.is_file()}  # fmt: skip
+
+
+@pytest.fixture
+def no_anthropic(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "anthropic", None)  # `import anthropic` raises ImportError
+
+
+def _good_run_then(tmp_path, change) -> tuple[Path, Path]:
+    """A completed mock run of a small config under tmp_path/runs, and the path of a copy of
+    that config edited by `change` (the same experiment name, so the same run directory)."""
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    good = tmp_path / "good.yaml"
+    good.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "runs"
+    r = CliRunner().invoke(main, ["run", str(good), "--out", str(out)])
+    assert r.exit_code == 0, r.output
+    change(cfg)
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(yaml.safe_dump(cfg))
+    return out, bad
+
+
+def test_run_missing_sdk_exit_2_and_leaves_earlier_runs_untouched(tmp_path, no_anthropic):
+    """The README promises exit 2 for a backend whose SDK is missing. All clients are built
+    once before any run directory is touched, so an earlier good run survives byte for byte."""
+    def to_anthropic(cfg):
+        cfg["models"]["agents"] = {"backend": "anthropic", "model": "m"}
+        cfg["seeds"] = [1, 2, 3]
+
+    out, bad = _good_run_then(tmp_path, to_anthropic)
+    before = _snapshot(out)
+    r = CliRunner().invoke(main, ["run", str(bad), "--out", str(out)])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and r.output.startswith("error: ")
+    assert "anthropic SDK is required" in r.output
+    assert _snapshot(out) == before
+    assert sorted(p.name for p in (out / "t" / "default").iterdir()) == ["seed_1"]
+
+
+def test_run_api_key_env_unset_exit_2_names_the_variable(tmp_path, fake_anthropic):
+    def to_team_key(cfg):
+        cfg["models"]["agents"] = {"backend": "anthropic", "model": "m", "api_key_env": "TEAM_B_KEY"}
+
+    out, bad = _good_run_then(tmp_path, to_team_key)
+    before = _snapshot(out)
+    r = CliRunner().invoke(main, ["run", str(bad), "--out", str(out)])
+    assert r.exit_code == 2, r.output
+    assert r.output.count("\n") == 1 and "TEAM_B_KEY" in r.output and "'agents'" in r.output
+    assert _snapshot(out) == before and fake_anthropic == []
+    fresh = tmp_path / "fresh"
+    r = CliRunner().invoke(main, ["run", str(bad), "--out", str(fresh)])
+    assert r.exit_code == 2 and not fresh.exists()
+
+
+def test_run_preflight_checks_only_the_selected_conditions(tmp_path, no_anthropic):
+    """A condition that needs a missing SDK blocks the command only when it is selected."""
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg["factors"] = {"models.agents.backend": ["mock", "anthropic"]}
+    path = tmp_path / "f.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "runs"
+    conds = [c.name for c in expand_conditions(load_config(path))]
+    mock_cond = next(c for c in conds if c.endswith("=mock"))
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(out), "--condition", mock_cond])
+    assert r.exit_code == 0, r.output
+    before = _snapshot(out)
+    r = CliRunner().invoke(main, ["run", str(path), "--out", str(out)])
+    assert r.exit_code == 2 and "anthropic SDK is required" in r.output
+    assert _snapshot(out) == before

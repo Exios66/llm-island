@@ -40,7 +40,8 @@ pip install -e '.[openai]'           # adds the OpenAI SDK (any OpenAI-compatibl
 ```
 
 The provider SDKs are optional; the core never imports them. A config that uses a backend whose SDK
-is missing exits with code 2 and a message naming the extra to install.
+is missing exits with code 2 and a message naming the extra to install; `run` checks this before it
+starts any run, so earlier results in the output directory are left as they were.
 
 ## Quickstart
 
@@ -68,7 +69,7 @@ Local models: declare a profile with `backend: openai_compatible` and a `base_ur
 llama.cpp server, ...); see `configs/mixed_models.yaml`.
 
 API keys: a profile with `api_key_env: VAR` uses the key in `VAR`. If `VAR` is unset or empty,
-`personas` and `audit` stop with exit code 2 and a message naming `VAR`. They never fall back
+`run`, `personas` and `audit` stop with exit code 2 and a message naming `VAR`. They never fall back
 to another key, which could bill another account. Without `api_key_env`, an `openai_compatible`
 profile reads `OPENAI_API_KEY`, or sends `EMPTY` for servers that ignore the key. An `anthropic`
 profile reads `ANTHROPIC_API_KEY`, else the Anthropic SDK looks up credentials its own way.
@@ -77,7 +78,7 @@ profile reads `ANTHROPIC_API_KEY`, else the Anthropic SDK looks up credentials i
 
 | Command | What it does |
 |---|---|
-| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. A run that fails (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
+| `llm-island run CONFIG [--out runs] [--seed N]... [--condition NAME]... [--dry-run]` | Runs every condition x seed (or the selected ones). `--seed` replaces the config's seeds. `--dry-run` prints the estimated LLM calls per condition, and for the selected conditions and seeds together (key `experiment`), as JSON and writes nothing. Prints each run directory. Before any run starts, it builds every model client the selected runs need: a missing provider SDK, or an `api_key_env` variable that is unset or empty, prints `error: <message>` on stderr and exits with code 2, and no run directory is created or changed. A run that fails later (for example a provider error that outlasts the retries) is logged with `run_end` reason `error`; the other runs still go ahead, the failed ones are listed on stderr and the command exits with code 1. |
 | `llm-island personas CONFIG [--out runs]` | Generates and caches the personas only (at `population.persona_cache`, else `<out>/<name>/personas.json`). |
 | `llm-island analyze PATH` | A run directory (has `events.jsonl`): writes `metrics/` and prints the headline numbers. Any other directory: recomputes every run below it and summarises them into `summary.csv`, then prints its path and row count. |
 | `llm-island audit RUN_DIR [--model PROFILE] [--sample-agents N]` | LLM auditor over a finished run, using `PROFILE` from the run's `config.resolved.yaml` (default: its `instrument_model`). Prints composite score and band, writes `audit/`. |

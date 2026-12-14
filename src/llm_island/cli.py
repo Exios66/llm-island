@@ -66,6 +66,7 @@ def main() -> None:
               help="Print the LLM-call estimate per condition and for the experiment; write nothing.")
 def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool) -> None:
     """Run every (condition, seed) of an experiment CONFIG."""
+    from llm_island.llm.registry import CLIENT_SETUP_ERRORS
     from llm_island.sim.runner import (
         estimate_calls,
         run_experiment,
@@ -100,7 +101,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
                               conditions=list(conditions) or None)
     except ConfigError as e:
         _fail(str(e))
-    except ImportError as e:
+    except CLIENT_SETUP_ERRORS as e:  # from the preflight, before any run directory is touched
         _fail(f"{e}")
     for d in dirs:
         click.echo(str(d))
