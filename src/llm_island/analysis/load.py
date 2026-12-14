@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -42,11 +43,52 @@ class RunData:
     control_cohort: set[str] = field(default_factory=set)
 
 
+def _reject_constant(token: str) -> object:
+    """Run logs are written with `allow_nan=False`: NaN and infinities mean a corrupt record."""
+    raise ValueError(f"non-standard JSON constant {token}")
+
+
+def _record(raw: bytes) -> dict:
+    """One JSONL line as a JSON object, read as the viewer reads it (`viz.digest`): UTF-8, no NaN
+    or infinities; ValueError if it is not one."""
+    try:
+        value = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+    except ValueError as e:  # bad JSON, bad UTF-8, NaN
+        raise ValueError(f"not valid JSON ({e})") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"not a JSON object but {type(value).__name__}")  # noqa: TRY004 - a bad line
+    return value
+
+
 def read_jsonl(path: Path) -> list[dict]:
+    """The records of a JSONL run log, in order; [] if the file does not exist. Blank lines are
+    ignored.
+
+    The last line may be a write cut short (a run killed or still writing): if it is not a JSON
+    object it is skipped, with a warning on stderr naming the file and line. Any other line that
+    is not raises ValueError naming the file and line number.
+    """
+    path = Path(path)
     if not path.exists():
         return []
-    with path.open() as fh:
-        return [json.loads(line) for line in fh if line.strip()]
+    records: list[dict] = []
+    bad: tuple[int, ValueError] | None = None  # a bad line, kept until a later line shows it is not the last
+    with path.open("rb") as fh:
+        for no, raw in enumerate(fh, 1):
+            if not raw.strip():
+                continue
+            if bad is not None:
+                raise ValueError(f"{path} line {bad[0]}: {bad[1]}")
+            try:
+                records.append(_record(raw))
+            except ValueError as e:
+                bad = (no, e)
+    if bad is not None:
+        print(f"warning: {path} line {bad[0]}: the last line is {bad[1]}; skipped as cut short "
+              "(the run was killed or is still writing)", file=sys.stderr)  # fmt: skip
+    return records
 
 
 def _frame(rows: list[dict], columns: list[str]) -> pd.DataFrame:

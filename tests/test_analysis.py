@@ -1,6 +1,8 @@
 import json
 import math
 import os
+import re
+import shutil
 
 import networkx as nx
 import numpy as np
@@ -20,7 +22,13 @@ from llm_island.analysis.dynamics import (
     resource_behaviour,
     rumour_reach,
 )
-from llm_island.analysis.load import RunData, load_run, measures_to_long, shock_cohort
+from llm_island.analysis.load import (
+    RunData,
+    load_run,
+    measures_to_long,
+    read_jsonl,
+    shock_cohort,
+)
 from llm_island.analysis.network import network_metrics, within_between_affinity_ratio
 from llm_island.analysis.summary import (
     ANALYZER_VERSION,
@@ -669,3 +677,45 @@ def test_summary_depth_two_boundary_and_single_run(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path / "default" / "seed_1")
     df = summarize_experiment(".")  # a run directory analysed directly
     assert df["run"].tolist() == ["."] and df["experiment"].tolist() == [""]
+
+
+# -- damaged logs, run status and stale configs -------------------------------------------------
+
+@pytest.mark.parametrize("tail", ['{"type": "tick", "ti', '{"type": "ti\n', '{"type": "ti\n\n \n'],
+                         ids=["no-newline", "newline", "trailing-blank-lines"])
+def test_read_jsonl_skips_a_cut_short_last_line_with_a_warning(tmp_path, capsys, tail):
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps({"type": "a"}) + "\n\n" + json.dumps({"type": "b"}) + "\n" + tail)
+    assert read_jsonl(path) == [{"type": "a"}, {"type": "b"}]
+    err = capsys.readouterr().err
+    assert err.startswith("warning: ") and f"{path} line 4" in err and err.count("\n") == 1
+
+
+@pytest.mark.parametrize("bad", ["garbage", "[1, 2]", '{"x": NaN}', "\udcff"], ids=["garbage", "not-object", "nan", "utf8"])
+def test_read_jsonl_refuses_a_bad_line_before_the_last_naming_file_and_line(tmp_path, bad):
+    path = tmp_path / "measures.jsonl"
+    raw = (json.dumps({"type": "a"}) + "\n" + bad + "\n" + json.dumps({"type": "b"}) + "\n").encode(
+        "utf-8", "surrogateescape")
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match=rf"^{re.escape(str(path))} line 2: ") as info:
+        read_jsonl(path)
+    assert not isinstance(info.value, json.JSONDecodeError)
+
+
+def test_read_jsonl_of_good_files_is_unchanged(tmp_path, capsys):
+    path = tmp_path / "x.jsonl"
+    assert read_jsonl(path) == []  # missing
+    path.write_text("")
+    assert read_jsonl(path) == []
+    path.write_text('{"a": 1}\n{"b": [1, 2.5, null, "\u00e9"]}')  # whole last line, no newline
+    assert read_jsonl(path) == [{"a": 1}, {"b": [1, 2.5, None, "\u00e9"]}]
+    assert capsys.readouterr().err == ""
+
+
+def test_summarize_run_with_a_truncated_last_event(smoke_run, tmp_path):
+    run_dir = tmp_path / "run"
+    shutil.copytree(smoke_run[1], run_dir)
+    events = run_dir / "events.jsonl"
+    events.write_bytes(events.read_bytes()[:-25])  # the run_end line cut short mid-write
+    assert summarize_run(run_dir)["headline"] == summarize_run(smoke_run[1])["headline"]
+
