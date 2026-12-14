@@ -48,11 +48,18 @@ def _reject_constant(token: str) -> object:
     raise ValueError(f"non-standard JSON constant {token}")
 
 
-def _record(raw: bytes) -> dict:
-    """One JSONL line as a JSON object, read as the viewer reads it (`viz.digest`): UTF-8, no NaN
-    or infinities; ValueError if it is not one."""
+def strict_loads(text: str | bytes) -> object:
+    """`json.loads` of a run file's text, refusing NaN and infinities (ValueError). Shared with
+    the viewer (`viz.digest`), so analysis and the viewer read a run's files alike."""
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def parse_record(raw: bytes) -> dict:
+    """One JSONL line as a JSON object: UTF-8, no NaN or infinities. ValueError if it is not one
+    (bad JSON, bad UTF-8, absurd nesting, not an object). The viewer skips such lines;
+    `read_jsonl` skips only a last one."""
     try:
-        value = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        value = strict_loads(raw.decode("utf-8"))
     except RecursionError:
         raise ValueError("nested too deeply") from None
     except ValueError as e:  # bad JSON, bad UTF-8, NaN
@@ -82,7 +89,7 @@ def read_jsonl(path: Path) -> list[dict]:
             if bad is not None:
                 raise ValueError(f"{path} line {bad[0]}: {bad[1]}")
             try:
-                records.append(_record(raw))
+                records.append(parse_record(raw))
             except ValueError as e:
                 bad = (no, e)
     if bad is not None:

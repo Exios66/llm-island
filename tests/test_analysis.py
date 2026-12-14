@@ -819,6 +819,13 @@ def test_summary_column_order_follows_the_sorted_rows_as_before(smoke_run, tmp_p
     assert list(df.columns).index("blame_gini") < list(df.columns).index("net_first_density")
 
 
+def test_viz_and_analysis_read_json_lines_with_one_helper():
+    from llm_island.analysis import load
+    from llm_island.viz import digest
+
+    assert digest._loads is load.strict_loads and digest._record is load.parse_record
+
+
 def test_config_sha_ignores_seeds_and_follows_edits(smoke_dict, tmp_path, monkeypatch):
     """Equal for every run of one config, whether its seeds come from the config or `--seed`
     (`seeds=`); different once the config is edited. Runs stop at once (no simulation)."""

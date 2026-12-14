@@ -7,7 +7,6 @@ level, omitted as `""`.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from dataclasses import dataclass, field
@@ -15,7 +14,13 @@ from pathlib import Path
 
 import yaml
 
-from llm_island.analysis.load import NEGATIVE_AFFECT, POSITIVE_AFFECT, shock_cohort
+from llm_island.analysis.load import (
+    NEGATIVE_AFFECT,
+    POSITIVE_AFFECT,
+    parse_record,
+    shock_cohort,
+    strict_loads,
+)
 from llm_island.sim.tone import LABELS
 from llm_island.viz.layout import NAME_MAX, build_layout, clip
 
@@ -56,19 +61,17 @@ class RunFiles:
     skipped_lines: int = 0
 
 
-def _reject_constant(token: str) -> object:
-    """Run logs are written with `allow_nan=False`: NaN and infinities mean a corrupt record."""
-    raise ValueError(f"non-standard JSON constant {token}")
-
-
-def _loads(text: str | bytes) -> object:
-    return json.loads(text, parse_constant=_reject_constant)
+# One reader for analysis and the viewer: NaN and infinities refused, a JSONL line must be a
+# UTF-8 JSON object (`analysis.load`).
+_loads = strict_loads
+_record = parse_record
 
 
 def read_jsonl_tolerant(path: Path) -> tuple[list[dict], int]:
     """Records in file order and the number of skipped lines.
 
-    Blank lines are ignored; undecodable lines and non-dict values are skipped and counted.
+    Blank lines are ignored; lines that are not a JSON object (`parse_record`: bad JSON, bad
+    UTF-8, absurd nesting, another JSON value) are skipped and counted.
     """
     records: list[dict] = []
     skipped = 0
@@ -77,13 +80,8 @@ def read_jsonl_tolerant(path: Path) -> tuple[list[dict], int]:
             if not raw.strip():
                 continue
             try:
-                value = _loads(raw.decode("utf-8"))
-            except (ValueError, RecursionError):  # bad JSON, bad UTF-8, absurd nesting
-                skipped += 1
-                continue
-            if isinstance(value, dict):
-                records.append(value)
-            else:
+                records.append(_record(raw))
+            except ValueError:
                 skipped += 1
     return records, skipped
 
