@@ -1,11 +1,15 @@
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+import llm_island
 from llm_island.agents.memory import AssociativeMemory
 from llm_island.agents.persona import (
     TRAIT_AXES,
@@ -49,6 +53,24 @@ def test_sample_traits_shape_range_and_seeded(recwarn):
     assert np.array_equal(a, sample_traits(10, 3))
     assert not np.array_equal(a, sample_traits(10, 4))
     assert len(recwarn) == 0  # non-power-of-two size must not leak scipy warning
+
+
+def test_the_viewer_and_the_runners_import_without_scipy():
+    """scipy (scipy.stats alone is about 0.5 s) is imported only when traits are sampled, so the
+    CLI, the viewer and a run whose persona cache is warm do not pay for it."""
+    src = str(Path(llm_island.__file__).resolve().parent.parent)  # the package under test
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")]))}
+    code = (
+        "import sys, llm_island, llm_island.cli, llm_island.viz.build, llm_island.sim.runner,"
+        " llm_island.chaos.runner;"
+        "print(llm_island.__file__);"
+        "print(sorted(m for m in sys.modules if m == 'scipy' or m.startswith('scipy.')))"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False)
+    assert out.returncode == 0, out.stderr
+    where, loaded = out.stdout.splitlines()[-2:]  # the last two lines are ours
+    assert Path(where).resolve() == Path(llm_island.__file__).resolve()
+    assert loaded == "[]"
 
 
 def test_generate_personas_with_mock():
