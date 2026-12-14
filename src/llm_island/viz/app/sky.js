@@ -101,10 +101,11 @@
 
   const noRaycast = () => {};
 
-  // Where the sun and moon discs sit (unit vectors). They are scenery, not the lights: a camera
-  // tilted toward the horizon only sees the lowest 15 degrees of sky, so the discs stay low
-  // (sun 2-7 degrees, moon 6) and sweep across the default orbit's forward view, from the
-  // east side at 06:00 to the west side at 20:00. The lights keep their own direction.
+  // Where the sun and moon discs sit (unit vectors from the camera: the sky group follows it). They
+  // are scenery, not the lights: the default orbit, tilted 15 degrees down, sees only the lowest 7.5
+  // degrees of sky, so the discs stay low (sun 2-4.5 degrees, moon 4, each disc under 3 degrees
+  // across its radius) and sweep across that view, from the east side at 06:00 to the west side
+  // at 20:00. The lights keep their own direction.
   const FORWARD = [-Math.SQRT1_2, -Math.SQRT1_2]; // x, z the default orbit (azimuth pi/4) looks along
   const SIDE = [Math.SQRT1_2, -Math.SQRT1_2];
   function direction(lateral, elevation) {
@@ -120,8 +121,8 @@
     const a = (Math.PI * Math.min(Math.max(h - 6, 0), 14)) / 14; // 0 at sunrise, pi at sunset
     const reach = finite(aspect) && aspect > 0 ? Math.min(40 * RAD, 0.8 * Math.atan(Math.tan(22.5 * RAD) * aspect)) : 40 * RAD;
     return {
-      sun: direction((0.5 - a / Math.PI) * 2 * reach, (2 + 5 * Math.sin(a)) * RAD),
-      moon: direction(-12 * RAD, 6 * RAD),
+      sun: direction((0.5 - a / Math.PI) * 2 * reach, (2 + 2.5 * Math.sin(a)) * RAD),
+      moon: direction(-12 * RAD, 4 * RAD),
     };
   };
 
