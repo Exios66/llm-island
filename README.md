@@ -126,9 +126,9 @@ model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unk
 explicit schedule day after `days`, `ticks_per_day` or `tick_minutes` below 1, `start_hour` outside
 `0..23`, `max_participants` below 2, an unknown shock type or instrument, an unknown factor path, an
 empty factor value list, two factors that set the same path (`logic` and `population.mix[*].logic`) or a
-`[*]` factor over an empty list, or a seed given twice or outside `0..2**64-1`; the message names the
-field. (The free-form entries of `population.personas` are not checked for unknown keys; planted `id`s
-must be unique.) Before any
+`[*]` factor over an empty list, a seed given twice or outside `0..2**64-1`, or a resource name or
+attitude-probe `id` given twice; the message names the field. (The free-form entries of
+`population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before any
 LLM call, every shock is also dry-applied (in firing order) to the run's structure,
 built from `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys,
 malformed custom effects or non-numeric amounts fail with `shocks[<i>]: ...`.
@@ -184,6 +184,7 @@ structure:
 resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
   - {name: club_fund, scope: group, scope_id: g00, quantity: 100}   # scope: household|workplace|group|town
+  # names are unique, whatever the scope (a run keys resources by name);
   # quantity and regen_per_day are finite and >= 0; capacity (optional) is finite, > 0 and >= quantity;
   # a shock that sets the stock above capacity (or capacity below the stock) leaves the stock at capacity;
   # a clamped resource_scarcity shock logs the applied `quantity` and the `requested_quantity`
@@ -196,6 +197,7 @@ measurement:
   group: {cohesion: daily, belonging: daily, intragroup_trust: daily, perceived_support: pre_post, sociometric: pre_post}
   attitude_probes:
     - {id: fairness, question: "How fair is the current arrangement?", scale: [1, 7], schedule: daily}
+    # ids are unique (a run keys probes by id)
   sociometric_k: 5               # most familiar others rated, besides fellow group members
   sociometric_max_targets: 10
 

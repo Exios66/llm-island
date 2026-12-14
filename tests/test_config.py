@@ -336,3 +336,26 @@ def test_seed_outside_range_is_config_error(smoke_dict, seed):
 def test_seed_range_bounds_are_valid(smoke_dict):
     smoke_dict["seeds"] = [0, 2**64 - 1]
     assert build(smoke_dict).seeds == [0, 2**64 - 1]
+
+
+def test_duplicate_resource_names_are_config_errors(smoke_dict):
+    # The run keys resources by name, so the second would silently replace the first.
+    smoke_dict["resources"] = [
+        {"name": "food", "scope": "town", "quantity": 100},
+        {"name": "water", "scope": "town", "quantity": 10},
+        {"name": "food", "scope": "group", "scope_id": "g00", "quantity": 5},
+    ]
+    with pytest.raises(ConfigError, match=r"^resources: name\(s\) \['food'\] given more than once"):
+        build(smoke_dict)
+
+
+def test_duplicate_attitude_probe_ids_are_config_errors(smoke_dict):
+    # Probes are keyed by id, so the first question would never be asked.
+    probe = {"scale": [1, 7], "schedule": "daily"}
+    smoke_dict["measurement"]["attitude_probes"] = [
+        {"id": "trust", "question": "Do you trust your neighbours?", **probe},
+        {"id": "trust", "question": "Do you trust the council?", **probe},
+    ]
+    with pytest.raises(ConfigError,
+                       match=r"^measurement\.attitude_probes: id\(s\) \['trust'\] given more than once"):
+        build(smoke_dict)

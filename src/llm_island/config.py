@@ -435,6 +435,13 @@ class ExperimentConfig(_Strict):
                 _check_days(sched, self.days, f"measurement.{section}.{name}")
         for probe in self.measurement.attitude_probes:
             _check_days(probe.schedule, self.days, f"measurement.attitude_probes[{probe.id}].schedule")
+        # Both are keyed by name or id in the run, so a repeated one would silently replace another.
+        repeated = _repeated([p.id for p in self.measurement.attitude_probes])
+        if repeated:
+            raise ValueError(f"measurement.attitude_probes: id(s) {repeated} given more than once")
+        repeated = _repeated([r.name for r in self.resources])
+        if repeated:
+            raise ValueError(f"resources: name(s) {repeated} given more than once")
         if not self.seeds:
             raise ValueError("seeds must not be empty")
         problem = seeds_problem(self.seeds)
