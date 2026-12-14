@@ -841,6 +841,66 @@ def test_config_sha_ignores_seeds_and_follows_edits(smoke_dict, tmp_path, monkey
 # -- the summary cache, one-pass conflict/support rates, run_start from the first line --------
 
 
+def _old_conflict_support_rates(tone_df):
+    """conflict_support_rates as it was before it went one pass (staging 2ac429e): the reference."""
+    from llm_island.analysis.dynamics import SUPPORT_LABELS, _truthy, dyadic_escalation
+
+    def rates(df):
+        n = len(df)
+        hostile = int((df["label"] == "hostile").sum())
+        negative = int((pd.to_numeric(df["valence"], errors="coerce") < 0).sum())
+        supportive = sum(1 for label, offer in zip(df["label"], df["support_offer"], strict=True)
+                         if label in SUPPORT_LABELS or _truthy(offer))
+        return {"n_utterances": n, "hostile_rate": hostile / n if n else None,
+                "negative_rate": negative / n if n else None,
+                "supportive_rate": supportive / n if n else None,
+                "escalation": dyadic_escalation(df)}
+
+    cols = ["day", "location_id", "n_utterances", "hostile_rate", "negative_rate",
+            "supportive_rate", "escalation"]
+    rows = []
+    if not tone_df.empty:
+        for day, g in tone_df.groupby("day"):
+            rows.append({"day": int(day), "location_id": "ALL", **rates(g)})
+            for loc, gl in g.groupby("location_id"):
+                rows.append({"day": int(day), "location_id": loc, **rates(gl)})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def _random_tone(n, days, locations, seed=0, n_agents=6):
+    """Utterances over several days and locations, out of order, with ties in tick, missing
+    valences and locations, support offers and listener lists of every length."""
+    rng = np.random.default_rng(seed)
+    agents = [f"a{i}" for i in range(n_agents)]
+    labels = ["hostile", "warm", "supportive", "neutral", "dismissive"]
+    rows = []
+    for k in range(n):
+        speaker = agents[rng.integers(len(agents))]
+        others = [a for a in agents if a != speaker]
+        listeners = [others[i] for i in rng.permutation(len(others))[:rng.integers(0, 4)]]
+        valence = float("nan") if rng.random() < 0.1 else float(rng.integers(-2, 3))
+        loc = None if rng.random() < 0.05 else locations[rng.integers(len(locations))]
+        tick = int(rng.integers(0, 40))
+        rows.append({"conversation_id": f"c{rng.integers(5)}", "tick": tick, "day": days[tick % len(days)],
+                     "location_id": loc, "speaker_id": speaker, "listeners": listeners,
+                     "label": labels[rng.integers(len(labels))], "valence": valence,
+                     "support_offer": bool(rng.random() < 0.2), "turn": k % 7})
+    return _tone(rows)
+
+
+@pytest.mark.parametrize("case", ["days_and_locations", "one_location", "one_row", "empty"])
+def test_one_pass_conflict_support_rates_equal_the_old_ones(case):
+    tone = {"days_and_locations": lambda: _random_tone(400, [1, 2, 3, 5], ["park", "cafe", "home_1", "work"]),
+            "one_location": lambda: _random_tone(150, [1, 2], ["park"], seed=1),
+            "one_row": lambda: _random_tone(1, [4], ["park"], seed=2),
+            "empty": lambda: _tone([]).iloc[0:0]}[case]()
+    new, old = conflict_support_rates(tone), _old_conflict_support_rates(tone)
+    pd.testing.assert_frame_equal(new, old)
+    assert new.to_csv(index=False) == old.to_csv(index=False)
+    if case == "days_and_locations":
+        assert len(new) > 12 and new["escalation"].notna().any()
+
+
 def _counting_summarize_run(monkeypatch):
     from llm_island.analysis import summary as summary_mod
 
