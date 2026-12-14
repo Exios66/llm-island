@@ -92,7 +92,10 @@ SKY_CHECK = """
   const hour = ticks[blank].hour;
   ticks[blank].hour = null;
   await scrub(blank); out.nullHour = vizTest.skyLuminance();
-  ticks[blank].hour = hour; // the digest as loaded again, for the steps after this one
+  // the digest as loaded again, and the shown tick's sky and summary recomputed with it (they
+  // follow a change of the shown tick), for the steps after this one
+  ticks[blank].hour = hour;
+  await scrub(night); await scrub(blank);
   return JSON.stringify(out);
 })()
 """.replace("__SCRUB__", _SCRUB)
