@@ -401,7 +401,7 @@ import(pathToFileURL(three).href).then((THREE) => {
   const out = {};
   const island = VIZ.buildIsland(THREE, hostile);
   out.kinds = Object.keys(island.built).sort();
-  out.buildings = island.root.children.filter((c) => c.name.startsWith("building:")).map((c) => c.name).sort();
+  out.buildings = Object.keys(island.root.getObjectByName("buildings").userData.places).sort().map((id) => "building:" + id);
   out.paths = island.root.getObjectByName("paths").count;
   out.trunks = island.root.getObjectByName("trunks").count;
   out.square = Boolean(island.root.getObjectByName("square"));
@@ -442,18 +442,21 @@ import(pathToFileURL(three).href).then((THREE) => {
   const partTextures = {};
   const mains = new Set();
   const mainSteps = new Set();
-  for (const child of full.root.children) {
-    if (!child.name.startsWith("building:")) continue;
-    const kind = child.userData.kind;
+  const merged = full.root.getObjectByName("buildings");
+  const meshOf = (texture) => merged.getObjectByName("buildings:" + texture);
+  for (const place of Object.values(merged.userData.places)) {
+    const kind = place.kind;
     if (kind === "home") {
-      // the main part is the first part of the first mesh: its jitter step is in its vertex colour
-      const main = child.children[0];
+      // the main part is the building's first part in its main texture's mesh: its jitter step is in its vertex colour
+      const main = meshOf(place.main), at = place.parts[place.main][2] * 3;
       mains.add(main.material);
-      mainSteps.add([0, 1, 2].map((k) => main.geometry.attributes.color.array[k].toFixed(4)).join(","));
+      mainSteps.add([0, 1, 2].map((k) => main.geometry.attributes.color.array[at + k].toFixed(4)).join(","));
     }
-    if (kind === "commercial") out.commercialPlaster = child.getObjectByName("parts:plaster").geometry.index.count / 3;
+    if (kind === "commercial") out.commercialPlaster = place.parts.plaster[1];
     partTextures[kind] = partTextures[kind] || new Set();
-    child.children.forEach((part, i) => partTextures[kind].add((i === 0 ? "main:" : "") + nameOf(part.material)));
+    partTextures[kind].add("main:" + nameOf(meshOf(place.main).material));
+    for (const texture of Object.keys(place.parts)) if (texture !== place.main) partTextures[kind].add(nameOf(meshOf(texture).material));
+    if (place.windowRange) partTextures[kind].add(nameOf(merged.getObjectByName("windows").material));
   }
   out.mainTexture = {};
   out.partTextures = {};
@@ -609,6 +612,102 @@ def test_terrain_builds_only_the_visible_walls(tmp_path):
     assert sum(m["zWalls"] for m in big) < 4 * math.pi * 31 + 10, big
 
 
+_MERGE_CHECK = r"""
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+const [util, look, scene, sky, water, three] = process.argv.slice(2);
+global.window = {};
+global.document = { createElement: () => ({ getContext: () => null, addEventListener() {} }), getElementById: () => null };
+eval([util, look, scene, sky, water].map((f) => fs.readFileSync(f, "utf8")).join("\n") + "; global.VIZ = VIZ;");
+import(pathToFileURL(three).href).then((THREE) => {
+  // a town of `homes` households on rings round the square, with one of each other kind
+  const town = (homes) => {
+    const radius = 20 + 2 * Math.sqrt(homes) * 4, locations = {};
+    const kinds = ["workplace", "civic", "commercial", "group_venue"];
+    const n = homes + kinds.length;
+    for (let i = 0; i < n; i++) {
+      const ring = 12 + 9 * Math.floor(i / 24), a = ((i % 24) + 0.5 * Math.floor(i / 24)) * (360 / 24), r = (a * Math.PI) / 180;
+      const x = Math.cos(r) * ring, z = Math.sin(r) * ring;
+      locations["p" + String(i).padStart(3, "0")] = { kind: i < kinds.length ? kinds[i] : "home", x, z, angle: a, w: 4, d: 4, door: [x - Math.cos(r) * 2, z - Math.sin(r) * 2] };
+    }
+    return { radius, square: { x: 0, z: 0, size: 6 }, paths: [], trees: [], locations };
+  };
+  const out = {};
+  const look = (homes) => {
+    const island = VIZ.buildIsland(THREE, town(homes));
+    const group = island.root.getObjectByName("buildings");
+    const places = group.userData.places;
+    // draw objects: every mesh (instanced or not) the buildings add to the island
+    let draws = 0;
+    group.traverse((o) => { if (o.isMesh) draws += 1; });
+    let triangles = 0;
+    group.traverse((o) => { if (o.isMesh) triangles += o.geometry.index.count / 3; });
+    // picking: a ray straight down onto the middle of each building lands on that building
+    const ray = new THREE.Raycaster();
+    let named = 0;
+    for (const [id, p] of Object.entries(places)) {
+      ray.set(new THREE.Vector3(p.x, 40, p.z), new THREE.Vector3(0, -1, 0));
+      const hit = ray.intersectObject(island.root, true).find((h) => h.object.parent === group);
+      if (hit && VIZ.buildingAt(hit) === id) named += 1;
+    }
+    // world-space vertices: each building's first part (its main body) lands on its box turned into its frame
+    let worst = 0;
+    const frame = new THREE.Object3D(), v = new THREE.Vector3();
+    for (const p of Object.values(places)) {
+      const mesh = group.getObjectByName("buildings:" + p.main), [, , vertex] = p.parts[p.main], b = p.boxes[0];
+      frame.position.set(p.x, 0, p.z); frame.rotation.set(0, (-p.angle * Math.PI) / 180, 0); frame.updateMatrix();
+      const inv = frame.matrix.clone().invert(), pos = mesh.geometry.attributes.position;
+      for (let k = 0; k < 24; k++) {
+        v.fromBufferAttribute(pos, vertex + k).applyMatrix4(inv);
+        worst = Math.max(worst, Math.min(Math.abs(v.x - b[0]), Math.abs(v.x - b[3])), Math.min(Math.abs(v.y - b[1]), Math.abs(v.y - b[4])), Math.min(Math.abs(v.z - b[2]), Math.abs(v.z - b[5])));
+      }
+    }
+    return { island, group, out: { buildings: Object.keys(places).length, draws, triangles, named, worst,
+      cast: group.children.filter((c) => c.name !== "windows").every((c) => c.castShadow && c.receiveShadow), smoke: island.smoke.count } };
+  };
+  const small = look(10);
+  // building again disposes the last island's merged building meshes
+  let disposed = 0;
+  for (const mesh of small.group.children) mesh.geometry.addEventListener("dispose", () => (disposed += 1));
+  const large = look(60);
+  out.small = small.out;
+  out.large = large.out;
+  out.disposed = [disposed, small.group.children.length];
+  out.missHit = VIZ.buildingAt({ object: large.island.root.getObjectByName("trunks") || new THREE.Object3D(), faceIndex: 0 });
+  console.log(JSON.stringify(out));
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_building_draw_calls_stay_flat(tmp_path):
+    """scene.js in node with the real three.js: the buildings of a 10-household and a 60-household
+    town are the same handful of merged meshes (one per texture plus the windows), so the draw
+    calls do not grow with the town; a raycast onto any building still names it (each merged
+    mesh maps its triangles to buildings), every part keeps its place in its building's frame, the
+    merged parts cast and receive shadows, and a rebuild disposes the last island's meshes."""
+    from llm_island.viz.vendored import read_three
+
+    three = tmp_path / "three.mjs"
+    three.write_text(read_three(), encoding="utf-8")
+    script = tmp_path / "merge_check.js"
+    script.write_text(_MERGE_CHECK, encoding="utf-8")
+    files = [str(APP_DIR / name) for name in ("util.js", "look.js", "scene.js", "sky.js", "water.js")]
+    proc = subprocess.run(["node", str(script), *files, str(three)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    small, large = out["small"], out["large"]
+    assert small["buildings"] == 14 and large["buildings"] == 64, out
+    assert large["triangles"] > 3 * small["triangles"], out  # the large town really draws more
+    assert large["draws"] - small["draws"] <= 1 and large["draws"] <= 7, out  # but not with more draw calls
+    for town in (small, large):
+        assert town["named"] == town["buildings"], town  # picking still identifies each building
+        assert town["worst"] < 1e-4 and town["cast"] is True, town
+    assert large["smoke"] > small["smoke"] > 0, out  # chimney smoke stays per chimney
+    assert out["disposed"][0] == out["disposed"][1] > 0, out["disposed"]
+    assert out["missHit"] is None
+
+
 _PROPS_CHECK = r"""
 const fs = require("fs");
 const { pathToFileURL } = require("url");
@@ -626,31 +725,30 @@ import(pathToFileURL(three).href).then((THREE) => {
   kinds.forEach((kind, i) => { every.locations[kind] = { kind, x: 10 + i * 8, z: -14, angle: 0, w: 5, d: 5 }; });
   const island = VIZ.buildIsland(THREE, every);
   out.kinds = {};
-  const windowMaterials = new Set();
+  const merged = island.root.getObjectByName("buildings");
+  const wm = merged.getObjectByName("windows");
   for (const kind of kinds) {
-    const g = island.root.getObjectByName("building:" + kind);
-    const { windows, door } = g.userData;
-    const wm = g.children.find((c) => c.name === "windows");
-    windowMaterials.add(wm.material);
-    let tri = 0;
-    g.traverse((o) => { if (o.isMesh) tri += o.geometry.index.count / 3; });
+    const place = merged.userData.places[kind];
+    const { windows, door } = place;
+    // the building's triangles in the merged meshes, counted from its ranges
+    const tri = Object.values(place.parts).reduce((n, r) => n + r[1], 0) + place.windowRange[1];
     out.kinds[kind] = {
       windows: windows.length, doorBox: Boolean(door), clear: windows.every((w) => !overlap(w, door)),
-      windowTriangles: wm.geometry.index.count / 3, triangles: tri, castShadow: wm.castShadow,
-      meshes: g.children.length, partsCast: g.children.filter((c) => c.name !== "windows").every((c) => c.castShadow && c.receiveShadow),
+      windowTriangles: place.windowRange[1], triangles: place.triangles, counted: tri, castShadow: wm.castShadow, textures: Object.keys(place.parts).length,
     };
   }
-  out.sharedWindowMaterial = windowMaterials.size;
-  const wmat = [...windowMaterials][0];
+  out.merged = { meshes: merged.children.length, partsCast: merged.children.filter((c) => c.name !== "windows").every((c) => c.castShadow && c.receiveShadow),
+                 windowMeshes: merged.children.filter((c) => c.name === "windows").length, receive: wm.receiveShadow };
+  out.sharedWindowMaterial = new Set(merged.children.filter((c) => c.material.emissiveMap).map((c) => c.material)).size;
+  const wmat = wm.material;
   out.windowMaterial = { lambert: wmat.isMeshLambertMaterial, emissive: wmat.emissive.getHex(), map: Boolean(wmat.map), same: island.windowMaterial === wmat };
   out.triDistinct = new Set(Object.values(out.kinds).map((k) => k.triangles)).size;
   // --- props on the reference layout
   const big = VIZ.buildIsland(THREE, layout);
-  // meshes (draw calls) per building on the reference layout, and the materials they use
-  const perBuilding = big.root.children.filter((c) => c.name.startsWith("building:")).map((g) => g.children.length);
-  const partMaterials = new Set();
-  big.root.traverse((o) => { if (o.isMesh && o.name.startsWith("parts:")) partMaterials.add(o.material); });
-  out.drawCalls = { buildings: perBuilding.length, max: Math.max(...perBuilding), total: perBuilding.reduce((a, b) => a + b, 0), materials: partMaterials.size };
+  // the buildings' meshes (draw calls) on the reference layout, and the materials they use
+  const bigBuildings = big.root.getObjectByName("buildings");
+  const partMaterials = new Set(bigBuildings.children.filter((c) => c.name.startsWith("buildings:")).map((c) => c.material));
+  out.drawCalls = { buildings: Object.keys(bigBuildings.userData.places).length, meshes: bigBuildings.children.length, materials: partMaterials.size };
   const props = VIZ.placeProps(layout, []);
   const at = (mesh) => { const m = new THREE.Matrix4(), v = new THREE.Vector3(); return Array.from({ length: mesh.count }, (_, i) => (mesh.getMatrixAt(i, m), v.setFromMatrixPosition(m).toArray())); };
   const parts = Object.fromEntries(props.children.map((c) => [c.name, at(c)]));
@@ -722,14 +820,12 @@ import(pathToFileURL(three).href).then((THREE) => {
   const headAt = at(heads);
   let gap = Infinity;
   for (const [hx, , hz] of headAt) {
-    for (const l of Object.values(layout.locations)) {
+    for (const [id, l] of Object.entries(layout.locations)) {
+      const place = bigBuildings.userData.places[id];
+      if (!place) continue;
       const [lx, lz] = toLocal(l, hx, hz);
-      const g = big.root.getObjectByName("building:" + Object.keys(layout.locations).find((k) => layout.locations[k] === l));
-      if (!g) continue;
-      for (const part of g.children) {
-        part.geometry.computeBoundingBox();
-        const b = part.geometry.boundingBox, c = part.position;
-        const dx = Math.max(b.min.x + c.x - lx, 0, lx - (b.max.x + c.x)), dz = Math.max(b.min.z + c.z - lz, 0, lz - (b.max.z + c.z));
+      for (const b of place.boxes.concat(place.windows)) {
+        const dx = Math.max(b[0] - lx, 0, lx - b[3]), dz = Math.max(b[2] - lz, 0, lz - b[5]);
         gap = Math.min(gap, Math.hypot(dx, dz) - 0.18);
       }
     }
@@ -809,8 +905,8 @@ import(pathToFileURL(three).href).then((THREE) => {
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
 def test_buildings_and_props(viz_town_run, tmp_path):
     """scene.js in node with the real three.js: every kind of building has 2+ windows clear of its
-    door (one shared glowing material, one merged mesh per building) and distinct triangle counts;
-    on the reference layout the yard props (fences, flower beds, lamp posts) keep off paths, the
+    door (one shared glowing material, every window of every building in one merged mesh) and
+    distinct triangle counts; on the reference layout the yard props (fences, flower beds, lamp posts) keep off paths, the
     square, agent slots and the strip in front of every door, are seeded, and cannot be picked;
     windows and lamps glow with 0.9 x (1 - daylight); the chimneys' smoke shows only at night and
     moves with the time alone."""
@@ -831,11 +927,13 @@ def test_buildings_and_props(viz_town_run, tmp_path):
         assert k["windows"] >= 2 and k["doorBox"] and k["clear"], (kind, k)  # windows never overlap the door
         assert k["windowTriangles"] == 12 * k["windows"] and k["castShadow"] is False, (kind, k)
     assert out["triDistinct"] == 5, out["kinds"]  # five silhouettes
-    # a building is one mesh per texture its parts use (all of them cast shadows) plus its windows:
-    # at most 6 draw calls, not one per part (about 11 before the merge)
-    assert all(k["meshes"] <= 6 and k["partsCast"] for k in out["kinds"].values()), out["kinds"]
+    assert all(k["triangles"] == k["counted"] and k["textures"] <= 5 for k in out["kinds"].values()), out["kinds"]
+    # every building's parts in one mesh per texture (all of them cast and receive shadows) and every
+    # window in one mesh (receives only): a few draw calls for all the buildings, not ~6 per building
+    m = out["merged"]
+    assert m["meshes"] <= 7 and m["partsCast"] and m["windowMeshes"] == 1 and m["receive"] is True, m
     calls = out["drawCalls"]
-    assert calls["buildings"] == 15 and calls["max"] <= 6 and calls["total"] <= 6 * 15, calls
+    assert calls["buildings"] == 15 and calls["meshes"] <= 7, calls
     assert calls["materials"] <= 6, calls  # one vertex-coloured material per texture, shared by every building
     assert out["sharedWindowMaterial"] == 1  # every window of every building shares one material
     assert out["windowMaterial"] == {"lambert": True, "emissive": 0xFFC870, "map": True, "same": True}

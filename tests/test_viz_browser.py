@@ -437,12 +437,12 @@ def test_budget_run_last_tick_partial(tmp_path, smoke_dict):
 
 
 # The draw calls of one frame of the reference town at the default camera (at Low, the test
-# default), and the meshes of each building.
+# default), the buildings and the meshes all of them are drawn with.
 DRAW_CALLS = """(() => {
   const w = VIZ.world;
   VIZ.orbit.update(); w.dirty = true; VIZ.render();
-  const buildings = w.root.children.filter((c) => c.name.startsWith("building:")).map((g) => g.children.filter((c) => c.isMesh).length);
-  return { calls: w.renderer.info.render.calls, buildings };
+  const group = w.root.getObjectByName("buildings");
+  return { calls: w.renderer.info.render.calls, buildings: Object.keys(group.userData.places).length, meshes: group.children.filter((c) => c.isMesh).length };
 })()"""
 
 
@@ -456,11 +456,12 @@ def test_five_building_kinds_distinct(viz_town_run, tmp_path):
                        {"do": "eval", "js": "JSON.stringify(vizTest.buildingKinds().map((k) => [k, vizTest.kindSignature(k)]))"},
                        {"do": "eval", "js": DRAW_CALLS}])  # fmt: skip
     assert_clean(out)
-    # a building's parts are merged per texture: at most 6 meshes each (11.5 on average when every
-    # part was a mesh), and the whole frame about 112 calls (204 then)
+    # every building's parts are merged per texture across the town, and every window into one
+    # mesh: 7 meshes for all 15 buildings (about 6 each when each building was merged on its own,
+    # 11.5 each when every part was a mesh), and the whole frame 40 calls (113, and 204 before that)
     calls = out["results"][3]
-    assert len(calls["buildings"]) == 15 and max(calls["buildings"]) <= 6, calls
-    assert calls["calls"] <= 130, calls
+    assert calls["buildings"] == 15 and calls["meshes"] <= 7, calls
+    assert calls["calls"] <= 50, calls
     assert sorted(json.loads(out["results"][1])) == present
     signatures = dict(json.loads(out["results"][2]))
     assert set(signatures) == KINDS

@@ -228,26 +228,24 @@
     },
   };
 
-  function triangleCount(object) {
-    let n = 0;
-    object.traverse((o) => {
-      if (!o.isMesh) return;
-      const g = o.geometry;
-      n += (g.index ? g.index.count : g.attributes.position.count) / 3;
-    });
-    return n;
-  }
-
   // One building per location. A location of a kind this viewer does not know, or without a
   // finite position, angle and positive width and depth, is skipped: nothing is drawn at a
-  // made-up size or place. A building is a group of a few meshes: its parts merged into one mesh
-  // per texture (each part's colour, with its jitter step, in the vertex colours), so a building
-  // costs one draw call per texture it uses (at most 5) plus one for its windows, which keep their
-  // own mesh and the glowing material every window shares.
+  // made-up size or place. Every building's parts are merged, in world space, into one mesh per
+  // texture for the whole island (each part's colour, with its jitter step, in the vertex colours),
+  // and every window into one mesh with the glowing material all windows share: the buildings cost
+  // a handful of draw calls (one per texture, at most 6, plus the windows) however many there are.
+  // Group "buildings" holds them; its userData.places has a record per building: {id, kind, x, z,
+  // angle, main (its main part's texture), parts (texture -> [first triangle, triangles, first
+  // vertex] in that mesh), windowRange, windows and door (boxes [x0, y0, z0, x1, y1, z1] in the
+  // building's frame), boxes (every part's box there), triangles}. Each merged mesh's
+  // userData.placeStarts / placeIds map a triangle to its building (VIZ.buildingAt).
   function buildBuildings(root, layout, partColour, partMaterial, partGeometry, windowMaterial) {
-    const built = {}; // kind -> {group, colour}
+    const built = {}; // kind -> {id, colour, triangles}: the first building of each kind
+    const places = {};
     const smokeSources = []; // world positions of the chimney tops
-    const chimneys = [];
+    const byTexture = new Map(); // texture -> the parts of every building that use it
+    const windows = [];
+    const frame = new THREE.Object3D();
     const locations = isObject(layout.locations) ? layout.locations : {};
     for (const id of Object.keys(locations).sort()) {
       const loc = locations[id];
@@ -255,59 +253,102 @@
       if (!positive(loc.w) || !positive(loc.d)) continue;
       const kind = loc.kind;
       if (typeof kind !== "string" || !Object.hasOwn(BUILDERS, kind) || !Object.hasOwn(PALETTES, kind)) continue;
-      const builder = BUILDERS[kind];
       const palette = PALETTES[kind];
-      const w = loc.w;
-      const d = loc.d;
-      const group = new THREE.Group();
-      group.name = "building:" + id;
-      group.userData = { locationId: id, kind };
-      const windows = [];
-      const byTexture = new Map(); // texture -> the parts that use it: {geometry, at, colour}
-      group.userData.windows = []; // boxes [x0, y0, z0, x1, y1, z1] in the building's frame
-      group.userData.door = null;
-      for (const [role, sx, sy, sz, cx, cy, cz, tag] of builder(w, d, ROLES)) {
+      // the building's frame: +x away from the island's centre (rotation.y = -angle)
+      frame.position.set(loc.x, 0, loc.z);
+      frame.rotation.set(0, -THREE.MathUtils.degToRad(loc.angle), 0);
+      frame.updateMatrix();
+      const matrix = frame.matrix.clone();
+      const place = { id, kind, x: loc.x, z: loc.z, angle: loc.angle, main: null, parts: {}, windowRange: null, windows: [], door: null, boxes: [], triangles: 0 };
+      for (const [role, sx, sy, sz, cx, cy, cz, tag] of BUILDERS[kind](loc.w, loc.d, ROLES)) {
         const box = [cx - sx / 2, cy - sy / 2, cz - sz / 2, cx + sx / 2, cy + sy / 2, cz + sz / 2];
-        if (tag === "doorframe") group.userData.door = [box[0], box[1], box[2], box[3], box[4], box[5]];
-        if (tag === "chimney") chimneys.push(new THREE.Vector3(cx, cy + sy / 2, cz));
+        if (tag === "doorframe") place.door = box.slice();
+        if (tag === "chimney") smokeSources.push(new THREE.Vector3(cx, cy + sy / 2, cz).applyMatrix4(matrix));
         if (role === "window") {
-          windows.push({ geometry: new THREE.BoxGeometry(sx, sy, sz), at: [cx, cy, cz] });
-          group.userData.windows.push([box[0], box[1], box[2], box[3], box[4], box[5]]);
+          windows.push({ geometry: new THREE.BoxGeometry(sx, sy, sz), at: [cx, cy, cz], matrix, place });
+          place.windows.push(box);
           continue;
         }
+        place.boxes.push(box);
         const texture = role === "main" ? MAIN_TEXTURE[kind] : ROLE_TEXTURE[role];
+        if (role === "main" && place.main === null) place.main = texture;
         const colour = role === "awning" ? AWNING_COLOUR : role === "knob" ? KNOB_COLOUR : palette[role];
         // a seeded lightness per part, in a few steps (as when each step had a material of its own)
         const bucket = jitterStep(VIZ.look.jitter(loc.x + cx, cy, loc.z + cz));
         if (!byTexture.has(texture)) byTexture.set(texture, []);
-        byTexture.get(texture).push({ geometry: partGeometry(sx, sy, sz, !UNTILED.has(texture)), at: [cx, cy, cz], colour: partColour(colour, bucket) });
+        byTexture.get(texture).push({ geometry: partGeometry(sx, sy, sz, !UNTILED.has(texture)), at: [cx, cy, cz], colour: partColour(colour, bucket), matrix, place });
       }
-      for (const [texture, parts] of byTexture) {
-        // the building's parts of one texture in one mesh; every part casts and receives shadows
-        const mesh = new THREE.Mesh(mergeParts(parts), partMaterial(texture));
-        mesh.name = "parts:" + texture;
-        mesh.castShadow = mesh.receiveShadow = true;
-        group.add(mesh);
-      }
-      if (windows.length) {
-        // every window of a building in one mesh, with the material all windows share
-        const mesh = new THREE.Mesh(mergeParts(windows), windowMaterial);
-        for (const w of windows) w.geometry.dispose();
-        mesh.name = "windows";
-        mesh.receiveShadow = true;
-        group.add(mesh);
-      }
-      group.position.set(loc.x, 0, loc.z);
-      group.rotation.y = -THREE.MathUtils.degToRad(loc.angle);
-      group.updateMatrix();
-      for (const top of chimneys.splice(0)) smokeSources.push(top.applyMatrix4(group.matrix));
-      root.add(group);
-      if (!built[kind]) built[kind] = { group, colour: palette.main };
+      places[id] = place;
+      if (!built[kind]) built[kind] = { id, colour: palette.main, place };
     }
-    return { built, smokeSources };
+    const group = new THREE.Group();
+    group.name = "buildings";
+    group.userData.places = places;
+    // A merged mesh of `parts` (in building order); `range(place, first, triangles, vertex)` records
+    // where a building's parts landed in it.
+    const merged = (name, parts, material, range) => {
+      const mesh = new THREE.Mesh(mergeParts(parts), material);
+      mesh.name = name;
+      const starts = [];
+      const ids = [];
+      let tri = 0;
+      let vertex = 0;
+      for (let k = 0; k < parts.length; ) {
+        const place = parts[k].place;
+        const first = tri;
+        const firstVertex = vertex;
+        for (; k < parts.length && parts[k].place === place; k++) {
+          tri += parts[k].geometry.index.count / 3;
+          vertex += parts[k].geometry.attributes.position.count;
+        }
+        starts.push(first);
+        ids.push(place.id);
+        range(place, first, tri - first, firstVertex);
+        place.triangles += tri - first;
+      }
+      mesh.userData.placeStarts = starts;
+      mesh.userData.placeIds = ids;
+      group.add(mesh);
+      return mesh;
+    };
+    for (const [texture, parts] of byTexture) {
+      // every part casts and receives shadows
+      const mesh = merged("buildings:" + texture, parts, partMaterial(texture), (place, first, n, vertex) => {
+        place.parts[texture] = [first, n, vertex];
+      });
+      mesh.castShadow = mesh.receiveShadow = true;
+    }
+    if (windows.length) {
+      const mesh = merged("windows", windows, windowMaterial, (place, first, n) => {
+        place.windowRange = [first, n];
+      });
+      mesh.receiveShadow = true;
+      for (const w of windows) w.geometry.dispose();
+    }
+    root.add(group);
+    for (const b of Object.values(built)) b.triangles = b.place.triangles;
+    return { built, smokeSources, group };
   }
 
-  // Indexed geometries (boxes), each moved by `at` = [x, y, z], merged into one geometry: position,
+  // The id of the building a raycast hit on a merged building mesh landed on, or null (a hit on
+  // anything else). The building whose first triangle is the last at or before the hit's.
+  VIZ.buildingAt = function (hit) {
+    const data = hit && hit.object && hit.object.userData;
+    if (!data || !Array.isArray(data.placeStarts) || !finite(hit.faceIndex)) return null;
+    const starts = data.placeStarts;
+    let lo = 0;
+    let hi = starts.length - 1;
+    if (hi < 0 || hit.faceIndex < starts[0]) return null;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= hit.faceIndex) lo = mid;
+      else hi = mid - 1;
+    }
+    return data.placeIds[lo];
+  };
+
+  // Indexed geometries (boxes), each moved by `at` = [x, y, z] and then, when it has one, by its
+  // `matrix` (a building's frame: normals turned with it), merged into one geometry: position,
   // normal, uv, index, and a vertex colour when every part has a `colour` (a THREE.Color). Only
   // core three: no BufferGeometryUtils.
   function mergeParts(parts) {
@@ -323,17 +364,23 @@
     const coloured = parts.length > 0 && parts.every((p) => p.colour);
     const color = coloured ? new Float32Array(vertices * 3) : null;
     const index = new Uint32Array(indices);
+    const p = new THREE.Vector3();
+    const turn = new THREE.Matrix3();
     let v = 0;
     let n = 0;
-    for (const { geometry, at, colour } of parts) {
+    for (const { geometry, at, colour, matrix } of parts) {
       const pos = geometry.attributes.position;
+      const nor = geometry.attributes.normal;
+      if (matrix) turn.getNormalMatrix(matrix);
       for (let i = 0; i < pos.count; i++) {
-        position[(v + i) * 3] = pos.getX(i) + at[0];
-        position[(v + i) * 3 + 1] = pos.getY(i) + at[1];
-        position[(v + i) * 3 + 2] = pos.getZ(i) + at[2];
+        p.set(pos.getX(i) + at[0], pos.getY(i) + at[1], pos.getZ(i) + at[2]);
+        if (matrix) p.applyMatrix4(matrix);
+        position.set([p.x, p.y, p.z], (v + i) * 3);
+        p.set(nor.getX(i), nor.getY(i), nor.getZ(i));
+        if (matrix) p.applyMatrix3(turn).normalize();
+        normal.set([p.x, p.y, p.z], (v + i) * 3);
         if (color) color.set([colour.r, colour.g, colour.b], (v + i) * 3);
       }
-      normal.set(geometry.attributes.normal.array, v * 3);
       uv.set(geometry.attributes.uv.array, v * 2);
       for (const i of geometry.index.array) index[n++] = v + i;
       v += pos.count;
@@ -352,6 +399,7 @@
   // VIZ.setSky calls VIZ.setNightLights with the hour. The state is that of the island built last.
 
   const night = { daylight: 1, glows: new Set(), smoke: null, lamp: null };
+  let liveBuildings = null; // the "buildings" group of the island built last (buildIsland)
 
   function applyNight() {
     for (const m of night.glows) m.emissiveIntensity = 0.9 * (1 - night.daylight);
@@ -1153,7 +1201,11 @@
     const windowMaterial = new THREE.MeshLambertMaterial({
       color: PALETTES.home.window, map: windowTexture, emissive: WINDOW_GLOW, emissiveMap: windowTexture, emissiveIntensity: 0,
     });
-    const { built, smokeSources } = buildBuildings(root, lay, partColour, partMaterial, partGeometry, windowMaterial);
+    const { built, smokeSources, group: buildings } = buildBuildings(root, lay, partColour, partMaterial, partGeometry, windowMaterial);
+    for (const g of geometries.values()) g.dispose(); // the part boxes live on in the merged meshes only
+    // One live set of merged building meshes: building an island again frees the last one's.
+    if (liveBuildings) for (const mesh of liveBuildings.children) mesh.geometry.dispose();
+    liveBuildings = buildings;
     const smoke = makeSmoke(smokeSources);
     root.add(smoke.group);
     night.glows = new Set([windowMaterial]);
@@ -1498,7 +1550,7 @@
     test.kindSignature = (kind) => {
       const b = world && world.built[kind];
       if (!b) return null;
-      return { triangles: triangleCount(b.group), color: "#" + b.colour.toString(16).padStart(6, "0") };
+      return { triangles: b.triangles, color: "#" + b.colour.toString(16).padStart(6, "0") };
     };
 
     const stage = document.getElementById("stage");

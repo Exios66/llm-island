@@ -634,15 +634,15 @@
       return JSON.parse(JSON.stringify(drawn));
     };
     test.cameraTarget = () => [orbit.target.x, orbit.target.y, orbit.target.z];
-    // The island's nearest shown hit along a ray: {distance, building: the building group's name or null}, or null.
+    // The island's nearest shown hit along a ray: {distance, building: "building:<location id>" when
+    // it is a building's (the merged meshes map each triangle to its building), else null}, or null.
     test.raycastIsland = (from, dir) => {
       if (!island) return null;
       const ray = new THREE.Raycaster(new THREE.Vector3(...from), new THREE.Vector3(...dir).normalize());
       const hit = ray.intersectObject(island, true).find((h) => shownInScene(h.object));
       if (!hit) return null;
-      let o = hit.object;
-      while (o && !(typeof o.name === "string" && o.name.startsWith("building:"))) o = o.parent;
-      return { distance: hit.distance, building: o ? o.name : null };
+      const id = VIZ.buildingAt(hit);
+      return { distance: hit.distance, building: id === null ? null : "building:" + id };
     };
   });
 })();
