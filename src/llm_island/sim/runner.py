@@ -31,6 +31,7 @@ from llm_island.config import (
     check_seeds,
     current_config_identity,
     expand_conditions,
+    first_shock_day,
     resolved_config_yaml,
     saved_config_identity,
     select_conditions,
@@ -631,7 +632,7 @@ def _estimate_run(cfg: ExperimentConfig) -> dict[str, int]:
     out["tone"] = conversations
     m = cfg.measurement
     schedules = {**m.individual, **m.group, **{p.id: p.schedule for p in m.attitude_probes}}
-    first_shock = min((s.day for s in cfg.shocks), default=None)
+    first_shock = first_shock_day(cfg)
     due = sum(
         len(due_instruments(schedules, day, tod, cfg.ticks_per_day, first_shock, cfg.days))
         for day in range(1, cfg.days + 1) for tod in range(cfg.ticks_per_day)
