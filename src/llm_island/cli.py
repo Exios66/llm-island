@@ -124,10 +124,10 @@ def personas(config: str, out: str) -> None:
 
     cfg = _load(config)
     exp_dir = Path(out) / cfg.name
-    exp_dir.mkdir(parents=True, exist_ok=True)
     cache = Path(cfg.population.persona_cache) if cfg.population.persona_cache else exp_dir / "personas.json"
     try:
         client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed, CallLog(None, None))
+        exp_dir.mkdir(parents=True, exist_ok=True)  # only once the client is built
         ps = load_or_generate_personas(
             cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache,
             generator_model=persona_generator(cfg))

@@ -320,7 +320,7 @@ def test_personas_api_key_env_unset_exit_2(tmp_path, fake_anthropic):
     r = CliRunner().invoke(main, ["personas", str(_keyenv_config(tmp_path)), "--out", str(tmp_path / "runs")])
     assert r.exit_code == 2, r.output
     assert "TEAM_B_KEY" in r.output and r.output.startswith("error:")
-    assert fake_anthropic == []
+    assert fake_anthropic == [] and not (tmp_path / "runs").exists()
 
 
 def test_audit_api_key_env_unset_exit_2_before_touching_old_logs(tmp_path, fake_anthropic):
