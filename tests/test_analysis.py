@@ -32,7 +32,12 @@ from llm_island.analysis.load import (
     read_jsonl,
     shock_cohort,
 )
-from llm_island.analysis.network import network_metrics, within_between_affinity_ratio
+from llm_island.analysis.network import (
+    modularity,
+    network_metrics,
+    weighted_average_clustering,
+    within_between_affinity_ratio,
+)
 from llm_island.analysis.summary import (
     ANALYZER_VERSION,
     RUN_COLUMNS,
@@ -94,6 +99,54 @@ def test_network_metrics_empty_and_edgeless():
     assert network_metrics(nx.DiGraph(), {})["density"] == 0.0
     m = network_metrics(_graph([], nodes="abc"), {})
     assert m["isolates"] == 3 and m["modularity"] == 0.0 and m["within_between_affinity_ratio"] is None
+
+
+def _random_weighted(seed, n, p, self_loops=False):
+    rng = np.random.default_rng(seed)
+    u = nx.Graph()
+    u.add_nodes_from(f"n{i:02d}" for i in range(n))
+    for i in range(n):
+        for j in range(i if self_loops else i + 1, n):
+            if rng.random() < p:
+                u.add_edge(f"n{i:02d}", f"n{j:02d}", weight=float(rng.uniform(0.01, 1.0)))
+    return u
+
+
+_RANDOM_GRAPHS = [(seed, n, p, loops) for seed, (n, p, loops) in enumerate(
+    [(2, 1.0, False), (3, 1.0, False), (8, 0.5, False), (12, 0.3, True), (20, 0.6, False), (30, 0.15, True),
+     (40, 0.9, False), (25, 0.0, False)])]  # fmt: skip
+
+
+@pytest.mark.parametrize(("seed", "n", "p", "loops"), _RANDOM_GRAPHS)
+def test_weighted_average_clustering_matches_networkx(seed, n, p, loops):
+    u = _random_weighted(seed, n, p, loops)
+    assert abs(weighted_average_clustering(u) - nx.average_clustering(u, weight="weight")) <= 1e-12
+
+
+@pytest.mark.parametrize(("seed", "n", "p", "loops"), _RANDOM_GRAPHS)
+def test_modularity_matches_networkx(seed, n, p, loops):
+    u = _random_weighted(seed, n, p, loops)
+    if not u.number_of_edges():
+        return
+    comms = nx.community.greedy_modularity_communities(u, weight="weight")
+    expected = nx.community.modularity(u, comms, weight="weight")
+    assert abs(modularity(u, comms) - expected) <= 1e-12
+    whole = [set(u)]  # one community: Q = 1 - 1 = 0 up to rounding
+    assert abs(modularity(u, whole) - nx.community.modularity(u, whole, weight="weight")) <= 1e-12
+
+
+def test_network_metrics_do_not_depend_on_insertion_order():
+    """Nodes and edges added in another order (as hash-ordered sets would give) change no metric,
+    in any bit: the in-process counterpart of the cross-process test below."""
+    rng = np.random.default_rng(3)
+    nodes = [f"a{i:02d}" for i in range(16)]
+    edges = [(i, j, float(rng.uniform(-1, 1))) for i in nodes for j in nodes if i != j and rng.random() < 0.6]
+    groups = {"household:h0": nodes[:8], "household:h1": nodes[8:]}
+    ref = network_metrics(_graph(edges, nodes), groups)
+    for k in range(5):
+        order = np.random.default_rng(k).permutation(len(edges))
+        shuffled = _graph([edges[i] for i in order], [nodes[i] for i in np.random.default_rng(k).permutation(16)])
+        assert network_metrics(shuffled, groups) == ref
 
 
 def _contagion_data(seed, coupling=None, n=20, days=10):
