@@ -749,3 +749,43 @@ def test_a_mapping_key_with_a_lone_surrogate_is_refused(smoke_dict):
     smoke_dict["factors"] = {FREE: [{"\ud800set": ["s", "t"]}]}
     with pytest.raises(ConfigError, match="lone surrogate"):
         expand_conditions(build(smoke_dict))
+
+
+# --- runtime.retry -------------------------------------------------------------------------
+
+
+def test_runtime_retry_defaults(smoke_dict):
+    retry = build(smoke_dict).runtime.retry
+    assert (retry.attempts, retry.base_s, retry.cap_s, retry.retry_after_max_s) == (8, 2.0, 60.0, 300.0)
+
+
+def test_runtime_retry_takes_its_fields(smoke_dict):
+    smoke_dict["runtime"] = {"retry": {"attempts": 1, "base_s": 0.5, "cap_s": 0.5, "retry_after_max_s": 0}}
+    retry = build(smoke_dict).runtime.retry
+    assert (retry.attempts, retry.base_s, retry.cap_s, retry.retry_after_max_s) == (1, 0.5, 0.5, 0.0)
+    assert isinstance(retry.retry_after_max_s, float)
+
+
+@pytest.mark.parametrize("retry, error", [
+    ({"attempts": 0}, "runtime.retry.attempts: must be >= 1"),
+    ({"attempts": 2.5}, "runtime.retry.attempts: "),
+    ({"attempts": True}, "runtime.retry.attempts: expected a number"),
+    ({"base_s": 0}, "runtime.retry.base_s: must be a finite number > 0"),
+    ({"base_s": -1.0}, "runtime.retry.base_s: must be a finite number > 0"),
+    ({"cap_s": 1.0}, "runtime.retry.cap_s: must be >= base_s (2.0), got 1.0"),
+    ({"base_s": 10, "cap_s": 5}, "runtime.retry.cap_s: must be >= base_s (10.0), got 5.0"),
+    ({"retry_after_max_s": -0.5}, "runtime.retry.retry_after_max_s: must be a finite number >= 0"),
+    ({"retry_after_max_s": "soon"}, "runtime.retry.retry_after_max_s: "),
+    ({"cap_s": float("inf")}, "runtime.retry.cap_s: expected a finite number"),
+    ({"atempts": 3}, "runtime.retry.atempts: Extra inputs are not permitted"),
+])
+def test_runtime_retry_bad_values_are_config_errors_naming_the_field(smoke_dict, retry, error):
+    smoke_dict["runtime"] = {"retry": retry}
+    with pytest.raises(ConfigError, match=re.escape(error)):
+        build(smoke_dict)
+
+
+def test_runtime_retry_is_written_with_the_resolved_config(smoke_dict):
+    dumped = build(smoke_dict).model_dump(mode="json")
+    assert dumped["runtime"] == {"concurrency": 1, "retry": {"attempts": 8, "base_s": 2.0, "cap_s": 60.0,
+                                                             "retry_after_max_s": 300.0}}

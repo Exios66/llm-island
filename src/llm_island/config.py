@@ -415,15 +415,62 @@ class Budget(_Strict):
     max_llm_calls: int | None = None
 
 
+class RetryPolicy(_Strict):
+    """How a provider client (`anthropic`, `openai_compatible`) retries transient errors.
+
+    A call is tried up to `attempts` times in all. Before retry k (0-based) it waits
+    min(`cap_s`, `base_s` * 2**k) times a jitter in [0.5, 1), or longer when the provider asked
+    for longer (Retry-After), but never more than `retry_after_max_s` for that. The defaults wait
+    2+4+8+16+32+60+60 s at most, about 3 minutes (2.3 on average), before the call fails.
+    """
+
+    attempts: int = 8
+    base_s: float = 2.0
+    cap_s: float = 60.0
+    retry_after_max_s: float = 300.0
+
+    @field_validator("attempts")
+    @classmethod
+    def _at_least_one(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError(f"must be >= 1, got {value}")
+        return value
+
+    @field_validator("base_s")
+    @classmethod
+    def _positive(cls, value: float) -> float:
+        if not (math.isfinite(value) and value > 0):
+            raise ValueError(f"must be a finite number > 0, got {value!r}")
+        return value
+
+    @field_validator("cap_s")
+    @classmethod
+    def _not_below_base(cls, value: float, info: ValidationInfo) -> float:
+        base = info.data.get("base_s")  # absent if base_s itself was refused
+        if base is not None and not value >= base:
+            raise ValueError(f"must be >= base_s ({base}), got {value!r}")
+        return value
+
+    @field_validator("retry_after_max_s")
+    @classmethod
+    def _non_negative(cls, value: float) -> float:
+        if not (math.isfinite(value) and value >= 0):
+            raise ValueError(f"must be a finite number >= 0, got {value!r}")
+        return value
+
+
 class RuntimeConfig(_Strict):
     """How a run executes; never changes what is simulated.
 
     `concurrency` > 1 runs the independent LLM calls of a step (agents' decisions,
     per-location narrations, questionnaires) on that many threads; results are applied
     and logged in the sequential order, so events and measures are unchanged.
+
+    `retry` is the provider clients' retry policy (`RetryPolicy`).
     """
 
     concurrency: int = 1
+    retry: RetryPolicy = RetryPolicy()
 
     @model_validator(mode="after")
     def _check(self) -> RuntimeConfig:
