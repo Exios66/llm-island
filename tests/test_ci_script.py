@@ -53,12 +53,31 @@ def test_slowest_merges_the_processes_reports():
 
 
 # --- fast: the budget, enforced while the processes run ------------------------------------
+#
+# These tests drive `run_processes` with stand-in children, and what they prove (output kept, the
+# exit codes, the kill after the grace period, the group reaped) holds only if each child is
+# *running its script* when the budget ends. On a loaded machine a fresh Python interpreter can
+# take longer than a sub-second budget to start; SIGINT then lands before the script's own
+# handler exists (exit 1, not 2, no output), or a "quick" child is still starting and is
+# stopped. So the budget is measured from readiness: each child calls `ready()` once it is in its
+# try block (or, for a finishing child, as its last statement), and `_run_staged` moves the
+# clock the run sees past the budget only then. The grace period is likewise generous (a child
+# that exits on SIGINT ends the wait at once; only SIGINT-ignoring ones cost the whole of it).
 
+_PRELUDE = """
+import os, sys
+def ready():
+    tmp = sys.argv[1] + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(str(os.getpid()))
+    os.replace(tmp, sys.argv[1])
+"""
 # A pytest stand-in that runs until stopped; on SIGINT it prints a durations line and exits 2.
 _HANGS = """
-import sys, time
+import time
 print("collected", flush=True)
 try:
+    ready()
     time.sleep(60)
 except KeyboardInterrupt:
     print("4.05s call     tests/test_a.py::test_hangs", flush=True)
@@ -69,33 +88,83 @@ _IGNORES_SIGINT = """
 import signal, time
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 print("collected", flush=True)
+ready()
 time.sleep(60)
 """
 _QUICK = 'print("0.20s setup    tests/test_b.py::test_quick")'
+_QUICK_READY = _QUICK + "\nready()\n"  # reports ready as its last statement, then exits
+
+_START_LIMIT_S = 60  # a child that is not ready by then is a failure to see, not a hang
+_GRACE_S = 10  # for children that exit on SIGINT: the wait ends when they have, so this is a cap
+_BUDGET_S = 600  # never reached in real time: `_Clock` moves past it once the children are ready
+
+
+class _Clock:
+    """Stands in for `time` in scripts/ci: `monotonic` jumps past the budget once every child is
+    ready (and the finishing ones have exited), so the budget is spent only after the stand-ins
+    run their scripts. Records the real time of the jump in `fired_at`."""
+
+    def __init__(self, files, finishing):
+        self.files, self.finishing = files, set(finishing)
+        self.started, self.fired_at, self.offset = time.monotonic(), None, 0.0
+
+    def _ready(self):
+        for i, path in enumerate(self.files):
+            if not path.exists():
+                return False
+            if i in self.finishing and _alive(int(path.read_text())):
+                return False
+        return True
+
+    def monotonic(self):
+        now = time.monotonic()
+        if self.fired_at is None and (self._ready() or now - self.started > _START_LIMIT_S):
+            self.fired_at, self.offset = now, 2 * _BUDGET_S
+        return now + self.offset
+
+    sleep = staticmethod(time.sleep)
+
+
+def _run_staged(monkeypatch, tmp_path, scripts, finishing=(), grace_s=_GRACE_S):
+    """`run_processes` over the stand-in `scripts` (indices in `finishing` end on their own).
+    Returns the result and the real seconds from the budget's end to the return."""
+    files = [tmp_path / f"ready-{i}" for i in range(len(scripts))]
+    cmds = [[sys.executable, "-c", _PRELUDE + code, str(f)] for code, f in zip(scripts, files)]
+    clock = _Clock(files, finishing)
+    with monkeypatch.context() as m:
+        m.setattr(ci, "time", clock)
+        res = ci.run_processes(cmds, budget_s=_BUDGET_S, grace_s=grace_s)
+    return res, time.monotonic() - clock.fired_at
 
 
 @pytest.mark.skipif(os.name != "posix", reason="SIGINT and process groups are POSIX")
-def test_processes_past_the_budget_are_stopped_with_their_output_kept(capsys):
-    t0 = time.monotonic()
-    res = ci.run_processes([[sys.executable, "-c", code] for code in (_HANGS, _IGNORES_SIGINT, _QUICK)],
-                           budget_s=1.0, grace_s=0.5)  # fmt: skip
-    assert time.monotonic() - t0 < 10
-    assert res["stopped"] == [1, 2]
-    assert res["codes"][0] == 2 and res["codes"][1] < 0 and res["codes"][2] == 0
+def test_processes_past_the_budget_are_stopped_with_their_output_kept(monkeypatch, tmp_path, capsys):
+    res, _ = _run_staged(monkeypatch, tmp_path, [_HANGS, _QUICK_READY], finishing=[1])
+    assert res["stopped"] == [1]
+    assert res["codes"] == [2, 0]
     assert "tests/test_a.py::test_hangs" in res["outputs"][0]
-    assert res["outputs"][1] == "collected\n"
     assert ci._slowest(res["outputs"])[0] == "4.05s call     tests/test_a.py::test_hangs"
     streamed = capsys.readouterr().out
-    assert "[1] collected" in streamed and "[3] 0.20s setup" in streamed
+    assert "[1] collected" in streamed and "[2] 0.20s setup" in streamed
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGINT and process groups are POSIX")
+def test_a_process_that_ignores_sigint_is_killed_after_the_grace_period(monkeypatch, tmp_path):
+    res, after = _run_staged(monkeypatch, tmp_path, [_IGNORES_SIGINT, _QUICK_READY], finishing=[1], grace_s=0.5)
+    assert res["stopped"] == [1]
+    assert res["codes"][0] < 0 and res["codes"][1] == 0  # killed by a signal; the quick one untouched
+    assert res["outputs"][0] == "collected\n"
+    assert after < 30  # not the 60 s the child would sleep
 
 
 # A pytest stand-in with a worker: it starts a `sleep 60` grandchild (which shares its output
 # pipe), prints the grandchild's pid, and exits 2 at once on SIGINT, leaving the grandchild.
 _LEAVES_A_GRANDCHILD = """
-import subprocess, sys, time
+import subprocess, time
 worker = subprocess.Popen(["sleep", "60"])
 print("worker", worker.pid, flush=True)
 try:
+    ready()
     time.sleep(60)
 except KeyboardInterrupt:
     sys.exit(2)
@@ -116,7 +185,7 @@ def _worker_pid(output: str) -> int:
 
 
 def _gone(pid: int) -> bool:
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 30  # returns as soon as it is gone; the cap is for a starved machine
     while _alive(pid) and time.monotonic() < deadline:
         time.sleep(0.02)
     return not _alive(pid)
@@ -125,31 +194,33 @@ def _gone(pid: int) -> bool:
 _needs_proc = pytest.mark.skipif(not Path("/proc/self/stat").exists() or shutil.which("sleep") is None,
                                  reason="reads /proc and runs sleep")  # fmt: skip
 
+# The reader must not wait on the grandchild's pipe: after the budget the run takes well under
+# the grace period plus the reader's join (`_GRACE_S + 1`), which is what a blocked reader costs,
+# and far under the grandchild's 60 s.
+_READER_FREE_S = _GRACE_S - 2
+
 
 @_needs_proc
-def test_stopping_a_process_also_stops_its_children():
-    t0 = time.monotonic()
-    res = ci.run_processes([[sys.executable, "-c", _LEAVES_A_GRANDCHILD]], budget_s=0.5, grace_s=2.0)
+def test_stopping_a_process_also_stops_its_children(monkeypatch, tmp_path):
+    res, after = _run_staged(monkeypatch, tmp_path, [_LEAVES_A_GRANDCHILD])
     assert res["stopped"] == [1] and res["codes"] == [2]
-    assert time.monotonic() - t0 < 2.0  # the reader did not wait on the grandchild's pipe
+    assert after < _READER_FREE_S  # the reader did not wait on the grandchild's pipe
     assert _gone(_worker_pid(res["outputs"][0]))
 
 
 @_needs_proc
-def test_without_waitid_the_stop_path_still_reaps_the_group(monkeypatch):
+def test_without_waitid_the_stop_path_still_reaps_the_group(monkeypatch, tmp_path):
     """macOS has no os.waitid: exits are seen with poll(), and the group is still killed."""
     monkeypatch.delattr(ci.os, "waitid", raising=False)
-    t0 = time.monotonic()
-    res = ci.run_processes([[sys.executable, "-c", code] for code in (_LEAVES_A_GRANDCHILD, _QUICK)],
-                           budget_s=0.5, grace_s=2.0)  # fmt: skip
+    res, after = _run_staged(monkeypatch, tmp_path, [_LEAVES_A_GRANDCHILD, _QUICK_READY], finishing=[1])
     assert res["stopped"] == [1] and res["codes"] == [2, 0]
-    assert time.monotonic() - t0 < 2.0
+    assert after < _READER_FREE_S
     monkeypatch.undo()
     assert _gone(_worker_pid(res["outputs"][0]))
 
 
 @_needs_proc
-def test_an_interrupted_run_leaves_no_process_behind(monkeypatch):
+def test_an_interrupted_run_leaves_no_process_behind(monkeypatch, tmp_path):
     printed = []
     real_print, real_sleep = print, time.sleep
 
@@ -164,8 +235,9 @@ def test_an_interrupted_run_leaves_no_process_behind(monkeypatch):
 
     monkeypatch.setattr(ci, "print", keep, raising=False)
     monkeypatch.setattr(ci.time, "sleep", interrupt_once_a_worker_started)
+    cmd = [sys.executable, "-c", _PRELUDE + _LEAVES_A_GRANDCHILD, str(tmp_path / "ready")]
     with pytest.raises(KeyboardInterrupt):
-        ci.run_processes([[sys.executable, "-c", _LEAVES_A_GRANDCHILD]], budget_s=30, grace_s=1)
+        ci.run_processes([cmd], budget_s=600, grace_s=1)
     monkeypatch.undo()
     assert _gone(_worker_pid("\n".join(p.removeprefix("[1] ") for p in printed)))
 
