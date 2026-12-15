@@ -1401,6 +1401,21 @@ def _work_warnings(cfg: ExperimentConfig, spec: WorkplaceSpec, where: str) -> li
     return out
 
 
+def _name_warnings(cfg: ExperimentConfig) -> list[str]:
+    """A name the population's planted personas share (after strip, case-insensitive), in the order
+    first given: `rate_conversation` maps such a name to no one, so the tone ratings' blame,
+    gossip_about and mentions that give it are dropped. An entry without a name gets a generated
+    one, never exactly a planted one (`generate_personas`)."""
+    shared: dict[str, list[str]] = {}
+    for spec in cfg.population.personas:
+        name = spec.get("name") if isinstance(spec, dict) else None
+        if isinstance(name, str) and name:
+            shared.setdefault(name.strip().lower(), []).append(name.strip())
+    return [f'population.personas: "{_display(given[0])}" is given to {len(given)} personas; the tone rater cannot '
+            "tell them apart, so blame, gossip and mentions naming them are dropped"
+            for given in shared.values() if len(given) > 1]
+
+
 def _structure_warnings(cfg: ExperimentConfig, given: set[str]) -> list[str]:
     """Workplaces and groups whose settings never take effect, the built-in defaults included
     (`build_structure` uses them for an empty list); `given` names the lists the config gives,
@@ -1533,7 +1548,7 @@ def _sociometric_warnings(cfg: ExperimentConfig) -> list[str]:
 def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
                   temperatures: set[str] = frozenset()) -> tuple[list[str], ...]:  # fmt: skip
     """`config_warnings` of one condition's config, without the condition: those about its
-    clock, its structure, its shocks and rumours, its measurements, its budget and its model profiles. `given`
+    clock, its planted names, its structure, its shocks and rumours, its measurements, its budget and its model profiles. `given`
     names the structure lists the condition gives explicitly (`_given_structure`), `temperatures`
     the profiles whose temperature it gives explicitly (`_given_fields`)."""
     clock = _clock_warning(cfg)
@@ -1560,7 +1575,7 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
     measures += _twice_daily_warnings(cfg, effective)
     measures += _sociometric_warnings(cfg)
     shocks = _shock_warnings(cfg) + ([UNTOLD_RUMOURS] if cfg.rumours else [])
-    return (([clock] if clock else []), _structure_warnings(cfg, given), shocks, measures,
+    return (([clock] if clock else []), _name_warnings(cfg), _structure_warnings(cfg, given), shocks, measures,
             _budget_warnings(cfg), _profile_warnings(cfg, temperatures))
 
 
@@ -1664,6 +1679,7 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
     Per condition (`conditions`, default all of `cfg`'s), with its factor values applied:
     - a clock whose day is longer than 24 hours, or whose last tick passes midnight (`time_str`
       keeps the day's number after midnight);
+    - a name planted personas share, which the tone rater cannot tell apart (`_name_warnings`);
     - structure that never takes effect, of the configured workplaces and groups or of the
       built-in defaults an empty list gives: `structure.workplaces` or `groups` given as `[]`
       (it means the defaults); workdays outside 0..6; a day of at most 2 ticks, which leaves
@@ -1684,7 +1700,7 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       the user's choice and does not warn), or whose `base_url` ends in /v1; an openai_compatible one
       without `base_url`; and `chaos` settings on a profile of another backend (`_profile_warnings`);
     and, of `cfg` itself, each factor over `runtime` with more than one value (`_factor_warnings`).
-    Clock warnings come first, then structure, shocks, top-level rumours, those individual entries,
+    Clock warnings come first, then planted names, structure, shocks, top-level rumours, those individual entries,
     the `pre_post` ones in config order (individual, group, probes), the `twice_daily` ones in the
     same order, sociometric, the budget,
     concurrency with a budget, the model profiles' (in the order of `models`, each profile's in the
@@ -1695,8 +1711,8 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
     conds = expand_conditions(cfg) if conditions is None else conditions
     found = [_run_warnings(c.config, _given_structure(cfg, c), _given_fields(cfg, c, "temperature")) for c in conds]
     where: dict[str, list[str]] = {}
-    for kind in range(6):  # the clock's first, in every condition, then structure, shocks, measurements, budget,
-        # model profiles
+    for kind in range(7):  # the clock's first, in every condition, then planted names, structure, shocks,
+        # measurements, budget, model profiles
         for c, messages in zip(conds, found):
             for message in messages[kind]:
                 names = where.setdefault(message, [])

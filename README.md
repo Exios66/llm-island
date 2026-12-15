@@ -290,6 +290,11 @@ Notes:
     the default 8 ticks from 07:00 the times are `07:00, 09:30, 12:00, 14:30, 17:00, 19:30, 22:00, 00:30`,
     and prompts and narration show `Day 1, 00:30` right after `Day 1, 22:00`. Keep
     `start_hour x 60 + (ticks_per_day - 1) x tick_minutes` below 1440 to avoid it.
+  - Planted personas (`population.personas`) that share a `name`, compared after trimming and
+    ignoring case: `population.personas: "<name>" is given to <k> personas; the tone rater cannot tell
+    them apart, so blame, gossip and mentions naming them are dropped`, once per name, in the order
+    first given, `<name>` as first given. The tone rater names people by name, and a name two agents
+    share maps to no one, so `blame`, `gossip_about` and `mentions` in `tone.jsonl` leave them out.
   - An instrument in both `measurement.individual` and `measurement.group`: the run keys instruments by
     name and measures it once, on the group schedule. `measurement.individual.<name>: <name> is also in
     measurement.group, and the run measures it once, on the group schedule (<schedule>); this schedule
@@ -419,10 +424,11 @@ Notes:
     Comparing wall times with a `concurrency` factor and no budget is a fair use: the conditions just
     hold the same results.
 
-  Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
-  in config order, the top-level rumours one, the individual entries a group one replaces, the `pre_post` ones in config order
-  (individual, group, probes), the `twice_daily` ones in the same order, the sociometric one, the budget one, the concurrency one, the model profile ones in the order
-  of `models` (each profile's in the order above), and the `runtime` factor ones in
+  Clock warnings come first, then the planted name ones, the structure ones (empty lists, workplaces,
+  groups), the shock ones in config order, the top-level rumours one, the individual entries a group
+  one replaces, the `pre_post` ones in config order (individual, group, probes), the `twice_daily`
+  ones in the same order, the sociometric one, the budget one, the concurrency one, the model profile
+  ones in the order of `models` (each profile's in the order above), and the `runtime` factor ones in
   config order.
 - <a id="factors"></a>**Factors** (this is the factors reference; condition names, shortened values and
   `--condition` follow below): each key of `factors` is a dotted path into the config (`days`,

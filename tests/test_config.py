@@ -1772,6 +1772,34 @@ def test_config_warnings_twice_daily_only_on_the_schedule_the_run_uses(smoke_dic
     assert not [w for w in config_warnings(build(smoke_dict)) if "twice_daily with" in w]
 
 
+SAME_NAME = ("population.personas: {name} is given to {k} personas; the tone rater cannot tell them apart, so "
+             "blame, gossip and mentions naming them are dropped")
+
+
+def test_config_warnings_planted_personas_that_share_a_name(smoke_dict):
+    # `rate_conversation` maps a name that two agents share (after strip and lower) to no one.
+    smoke_dict["population"]["personas"] = [
+        {"name": "Sam Lee"}, {"name": "Ana"}, {"name": " sam lee "}, {}, {"name": "ANA"}, {"name": "SAM LEE"}]
+    assert config_warnings(build(smoke_dict)) == [SAME_NAME.format(name='"Sam Lee"', k=3),
+                                                  SAME_NAME.format(name='"Ana"', k=2)]
+
+
+@pytest.mark.parametrize("personas", [
+    [{"name": "Sam Lee"}, {"name": "Sam Leigh"}],
+    [{"name": "Sam Lee"}, {}, {"id": "zed"}],  # generated names never repeat a planted one
+    [{"name": ""}, {"name": ""}],  # an empty name is generated
+])
+def test_config_warnings_no_name_warning_without_a_shared_planted_name(smoke_dict, personas):
+    smoke_dict["population"]["personas"] = personas
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_planted_names_follow_each_conditions_population(smoke_dict):
+    smoke_dict["population"]["personas"] = [{"name": "Sam"}, {"name": "Kim"}]
+    smoke_dict["factors"] = {"population.personas[1].name": ["Kim", "sam"]}
+    assert config_warnings(build(smoke_dict)) == [SAME_NAME.format(name='"Sam"', k=2) + " (condition 'name=sam')"]
+
+
 def test_config_warnings_order_clock_structure_shocks_measurements(smoke_dict):
     smoke_dict.update(ticks_per_day=3, tick_minutes=600)  # a day of 30 hours; twice_daily at ticks 0 and 2
     smoke_dict["shocks"][0]["day"] = 1
@@ -1782,9 +1810,10 @@ def test_config_warnings_order_clock_structure_shocks_measurements(smoke_dict):
     smoke_dict["budget"] = {"max_llm_calls": 0}
     smoke_dict["runtime"] = {"concurrency": 2}
     smoke_dict["models"]["local"] = {"backend": "openai_compatible", "model": "m"}
+    smoke_dict["population"]["personas"] = [{"name": "Sam"}, {"name": "Sam"}]
     warnings = config_warnings(build(smoke_dict))
     assert [w.split(" ", 1)[0] for w in warnings] == [
-        "ticks_per_day", "structure.groups:", *["structure.groups"] * 2, "shocks[1].targets:", "rumours:",
+        "ticks_per_day", "population.personas:", "structure.groups:", *["structure.groups"] * 2, "shocks[1].targets:", "rumours:",
         "measurement.attitude_probes[trust].schedule:", "measurement.individual.esm_affect:",
         "measurement.sociometric_max_targets:", "budget.max_llm_calls:", "runtime.concurrency:",
         "models.local.base_url"]
