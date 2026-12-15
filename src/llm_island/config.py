@@ -725,16 +725,35 @@ def models_config(raw: Any, path: str | Path, used: str | None = None) -> tuple[
 YAML_VALUE = "a value YAML cannot build"
 
 
+def read_yaml_file(path: Path) -> Any:
+    """The YAML document in `path`, read as UTF-8 whatever the locale (as the package writes every
+    file). A ConfigError, its message the reason alone, if the file cannot be read or parsed, or
+    holds a value YAML cannot build: yaml's constructor raises what the value's type does (a
+    ValueError for 2024-13-45, a KeyError for `!!bool foo`, RecursionError for deep nesting), so
+    any exception from `yaml.safe_load` is one, and only from that call."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"not UTF-8 ({e})") from e
+    except OSError as e:
+        raise ConfigError(str(e)) from e
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as e:  # includes ConstructorError (an unknown tag)
+        raise ConfigError(str(e)) from e
+    except RecursionError as e:
+        raise ConfigError(f"{YAML_VALUE}: the nesting is too deep") from e
+    except Exception as e:  # whatever the constructor raised
+        reason = str(e) if isinstance(e, (ValueError, OverflowError)) else f"{type(e).__name__}: {e}"
+        raise ConfigError(f"{YAML_VALUE}: {_display(' '.join(reason.split()), 200)}") from e
+
+
 def load_config(path: str | Path) -> ExperimentConfig:
     path = Path(path)
-    try:  # UTF-8 whatever the locale, as the package writes every file
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except UnicodeDecodeError as e:
-        raise ConfigError(f"cannot read config {path}: not UTF-8 ({e})") from e
-    except (OSError, yaml.YAMLError) as e:  # yaml.YAMLError includes ConstructorError (an unknown tag)
-        raise ConfigError(f"cannot read config {path}: {e}") from e
-    except (ValueError, OverflowError) as e:  # raised inside yaml's constructor: a date like 2024-13-45
-        raise ConfigError(f"cannot read config {path}: {YAML_VALUE}: {e}") from e
+    try:
+        raw = read_yaml_file(path)
+    except ConfigError as e:
+        raise ConfigError(f"cannot read config {path}: {e}") from e.__cause__
     if not isinstance(raw, dict):
         raise ConfigError(f"config {path} must be a YAML mapping")
     return ExperimentConfig.model_validate(raw)
@@ -845,8 +864,8 @@ def current_config_identity(cfg: ExperimentConfig) -> ConfigIdentity:
 def _saved_config_data(run_dir: str | Path) -> Any:
     """The run's config.resolved.yaml as parsed YAML; None if it is missing or not YAML."""
     try:
-        return yaml.safe_load((Path(run_dir) / "config.resolved.yaml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return read_yaml_file(Path(run_dir) / "config.resolved.yaml")
+    except ConfigError:
         return None
 
 

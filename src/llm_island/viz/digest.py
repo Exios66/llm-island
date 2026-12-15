@@ -12,8 +12,6 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import yaml
-
 from llm_island.analysis.load import (
     NEGATIVE_AFFECT,
     POSITIVE_AFFECT,
@@ -22,6 +20,7 @@ from llm_island.analysis.load import (
     strict_loads,
     unrated_tone_turns,
 )
+from llm_island.config import ConfigError, read_yaml_file
 from llm_island.sim.tone import LABELS
 from llm_island.viz.layout import NAME_MAX, build_layout, clip
 
@@ -132,8 +131,8 @@ def load_run(run_dir: Path) -> RunFiles:
     else:
         missing.append("assignment.json")
     try:
-        config = yaml.safe_load((run_dir / "config.resolved.yaml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError, yaml.YAMLError):
+        config = read_yaml_file(run_dir / "config.resolved.yaml")
+    except ConfigError:
         config = None
     if isinstance(config, dict):
         run.config = config

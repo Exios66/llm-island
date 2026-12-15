@@ -13,7 +13,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import click
-import yaml
 
 from llm_island.chaos import (
     BUDGET_CAP_WHY,
@@ -22,7 +21,6 @@ from llm_island.chaos import (
     TIMEOUT_CAP_WHY,
 )
 from llm_island.config import (
-    YAML_VALUE,
     Condition,
     ConfigError,
     ExperimentConfig,
@@ -30,6 +28,7 @@ from llm_island.config import (
     expand_conditions,
     load_config,
     models_config,
+    read_yaml_file,
     seeds_problem,
     select_conditions,
     shortened_lines,
@@ -624,14 +623,10 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
                    "auditing the days it ran", err=True)  # fmt: skip
     elif why is not None:
         click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)
-    try:
-        raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
-    except UnicodeDecodeError as e:  # as `load_config` reports a config it cannot read
-        _fail(f"cannot read {resolved}: not UTF-8 ({e})")
-    except (OSError, yaml.YAMLError) as e:
+    try:  # as `load_config` reads a config
+        raw = read_yaml_file(resolved)
+    except ConfigError as e:
         _fail(f"cannot read {resolved}: {e}")
-    except (ValueError, OverflowError) as e:  # raised inside yaml's constructor: a date like 2024-13-45
-        _fail(f"cannot read {resolved}: {YAML_VALUE}: {e}")
     out = rd / "audit"
     # Three stages, so each error says whose it is. The inputs (the saved config, the profile, the
     # run's logs, the client): exit 2, and audit/ is left alone.

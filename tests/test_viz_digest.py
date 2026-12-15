@@ -441,7 +441,8 @@ def test_corrupt_optional_json_counts_as_missing(viz_town_run, tmp_path, name):
     build_digest(run)
 
 
-@pytest.mark.parametrize("content", [b"\xff\xfe: bad", b"d: 2020-13-45\n", b"a: [unclosed", b"- just\n- a list\n"])
+@pytest.mark.parametrize("content", [b"\xff\xfe: bad", b"d: 2020-13-45\n", b"a: [unclosed", b"- just\n- a list\n",
+                                     b"b: !!bool foo\n", b"t: !!timestamp foo\n"])
 def test_corrupt_config_counts_as_missing(viz_town_run, tmp_path, content):
     run_dir = copy_run(viz_town_run, tmp_path)
     (run_dir / "config.resolved.yaml").write_bytes(content)
