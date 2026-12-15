@@ -1518,3 +1518,102 @@ def test_run_reports_a_failed_run_only_in_the_final_list(tmp_path, monkeypatch):
     assert r.stderr == ("run 1/2: default seed 1\nrun 2/2: default seed 2\n"
                         f"error: 1 run(s) failed:\n  {one}: RuntimeError: boom\n")  # fmt: skip
 
+
+# --- audit robustness ---------------------------------------------------------------------------
+
+_FAILING = {"backend": "chaos", "chaos": {"rate": 1.0, "modes": {"provider_error": 1.0}, "permanent_error_share": 1.0}}
+
+
+def _with_profile(run_dir: Path, name: str, profile: dict) -> None:
+    resolved = run_dir / "config.resolved.yaml"
+    raw = yaml.safe_load(resolved.read_text())
+    raw["models"][name] = profile
+    resolved.write_text(yaml.safe_dump(raw))
+
+
+def test_audit_provider_error_is_an_error_line_exit_1_and_leaves_no_stale_report(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0 and (run_dir / "audit" / "report.md").exists()
+    _with_profile(run_dir, "bad", _FAILING)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2", "--model", "bad"])
+    assert r.exit_code == 1, r.output
+    assert r.stdout == ""
+    assert r.stderr.startswith("error: ChaosPermanentError: ") and r.stderr.count("\n") == 1
+    assert isinstance(r.exception, SystemExit)  # not a traceback
+    audit = run_dir / "audit"
+    assert not (audit / "report.md").exists() and not (audit / "report.json").exists()
+    assert (audit / "llm_calls.jsonl").exists()  # the failed audit's own calls
+
+
+def test_audit_does_not_catch_an_interrupt(tmp_path, monkeypatch):
+    from llm_island.audit import auditor
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(auditor, "audit_run", interrupted)
+    r = CliRunner().invoke(main, ["audit", str(_mock_run(tmp_path)), "--sample-agents", "2"])
+    assert "error:" not in r.output and r.exit_code != 0
+
+
+@pytest.mark.parametrize("damage", ["yaml", "directory"])
+def test_audit_unreadable_saved_config_is_exit_2(tmp_path, damage):
+    run_dir = _mock_run(tmp_path)
+    resolved = run_dir / "config.resolved.yaml"
+    if damage == "yaml":
+        resolved.write_text("models: [unclosed\n")
+    else:
+        resolved.unlink()
+        resolved.mkdir()
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith(f"error: cannot read {resolved}: ")
+    assert isinstance(r.exception, SystemExit)
+    assert not (run_dir / "audit").exists()
+
+
+def test_audit_missing_run_dir_is_exit_2(tmp_path):
+    r = CliRunner().invoke(main, ["audit", str(tmp_path / "nope")])
+    assert r.exit_code == 2
+
+
+def test_audit_refuses_a_run_that_completed_no_tick_before_any_call(tmp_path):
+    path, out = _two_seed_config(tmp_path, seeds=[1], budget={"max_llm_calls": 0}), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    run_dir = _run_dirs(out)[0]
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.stderr == f"error: {run_dir} completed no tick; nothing to audit\n"
+    assert not (run_dir / "audit").exists()  # no client call, no log
+
+
+@pytest.mark.parametrize("keep_ticks, audited", [(0, False), (1, True)])
+def test_audit_allow_incomplete_needs_a_completed_tick_in_the_events(tmp_path, keep_ticks, audited):
+    """A run without run_end (killed) has completed a tick when the events show the next one
+    started: tick 0 alone may be cut short."""
+    run_dir = _mock_run(tmp_path)
+    events = run_dir / "events.jsonl"
+    lines = events.read_text().splitlines()
+    stop = next(i for i, line in enumerate(lines)
+                if json.loads(line)["type"] == "tick" and json.loads(line)["tick"] == keep_ticks + 1)
+    events.write_text("\n".join(lines[:stop]) + "\n")
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2", "--allow-incomplete"])
+    if audited:
+        assert r.exit_code == 0, r.output
+        assert "composite:" in r.stdout
+    else:
+        assert r.exit_code == 2, r.output
+        assert r.stderr == f"error: {run_dir} completed no tick; nothing to audit\n"
+        assert not (run_dir / "audit").exists()
+
+
+def test_audit_prints_n_a_for_a_missing_composite_and_band(tmp_path, monkeypatch):
+    from llm_island.audit import auditor
+
+    monkeypatch.setattr(auditor, "audit_run", lambda *a, **k: {"paper_composite": None, "band": None})
+    run_dir = _mock_run(tmp_path)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"composite: n/a  band: n/a\nreport: {run_dir / 'audit' / 'report.md'}\n"
+

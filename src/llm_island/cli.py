@@ -149,6 +149,32 @@ def _run_ended(run, error: str | None) -> None:
                    f"after {end.get('ticks_completed')} tick(s) of {c.days * c.ticks_per_day}", err=True)  # fmt: skip
 
 
+def _completed_a_tick(run_dir: Path, end: dict | None) -> bool:
+    """Whether the run in `run_dir`, whose last event is `end` (`sim.logging.run_end`), completed
+    a tick: by its run_end's `ticks_completed`, or, without one (a killed run), by a `tick` event
+    after the first in events.jsonl (a tick is logged as it starts, so the first may be cut short)."""
+    from llm_island.analysis.load import parse_record
+
+    ticks = None if end is None else end.get("ticks_completed")
+    if isinstance(ticks, int) and not isinstance(ticks, bool):
+        return ticks > 0
+    try:
+        with (run_dir / "events.jsonl").open("rb") as fh:
+            for raw in fh:
+                if b'"tick"' not in raw:
+                    continue
+                try:
+                    record = parse_record(raw)
+                except ValueError:
+                    continue  # a line cut short: never a completed tick
+                tick = record.get("tick")
+                if record.get("type") == "tick" and isinstance(tick, int) and not isinstance(tick, bool) and tick > 0:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 @click.group()
 def main() -> None:
     """LLM Island: LLM agents in a simulated town, for studying group dynamics."""
@@ -332,27 +358,41 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     if not resolved.exists():
         _fail(f"{rd} has no config.resolved.yaml; is it a run directory?")
     end = run_end(rd)
-    if end is not None and end.get("reason") == "budget_exhausted":
+    budget_stop = end is not None and end.get("reason") == "budget_exhausted"
+    why = None if budget_stop else _end_problem(end)
+    if why is not None and not allow_incomplete:
+        _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
+    if not _completed_a_tick(rd, end):  # nothing to score: refused before any LLM call
+        _fail(f"{rd} completed no tick; nothing to audit")
+    if budget_stop:
         # A clean stop (`run` exits 0 for it): scored, with a note that it is shorter than planned.
         click.echo(f"warning: {rd} stopped when its LLM call budget ran out, after "
                    f"{end.get('ticks_completed')} tick(s) (run_end reason 'budget_exhausted'); "
                    "auditing the days it ran", err=True)  # fmt: skip
-    elif (why := _end_problem(end)) is not None:
-        if not allow_incomplete:
-            _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
+    elif why is not None:
         click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)
     try:
-        cfg, note = models_config(yaml.safe_load(resolved.read_text()), resolved)  # may predate today's checks
+        raw = yaml.safe_load(resolved.read_text())
+    except (OSError, yaml.YAMLError) as e:  # as `load_config` reports a config it cannot read
+        _fail(f"cannot read {resolved}: {e}")
+    except ValueError as e:  # not UTF-8
+        _fail(str(e))
+    out = rd / "audit"
+    try:
+        cfg, note = models_config(raw, resolved)  # may predate today's checks
         if note:
             click.echo(note, err=True)
         profile = model or cfg.instrument_model
         if profile not in cfg.models:
             raise ConfigError(f"--model: unknown model profile {profile!r}; known: {sorted(cfg.models)}")
-        calls = rd / "audit" / "llm_calls.jsonl"
+        calls = out / "llm_calls.jsonl"
         # A setup error leaves audit/ alone.
         client = build_client_checked(cfg, profile, 0, CallLog(calls, None))
-        (rd / "audit").mkdir(exist_ok=True)
-        calls.unlink(missing_ok=True)
+        out.mkdir(exist_ok=True)
+        # The earlier audit's report goes with its calls, so a failed audit never leaves an old
+        # report beside a new calls log.
+        for name in ("llm_calls.jsonl", "report.md", "report.json"):
+            (out / name).unlink(missing_ok=True)
         tokens = cfg.models[profile].structured_max_tokens
         report = audit_run(rd, client, sample_agents=sample_agents,
                            **({} if tokens is None else {"max_tokens": tokens}))
@@ -362,8 +402,15 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         _fail(str(e))
     except CLIENT_SETUP_ERRORS as e:
         _fail(f"{e}")
-    click.echo(f"composite: {report['paper_composite']}  band: {report['band']}")
-    click.echo(f"report: {rd / 'audit' / 'report.md'}")
+    except Exception as e:  # noqa: BLE001 - a provider error that outlasted the retries, say; not Ctrl-C
+        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        sys.exit(EXIT_RUN_FAILED)
+
+    def shown(value: object) -> str:  # as report.md shows a missing score
+        return "n/a" if value is None else str(value)
+
+    click.echo(f"composite: {shown(report['paper_composite'])}  band: {shown(report['band'])}")
+    click.echo(f"report: {out / 'report.md'}")
 
 
 @main.command()
