@@ -1491,6 +1491,16 @@ def test_unreadable_or_invalid_configs_are_skipped_for_missing_seeds(smoke_dict,
     assert not [w for w in experiment_warnings(df, exp) if "no run for seed" in w]
 
 
+def test_a_seed_logged_oddly_counts_as_no_seed(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_valid(smoke_dict, [1, 2]))
+    for name, seed in (("odd_str", "2"), ("odd_bool", True), ("odd_list", [2]), ("odd_float", 2.5)):
+        write_run(exp / "default" / name, seed=seed, end=_END, config=_valid(smoke_dict, [1, 2]))
+    df = summarize_experiment(exp)
+    assert experiment_warnings(df, exp) == [
+        "warning: condition default: no run for seed(s) [2] of its config (seeds [1, 2])"]
+
+
 def test_a_seed_rerun_records_every_seed_and_warns_only_when_others_are_missing(smoke_dict, tmp_path, monkeypatch):
     """`--seed` (`seeds=`) runs the seeds given but config.resolved.yaml keeps the config's full
     `seeds`: rerunning one seed of a complete experiment gives no warning; one seed run on its own

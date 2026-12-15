@@ -428,11 +428,15 @@ def _clipped(items: list[str]) -> str:
 
 
 def _seed_of(v) -> int | None:
-    """A `seed` cell of the summary frame as an int (a column with a missing seed holds floats)."""
-    if v is None or pd.isna(v):
+    """A `seed` cell of the summary frame as an int, or None: a column with a missing seed holds
+    floats, and a run_start may log anything (a string, a bool, a list is no seed)."""
+    if isinstance(v, (bool, np.bool_)):
         return None
-    f = float(v)
-    return int(f) if f.is_integer() else None
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    if isinstance(v, (float, np.floating)) and math.isfinite(v) and float(v).is_integer():
+        return int(v)
+    return None
 
 
 def _missing_seeds(exp_dir: Path, runs: list[str], seeds) -> tuple[list[int], list[int]] | None:
