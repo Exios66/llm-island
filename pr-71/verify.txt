@@ -1,0 +1,30 @@
+PR 71 verification at head 06eb361 (9 commits on staging 09451e5), run by the controller.
+No file under src/ changes, so run outputs and chaos outcomes cannot change.
+
+$ pytest -q (full suite, head 06eb361)
+2462 passed, 7 skipped in 130.48s
+
+$ ruff check scripts tests src (head)
+All checks passed!
+
+$ pytest --collect-only -q, node ids, head vs staging
+removed: 68, added: 73 = the same 68 tests under short parametrize ids (one-for-one, same
+params in the same order, checked by the reviewer) + 5 new tests in tests/test_ci_script.py
+longest node id: 192 characters (staging had ids thousands of characters long)
+
+$ scripts/ci fast, taskset -c 0,1, alternating (outer wall-clock s, timed around the command; s of each pytest process)
+pair  staging             head
+1     45.8 (37.9 / 45.7)  42.2 (42.1 / 41.9)
+2     46.4 (39.5 / 46.3)  41.2 (41.1 / 39.4)
+3     45.1 (36.7 / 45.0)  41.3 (41.3 / 39.5)
+4     45.9 (39.7 / 45.8)  44.8 (44.7 / 42.5)   <- a slower hour from here
+5     53.6 (43.6 / 53.5)  46.1 (46.0 / 43.3)
+6     49.3 (43.3 / 49.2)  45.0 (44.7 / 44.9)
+head faster in all 6 pairs, by 1.1 to 7.5 s; its processes end 0.2 to 2.7 s apart
+(staging: 5.9 to 9.9 s apart); all 12 runs exit 0.
+(head pairs 1-3 at f4e0345: same split and test code, before the id renames.)
+
+Review: task review (spec compliant; 4 Minor), fix round, scoped re-review: resolved;
+the id-rename commit: scoped re-review, 1 Minor (check at collection, not setup), fixed.
+The reviewer ran the changed tests 62 times under 2-8 CPU burners or beside another
+scripts/ci fast: all passed.
