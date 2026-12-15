@@ -183,7 +183,7 @@ def test_processes_past_the_budget_are_stopped_with_their_output_kept(monkeypatc
 
 @pytest.mark.skipif(os.name != "posix", reason="SIGINT and process groups are POSIX")
 def test_a_process_that_ignores_sigint_is_killed_after_the_grace_period(monkeypatch, tmp_path):
-    res, clock = _run_staged(monkeypatch, tmp_path, [_IGNORES_SIGINT, _QUICK_READY], finishing=[1], grace_s=0.5)
+    res, clock = _run_staged(monkeypatch, tmp_path, [_IGNORES_SIGINT, _QUICK_READY], finishing=[1], grace_s=0.2)
     assert res["stopped"] == [1]
     assert res["codes"][0] < 0 and res["codes"][1] == 0  # killed by a signal; the quick one untouched
     assert res["outputs"][0] == "collected\n"
@@ -195,7 +195,7 @@ def test_exiting_ignoring_and_finished_processes_are_told_apart_in_one_run(monke
     """One child exits on SIGINT inside the grace period while another ignores it and is killed
     at its end, and a third has finished before the budget."""
     res, _ = _run_staged(monkeypatch, tmp_path, [_HANGS, _IGNORES_SIGINT, _QUICK_READY],
-                         finishing=[2], exiting=[0], grace_s=0.5)  # fmt: skip
+                         finishing=[2], exiting=[0], grace_s=0.2)  # fmt: skip
     assert res["stopped"] == [1, 2]
     assert res["codes"][0] == 2 and res["codes"][1] < 0 and res["codes"][2] == 0
     assert "tests/test_a.py::test_hangs" in res["outputs"][0]
@@ -850,10 +850,10 @@ def test_fast_counts_the_tmp_cleanup_in_its_budget(monkeypatch, capsys, two_core
 
     def slow_rmtree(path, **kw):
         events.append("rmtree")
-        time.sleep(0.6)
+        time.sleep(0.2)
         real_rmtree(path, **kw)
 
-    monkeypatch.setattr(ci, "FAST_BUDGET_S", 0.5)
+    monkeypatch.setattr(ci, "FAST_BUDGET_S", 0.1)
     monkeypatch.setattr(ci, "run_processes", run_processes)
     monkeypatch.setattr(ci.shutil, "rmtree", slow_rmtree)
     monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
@@ -861,8 +861,8 @@ def test_fast_counts_the_tmp_cleanup_in_its_budget(monkeypatch, capsys, two_core
     out = capsys.readouterr().out
     assert events == ["run", "rmtree"] and not _tmp_roots(seen).exists()
     wall = float(out.split("===== fast tier: ")[1].split(" s wall-clock")[0])
-    assert wall >= 0.6  # the processes (stubbed) took no time: the cleanup is what is counted
-    assert f"FAIL: the fast tier took {wall:.1f} s, over its budget of 0.5 s." in out
+    assert wall >= 0.2  # the processes (stubbed) took no time: the cleanup is what is counted
+    assert f"FAIL: the fast tier took {wall:.1f} s, over its budget of 0.1 s." in out
 
 
 @pytest.mark.parametrize("codes, stopped", [([0, 1], []), ([2, 0], [1])])
