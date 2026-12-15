@@ -1235,7 +1235,7 @@ def _structure_warnings(cfg: ExperimentConfig, given: set[str]) -> list[str]:
 NOBODY_TARGETED = {
     "job_loss": "nobody is laid off",
     "mugging": "nobody is mugged",
-    "resource_scarcity": "the resource still changes, but nobody is told",
+    "resource_scarcity": "the resource still changes, but nobody is told",  # "nothing changes" if it sets nothing
     "rumour": "nobody hears the rumour",
     "exclusion": "the agent is still excluded, but no other member is told",
     "leader_change": "the leader still changes, but nobody is told",
@@ -1256,8 +1256,9 @@ def _nobody_why(targets: dict, shock_type: str, ids: list[str]) -> str | None:
     if not isinstance(targets, dict):
         return None
     listed, exclude, fraction = targets.get("agents"), targets.get("exclude") or [], targets.get("fraction")
-    if not isinstance(exclude, list) or (listed is not None and not isinstance(listed, list)):
-        return None  # a ConfigError at validation
+    if not all(isinstance(ids, list) and all(isinstance(a, str) for a in ids)
+               for ids in (exclude, [] if listed is None else listed)):
+        return None  # a ConfigError at validation (`sim.shocks._check_targets`)
     if listed is not None and not listed:
         return "agents is []"
     pool = set(ids) if listed is None else set(listed) & set(ids)
@@ -1288,6 +1289,8 @@ def _shock_warnings(cfg: ExperimentConfig) -> list[str]:
         what = NOBODY_TARGETED[sh.type]
         if sh.type == "custom" and sh.params.get("effects"):
             what += ", though its effects still apply"
+        if sh.type == "resource_scarcity" and all(sh.params.get(k) is None for k in ("quantity", "regen_per_day")):
+            what = "nothing changes, and nobody is told"  # `_resource_scarcity` sets only what is given
         out.append(f"shocks[{i}].targets: {why}, so the {sh.type} shock on day {sh.day} targets nobody: {what}")
     return out
 

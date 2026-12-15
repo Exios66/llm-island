@@ -309,12 +309,13 @@ Notes:
     every agent in agents`), or `fraction <f> of <n> agents rounds to 0` (`round(f x n)`, halves to
     even, as the run draws: `0.5` of 1 agent is 0). `<n>` counts `agents` (or every agent) less
     `exclude`; it reads `at most <n>` when the run decides the pool (the employed for `job_loss`, of
-    `agents` too, a resource's or scope's members, or a `scope` selector), and only a fraction that rounds to 0 for
-    that upper bound warns, so `job_loss` with `fraction: 0.1` of 6 agents, 3 of them employed, does
-    not. A `scope` whose members are all excluded, a named agent laid off earlier, or a failed
-    betrayal depend on the structure or the run and are not warned about. `<what>` says what still
+    `agents` too, a resource's or scope's members, or a `scope` selector), and only a fraction that
+    rounds to 0 for that upper bound warns, so `job_loss` with `fraction: 0.1` of 6 agents, 3 of them
+    employed, does not. A `scope` whose members are all excluded, a named agent laid off earlier, or a
+    failed betrayal depend on the structure or the run and are not warned about. `<what>` says what still
     happens: `nobody is laid off`, `nobody is mugged`, `nobody hears the rumour`, `the resource still
-    changes, but nobody is told` (resource_scarcity), `the agent is still excluded, but no other
+    changes, but nobody is told` (resource_scarcity; `nothing changes, and nobody is told` when it sets
+    neither `quantity` nor `regen_per_day`), `the agent is still excluded, but no other
     member is told`, `the leader still changes, but nobody is told`, `the resource is still taken, but
     nobody finds out` (betrayal), `nobody is told` (custom, `, though its effects still apply` when it
     has effects).

@@ -1263,6 +1263,9 @@ def test_config_warnings_a_shock_that_targets_someone(smoke_dict, targets):
 @pytest.mark.parametrize("type, params, what", [
     ("job_loss", {}, "nobody is laid off"),
     ("resource_scarcity", {"resource": "food", "quantity": 5}, "the resource still changes, but nobody is told"),
+    ("resource_scarcity", {"resource": "food", "regen_per_day": 0}, "the resource still changes, but nobody is told"),
+    ("resource_scarcity", {"resource": "food"}, "nothing changes, and nobody is told"),  # sets nothing
+    ("resource_scarcity", {"resource": "food", "quantity": None}, "nothing changes, and nobody is told"),
     ("rumour", {"claim": "x"}, "nobody hears the rumour"),
     ("exclusion", {"agent": "a00", "scope": {"kind": "group", "id": "g00"}},
      "the agent is still excluded, but no other member is told"),
@@ -1310,6 +1313,17 @@ def test_config_warnings_a_shock_fraction_per_condition_population(smoke_dict):
         NOBODY.format(why="fraction 0.1 of 5 agents rounds to 0", type="mugging", what="nobody is mugged")
         + " (condition 'size=5')",
     ]
+
+
+@pytest.mark.parametrize("targets", [
+    {"exclude": [["a01"]]}, {"exclude": [{"a": 1}]}, {"agents": [["a01"]], "fraction": 0},
+    {"agents": [1, 2]}, {"agents": None}, {"exclude": "a01"}, {"fraction": "half"}, {"fraction": [0]},
+])
+def test_config_warnings_never_raise_on_targets_that_fail_validation(smoke_dict, targets):
+    # The run's checks (`validate_run_config`) reject these with a ConfigError; the warnings,
+    # which may be asked for first, say nothing about them rather than raise.
+    _mugging(smoke_dict, targets)
+    assert config_warnings(build(smoke_dict)) == []
 
 
 def test_config_warnings_planted_agent_ids_count_for_exclude(smoke_dict):
