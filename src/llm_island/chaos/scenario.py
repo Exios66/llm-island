@@ -2,8 +2,10 @@
 
 A `Scenario` is everything one chaos case needs: a full `ExperimentConfig` mapping (all models
 `chaos` or `mock`), whether it should run or be rejected by the config gate, and which
-re-runs to cross-check. `generate(seed, tier)` draws one from `np.random.default_rng`, so the
-same seed and tier always give byte-identical JSON.
+re-runs to cross-check. `generate(seed, tier)` draws one from two `np.random.default_rng`
+streams seeded by the seed and tier: the main one for everything but the groups' meeting_tick
+and meeting_days, and a side stream of the scenario's own for those (`_meetings`). The same seed
+and tier always give byte-identical JSON.
 """
 
 from __future__ import annotations
@@ -38,8 +40,8 @@ VENUES = ("park", "community_centre", "town_square", "cafe", "market")
 SCHEDULE_NAMES = ("daily", "twice_daily", "pre_post")
 # A group's meeting_tick (`_meetings`): left out (the default, ticks_per_day - 2), a tick in
 # 1..ticks_per_day - 2, at which the schedule sends members to the venue, or an edge tick, 0 or
-# ticks_per_day - 1, at which it sends everyone home (members are told of a meeting that never
-# happens). With ticks_per_day <= 2 there is no tick in 1..ticks_per_day - 2; the other two keep
+# ticks_per_day - 1, at which it sends everyone home (a group with meeting_days tells its members
+# of a meeting that never happens). With ticks_per_day <= 2 there is no tick in 1..ticks_per_day - 2; the other two keep
 # their ratio.
 MEETING_TICK_SHARES = {"left_out": 0.25, "meets": 0.60, "edge": 0.15}
 # The share of groups drawn without meeting_days that get one of the run's weekdays instead.
@@ -255,8 +257,8 @@ def _meetings(rng: np.random.Generator, groups: list[dict], tpd: int, days: int)
     """Redraw each group's meeting_tick (`MEETING_TICK_SHARES`), and give some groups without
     meeting_days one of the run's weekdays, from `rng`, a stream of the scenario's own.
 
-    The generator calls it last, after any mutation, so every other field, and the main stream,
-    is as it was before these draws (`_number_paths`, for one, still sees the old meeting fields).
+    The generator calls it after every other config edit, the mutation included, so every other
+    field, and the main stream, is as it was before these draws (`_number_paths`, for one, still sees the old meeting fields).
     A group whose meeting_tick a mutation replaced (with NaN or an infinity) keeps it."""
     run_weekdays = sorted({weekday(d) for d in range(1, days + 1)})
     shares = dict(MEETING_TICK_SHARES)

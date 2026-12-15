@@ -84,6 +84,9 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
 `taskset -c 0,1`:
 - One fast scenario costs 0.19 s CPU on average (median 0.18 s, max 1.16 s on seed 13) over
   fast seeds 0..299; seeds 0..42 cost 8.8 s CPU in all. Corpus replay: 0.13 s (2 files).
+  Re-measured 2026-12-15, one core, after the generator's group meeting draw (chaos/scenario.py
+  `_meetings`): 0.11 s on average (median 0.10 s, max 0.88 s on seed 13), seeds 0..42 5.5 s in
+  all, against 0.11 s (median 0.09 s, max 0.95 s on seed 13) and 5.1 s for the tree before.
 - test_fast_sample alone: 5.3 s wall on 2 cores (the 43 scenarios on 2 workers, about 1 s of
   fast stat checks, the worker start-up); 8.8 s while the other pytest process runs.
 - The suite in one pytest process: before this tier 51-54 s on 2 cores; with it 60.8 s
