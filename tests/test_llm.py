@@ -1,5 +1,6 @@
 import inspect
 import json
+import re
 import sys
 
 import pytest
@@ -11,7 +12,13 @@ from conftest import (
 )
 
 from llm_island.config import ExperimentConfig
-from llm_island.llm.base import BudgetExhausted, CallLog, LLMResponse, complete_json
+from llm_island.llm.base import (
+    BudgetExhausted,
+    CallLog,
+    LLMResponse,
+    ProviderError,
+    complete_json,
+)
 from llm_island.llm.mock import MockLLM
 from llm_island.llm.registry import build_client, build_clients
 from llm_island.prompts import render
@@ -532,8 +539,9 @@ def test_the_configs_retry_policy_reaches_the_provider_clients(smoke_dict, monke
     monkeypatch.setattr(time, "sleep", slept.append)
     calls = _rate_limited_sdks(monkeypatch, failures=10)
     client = build_client(cfg, "remote", 1, CallLog(None, None))
-    with pytest.raises(_APIStatusError):
+    with pytest.raises(ProviderError) as failed:
         client.complete("hello", purpose="narration")
+    assert isinstance(failed.value.__cause__, _APIStatusError)
     assert len(calls) == 3 and slept == [20.0, 20.0]  # 3 attempts; Retry-After 45 s clamped to 20
     calls = _rate_limited_sdks(monkeypatch, failures=2)
     slept.clear()
@@ -544,7 +552,7 @@ def test_the_configs_retry_policy_reaches_the_provider_clients(smoke_dict, monke
     calls = _rate_limited_sdks(monkeypatch, failures=10)
     slept.clear()
     client = build_client(ExperimentConfig.model_validate(smoke_dict), "remote", 1, CallLog(None, None))
-    with pytest.raises(_APIStatusError):
+    with pytest.raises(ProviderError):
         client.complete("hello", purpose="narration")
     delays = providers.backoff_delays("hello")
     assert len(calls) == 8 and slept == [max(45.0, d) for d in delays]  # the defaults
@@ -896,8 +904,9 @@ def test_stop_retries_releases_concurrent_calls_of_a_logged_provider_client(smok
         t0 = time.perf_counter()
         client.stop_retries()
         for f in futures:
-            with pytest.raises(_APIStatusError):
+            with pytest.raises(ProviderError) as failed:
                 f.result(timeout=5)
+            assert isinstance(failed.value.__cause__, _APIStatusError)
         assert time.perf_counter() - t0 < 2
     assert len(calls) == 2
 
@@ -1002,3 +1011,289 @@ def test_a_call_through_the_sdk_sends_no_temperature_to_the_profiles_base_url(re
     assert sent_key == "dummy-key"  # 2.x sends it as a bearer token
     assert json.loads(request.content) == {"model": "claude-haiku-5-5", "max_tokens": 50, "system": "be brief",
                                            "messages": [{"role": "user", "content": "hello"}]}
+
+
+# --- a provider error names its profile and endpoint; the first retry is noted -----------------
+
+
+def _closed_port() -> int:
+    """A local port nothing listens on (bound, then released)."""
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class APIConnectionError(Exception):
+    """Named as the SDKs' connection error (transient, so retried)."""
+
+
+def _connection_refused_sdks(monkeypatch, base_url_of=lambda kw: kw.get("base_url")):
+    """Stand-in SDK modules whose calls always fail with APIConnectionError("Connection error."); the
+    clients carry the `base_url` the SDK would resolve (`base_url_of` the constructor's keywords)."""
+    from types import SimpleNamespace
+
+    calls = []
+
+    def create(**kw):
+        calls.append(kw)
+        raise APIConnectionError("Connection error.")
+
+    def anthropic_client(**kw):
+        return SimpleNamespace(messages=SimpleNamespace(create=create), base_url=base_url_of(kw))
+
+    def openai_client(**kw):
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+                               base_url=base_url_of(kw))
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=anthropic_client))
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=openai_client))
+    return calls
+
+
+@pytest.mark.parametrize("backend", ["anthropic", "openai_compatible"])
+def test_a_provider_error_names_the_profile_backend_and_endpoint_and_keeps_its_cause(monkeypatch, tmp_path,
+                                                                                     backend):
+    from llm_island.config import ModelProfile, RetryPolicy
+    from llm_island.llm import providers
+
+    _connection_refused_sdks(monkeypatch)
+    cls = providers.AnthropicClient if backend == "anthropic" else providers.OpenAICompatibleClient
+    url = "http://127.0.0.1:9/v1"
+    log = CallLog(tmp_path / "calls.jsonl", None)
+    client = log.wrap(cls("ins", ModelProfile(backend=backend, model="m", base_url=url), RetryPolicy(attempts=1)))
+    with pytest.raises(ProviderError) as e:
+        client.complete("hello", purpose="narration")
+    expected = f"model profile 'ins' ({backend}, {url}): APIConnectionError: Connection error."
+    assert str(e.value) == expected
+    assert isinstance(e.value.__cause__, APIConnectionError)
+    assert json.loads((tmp_path / "calls.jsonl").read_text())["error"] == expected
+
+
+@pytest.mark.parametrize("backend", ["anthropic", "openai_compatible"])
+def test_without_base_url_the_endpoint_is_the_one_the_sdk_resolved(monkeypatch, backend):
+    from llm_island.config import ModelProfile, RetryPolicy
+    from llm_island.llm import providers
+
+    _connection_refused_sdks(monkeypatch, base_url_of=lambda kw: "https://sdk.default/v1/")
+    cls = providers.AnthropicClient if backend == "anthropic" else providers.OpenAICompatibleClient
+    client = cls("p", ModelProfile(backend=backend, model="m"), RetryPolicy(attempts=1))
+    with pytest.raises(ProviderError, match=re.escape(f"model profile 'p' ({backend}, https://sdk.default/v1/): ")):
+        client.complete("hello", purpose="narration")
+    _connection_refused_sdks(monkeypatch, base_url_of=lambda kw: None)  # an SDK that does not say
+    client = cls("p", ModelProfile(backend=backend, model="m"), RetryPolicy(attempts=1))
+    assert client.endpoint == "the SDK's default endpoint"
+
+
+def test_the_installed_anthropic_sdk_resolves_its_default_endpoint(real_anthropic, monkeypatch):
+    from llm_island.config import ModelProfile
+    from llm_island.llm.providers import AnthropicClient
+
+    assert AnthropicClient("a", ModelProfile(backend="anthropic", model="m")).endpoint == "https://api.anthropic.com"
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://gw.local:8080")
+    assert AnthropicClient("a", ModelProfile(backend="anthropic", model="m")).endpoint == "http://gw.local:8080"
+
+
+@pytest.mark.parametrize("sdk, backend", [("anthropic", "anthropic"), ("openai", "openai_compatible")])
+def test_a_closed_port_through_the_installed_sdk(monkeypatch, sdk, backend):
+    """The real SDK (skipped where it is not installed) against a port nothing listens on."""
+    pytest.importorskip(sdk)
+    from llm_island.config import ModelProfile, RetryPolicy
+    from llm_island.llm import providers
+
+    monkeypatch.setenv("DUMMY_KEY", "dummy-key")
+    cls = providers.AnthropicClient if backend == "anthropic" else providers.OpenAICompatibleClient
+    url = f"http://127.0.0.1:{_closed_port()}" + ("/v1" if backend == "openai_compatible" else "")
+    profile = ModelProfile(backend=backend, model="m", base_url=url, api_key_env="DUMMY_KEY")
+    with pytest.raises(ProviderError) as e:
+        cls("ins", profile, RetryPolicy(attempts=1)).complete("hello", purpose="narration")
+    cause = e.value.__cause__
+    assert type(cause).__name__ == "APIConnectionError"  # its message varies with the SDK's version
+    assert str(e.value) == f"model profile 'ins' ({backend}, {url}): APIConnectionError: {cause}"
+
+
+def test_the_first_retry_is_noted_once_per_client_whichever_thread_retries(monkeypatch, capsys):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from llm_island.config import ModelProfile, RetryPolicy
+    from llm_island.llm import providers
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    calls = _connection_refused_sdks(monkeypatch)
+    profile = ModelProfile(backend="openai_compatible", model="m", base_url="http://127.0.0.1:9/v1")
+    policy = RetryPolicy(attempts=3, base_s=0.01, cap_s=0.01)
+    note = ("note: model profile 'ins' (http://127.0.0.1:9/v1): APIConnectionError: Connection error.; "
+            "retrying (attempt 2 of 3)\n")
+    for _ in range(2):  # a client per run: each notes its own first retry
+        client = providers.OpenAICompatibleClient("ins", profile, policy)
+        with ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(client.complete, f"p{i}", purpose="narration") for i in range(4)]
+            for f in futures:
+                with pytest.raises(ProviderError):
+                    f.result(timeout=5)
+        assert capsys.readouterr().err == note
+    assert len(calls) == 2 * 4 * 3
+
+
+def test_no_note_without_a_retry(monkeypatch, capsys):
+    from llm_island.config import ModelProfile, RetryPolicy
+    from llm_island.llm import providers
+
+    _connection_refused_sdks(monkeypatch)
+    client = providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m"), RetryPolicy(attempts=1))
+    with pytest.raises(ProviderError):
+        client.complete("hello", purpose="narration")
+    assert capsys.readouterr().err == ""
+
+
+def test_a_non_name_api_key_env_is_refused_by_the_client_without_showing_it(monkeypatch):
+    """The config refuses it first; a profile built another way is refused the same way."""
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    seen = _fake_sdks(monkeypatch)
+    for cls, backend in ((providers.AnthropicClient, "anthropic"),
+                         (providers.OpenAICompatibleClient, "openai_compatible")):
+        with pytest.raises(providers.ClientSetupError) as e:
+            cls("p", ModelProfile(backend=backend, model="m", api_key_env="sk-abc123secretkey"))
+        assert "sk-abc123" not in str(e.value) and "the value given is not shown" in str(e.value)
+    assert seen == {}
+
+
+def test_a_mock_or_chaos_error_keeps_its_text(tmp_path):
+    """Only the network backends' errors name their profile: chaos outcomes stay as they were."""
+    from llm_island.chaos.model import ChaosLLM
+    from llm_island.config import ChaosSettings
+    from llm_island.llm.base import error_text
+
+    log = CallLog(tmp_path / "calls.jsonl", None)
+    chaos = log.wrap(ChaosLLM("bad", 1, ChaosSettings(rate=1.0, modes={"provider_error": 1.0},
+                                                      permanent_error_share=1.0)))
+    from llm_island.chaos.model import ChaosPermanentError
+
+    with pytest.raises(ChaosPermanentError) as e:
+        chaos.complete("hello", purpose="narration")
+    assert error_text(e.value) == "ChaosPermanentError: chaos: permanent provider error"
+    assert json.loads((tmp_path / "calls.jsonl").read_text())["error"] == error_text(e.value)
+    assert error_text(ConnectionError("network down")) == "ConnectionError: network down"
+
+
+def test_the_retry_note_is_one_line_cut_to_200_characters(monkeypatch, capsys):
+    """An HTTP error's message may hold a whole HTML page, with \\r\\n line ends."""
+    import time
+    from types import SimpleNamespace
+
+    from llm_island.config import ModelProfile, RetryPolicy
+    from llm_island.llm import providers
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    page = "502 <html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\n" + "x " * 300 + "</body></html>"
+
+    class Failing(_APIStatusError):
+        def __str__(self):
+            return page
+
+    def failing(**kw):
+        raise Failing(502)
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **kw: SimpleNamespace(
+        messages=SimpleNamespace(create=failing), base_url="http://127.0.0.1:9")))
+    client = providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m"), RetryPolicy(attempts=2))
+    with pytest.raises(ProviderError):
+        client.complete("hello", purpose="narration")
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "\r" not in err
+    shown = " ".join(page.split())[:200] + "…"
+    assert err == f"note: model profile 'a' (http://127.0.0.1:9): Failing: {shown}; retrying (attempt 2 of 2)\n"
+
+
+@pytest.mark.parametrize("stderr", ["none", "closed"])
+def test_without_a_usable_stderr_the_note_is_dropped_and_the_call_still_retries(monkeypatch, stderr):
+    import io
+    import time
+
+    from llm_island.config import ModelProfile, RetryPolicy
+    from llm_island.llm import providers
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    calls = _connection_refused_sdks(monkeypatch)
+    if stderr == "none":
+        monkeypatch.setattr(sys, "stderr", None)
+    else:
+        closed = io.StringIO()
+        closed.close()
+        monkeypatch.setattr(sys, "stderr", closed)
+    client = providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m",
+                                                                base_url="http://127.0.0.1:9/v1"),
+                                              RetryPolicy(attempts=3, base_s=0.01, cap_s=0.01))
+    with pytest.raises(ProviderError) as e:
+        client.complete("hello", purpose="narration")
+    assert str(e.value).endswith("APIConnectionError: Connection error.") and len(calls) == 3
+
+
+def test_a_note_that_fails_never_costs_the_call_its_retry():
+    from llm_island.llm import providers
+
+    def refuse(exc, attempt):
+        raise RuntimeError("the note failed")
+
+    fn, calls = _flaky([ConnectionError("down")])
+    assert providers._with_backoff(fn, "p", sleep=lambda s: None, on_retry=refuse) == "ok" and len(calls) == 2
+
+
+@pytest.mark.parametrize("url, shown", [
+    ("http://user:pw@127.0.0.1:9/v1", "http://127.0.0.1:9/v1"),
+    ("https://tok@gw.local/anthropic", "https://gw.local/anthropic"),
+    ("HTTP://a:b@[::1]:8080/x?k=v", "HTTP://[::1]:8080/x"),
+    ("http://gw.local/a@b", "http://gw.local/a@b"),  # an @ in the path is no credential
+    ("https://gw.local/v1?key=sk-abc&x=1", "https://gw.local/v1"),  # a query may hold a key
+    ("https://gw.local/v1#frag?x", "https://gw.local/v1"),
+    ("https://gw.local?u=a@b", "https://gw.local"),
+    ("http://127.0.0.1:9", "http://127.0.0.1:9"),
+])
+def test_shown_url_drops_credentials(url, shown):
+    from llm_island.llm.providers import shown_url
+
+    assert shown_url(url) == shown
+
+
+@pytest.mark.parametrize("backend, variable", [("anthropic", "ANTHROPIC_BASE_URL"),
+                                               ("openai_compatible", "OPENAI_BASE_URL")])
+def test_credentials_in_the_sdks_base_url_never_reach_a_note_or_an_error(monkeypatch, capsys, tmp_path,
+                                                                         backend, variable):
+    import os
+    import time
+
+    from llm_island.config import ModelProfile, RetryPolicy
+    from llm_island.llm import providers
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    monkeypatch.setenv(variable, "http://user:s3cret@127.0.0.1:9/v1")
+    _connection_refused_sdks(monkeypatch, base_url_of=lambda kw: kw.get("base_url") or os.environ[variable])
+    cls = providers.AnthropicClient if backend == "anthropic" else providers.OpenAICompatibleClient
+    log = CallLog(tmp_path / "calls.jsonl", None)
+    for profile in (ModelProfile(backend=backend, model="m"),  # resolved by the SDK
+                    ModelProfile(backend=backend, model="m", base_url="http://user:s3cret@127.0.0.1:9/v1")):
+        client = log.wrap(cls("p", profile, RetryPolicy(attempts=2, base_s=0.01, cap_s=0.01)))
+        with pytest.raises(ProviderError) as e:
+            client.complete("hello", purpose="narration")
+        assert str(e.value).startswith(f"model profile 'p' ({backend}, http://127.0.0.1:9/v1): ")
+        assert capsys.readouterr().err.startswith("note: model profile 'p' (http://127.0.0.1:9/v1): ")
+    assert "s3cret" not in (tmp_path / "calls.jsonl").read_text()
+
+
+@pytest.mark.parametrize("sdk, backend, variable", [("anthropic", "anthropic", "ANTHROPIC_BASE_URL"),
+                                                    ("openai", "openai_compatible", "OPENAI_BASE_URL")])
+def test_the_installed_sdk_resolves_a_base_url_with_credentials_shown_without(monkeypatch, sdk, backend, variable):
+    pytest.importorskip(sdk)
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    monkeypatch.setenv(variable, "http://user:s3cret@127.0.0.1:9/v1")
+    monkeypatch.setenv("DUMMY_KEY", "dummy-key")
+    cls = providers.AnthropicClient if backend == "anthropic" else providers.OpenAICompatibleClient
+    client = cls("p", ModelProfile(backend=backend, model="m", api_key_env="DUMMY_KEY"))
+    assert "s3cret" in str(client._client.base_url)  # the SDK did read it
+    assert client.endpoint.startswith("http://127.0.0.1:9/v1")

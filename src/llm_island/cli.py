@@ -367,6 +367,7 @@ def main() -> None:
 def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool,
         skip_completed: bool) -> None:
     """Run every (condition, seed) of an experiment CONFIG."""
+    from llm_island.llm.base import one_line
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS
     from llm_island.sim.runner import (
         budget_notes,
@@ -444,8 +445,8 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         click.echo(f"skipped {len(skipped)} completed run(s)", err=True)
     if dirs.failed:
         click.echo(f"error: {len(dirs.failed)} run(s) failed:", err=True)
-        for d, error in dirs.failed:
-            click.echo(f"  {d}: {error}", err=True)
+        for d, error in dirs.failed:  # one line each; run_end holds the full error
+            click.echo(f"  {d}: {one_line(str(error))}", err=True)
         sys.exit(EXIT_RUN_FAILED)
 
 
@@ -457,7 +458,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
 def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
     """Generate (and cache) the personas of CONFIG's conditions without running a simulation."""
     from llm_island.agents.persona import PersonaFallbacks, load_or_generate_personas
-    from llm_island.llm.base import CallLog
+    from llm_island.llm.base import CallLog, error_text
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
     from llm_island.sim.runner import (
         _PERSONA_STREAM,
@@ -510,7 +511,7 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
     except OSError as e:  # an --out that is a file, an unwritable cache directory
         _fail(f"{type(e).__name__}: {e}")
     except Exception as e:  # noqa: BLE001 - a provider error that outlasted the retries, say; not Ctrl-C
-        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        click.echo(f"error: {error_text(e)}", err=True)
         sys.exit(EXIT_RUN_FAILED)
     for file, used in users.items():
         keys = [key for (f, key) in first if f == file]
@@ -598,7 +599,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     """Score a finished run with the LLM auditor."""
     from llm_island.analysis.load import load_run
     from llm_island.audit.auditor import audit_run
-    from llm_island.llm.base import CallLog
+    from llm_island.llm.base import CallLog, error_text
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
     from llm_island.sim.logging import run_end
 
@@ -630,7 +631,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     # Three stages, so each error says whose it is. The inputs (the saved config, the profile, the
     # run's logs, the client): exit 2, and audit/ is left alone.
     try:
-        cfg, note = models_config(raw, resolved)  # may predate today's checks
+        cfg, note = models_config(raw, resolved, model)  # may predate today's checks
         if note:
             click.echo(note, err=True)
         profile = model or cfg.instrument_model
@@ -664,7 +665,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         report = audit_run(rd, client, sample_agents=sample_agents, run=logs,
                            **({} if tokens is None else {"max_tokens": tokens}))
     except Exception as e:  # noqa: BLE001 - not Ctrl-C, which click reports
-        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        click.echo(f"error: {error_text(e)}", err=True)
         sys.exit(EXIT_RUN_FAILED)
 
     def shown(value: object) -> str:  # as report.md shows a missing score

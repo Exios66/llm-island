@@ -5,14 +5,16 @@ from __future__ import annotations
 import math
 import os
 import random
+import re
+import sys
 import threading
 import time
 import zlib
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 
-from llm_island.config import ModelProfile, RetryPolicy
-from llm_island.llm.base import LLMResponse
+from llm_island.config import ModelProfile, RetryPolicy, api_key_env_problem
+from llm_island.llm.base import LLMResponse, ProviderError, one_line
 
 DEFAULT_RETRY = RetryPolicy()  # runtime.retry's defaults
 _TRANSIENT_NAMES = {
@@ -104,7 +106,7 @@ def retry_after_s(exc: BaseException, now=time.time) -> float | None:
 
 
 def _with_backoff(fn, prompt: str, sleep=None, policy: RetryPolicy = DEFAULT_RETRY, now=time.time,
-                  stop: threading.Event | None = None):
+                  stop: threading.Event | None = None, on_retry=None):
     """`fn()`, retried on transient errors up to `policy.attempts` times in all; others re-raise.
 
     Before each retry it waits its `backoff_delays` delay (built at the first failure) or, when
@@ -117,6 +119,9 @@ def _with_backoff(fn, prompt: str, sleep=None, policy: RetryPolicy = DEFAULT_RET
     event, it waits on `stop` instead, and once `stop` is set (`GameMaster.close`, when the run
     ends or is interrupted) it gives up at once with the error it was retrying, so closing the
     pool does not wait out the retries.
+
+    `on_retry(exc, attempt)`, if given, is called before each wait, with the error and the number
+    (from 1) of the attempt about to follow.
     """
     sleep = time.sleep if sleep is None else sleep
     delays = None
@@ -132,6 +137,11 @@ def _with_backoff(fn, prompt: str, sleep=None, policy: RetryPolicy = DEFAULT_RET
             asked = retry_after_s(exc, now)
             if asked is not None:
                 wait = max(wait, min(asked, policy.retry_after_max_s))
+            if on_retry is not None:
+                try:
+                    on_retry(exc, attempt + 2)
+                except Exception:  # noqa: BLE001, S110 - a note never costs the call its retry
+                    pass
             if stop is None or threading.current_thread() is threading.main_thread():
                 sleep(wait)
             elif stop.wait(wait):
@@ -154,6 +164,9 @@ def _named_key(name: str, profile: ModelProfile) -> str | None:
     default variable or to the SDK's own credentials would bill another account."""
     if not profile.api_key_env:
         return None
+    problem = api_key_env_problem(name, profile.api_key_env)  # config validation refuses it first
+    if problem:
+        raise ClientSetupError(f"model profile {name!r}: {problem}")
     key = os.environ.get(profile.api_key_env)
     if not key or not key.strip():
         raise MissingAPIKeyError(
@@ -162,28 +175,98 @@ def _named_key(name: str, profile: ModelProfile) -> str | None:
     return key
 
 
-class AnthropicClient:
+_STDERR_LOCK = threading.Lock()  # one note line at a time, whichever thread writes it
+_USERINFO = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@")
+
+
+def shown_url(url: str) -> str:
+    """`url` as errors and notes show it: scheme://host[:port]/path, without any `user:password@`
+    (an SDK may read a URL with credentials from its environment variable) and without its
+    `?query` and `#fragment` (some gateways take a key as a query parameter)."""
+    return _USERINFO.sub(r"\1", re.split(r"[?#]", url, maxsplit=1)[0])
+
+
+def _note(line: str) -> None:
+    """`line` on stderr, whole: one write under a lock, so notes from a run's worker threads do
+    not interleave (sys.stderr is looked up at the call, so a test's capture sees it). Without a
+    usable stderr (None, closed, a broken pipe) the note is dropped."""
+    with _STDERR_LOCK:
+        stream = sys.stderr
+        if stream is None:
+            return
+        try:
+            stream.write(line + "\n")
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+
+
+class _ProviderClient:
+    """What the provider clients share: the profile, `runtime.retry`, `stop_retries`, the first
+    retry's note and the naming of a failed call's profile and endpoint (`_call`)."""
+
+    backend = ""
+
+    def __init__(self, name: str, profile: ModelProfile, retry: RetryPolicy | None):
+        self.name = name
+        self.profile = profile
+        self.retry = DEFAULT_RETRY if retry is None else retry  # runtime.retry, from the registry
+        self._stop = threading.Event()  # set by stop_retries
+        self._retry_noted = False  # the first retry's note is written (`_note_retry`)
+        self._note_lock = threading.Lock()
+        self.endpoint = "the SDK's default endpoint"  # until the SDK's client is built (`_built`)
+
+    def _built(self, client) -> None:
+        """Keep the SDK's `client`, and its endpoint: the profile's base_url, else the URL the
+        SDK resolved (from its environment variable or its own default), without credentials
+        (`shown_url`)."""
+        self._client = client
+        resolved = getattr(client, "base_url", None)
+        url = self.profile.base_url or (str(resolved) if resolved else None)
+        self.endpoint = shown_url(url) if url else self.endpoint
+
+    def stop_retries(self) -> None:
+        """Make the retry waits of calls on worker threads give up now, and later failures not be
+        retried (`_with_backoff`): the run is stopping."""
+        self._stop.set()
+
+    def _note_retry(self, exc: Exception, attempt: int) -> None:
+        """On this client's first retry only, whichever thread retries first: a one-line `note:` on
+        stderr naming the profile, its endpoint and the error. A run has one client per profile,
+        and one more for persona generation (`instrument_model`)."""
+        with self._note_lock:
+            if self._retry_noted:
+                return
+            self._retry_noted = True
+        _note(f"note: model profile {self.name!r} ({self.endpoint}): {type(exc).__name__}: {one_line(str(exc))}; "
+              f"retrying (attempt {attempt} of {self.retry.attempts})")
+
+    def _call(self, fn, prompt: str):
+        """`fn()` with this client's retries (`_with_backoff`). An error that outlasts them is raised
+        as a ProviderError naming the profile, backend and endpoint, with the error as its cause."""
+        try:
+            return _with_backoff(fn, prompt, policy=self.retry, stop=self._stop, on_retry=self._note_retry)
+        except Exception as exc:
+            raise ProviderError(f"model profile {self.name!r} ({self.backend}, {self.endpoint}): "
+                                f"{type(exc).__name__}: {exc}") from exc
+
+
+class AnthropicClient(_ProviderClient):
+    backend = "anthropic"
+
     def __init__(self, name: str, profile: ModelProfile, retry: RetryPolicy | None = None):
         try:
             import anthropic
         except ImportError as e:
             raise ImportError("The anthropic SDK is required: pip install 'llm-island[anthropic]'") from e
-        self.name = name
-        self.profile = profile
-        self.retry = DEFAULT_RETRY if retry is None else retry  # runtime.retry, from the registry
-        self._stop = threading.Event()  # set by stop_retries
+        super().__init__(name, profile, retry)
         key = _named_key(name, profile) or os.environ.get("ANTHROPIC_API_KEY")
         # Retries are ours (_with_backoff); the SDK's own would multiply them. Without a key or a
         # base_url, the SDK's own defaults (its other credentials, ANTHROPIC_BASE_URL) stay.
         options = {"api_key": key} if key else {}
         if profile.base_url:
             options["base_url"] = profile.base_url
-        self._client = anthropic.Anthropic(**options, max_retries=0)
-
-    def stop_retries(self) -> None:
-        """Make the retry waits of calls on worker threads give up now, and later failures not be
-        retried (`_with_backoff`): the run is stopping."""
-        self._stop.set()
+        self._built(anthropic.Anthropic(**options, max_retries=0))
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         """One Messages call. It sends no `temperature` (nor `top_p` or `top_k`): anthropic 1.x and
@@ -198,8 +281,7 @@ class AnthropicClient:
         if system:
             kwargs["system"] = system
         t0 = time.perf_counter()
-        msg = _with_backoff(lambda: self._client.messages.create(**kwargs), prompt, policy=self.retry,
-                            stop=self._stop)
+        msg = self._call(lambda: self._client.messages.create(**kwargs), prompt)
         text = "".join(getattr(b, "text", "") for b in msg.content)
         return LLMResponse(
             text=text,
@@ -210,23 +292,17 @@ class AnthropicClient:
         )
 
 
-class OpenAICompatibleClient:
+class OpenAICompatibleClient(_ProviderClient):
+    backend = "openai_compatible"
+
     def __init__(self, name: str, profile: ModelProfile, retry: RetryPolicy | None = None):
         try:
             import openai
         except ImportError as e:
             raise ImportError("The openai SDK is required: pip install 'llm-island[openai]'") from e
-        self.name = name
-        self.profile = profile
-        self.retry = DEFAULT_RETRY if retry is None else retry  # runtime.retry, from the registry
-        self._stop = threading.Event()  # set by stop_retries
+        super().__init__(name, profile, retry)
         key = _named_key(name, profile) or os.environ.get("OPENAI_API_KEY") or "EMPTY"
-        self._client = openai.OpenAI(base_url=profile.base_url, api_key=key, max_retries=0)
-
-    def stop_retries(self) -> None:
-        """Make the retry waits of calls on worker threads give up now, and later failures not be
-        retried (`_with_backoff`): the run is stopping."""
-        self._stop.set()
+        self._built(openai.OpenAI(base_url=profile.base_url, api_key=key, max_retries=0))
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
         p = self.profile
@@ -234,7 +310,7 @@ class OpenAICompatibleClient:
             {"role": "user", "content": prompt}
         ]
         t0 = time.perf_counter()
-        resp = _with_backoff(
+        resp = self._call(
             lambda: self._client.chat.completions.create(
                 model=p.model,
                 messages=messages,
@@ -242,8 +318,6 @@ class OpenAICompatibleClient:
                 temperature=p.temperature,
             ),
             prompt,
-            policy=self.retry,
-            stop=self._stop,
         )
         usage = resp.usage
         return LLMResponse(
