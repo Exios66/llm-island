@@ -1397,6 +1397,9 @@ def test_approx_size():
 
     assert [approx_size(n) for n in (0, 2_500, 81_000, 4_140_000, 313_310_541, 1_234_000_000)] == [
         "0 KB", "2.5 KB", "81 KB", "4.1 MB", "313 MB", "1.2 GB"]
+    # Rounded first, then the unit picked: never "1000 KB" or "10.0 MB".
+    assert [approx_size(n) for n in (949, 999_499, 999_600, 9_940_000, 9_960_000, 99_960_000, 999_600_000)] == [
+        "0.9 KB", "999 KB", "1.0 MB", "9.9 MB", "10 MB", "100 MB", "1.0 GB"]
 
 
 def test_dry_run_estimates_the_size_of_llm_calls_jsonl_from_the_calls(tmp_path, smoke_dict):

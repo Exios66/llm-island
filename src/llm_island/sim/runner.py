@@ -625,13 +625,17 @@ CALL_LOG_BYTES_PER_CALL = 2500
 
 
 def approx_size(n: int) -> str:
-    """`n` bytes for a reader: two significant figures below 10 of a unit, whole units above
-    (decimal KB, MB, GB)."""
+    """`n` bytes for a reader: one decimal below 10 of a unit, whole units from 10 to 999
+    (decimal KB, MB, GB). Rounded first, then the unit picked, so 999,600 is 1.0 MB, not 1000 KB."""
     if n == 0:
         return "0 KB"
-    unit, scale = next(((u, k) for u, k in (("GB", 10**9), ("MB", 10**6)) if n >= k), ("KB", 10**3))
-    v = n / scale
-    return f"{v:.1f} {unit}" if v < 10 else f"{v:.0f} {unit}"
+    for unit, scale in (("KB", 10**3), ("MB", 10**6), ("GB", 10**9)):
+        shown = f"{n / scale:.1f}"
+        if float(shown) >= 10:
+            shown = f"{n / scale:.0f}"
+        if float(shown) < 1000 or unit == "GB":
+            return f"{shown} {unit}"
+    raise AssertionError("unreachable")
 
 
 def call_log_note(estimates: dict[str, dict[str, int]], factors: bool) -> str:
