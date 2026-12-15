@@ -31,6 +31,7 @@ from llm_island.config import (
     check_seeds,
     current_config_identity,
     expand_conditions,
+    first_shock_day,
     resolved_config_yaml,
     saved_config_identity,
     select_conditions,
@@ -615,6 +616,46 @@ def run_experiment(
 
 # --- cost estimate ------------------------------------------------------------------------
 
+# Bytes of llm_calls.jsonl per simulation call that `estimate_calls` counts. It is a rough figure:
+# the bytes per call grow with the town (prompts list more people) and the estimate counts more
+# calls than a run makes. Measured on the mock backend, one seed each, bytes written per estimated
+# call: 4 agents x 3 days 1.2-1.5 KB; the 6-agent smoke config 1.3 KB; 10 x 5 days 1.4-1.7 KB;
+# the 20-agent, 10-12-day examples 1.6-2.0 KB; 40 x 20 days 1.8-2.4 KB; 80 x 20 days 2.5-3.6 KB
+# (313 MB written by the ESA run); 160 x 10-20 days 3.3-3.7 KB; 240 x 10 days (ESA) 3.8 KB. The
+# constant is about their geometric middle, so runs of 4 to 240 agents wrote 0.56 to 1.8 times
+# the estimate. Real models write longer replies, so their logs are bigger.
+CALL_LOG_BYTES_PER_CALL = 2100
+
+
+def approx_size(n: int) -> str:
+    """`n` bytes for a reader: one decimal below 10 of a unit, whole units from 10 to 999
+    (decimal KB, MB, GB). Rounded first, then the unit picked, so 999,600 is 1.0 MB, not 1000 KB."""
+    if n == 0:
+        return "0 KB"
+    for unit, scale in (("KB", 10**3), ("MB", 10**6), ("GB", 10**9)):
+        shown = f"{n / scale:.1f}"
+        if float(shown) >= 10:
+            shown = f"{n / scale:.0f}"
+        if float(shown) < 1000 or unit == "GB":
+            return f"{shown} {unit}"
+    raise AssertionError("unreachable")
+
+
+def call_log_note(estimates: dict[str, dict[str, int]], factors: bool) -> str:
+    """The approximate size of llm_calls.jsonl per run of each condition with runs, and in
+    total, from `run --dry-run`'s `estimates` (`estimate_calls` per condition, plus key
+    "experiment"); persona calls are logged elsewhere. `factors`: name the conditions."""
+    def size(e: dict[str, int], runs: int = 1) -> str:
+        return approx_size((e["total"] - e["personas"]) * CALL_LOG_BYTES_PER_CALL // runs)
+
+    per_run = [f"{size(e, e['runs'])} per run" + (f" for {name}" if factors else "")
+               for name, e in estimates.items() if name != "experiment" and e["runs"]]
+    lead = f"{', '.join(per_run)}; " if per_run else ""
+    total = estimates["experiment"]
+    return (f"note: llm_calls.jsonl will take roughly {lead}{size(total)} in total for {total['runs']} run(s) "
+            f"({CALL_LOG_BYTES_PER_CALL / 1000:g} KB per estimated call; mock runs of 4 to 240 agents wrote 0.56 "
+            "to 1.8 times that, more in larger towns, and real models' longer replies make it bigger)")
+
 
 def _estimate_run(cfg: ExperimentConfig) -> dict[str, int]:
     n = cfg.population.size
@@ -631,7 +672,7 @@ def _estimate_run(cfg: ExperimentConfig) -> dict[str, int]:
     out["tone"] = conversations
     m = cfg.measurement
     schedules = {**m.individual, **m.group, **{p.id: p.schedule for p in m.attitude_probes}}
-    first_shock = min((s.day for s in cfg.shocks), default=None)
+    first_shock = first_shock_day(cfg)
     due = sum(
         len(due_instruments(schedules, day, tod, cfg.ticks_per_day, first_shock, cfg.days))
         for day in range(1, cfg.days + 1) for tod in range(cfg.ticks_per_day)

@@ -5,8 +5,10 @@ import pytest
 from llm_island.config import (
     ConfigError,
     ExperimentConfig,
+    config_warnings,
     dir_name_problem,
     expand_conditions,
+    first_shock_day,
     load_config,
     select_conditions,
     shortened_lines,
@@ -800,3 +802,186 @@ def test_runtime_retry_is_written_with_the_resolved_config(smoke_dict):
     dumped = build(smoke_dict).model_dump(mode="json")
     assert dumped["runtime"] == {"concurrency": 1, "retry": {"attempts": 8, "base_s": 2.0, "cap_s": 60.0,
                                                              "retry_after_max_s": 300.0}}
+
+
+# --- config_warnings: configs that run but measure or time things wrongly --------------------
+
+NO_PRE = "so there is no pre measurement: it is measured once, at the end of the last day (day {days})"
+
+
+def test_config_warnings_none_on_a_clean_config(smoke_dict):
+    assert config_warnings(build(smoke_dict)) == []  # its pre_post probe has a shock on day 2
+
+
+def test_config_warnings_pre_post_with_the_first_shock_on_day_1(smoke_dict):
+    smoke_dict["shocks"][0]["day"] = 1
+    smoke_dict["measurement"]["individual"]["bfi2s"] = "pre_post"
+    smoke_dict["measurement"]["group"]["perceived_support"] = "pre_post"
+    tail = "pre_post, but the first shock is on day 1, " + NO_PRE.format(days=2)
+    assert config_warnings(build(smoke_dict)) == [
+        f"measurement.individual.bfi2s: {tail}",
+        f"measurement.group.perceived_support: {tail}",
+        f"measurement.attitude_probes[trust].schedule: {tail}",
+    ]
+
+
+def test_config_warnings_pre_post_without_a_shock(smoke_dict):
+    smoke_dict["shocks"] = []
+    smoke_dict["days"] = 5
+    assert config_warnings(build(smoke_dict)) == [
+        "measurement.attitude_probes[trust].schedule: pre_post, but there is no shock, " + NO_PRE.format(days=5),
+    ]
+
+
+def test_config_warnings_use_the_earliest_shock_as_the_run_does(smoke_dict):
+    second = {"type": "resource_scarcity", "day": 1, "tick": 3, "params": {"resource": "food", "quantity": 40}}
+    smoke_dict["shocks"].append(second)  # listed after the day-2 shock, but it comes first
+    cfg = build(smoke_dict)
+    assert first_shock_day(cfg) == 1
+    assert config_warnings(cfg) == ["measurement.attitude_probes[trust].schedule: pre_post, but the first shock "
+                                    "is on day 1, " + NO_PRE.format(days=2)]
+
+
+def test_config_warnings_respect_each_conditions_shock_day(smoke_dict):
+    smoke_dict["days"] = 4
+    smoke_dict["factors"] = {"shocks[0].day": [1, 3, 2]}
+    smoke_dict["measurement"]["individual"]["bfi2s"] = "pre_post"
+    tail = "pre_post, but the first shock is on day 1, " + NO_PRE.format(days=4)
+    assert config_warnings(build(smoke_dict)) == [
+        f"measurement.individual.bfi2s: {tail} (condition 'day=1')",
+        f"measurement.attitude_probes[trust].schedule: {tail} (condition 'day=1')",
+    ]
+
+
+def test_config_warnings_list_the_conditions_a_warning_holds_for(smoke_dict):
+    smoke_dict["shocks"] = []
+    smoke_dict["factors"] = {"days": [2, 3], "logic": ["minimal", "esa"]}
+    base = "measurement.attitude_probes[trust].schedule: pre_post, but there is no shock, "
+    assert config_warnings(build(smoke_dict)) == [
+        base + NO_PRE.format(days=2) + " (conditions 'days=2,logic=minimal', 'days=2,logic=esa')",
+        base + NO_PRE.format(days=3) + " (conditions 'days=3,logic=minimal', 'days=3,logic=esa')",
+    ]
+    # Only the conditions given, as `run --condition` selects them.
+    chosen = select_conditions(expand_conditions(build(smoke_dict)), ["days=3,logic=esa"])
+    assert config_warnings(build(smoke_dict), chosen) == [
+        base + NO_PRE.format(days=3) + " (condition 'days=3,logic=esa')"]
+
+
+WRAP = ("ticks_per_day x tick_minutes is {tpd} x {m} = {day} minutes, more than 24 hours (1440): each day "
+        "runs past midnight under one day number, and the next day starts at {start} again{what}; each day "
+        "shows the times {times}")
+EARLIER = "; within a day, some ticks show an earlier time than the tick before them"
+REPEAT = ", and some times repeat"
+MIDNIGHT = ("start_hour {h} with ticks_per_day x tick_minutes {tpd} x {m}: the day runs past midnight, "
+            "and its ticks after midnight keep the day's number, so each day shows the times {times}")
+
+
+def test_config_warnings_clock_wraps_with_the_times_it_shows(smoke_dict):
+    smoke_dict.update(ticks_per_day=12, tick_minutes=180)
+    times = "07:00, 10:00, 13:00, 16:00, 19:00, 22:00, 01:00, 04:00, 07:00, 10:00, 13:00, 16:00"
+    assert config_warnings(build(smoke_dict)) == [WRAP.format(tpd=12, m=180, day=2160, start="07:00",
+                                                              what=EARLIER + REPEAT, times=times)]
+
+
+@pytest.mark.parametrize("tpd, minutes, start, what, times", [
+    (12, 121, 0, "", "00:00, 02:01, 04:02, 06:03, 08:04, 10:05, 12:06, 14:07, 16:08, 18:09, 20:10, 22:11"),
+    (12, 121, 7, EARLIER, "07:00, 09:01, 11:02, 13:03, 15:04, 17:05, 19:06, 21:07, 23:08, 01:09, 03:10, 05:11"),
+    (2, 1000, 7, "", "07:00, 23:40"),
+    (3, 1000, 7, EARLIER, "07:00, 23:40, 16:20"),
+    # A tick of a day or more: past midnight but not earlier, or the same time again.
+    (2, 1500, 0, "", "00:00, 01:00"),
+    (3, 1500, 0, "", "00:00, 01:00, 02:00"),
+    (2, 2000, 0, "", "00:00, 09:20"),
+    (2, 1440, 0, "; within a day, some times repeat", "00:00, 00:00"),
+])
+def test_config_warnings_clock_wrap_says_only_what_the_times_show(smoke_dict, tpd, minutes, start, what, times):
+    # Past 24 hours a day always runs past midnight; its ticks show earlier times only when one
+    # starts after midnight, and times repeat only when two ticks are 24 hours apart.
+    smoke_dict.update(ticks_per_day=tpd, tick_minutes=minutes, start_hour=start)
+    smoke_dict["shocks"][0]["tick"] = 0
+    assert config_warnings(build(smoke_dict)) == [WRAP.format(tpd=tpd, m=minutes, day=tpd * minutes,
+                                                              start=f"{start:02d}:00", what=what, times=times)]
+
+
+@pytest.mark.parametrize("tpd, minutes, warns", [(10, 144, False), (11, 131, True), (1, 1440, False), (1, 1441, True)])
+def test_config_warnings_clock_wrap_boundary_is_exact(smoke_dict, tpd, minutes, warns):
+    smoke_dict.update(ticks_per_day=tpd, tick_minutes=minutes, start_hour=0)
+    smoke_dict["shocks"][0]["tick"] = 0
+    warnings = config_warnings(build(smoke_dict))
+    assert len(warnings) == warns
+    if warns:
+        assert warnings[0].startswith(f"ticks_per_day x tick_minutes is {tpd} x {minutes} = {tpd * minutes} minutes")
+
+
+@pytest.mark.parametrize("start, warns", [(9, False), (10, True)])
+def test_config_warnings_day_past_midnight(smoke_dict, start, warns):
+    smoke_dict["start_hour"] = start  # 8 ticks of 120 minutes: the last at start + 14 h
+    times = ", ".join(f"{(start + 2 * k) % 24:02d}:00" for k in range(8))
+    expected = [MIDNIGHT.format(h=start, tpd=8, m=120, times=times)] if warns else []
+    assert config_warnings(build(smoke_dict)) == expected
+    if warns:
+        assert times.endswith("22:00, 00:00")
+
+
+def test_config_warnings_long_days_show_their_first_and_last_times(smoke_dict):
+    smoke_dict.update(ticks_per_day=30, tick_minutes=60, start_hour=6)
+    times = "06:00, 07:00, 08:00, 09:00, 10:00, 11:00, ..., 06:00, 07:00, 08:00, 09:00, 10:00, 11:00"
+    assert config_warnings(build(smoke_dict)) == [WRAP.format(tpd=30, m=60, day=1800, start="06:00",
+                                                              what=EARLIER + REPEAT, times=times)]
+
+
+def test_config_warnings_clock_first_then_measurements(smoke_dict):
+    smoke_dict.update(ticks_per_day=12, tick_minutes=180)
+    smoke_dict["shocks"][0]["day"] = 1
+    warnings = config_warnings(build(smoke_dict))
+    assert [w.split(" ", 1)[0] for w in warnings] == ["ticks_per_day", "measurement.attitude_probes[trust].schedule:"]
+
+
+def test_config_warnings_never_reject_a_config(smoke_dict):
+    smoke_dict.update(ticks_per_day=12, tick_minutes=180)
+    smoke_dict["shocks"] = []
+    cfg = build(smoke_dict)  # still a valid config
+    assert len(config_warnings(cfg)) == 2
+
+
+def test_config_warnings_of_the_example_configs():
+    from pathlib import Path
+
+    configs = Path(__file__).parent.parent / "configs"
+    warned = {p.stem: config_warnings(load_config(p)) for p in sorted(configs.glob("*.yaml"))}
+    tail = "pre_post, but there is no shock, " + NO_PRE.format(days=10)
+    assert {k: v for k, v in warned.items() if v} == {"baseline": [
+        f"measurement.individual.bfi2s: {tail}",
+        f"measurement.individual.mems: {tail}",
+        f"measurement.group.perceived_support: {tail}",
+        f"measurement.group.sociometric: {tail}",
+    ]}
+
+
+def test_config_warnings_put_the_clock_first_across_conditions(smoke_dict):
+    smoke_dict["factors"] = {"shocks[0].day": [1, 2], "tick_minutes": [120, 180]}
+    warnings = config_warnings(build(smoke_dict))  # the first condition has only a pre_post warning
+    assert [w.split(" ", 1)[0] for w in warnings] == ["start_hour", "measurement.attitude_probes[trust].schedule:"]
+    assert warnings[0].endswith("04:00 (conditions 'day=1,tick_minutes=180', 'day=2,tick_minutes=180')")
+    assert warnings[1].endswith("(conditions 'day=1,tick_minutes=120', 'day=1,tick_minutes=180')")
+
+
+def test_config_warnings_names_an_individual_instrument_the_group_one_replaces(smoke_dict):
+    # The run keys instruments by name, the group schedule replacing the individual one, so only
+    # the schedule it uses is judged.
+    smoke_dict["shocks"][0]["day"] = 1
+    smoke_dict["measurement"] = {"individual": {"swls": "pre_post"}, "group": {"swls": "daily"}}
+    shadowed = ("measurement.individual.swls: swls is also in measurement.group, and the run measures it once, "
+                "on the group schedule ({group}); this schedule ({individual}) is ignored")
+    assert config_warnings(build(smoke_dict)) == [shadowed.format(group="daily", individual="pre_post")]
+    smoke_dict["measurement"] = {"individual": {"swls": "daily"}, "group": {"swls": "pre_post"}}
+    assert config_warnings(build(smoke_dict)) == [
+        shadowed.format(group="pre_post", individual="daily"),
+        "measurement.group.swls: pre_post, but the first shock is on day 1, " + NO_PRE.format(days=2)]
+
+
+def test_config_warnings_quote_condition_names_that_hold_commas(smoke_dict):
+    smoke_dict["shocks"] = []
+    smoke_dict["factors"] = {"days": [2], "logic": ["minimal", "esa"]}
+    [warning] = config_warnings(build(smoke_dict))
+    assert warning.endswith(" (conditions 'days=2,logic=minimal', 'days=2,logic=esa')")

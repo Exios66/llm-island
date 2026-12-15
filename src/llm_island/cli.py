@@ -20,8 +20,10 @@ from llm_island.chaos import (
     TIMEOUT_CAP_WHY,
 )
 from llm_island.config import (
+    Condition,
     ConfigError,
     ExperimentConfig,
+    config_warnings,
     expand_conditions,
     load_config,
     models_config,
@@ -60,6 +62,12 @@ def _unique_seeds(ctx: click.Context, param: click.Parameter, value: tuple[int, 
     if problem:
         raise click.BadParameter(problem)
     return value
+
+
+def _warn(cfg: ExperimentConfig, conds: list[Condition]) -> None:
+    """`config_warnings` of `cfg`'s conditions `conds`, on stderr: they never stop a run."""
+    for message in config_warnings(cfg, conds):
+        click.echo(f"warning: {message}", err=True)
 
 
 def _load(path: str) -> ExperimentConfig:
@@ -140,6 +148,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
     """Run every (condition, seed) of an experiment CONFIG."""
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS
     from llm_island.sim.runner import (
+        call_log_note,
         estimate_calls,
         plan_runs,
         run_experiment,
@@ -151,6 +160,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
         for c in conds:
             validate_run_config(c.config)
+        _warn(cfg, conds)
         if dry_run:
             for line in shortened_lines(conds):
                 click.echo(f"  {line}", err=True)  # stdout holds the JSON
@@ -178,6 +188,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
                 estimates[c.name] = estimate_calls(one, out_dir=out)
             estimates["experiment"] = estimate_calls(cfg, out_dir=out, seeds=list(seeds) or None,
                                                      conditions=list(conditions) or None, runs=runs)  # fmt: skip
+            click.echo(call_log_note(estimates, bool(cfg.factors)), err=True)
             click.echo(json.dumps(estimates, indent=2, sort_keys=True))
             return
         with _sigterm_interrupts():
@@ -347,6 +358,7 @@ def validate(config: str) -> None:
             validate_run_config(c.config)
     except ConfigError as e:
         _fail(str(e))
+    _warn(cfg, conds)
     click.echo(f"{config}: OK, {len(conds)} condition(s): {', '.join(c.name for c in conds)}")
     for line in shortened_lines(conds):
         click.echo(f"  {line}")

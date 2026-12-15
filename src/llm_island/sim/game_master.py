@@ -23,7 +23,7 @@ import numpy as np
 from llm_island.agents.agent import Agent
 from llm_island.agents.intent import Intent
 from llm_island.agents.logics import DecisionContext
-from llm_island.config import ConfigError, ExperimentConfig
+from llm_island.config import ConfigError, ExperimentConfig, first_shock_day
 from llm_island.llm.base import LLMClient, complete_json
 from llm_island.measures.instruments import (
     Instrument,
@@ -118,7 +118,7 @@ class GameMaster:
         }  # fmt: skip
         self.schedules = {**cfg.measurement.individual, **cfg.measurement.group}
         self.probes = {p.id: p for p in cfg.measurement.attitude_probes}
-        self.first_shock_day = min((s.day for s in cfg.shocks), default=None)
+        self.first_shock_day = first_shock_day(cfg)
         self.resource_names = sorted({r.name for r in cfg.resources})
         self.homes = {a: h.home_id for h in world.structure.households for a in h.member_ids}
         self.pending_moves: dict[str, str] = {}
