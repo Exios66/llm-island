@@ -13,7 +13,7 @@ from llm_island.agents.logics import DecisionLogic
 from llm_island.analysis.summary import summarize_experiment, summarize_run
 from llm_island.cli import main
 from llm_island.config import ConfigError, ExperimentConfig
-from llm_island.llm.base import CallLog, LLMResponse
+from llm_island.llm.base import CallLog, LLMResponse, valid_cut_off
 from llm_island.llm.registry import build_clients
 from llm_island.sim.game_master import GameMaster
 from llm_island.sim.logging import RunLogger, run_end
@@ -2015,3 +2015,63 @@ def test_a_persona_cache_that_cannot_be_statted_is_not_refused(smoke_dict, tmp_p
     monkeypatch.setattr(os, "stat", stat)
     check_persona_cache_path(cfg, tmp_path)
     plan_runs(cfg, tmp_path)
+
+
+# --- replies cut off at max_tokens or refused: counted in run_end ----------------------------------
+
+
+def _stopping_mock(monkeypatch, reasons):
+    """Mock replies keep their text but carry the stop reason `reasons(purpose, agent_id)`."""
+    import dataclasses
+
+    from llm_island.llm.mock import MockLLM
+
+    real = MockLLM.complete
+
+    def complete(self, prompt, *, purpose, agent_id=None, **kw):
+        resp = real(self, prompt, purpose=purpose, agent_id=agent_id, **kw)
+        return dataclasses.replace(resp, stop_reason=reasons(purpose, agent_id))
+
+    monkeypatch.setattr(MockLLM, "complete", complete)
+
+
+def test_run_end_counts_the_replies_cut_off_by_kind_purpose_and_profile(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"], smoke_dict["shocks"] = 1, []
+    reasons = {"narration": "max_tokens", "tone": "length", "utterance": "refusal", "intent": "end_turn"}
+    _stopping_mock(monkeypatch, lambda purpose, agent_id: reasons.get(purpose))
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    calls = read_jsonl(run_dir / "llm_calls.jsonl")
+    count = {p: sum(c["purpose"] == p for c in calls) for p in reasons}
+    assert all(count.values())
+    assert [c.get("stop_reason") for c in calls] == [reasons.get(c["purpose"]) for c in calls]
+    profile = smoke_dict["instrument_model"]
+    agents = {c["client"] for c in calls if c["purpose"] == "utterance"}
+    assert len(agents) == 1
+    end = run_end(run_dir)
+    assert end["reason"] == "completed"
+    assert end["cut_off"] == {
+        "calls": len(calls),
+        "max_tokens": {"narration": {profile: count["narration"]}, "tone": {profile: count["tone"]}},
+        "refusal": {"utterance": {agents.pop(): count["utterance"]}}}
+    assert valid_cut_off(end["cut_off"])  # as the chaos log_schema invariant checks it
+
+
+def test_run_end_has_no_cut_off_when_no_reply_was_cut_off(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"], smoke_dict["shocks"] = 1, []
+    _stopping_mock(monkeypatch, lambda purpose, agent_id: "end_turn")
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    assert run_end(run_dir) == {"type": "run_end", "reason": "completed", "ticks_completed": 8}
+
+
+def test_an_interrupted_run_end_still_counts_its_cut_off_replies(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"], smoke_dict["shocks"] = 1, []
+    _stopping_mock(monkeypatch, lambda purpose, agent_id: "max_tokens" if purpose == "intent" else None)
+
+    def interrupted(self, tick, day):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(GameMaster, "_end_of_day", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    end = run_end(tmp_path / "smoke" / "default" / "seed_1")
+    assert end["reason"] == "interrupted" and sum(end["cut_off"]["max_tokens"]["intent"].values()) > 0

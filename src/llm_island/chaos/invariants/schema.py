@@ -12,6 +12,7 @@ from llm_island.chaos.invariants.core import (
     not_exercised,
     snippet,
 )
+from llm_island.llm.base import valid_cut_off
 
 # Required keys of every record type the product writes (sim/runner.py, sim/game_master.py,
 # sim/shocks.py); a type not listed is a log_schema violation.
@@ -28,7 +29,7 @@ EVENT_KEYS: dict[str, tuple[str, ...]] = {
     "shock": ("day", "tick", "shock_type", "targets", "controls", "details"),
     "reflection": ("agent_id", "day", "tick", "text"),
     "parse_failure": ("purpose", "day", "tick"),
-    "run_end": ("reason", "ticks_completed"),
+    "run_end": ("reason", "ticks_completed"),  # and `cut_off`, optional, checked by its shape
 }
 RESOURCE_KEYS: dict[str, tuple[str, ...]] = {
     "ledger": ("tick", "op", "agent_id", "resource", "amount", "day", "secret", "forced"),
@@ -95,6 +96,9 @@ def check_log_schema(ctx: RunContext) -> list[Violation]:
                 missing = [k for k in required[kind] if k not in rec]
                 if missing:
                     found.append(f"{rel} line {no}: {kind} {label} lacks {missing}")
+                if kind == "run_end" and "cut_off" in rec and not valid_cut_off(rec["cut_off"]):
+                    found.append(f"{rel} line {no}: run_end cut_off is not as CallLog.cut_off writes it: "
+                                 f"{snippet(json.dumps(rec['cut_off']))!r}")
         v += [Violation("log_schema", d) for d in found[:MAX_DETAILS]]
         if len(found) > MAX_DETAILS:
             v.append(Violation("log_schema", f"{rel}: {len(found) - MAX_DETAILS} more problem line(s)"))

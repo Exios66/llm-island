@@ -362,9 +362,10 @@ def interrupt_error(exc: KeyboardInterrupt) -> str:
 
 
 def _end_run(logger: RunLogger, run_dir: Path, reason: str, done: int, error: str | None,
-             unwinding: BaseException | None) -> str | None:
+             unwinding: BaseException | None, cut_off: dict | None = None) -> str | None:
     """Close the run's logs around its `run_end`; return the run's error, which is always the
-    `error` its run_end logs.
+    `error` its run_end logs. `cut_off` (`CallLog.cut_off`: the simulation's replies cut off at
+    max_tokens or refused), if not None, goes in the run_end as is.
 
     measures, tone and resources are closed and events.jsonl flushed first: if that fails, the
     run ends with reason "error" and "closing the run's logs failed: <type>: <message>" (after
@@ -404,6 +405,8 @@ def _end_run(logger: RunLogger, run_dir: Path, reason: str, done: int, error: st
     end = {"type": "run_end", "reason": reason, "ticks_completed": done}
     if error is not None:
         end["error"] = error
+    if cut_off is not None:  # only then: a run of the mock or chaos never has it
+        end["cut_off"] = cut_off
     try:
         logger.event(end)  # line-buffered: written and flushed
     except Exception as exc:
@@ -471,6 +474,10 @@ def run_single_checked(
     `rules_pending` event just before its `run_end` (`GameMaster.log_pending_rules`); an error or
     interrupted run does not.
 
+    When any of the simulation's replies was cut off at max_tokens or refused (by the provider's
+    stop reason), the run_end counts them in `cut_off` (`CallLog.cut_off`); else it has no
+    `cut_off`, so mock and chaos runs log exactly what they did before.
+
     The returned error is always the one the run's `run_end` logs. An error closing the run's
     measures, tone or resources log (a flush on a full disk) fails the run, appended to its own
     error if it had one; one closing events.jsonl, after run_end, only warns on stderr. Neither
@@ -482,6 +489,7 @@ def run_single_checked(
     reason, done, error = "error", 0, None
     unwinding: BaseException | None = None  # an exception leaving the run, for the clean-up below
     logger: RunLogger | None = None
+    call_log: CallLog | None = None
     gm: GameMaster | None = None
     # Everything from here on is inside the try, setting up the directory included: an OSError
     # there (a directory or a locked file of an artifact's name, a full disk) is this run's
@@ -545,7 +553,8 @@ def run_single_checked(
             # closing the pool writes nothing, so the order changes no file.
             try:
                 if logger is not None:  # else the directory could not be set up: nothing to log into
-                    error = _end_run(logger, run_dir, reason, done, error, unwinding)
+                    cut_off = None if call_log is None else call_log.cut_off()
+                    error = _end_run(logger, run_dir, reason, done, error, unwinding, cut_off)
             finally:
                 if gm is not None:
                     gm.close()

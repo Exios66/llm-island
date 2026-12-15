@@ -42,6 +42,33 @@ def cut_off(stop_reason: str | None) -> str | None:
     return _CUT_OFF.get(stop_reason) if isinstance(stop_reason, str) else None
 
 
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def valid_cut_off(value: Any) -> bool:
+    """Whether `value` is a run_end's `cut_off` as `CallLog.cut_off` writes it: `calls` an int, at
+    least one of CUT_OFF_KINDS, each a non-empty {purpose: {profile: n > 0}}, and no more replies
+    cut off than `calls`."""
+    if not isinstance(value, dict) or not set(value) <= {"calls", *CUT_OFF_KINDS} or len(value) < 2:
+        return False
+    calls = value.get("calls")
+    if not isinstance(calls, int) or isinstance(calls, bool):
+        return False
+    total = 0
+    for kind in CUT_OFF_KINDS:
+        if kind not in value:
+            continue
+        purposes = value[kind]
+        if not isinstance(purposes, dict) or not purposes:
+            return False
+        for by in purposes.values():
+            if not isinstance(by, dict) or not by or not all(_positive_int(n) for n in by.values()):
+                return False
+            total += sum(by.values())
+    return total <= calls
+
+
 class LLMClient(Protocol):
     name: str
 
