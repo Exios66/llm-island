@@ -117,19 +117,22 @@ def _interrupted(exc: KeyboardInterrupt, instrument_model: str | None = None) ->
         where = f" during run {run_dir}; no further run was started"
     else:  # its directory still holds whatever an earlier run left there
         where = f" before run {run_dir} started logging; no further run was started"
-    click.echo(f"{interrupt_error(exc)}{where}", err=True)
+    code = EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT
+    # A further Ctrl-C from here on cuts the report short, never the exit code.
+    with contextlib.suppress(KeyboardInterrupt):
+        click.echo(f"{interrupt_error(exc)}{where}", err=True)
     if run_dir is not None and started:
-        size = 0
-        for name in ("events.jsonl", "measures.jsonl"):
-            with contextlib.suppress(OSError):
-                size += (Path(run_dir) / name).stat().st_size
-        if size > _TALLY_ON_INTERRUPT_MAX_BYTES:  # reading them could hold up the exit for seconds
-            click.echo(f"note: {run_dir}: its logs are too large to count its unusable model replies while it "
-                       "stops; `llm-island analyze` counts them (parse_failures)", err=True)  # fmt: skip
-        else:
-            with contextlib.suppress(KeyboardInterrupt):
+        with contextlib.suppress(KeyboardInterrupt):
+            size = 0
+            for name in ("events.jsonl", "measures.jsonl"):
+                with contextlib.suppress(OSError):
+                    size += (Path(run_dir) / name).stat().st_size
+            if size > _TALLY_ON_INTERRUPT_MAX_BYTES:  # reading them could hold up the exit for seconds
+                click.echo(f"note: {run_dir}: its logs are too large to count its unusable model replies while it "
+                           "stops; `llm-island analyze` counts them (parse_failures)", err=True)  # fmt: skip
+            else:
                 _echo_tally(Path(run_dir), instrument_model)
-    sys.exit(EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT)
+    sys.exit(code)
 
 
 # The most bytes of events.jsonl and measures.jsonl `_interrupted` reads for its tally. The tally
@@ -182,9 +185,10 @@ def _echo_tally(run_dir: Path, instrument_model: str | None) -> None:
         click.echo(tally, err=True)
 
 
-def _records(path: Path, wanted: tuple[bytes, ...]) -> Iterator[dict]:
+def _records(path: Path, wanted: tuple[bytes, ...], incomplete: list[str] | None = None) -> Iterator[dict]:
     """The records of the JSONL file `path` on a line holding one of `wanted`; a line that does not
-    parse (one cut short) is skipped, and a file that cannot be read gives no more records."""
+    parse (one cut short) is skipped, and a file that cannot be read gives no more records. Either
+    is noted in `incomplete`, if given."""
     from llm_island.analysis.load import parse_record
 
     try:
@@ -193,10 +197,12 @@ def _records(path: Path, wanted: tuple[bytes, ...]) -> Iterator[dict]:
                 if any(w in raw for w in wanted):
                     try:
                         yield parse_record(raw)
-                    except ValueError:
-                        continue
-    except OSError:
-        return
+                    except ValueError as e:
+                        if incomplete is not None:
+                            incomplete.append(f"{path}: {e}")
+    except OSError as e:
+        if incomplete is not None:
+            incomplete.append(f"{path}: {e}")
 
 
 # The purposes of parse_failure events in the order `_reply_tally` names them; any other after them.
@@ -208,7 +214,7 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
     """`note: <run dir>: <N> model replies could not be parsed and fell back to defaults (<purpose>
     <k> of <n> by '<profile>', ...)` from the run's parse_failure events, or None if it has none.
 
-    Each failed reply is counted under what happened to it, in up to three clauses, each after the
+    Each failed reply is counted under what happened to it, in up to four clauses, each after the
     first saying `<M> more`:
     - could not be parsed (complete_json gave up): intent, narration, utterance, and a
       questionnaire reply with no JSON object;
@@ -217,7 +223,10 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
       one that rated no turn, and neither gave a usable rating);
     - `parsed only in part, the rest falling back to defaults`: a questionnaire reply with a usable
       answer and a missing or invalid one (by its records in measures.jsonl), and a tone reply that
-      rated some turns but not all.
+      rated some turns but not all;
+    - `fell back to defaults in whole or in part`: a questionnaire reply that parsed, when
+      measures.jsonl is missing, unreadable or cut short, so neither of the above can be told (the
+      questionnaire's `of <n>` is then left out, and so is its warning).
 
     `<n>`, the replies asked for, comes from the logs: decisions and narrations are logged one per
     reply, utterances are those of the logged conversations plus the one that failed, tone
@@ -257,18 +266,21 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
             asked["tone"] += said > 0
     if not failed and not empty and not partial and not parsed_q:
         return None
+    unsure: Counter[str] = Counter()  # parsed, but measures.jsonl cannot say how much was usable
     if failed["questionnaire"] or parsed_q:
-        replies, usable = set(), set()
-        for m in _records(run_dir / "measures.jsonl", (b'"type": "measure"', b'"type": "attitude"')):
+        replies, usable, incomplete = set(), set(), []
+        for m in _records(run_dir / "measures.jsonl", (b'"type": "measure"', b'"type": "attitude"'), incomplete):
             unit = tuple(str(m.get(k)) for k in ("agent_id", "tick", "instrument", "probe_id"))
             replies.add((str(m.get("type")), *unit))
             answers = m.get("answers")  # a measure's; an attitude record has one `value`
             answers = answers.values() if isinstance(answers, dict) else [m.get("value")]
             if any(v is not None for v in answers):
                 usable.add(unit)
-        asked["questionnaire"] = len(replies)
+        # measures.jsonl missing, unreadable or cut short: no count of replies asked for, and a
+        # parsed reply is neither called empty nor partial
+        asked["questionnaire"] = 0 if incomplete else len(replies)
         for unit in parsed_q:
-            (partial if unit in usable else empty)["questionnaire"] += 1
+            (unsure if incomplete else partial if unit in usable else empty)["questionnaire"] += 1
     try:
         assignment = json.loads((run_dir / "assignment.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -290,7 +302,7 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
         parts = []
         for purpose in sorted(+counts, key=lambda p: (rank.get(p, len(rank)), p)):
             part = f"{purpose} {counts[purpose]}"
-            if asked[purpose] >= failed[purpose] + empty[purpose] + partial[purpose]:
+            if asked[purpose] >= failed[purpose] + empty[purpose] + partial[purpose] + unsure[purpose]:
                 part += f" of {asked[purpose]}"
             by = profiles(purpose)
             parts.append(part + (" by " + "/".join(map(repr, by)) if by else ""))
@@ -302,7 +314,8 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
     said: list[str] = []
     for counts, what in ((failed, "could not be parsed and fell back to defaults"),
                          (empty, "gave nothing usable and fell back to defaults"),
-                         (partial, "parsed only in part, the rest falling back to defaults")):  # fmt: skip
+                         (partial, "parsed only in part, the rest falling back to defaults"),
+                         (unsure, "fell back to defaults in whole or in part")):  # fmt: skip
         if +counts:
             said.append(f"{sum(counts.values())} {'more' if said else 'model replies'} {what} ({listed(counts)})")
     line = f"{'warning' if bad else 'note'}: {run_dir}: " + "; ".join(said)

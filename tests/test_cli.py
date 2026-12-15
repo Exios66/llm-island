@@ -2525,3 +2525,74 @@ def test_run_interrupted_with_logs_too_large_to_read_quickly_notes_it_instead(tm
                         f"interrupted (SIGINT) during run {run_dir}; no further run was started\n"
                         f"note: {run_dir}: its logs are too large to count its unusable model replies while it "
                         "stops; `llm-island analyze` counts them (parse_failures)\n")  # fmt: skip
+
+
+# --- round 3: an incomplete measures.jsonl, a second Ctrl-C anywhere in the report ----------------------
+
+
+@pytest.mark.parametrize("reply", ["partial", "nothing"])
+@pytest.mark.parametrize("damage", ["missing", "cut_short"])
+def test_tally_without_all_of_measures_jsonl_claims_neither_nothing_usable_nor_part(tmp_path, monkeypatch, reply,
+                                                                                     damage):
+    """Without all of measures.jsonl a parsed questionnaire reply cannot be told empty or partial:
+    neutral wording, no `of <n>` and no every-questionnaire warning."""
+    from llm_island.cli import _reply_tally
+
+    _questionnaire_replies(monkeypatch, (lambda agent, out: {**out, "swls_1": 8} if "swls_1" in out else out)
+                           if reply == "partial" else (lambda agent, out: {}))  # fmt: skip
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    run_dir = _run_dirs(out)[0]
+    measures = run_dir / "measures.jsonl"
+    if damage == "missing":
+        measures.unlink()
+    else:
+        measures.write_text(measures.read_text()[:-10])  # the last record cut short
+    n = 3 if reply == "partial" else 6
+    assert _reply_tally(run_dir, "instruments") == (f"note: {run_dir}: {n} model replies fell back to defaults in "
+                                                    f"whole or in part (questionnaire {n} by 'agents')")  # fmt: skip
+
+
+def test_tally_without_all_of_measures_jsonl_keeps_unparsed_questionnaires_apart(tmp_path, monkeypatch):
+    from llm_island.cli import _reply_tally
+
+    _unusable(monkeypatch, ["questionnaire"])
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    run_dir = _run_dirs(out)[0]
+    (run_dir / "measures.jsonl").unlink()
+    assert _reply_tally(run_dir, "instruments") == (f"note: {run_dir}: 6 model replies {_UNPARSED} "
+                                                    "(questionnaire 6 by 'agents')")  # fmt: skip
+
+
+class _InterruptOnCompare:
+    """A bound whose comparison is interrupted: a second Ctrl-C during the size check."""
+
+    def __lt__(self, other):
+        raise KeyboardInterrupt
+
+    __gt__ = __le__ = __ge__ = __lt__
+
+
+@pytest.mark.parametrize("where", ["message", "size_check", "note"])
+def test_run_interrupted_again_anywhere_in_its_report_still_exits_130(tmp_path, monkeypatch, where):
+    from llm_island import cli
+
+    _interrupt_at_end_of_day(monkeypatch)
+    if where == "size_check":
+        monkeypatch.setattr(cli, "_TALLY_ON_INTERRUPT_MAX_BYTES", _InterruptOnCompare())
+    else:
+        monkeypatch.setattr(cli, "_TALLY_ON_INTERRUPT_MAX_BYTES", 1000)  # the note, not the tally
+        real = cli.click.echo
+        starts = "interrupted (SIGINT)" if where == "message" else "note: "
+
+        def echo(message=None, *args, **kwargs):
+            if isinstance(message, str) and message.startswith(starts):
+                raise KeyboardInterrupt
+            return real(message, *args, **kwargs)
+
+        monkeypatch.setattr(cli.click, "echo", echo)
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 130, r.output
+    assert "Aborted!" not in r.output and "Traceback" not in r.output
