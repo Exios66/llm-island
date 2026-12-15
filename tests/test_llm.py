@@ -3,6 +3,7 @@ import inspect
 import json
 import re
 import sys
+from types import SimpleNamespace
 
 import pytest
 from conftest import (
@@ -1306,6 +1307,7 @@ def test_the_installed_sdk_resolves_a_base_url_with_credentials_shown_without(mo
 @pytest.mark.parametrize("reason, kind", [
     ("max_tokens", "max_tokens"), ("length", "max_tokens"),  # anthropic, openai
     ("refusal", "refusal"), ("content_filter", "refusal"),
+    ("model_context_window_exceeded", "context_window"),  # anthropic: the prompt and output filled the context
     ("end_turn", None), ("stop", None), ("stop_sequence", None), ("tool_use", None), ("pause_turn", None),
     (None, None), ("", None), ("MAX_TOKENS", None),
 ])
@@ -1353,6 +1355,25 @@ def test_the_openai_compatible_client_keeps_the_choices_finish_reason(monkeypatc
                                                            base_url="http://localhost:1/v1")).complete(
         "hi", purpose="intent")
     assert (r.text, r.stop_reason) == ("", kept)
+
+
+@pytest.mark.parametrize("choices", [[], None, "absent", [SimpleNamespace(message=None, finish_reason=None)]],
+                         ids=["empty", "null", "absent", "null_message"])
+def test_an_openai_compatible_reply_without_choices_is_empty_not_an_error(monkeypatch, choices):
+    """No choice (or no message) is an empty reply with no stop reason, which then fails to parse
+    and is reported as any unusable reply is, not a bare IndexError."""
+    from conftest import fake_openai
+
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    usage = SimpleNamespace(prompt_tokens=1, completion_tokens=0)
+    resp = SimpleNamespace(usage=usage) if choices == "absent" else SimpleNamespace(choices=choices, usage=usage)
+    monkeypatch.setitem(sys.modules, "openai", fake_openai(lambda **kw: resp))
+    r = providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m",
+                                                           base_url="http://localhost:1/v1")).complete(
+        "hi", purpose="intent")
+    assert (r.text, r.stop_reason) == ("", None)
 
 
 def test_the_openai_compatible_finish_reason_is_read_safely():
@@ -1406,12 +1427,60 @@ def test_the_call_log_counts_cut_off_replies_by_kind_purpose_and_profile(tmp_pat
     assert log.cut_off() is None
     a = log.wrap(_Stopping("a", intent="max_tokens", tone="length", utterance="refusal", narration="end_turn"))
     b = log.wrap(_Stopping("b", intent="max_tokens", questionnaire="content_filter"))
+    c = log.wrap(_Stopping("c", narration="model_context_window_exceeded"))
     for client in (a, b):
         for purpose in ("intent", "intent", "tone", "utterance", "narration", "questionnaire"):
             client.complete("x", purpose=purpose)
-    assert log.cut_off() == {"calls": 12,
+    c.complete("x", purpose="narration")
+    assert log.cut_off() == {"calls": 13,
+                             "context_window": {"narration": {"c": 1}},
                              "max_tokens": {"intent": {"a": 2, "b": 2}, "tone": {"a": 1}},
                              "refusal": {"questionnaire": {"b": 1}, "utterance": {"a": 1}}}
     only = CallLog(None, None)
     only.wrap(_Stopping(intent="refusal")).complete("x", purpose="intent")
     assert only.cut_off() == {"calls": 1, "refusal": {"intent": {"p": 1}}}  # no empty kind
+
+
+def test_the_call_logs_cut_off_counts_only_answered_calls_not_those_in_flight_or_failed(tmp_path):
+    """`calls` is the calls answered when it is read: one reserved and still in flight, or one that
+    failed, is not counted (a run_end written at an interrupt counts neither)."""
+    log = CallLog(None, None)
+    log.wrap(_Stopping(intent="max_tokens")).complete("x", purpose="intent")
+    log.reserve()  # a call in flight
+    with pytest.raises(ConnectionError):
+        log.wrap(Exploding()).complete("x", purpose="intent")
+    assert log.count == 2 and log.cut_off() == {"calls": 1, "max_tokens": {"intent": {"p": 1}}}
+
+
+def test_the_fake_openai_refuses_what_the_real_sdk_refuses():
+    from conftest import fake_openai
+
+    client = fake_openai(lambda **kw: None).OpenAI(base_url="http://x/v1", api_key="k", max_retries=0)
+    with pytest.raises(TypeError, match="temprature"):
+        client.chat.completions.create(model="m", messages=[], temprature=0.2)
+    with pytest.raises(TypeError, match="messages"):
+        client.chat.completions.create(model="m")
+    with pytest.raises(TypeError, match="retries"):
+        fake_openai(lambda **kw: None).OpenAI(retries=0)
+
+
+def test_the_fake_openais_keyword_names_are_the_installed_sdks():
+    """As for anthropic: the fake's lists are a subset of the installed SDK's names (skipped
+    without the openai SDK: `pip install 'llm-island[openai]'`)."""
+    from conftest import (
+        OPENAI_CLIENT_KWARGS,
+        OPENAI_CREATE_KWARGS,
+        OPENAI_CREATE_REQUIRED,
+    )
+
+    openai = pytest.importorskip("openai")
+
+    def keywords(fn):
+        return {name: q for name, q in inspect.signature(fn).parameters.items() if name != "self"
+                and q.kind in (q.KEYWORD_ONLY, q.POSITIONAL_OR_KEYWORD)}  # fmt: skip
+
+    client = keywords(openai.OpenAI.__init__)
+    create = keywords(openai.OpenAI(api_key="dummy-key", base_url="http://localhost:1/v1").chat.completions.create)
+    assert OPENAI_CLIENT_KWARGS <= set(client), OPENAI_CLIENT_KWARGS - set(client)
+    assert OPENAI_CREATE_KWARGS <= set(create), OPENAI_CREATE_KWARGS - set(create)
+    assert OPENAI_CREATE_REQUIRED == {name for name, q in create.items() if q.default is q.empty}

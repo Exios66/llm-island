@@ -133,13 +133,30 @@ def openai_reply(text: str | None, finish_reason="stop"):
                            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1))
 
 
+OPENAI_CLIENT_KWARGS = frozenset({"api_key", "organization", "project", "base_url", "timeout", "max_retries",
+                                  "default_headers", "default_query", "http_client"})
+OPENAI_CREATE_KWARGS = frozenset({"messages", "model", "max_tokens", "max_completion_tokens", "temperature", "top_p",
+                                  "n", "stop", "stream", "seed", "response_format", "tools", "tool_choice",
+                                  "extra_headers", "extra_query", "extra_body", "timeout"})
+OPENAI_CREATE_REQUIRED = frozenset({"messages", "model"})
+
+
 def fake_openai(create):
     """A stand-in `openai` module (no network) whose `OpenAI(...).chat.completions.create(**kw)`
-    is `create(**kw)` (`openai_reply` builds an answer)."""
+    is `create(**kw)` (`openai_reply` builds an answer). Like `fake_anthropic`, both take only the
+    real SDK's keyword names (`OPENAI_CLIENT_KWARGS`, `OPENAI_CREATE_KWARGS`): any other is the
+    TypeError the real SDK raises. tests/test_llm.py checks the lists against the installed SDK."""
     from types import SimpleNamespace
 
-    return SimpleNamespace(OpenAI=lambda **kw: SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    def completions_create(**kw):
+        _strict_kwargs("Completions.create", kw, OPENAI_CREATE_KWARGS, OPENAI_CREATE_REQUIRED)
+        return create(**kw)
+
+    def client(**kw):
+        _strict_kwargs("OpenAI.__init__", kw, OPENAI_CLIENT_KWARGS)
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=completions_create)))
+
+    return SimpleNamespace(OpenAI=client)
 
 
 def fake_anthropic(built: list | None = None, create=None):

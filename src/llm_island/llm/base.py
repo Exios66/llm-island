@@ -31,14 +31,18 @@ class LLMResponse:
 
 
 # The stop reasons of a reply that is cut off: it reached max_tokens (anthropic "max_tokens",
-# OpenAI "length"), or the model refused it (anthropic "refusal", OpenAI "content_filter").
-CUT_OFF_KINDS = ("max_tokens", "refusal")
-_CUT_OFF = {"max_tokens": "max_tokens", "length": "max_tokens", "refusal": "refusal", "content_filter": "refusal"}
+# OpenAI "length"), the prompt and output filled the model's context window (anthropic
+# "model_context_window_exceeded"), or the model refused it (anthropic "refusal", OpenAI
+# "content_filter").
+CUT_OFF_KINDS = ("max_tokens", "context_window", "refusal")
+_CUT_OFF = {"max_tokens": "max_tokens", "length": "max_tokens", "model_context_window_exceeded": "context_window",
+            "refusal": "refusal", "content_filter": "refusal"}
 
 
 def cut_off(stop_reason: str | None) -> str | None:
     """How a reply with this `stop_reason` was cut off: "max_tokens" (it reached the output limit),
-    "refusal" (the model refused it), or None (it ended as usual, or the reason is unknown)."""
+    "context_window" (the prompt and its output reached the model's context window), "refusal"
+    (the model refused it), or None (it ended as usual, or the reason is unknown)."""
     return _CUT_OFF.get(stop_reason) if isinstance(stop_reason, str) else None
 
 
@@ -164,9 +168,7 @@ class _LoggedClient:
         if stop is not None:  # absent for the mock and chaos clients: their logs stay as before
             record["stop_reason"] = stop
         log.write(record)
-        kind = cut_off(stop)
-        if kind is not None:
-            log.count_cut_off(kind, purpose, self.name)
+        log.answered(cut_off(stop), purpose, self.name)
         return resp
 
 
@@ -181,7 +183,8 @@ class CallLog:
         self.path = Path(path) if path is not None else None
         self.max_calls = max_calls
         self.count = 0
-        self._cut_off: dict[tuple[str, str, str], int] = {}  # (kind, purpose, profile) -> replies
+        self._answered = 0  # calls that got an answer (`count` also holds those in flight)
+        self._cut_off: dict[tuple[str, str, str], int] = {}  # (kind, purpose, profile) -> calls
         self._lock = threading.Lock()
 
     def wrap(self, client: LLMClient) -> LLMClient:
@@ -198,21 +201,24 @@ class CallLog:
         with self._lock:
             self.count -= 1
 
-    def count_cut_off(self, kind: str, purpose: str, profile: str) -> None:
-        """Count one answered call of `purpose` by model profile `profile` that was cut off
-        (`cut_off`: "max_tokens" or "refusal")."""
-        key = (kind, str(purpose), str(profile))
+    def answered(self, kind: str | None, purpose: str, profile: str) -> None:
+        """Count one answered call of `purpose` by model profile `profile`, and, when it was cut
+        off (`kind`, by `cut_off`), under that kind."""
         with self._lock:
-            self._cut_off[key] = self._cut_off.get(key, 0) + 1
+            self._answered += 1
+            if kind is not None:
+                key = (kind, str(purpose), str(profile))
+                self._cut_off[key] = self._cut_off.get(key, 0) + 1
 
     def cut_off(self) -> dict[str, Any] | None:
         """The answered calls that were cut off, for the run's `run_end`, or None when there were
-        none: `{"calls": <answered calls>, "max_tokens": {<purpose>: {<profile>: <n>}}, "refusal":
-        {...}}`, a kind with none left out."""
+        none: `{"calls": <answered calls>, "max_tokens": {<purpose>: {<profile>: <n>}},
+        "context_window": {...}, "refusal": {...}}`, a kind with none left out. Both counts are
+        taken at once: a call still in flight (or one that failed) is in neither."""
         with self._lock:
             if not self._cut_off:
                 return None
-            out: dict[str, Any] = {"calls": self.count}
+            out: dict[str, Any] = {"calls": self._answered}
             for (kind, purpose, profile), n in sorted(self._cut_off.items()):
                 out.setdefault(kind, {}).setdefault(purpose, {})[profile] = n
             return out

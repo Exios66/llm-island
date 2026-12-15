@@ -583,6 +583,7 @@ def test_log_schema_checks_every_event_type(base, tmp_path, stream, line, expect
 @pytest.mark.parametrize("cut_off, expect", [
     ({"calls": 9, "max_tokens": {"intent": {"agents": 3}}, "refusal": {"utterance": {"agents": 1}}}, None),
     ({"calls": 9, "refusal": {"utterance": {"agents": 1}}}, None),
+    ({"calls": 9, "context_window": {"narration": {"instruments": 2}}}, None),
     ([], "run_end cut_off is not"),
     ({"max_tokens": {"intent": {"agents": 3}}}, "run_end cut_off is not"),  # no calls
     ({"calls": 9}, "run_end cut_off is not"),  # nothing cut off: it is left out instead
@@ -591,7 +592,7 @@ def test_log_schema_checks_every_event_type(base, tmp_path, stream, line, expect
     ({"calls": 9, "max_tokens": {"intent": {"agents": True}}}, "run_end cut_off is not"),
     ({"calls": 9, "timeout": {"intent": {"agents": 1}}}, "run_end cut_off is not"),
     ({"calls": 2, "max_tokens": {"intent": {"agents": 3}}}, "run_end cut_off is not"),  # more than the calls
-], ids=["both", "refusal_only", "list", "no_calls", "nothing", "empty_kind", "zero", "bool", "unknown_kind",
+], ids=["both", "refusal_only", "context_window", "list", "no_calls", "nothing", "empty_kind", "zero", "bool", "unknown_kind",
         "over_calls"])
 def test_log_schema_checks_the_shape_of_a_run_ends_cut_off(base, tmp_path, cut_off, expect):
     ctx = _copy(base, tmp_path)

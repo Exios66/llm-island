@@ -320,9 +320,10 @@ class OpenAICompatibleClient(_ProviderClient):
             ),
             prompt,
         )
-        usage = resp.usage
+        usage = getattr(resp, "usage", None)
+        message = getattr(_first_choice(resp), "message", None)
         return LLMResponse(
-            text=resp.choices[0].message.content or "",
+            text=getattr(message, "content", None) or "",  # no choice or no content: an empty reply
             model=p.model,
             input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
             output_tokens=getattr(usage, "completion_tokens", 0) or 0,
@@ -335,10 +336,16 @@ def _text_or_none(value) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _first_choice(resp):
+    """The first of a chat completion's `choices`, or None when it has none (a server may send an
+    empty or null list)."""
+    try:
+        return resp.choices[0]
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return None
+
+
 def _finish_reason(resp) -> str | None:
     """The first choice's `finish_reason` ("stop", "length", ...) of a chat completion, or None
     when it has no choices or the server sent none."""
-    try:
-        return _text_or_none(getattr(resp.choices[0], "finish_reason", None))
-    except (AttributeError, IndexError, KeyError, TypeError):
-        return None
+    return _text_or_none(getattr(_first_choice(resp), "finish_reason", None))
