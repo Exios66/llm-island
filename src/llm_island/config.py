@@ -703,6 +703,21 @@ def resolved_config_yaml(cfg: ExperimentConfig) -> str:
     return yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=True)
 
 
+def _identity_and_config(data: Any) -> tuple[ConfigIdentity | None, ExperimentConfig | None]:
+    """`config_identity(data)` and the config `data` validates to (None if it does not): one
+    validation for both."""
+    if not isinstance(data, dict):
+        return None, None
+    try:
+        cfg = ExperimentConfig.model_validate(data)
+    except (ConfigError, ValueError, TypeError, RecursionError):
+        try:
+            return ConfigIdentity(_json_digest(data, WRITTEN_IGNORED_KEYS), False), None
+        except (ValueError, TypeError, RecursionError):
+            return None, None
+    return ConfigIdentity(_json_digest(cfg.model_dump(mode="json"), IDENTITY_IGNORED_KEYS), True), cfg
+
+
 def config_identity(data: Any) -> ConfigIdentity | None:
     """The one notion of "the same config", for `run --skip-completed` and analyze's `config_sha`.
 
@@ -713,16 +728,7 @@ def config_identity(data: Any) -> ConfigIdentity | None:
     digested without `seeds` only, so runs saved with different such configs still differ;
     `valid` is False. None if `data` is not a mapping or cannot be written as JSON.
     """
-    if not isinstance(data, dict):
-        return None
-    try:
-        cfg = ExperimentConfig.model_validate(data)
-    except (ConfigError, ValueError, TypeError, RecursionError):
-        try:
-            return ConfigIdentity(_json_digest(data, WRITTEN_IGNORED_KEYS), False)
-        except (ValueError, TypeError, RecursionError):
-            return None
-    return ConfigIdentity(_json_digest(cfg.model_dump(mode="json"), IDENTITY_IGNORED_KEYS), True)
+    return _identity_and_config(data)[0]
 
 
 def current_config_identity(cfg: ExperimentConfig) -> ConfigIdentity:
@@ -740,23 +746,34 @@ def _saved_config_data(run_dir: str | Path) -> Any:
         return None
 
 
+@dataclass(frozen=True)
+class SavedConfig:
+    """What a run's config.resolved.yaml says, read and validated once (`read_saved_config`):
+    its `identity` (`config_identity`) and its `seeds` as the config loader reads them (a run
+    started with `--seed` records the config's full list, not the seeds it ran; None unless the
+    file validates)."""
+
+    identity: ConfigIdentity | None
+    seeds: list[int] | None
+
+
+def read_saved_config(run_dir: str | Path) -> SavedConfig:
+    """The run's `SavedConfig`; both None if the file is missing or unreadable (not YAML, or not a
+    mapping)."""
+    identity, cfg = _identity_and_config(_saved_config_data(run_dir))
+    return SavedConfig(identity, list(cfg.seeds) if cfg is not None else None)
+
+
 def saved_config_identity(run_dir: str | Path) -> ConfigIdentity | None:
     """`config_identity` of the run's config.resolved.yaml; None if it is missing or unreadable
     (not YAML, or not a mapping)."""
-    return config_identity(_saved_config_data(run_dir))
+    return read_saved_config(run_dir).identity
 
 
 def saved_config_seeds(run_dir: str | Path) -> list[int] | None:
-    """The `seeds` of the run's config.resolved.yaml, as the config loader reads them: a run
-    started with `--seed` records the config's full list, not the seeds it ran. None if the file
-    is missing, unreadable (not YAML, not a mapping) or no longer validates."""
-    data = _saved_config_data(run_dir)
-    if not isinstance(data, dict):
-        return None
-    try:
-        return list(ExperimentConfig.model_validate(data).seeds)
-    except (ConfigError, ValueError, TypeError, RecursionError):
-        return None
+    """The `seeds` of the run's config.resolved.yaml (`SavedConfig.seeds`). None if the file is
+    missing, unreadable (not YAML, not a mapping) or no longer validates."""
+    return read_saved_config(run_dir).seeds
 
 
 # --- factorial expansion -----------------------------------------------------

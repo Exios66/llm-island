@@ -16,7 +16,12 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 
-from llm_island.config import saved_config_identity, saved_config_seeds
+from llm_island.config import (
+    SavedConfig,
+    read_saved_config,
+    saved_config_identity,
+    saved_config_seeds,
+)
 from llm_island.sim.logging import run_end
 
 from . import dynamics as dyn
@@ -30,6 +35,8 @@ ANALYZER_VERSION = 7
 LEAD_COLUMNS = ("experiment", "run", "condition", "seed")
 RUN_COLUMNS = ("run_end_reason", "ticks_completed", "config_sha", "error")
 LISTED_RUNS = 3  # runs named per reason in the "did not complete" warning
+# `summarize_experiment` frame's `attrs` key for each run's saved `seeds` (`experiment_warnings`).
+PLANNED_SEEDS = "planned_seeds"
 # The tables `summarize_run` writes to metrics/<name>.csv, in the order it writes them.
 METRIC_TABLES = ("network", "blame", "ostracism", "contagion", "conflict_support", "rumour_reach",
                  "belief_convergence", "resource_behaviour", "trajectories")
@@ -252,13 +259,17 @@ def config_sha(run_dir: str | Path) -> str:
     across `runtime` settings and updates that add config fields, and different once the config
     is edited. A saved config that no longer validates is digested as written, without `seeds`.
     Empty if the file is missing or not YAML (or not a mapping)."""
-    identity = saved_config_identity(run_dir)
+    return _sha_of(saved_config_identity(run_dir))
+
+
+def _sha_of(identity) -> str:
     return "" if identity is None else identity.digest[:12]
 
 
-def run_status(run_dir: str | Path) -> dict:
+def run_status(run_dir: str | Path, saved: SavedConfig | None = None) -> dict:
     """`run_end_reason` and `ticks_completed` from the last line of the run's events.jsonl, read
-    afresh (`sim.logging.run_end`), and its `config_sha`.
+    afresh (`sim.logging.run_end`), and its `config_sha` (from `saved`, the run's config read
+    already, if given).
 
     The reason is `missing` when that line is not a complete run_end (the run was killed or is
     still going), `unreadable` when the file cannot be opened or the run_end has no reason.
@@ -276,7 +287,7 @@ def run_status(run_dir: str | Path) -> dict:
     ticks = end.get("ticks_completed") if end is not None else None
     return {"run_end_reason": reason,
             "ticks_completed": ticks if isinstance(ticks, int) and not isinstance(ticks, bool) else None,
-            "config_sha": config_sha(run_dir)}  # fmt: skip
+            "config_sha": config_sha(run_dir) if saved is None else _sha_of(saved.identity)}  # fmt: skip
 
 
 def _run_start(events: Path) -> dict:
@@ -381,6 +392,7 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     """
     exp_dir = Path(exp_dir).resolve()  # so `.` and `..` still give real directory names
     rows = []
+    planned: dict[str, list[int] | None] = {}
     for ev in sorted(exp_dir.rglob("events.jsonl")):
         run_dir = ev.parent
         error, headline = "", {}
@@ -391,17 +403,19 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
         start = _run_start(ev)
         condition = start.get("condition", run_dir.parent.name)
         seed = start.get("seed")
-        if seed is None:
+        if not _is_int(seed):  # missing, or logged as something else: the directory's number
             tail = run_dir.name.replace("seed_", "")
-            seed = int(tail) if tail.isdigit() else None
+            seed = int(tail) if tail.isdigit() else seed
         rel = run_dir.relative_to(exp_dir)
+        saved = read_saved_config(run_dir)  # read once: config_sha and the planned seeds
+        planned[rel.as_posix()] = saved.seeds
         experiment = start.get("experiment")
         if not isinstance(experiment, str) or not experiment:
             # Runner layout `<out>/<experiment>/<condition>/seed_<n>`; no name when the run sits
             # too shallow for a grand-parent inside the analysed directory.
             experiment = run_dir.parent.parent.name if len(rel.parts) >= 2 else ""
         rows.append({"experiment": experiment, "run": rel.as_posix(), "condition": condition,
-                     "seed": seed, **headline, **run_status(run_dir), "error": error})
+                     "seed": seed, **headline, **run_status(run_dir, saved), "error": error})
     rows.sort(key=lambda r: (r["experiment"], str(r["condition"]),
                              (r["seed"] is None, r["seed"] if isinstance(r["seed"], int) else 0),
                              r["run"]))
@@ -419,6 +433,9 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
         if key == "ticks_completed" or (values and all(_is_int(v) for v in values)):
             df[key] = df[key].astype("Int64")
     df.to_csv(exp_dir / "summary.csv", index=False)
+    # Not a column: the `seeds` each run's config.resolved.yaml names (None when it is missing,
+    # unreadable or invalid), by `run`, for `experiment_warnings`.
+    df.attrs[PLANNED_SEEDS] = planned
     return df
 
 
@@ -439,25 +456,32 @@ def _seed_of(v) -> int | None:
     return None
 
 
-def _missing_seeds(exp_dir: Path, runs: list[str], seeds) -> tuple[list[int], list[int]] | None:
-    """For one condition's runs (paths relative to `exp_dir`) and their seeds: the seeds of the
-    union of their configs' `seeds` with no run, and that union; None if none is missing.
-    Configs that are missing, unreadable or invalid are left out (`config.saved_config_seeds`)."""
-    planned: set[int] = set()
+def _missing_seeds(planned: dict, runs: list[str], seeds) -> tuple[list[int], list[int]] | None:
+    """For one condition's runs (`run` paths) and their seeds: the seeds named in the union of
+    their saved configs' `seeds` (`planned`, by run; None for a config left out) with no run, and
+    that union; None if none is missing."""
+    union: set[int] = set()
     for run in runs:
-        planned.update(saved_config_seeds(exp_dir / run) or [])
-    missing = sorted(planned - {s for s in map(_seed_of, seeds) if s is not None})
-    return (missing, sorted(planned)) if missing else None
+        union.update(planned.get(run) or [])
+    missing = sorted(union - {s for s in map(_seed_of, seeds) if s is not None})
+    return (missing, sorted(union)) if missing else None
 
 
 def experiment_warnings(df: pd.DataFrame, exp_dir: str | Path | None = None) -> list[str]:
     """The `warning:` lines for a `summarize_experiment` frame: one per run that could not be
     summarised; one counting the runs whose `run_end_reason` is not `completed`, by reason (runs
-    listed, clipped); one per condition whose runs come from more than one config; and, given the
-    analysed `exp_dir`, one per condition with no run for some seed of its configs (the union of
-    the `seeds` in its runs' config.resolved.yaml, which `--seed` runs record in full).
+    listed, clipped); one per condition whose runs come from more than one config; and one per
+    condition with no run for some seed named in its runs' saved configs (the union of the
+    `seeds` in their config.resolved.yaml, which `--seed` runs record in full; missing,
+    unreadable or invalid files left out).
 
-    A condition with no run at all cannot be noticed: factors are not in the resolved configs."""
+    The saved seeds are those `summarize_experiment` recorded in the frame's `attrs`; for a frame
+    without them (built otherwise), they are read below `exp_dir` if it is given (the directory
+    the frame's `run` paths are relative to), and the check is skipped if it is not.
+
+    A condition with no run at all cannot be noticed: factors are not in the resolved configs.
+    Nor can seeds cut from a config after its runs completed: `run --skip-completed` leaves those
+    runs' config.resolved.yaml as written, naming the old seeds."""
     lines = [f"warning: run {r['run']} could not be summarised: {r['error']}"
              for r in df.to_dict("records") if r["error"]]  # fmt: skip
     unfinished = df[df["run_end_reason"] != "completed"]
@@ -465,6 +489,9 @@ def experiment_warnings(df: pd.DataFrame, exp_dir: str | Path | None = None) -> 
         by_reason = unfinished.groupby("run_end_reason", sort=True)["run"]
         parts = [f"{len(runs)} {reason} ({_clipped(list(runs))})" for reason, runs in by_reason]
         lines.append(f"warning: {len(unfinished)} of {len(df)} runs did not complete: {', '.join(parts)}")
+    planned = df.attrs.get(PLANNED_SEEDS)
+    if planned is None and exp_dir is not None:
+        planned = {run: saved_config_seeds(Path(exp_dir) / run) for run in df["run"]}
     several = df["experiment"].nunique() > 1
     for (experiment, condition), group in df.groupby(["experiment", "condition"], sort=True):
         name = f"{experiment}/{condition}" if several else condition
@@ -472,7 +499,8 @@ def experiment_warnings(df: pd.DataFrame, exp_dir: str | Path | None = None) -> 
         if len(distinct) > 1:
             lines.append(f"warning: condition {name} has runs from {len(distinct)} different configs "
                          f"(config_sha {', '.join(distinct)}); rerun or move the stale runs")
-        gap = _missing_seeds(Path(exp_dir), list(group["run"]), group["seed"]) if exp_dir is not None else None
+        gap = _missing_seeds(planned, list(group["run"]), group["seed"]) if planned is not None else None
         if gap is not None:
-            lines.append(f"warning: condition {name}: no run for seed(s) {gap[0]} of its config (seeds {gap[1]})")
+            lines.append(f"warning: condition {name}: no run for seed(s) {gap[0]} named in its runs' saved "
+                         f"configs (seeds {gap[1]})")
     return lines

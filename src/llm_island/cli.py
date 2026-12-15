@@ -376,7 +376,7 @@ def analyze(path: str, force: bool) -> None:
         _fail(f"{p} is neither a run directory nor an experiment directory (no events.jsonl found)")
     df = summarize_experiment(p, force=force)
     click.echo(f"{p / 'summary.csv'} ({len(df)} rows)")
-    for line in experiment_warnings(df, p.resolve()):
+    for line in experiment_warnings(df):
         click.echo(line, err=True)
     if (df["error"] != "").any():  # those runs still have a row, with their error
         sys.exit(EXIT_RUN_FAILED)

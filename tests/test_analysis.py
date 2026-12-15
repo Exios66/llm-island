@@ -714,11 +714,11 @@ def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
 def test_cached_summary_with_non_finite_number_is_recomputed(tmp_path, raw):
     # summarize_run writes non-finite values as null, so a cache holding one was not written by it.
     sj, cached = _summarised_run(tmp_path)
-    cached["headline"]["blame_gini"] = "@"
+    cached["headline"]["parse_failures"] = "@"
     sj.write_text(json.dumps(cached).replace('"@"', raw))
     df = summarize_experiment(tmp_path / "exp")
-    assert df["blame_gini"].isna().all()  # recomputed: no tone, no blame
-    assert json.loads(sj.read_text())["headline"]["blame_gini"] is None
+    assert df["parse_failures"].tolist() == [0]  # recomputed, not the cached non-finite value
+    assert json.loads(sj.read_text())["headline"]["parse_failures"] == 0
 
 
 def test_summary_json_is_written_atomically(tmp_path, monkeypatch):
@@ -979,15 +979,16 @@ def _config(days=1, seeds=(1,), **extra):
     return {"name": "town", "days": days, "seeds": list(seeds), "population": {"size": 4}, **extra}
 
 
-def test_summary_reports_run_status_and_isolates_a_broken_run(tmp_path, capsys):
+def test_summary_reports_run_status_and_isolates_a_broken_run(smoke_dict, tmp_path, capsys):
     exp = tmp_path / "town"
-    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_config(seeds=[1, 2]))
-    write_run(exp / "default" / "seed_2", seed=2, config=_config(seeds=[1, 2]),
+    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_valid(smoke_dict, [1, 2]))
+    write_run(exp / "default" / "seed_2", seed=2, config=_valid(smoke_dict, [1, 2, 6]),  # seed 6 never ran
               end={"type": "run_end", "reason": "interrupted", "ticks_completed": 0, "error": "interrupted (SIGINT)"})
-    write_run(exp / "default" / "seed_3", seed=3, config=_config(seeds=[3]))  # killed: no run_end
-    write_run(exp / "default" / "seed_4", seed=4, end=_END, config=_config(seeds=[1, 2]),
+    write_run(exp / "default" / "seed_3", seed=3, config=_valid(smoke_dict, [3]))  # killed: no run_end
+    write_run(exp / "default" / "seed_4", seed=4, end=_END, config=_valid(smoke_dict, [1, 2]),
               measures='{"type": "measure"}\ngarbage\n{"type": "measure"}\n')
-    write_run(exp / "default" / "seed_5", seed=5, end=_END, config=_config(days=2))  # an edited config
+    write_run(exp / "default" / "seed_5", seed=5, end=_END,
+              config={**_valid(smoke_dict, [1]), "days": smoke_dict["days"] + 1})  # an edited config
     write_run(exp / "other" / "seed_1", condition="other", seed=1, tail='{"type": "run_e')  # cut short; no config
     df = summarize_experiment(exp, force=True)
     assert (exp / "summary.csv").exists()
@@ -1017,6 +1018,7 @@ def test_summary_reports_run_status_and_isolates_a_broken_run(tmp_path, capsys):
          "2 missing (default/seed_3, other/seed_1)"),
         (f"warning: condition default has runs from 2 different configs (config_sha {sha['default/seed_1']}, "
          f"{sha['default/seed_5']}); rerun or move the stale runs"),
+        "warning: condition default: no run for seed(s) [6] named in its runs' saved configs (seeds [1, 2, 3, 6])",
     ]
 
 
@@ -1451,9 +1453,11 @@ def test_a_planned_seed_without_a_run_warns(smoke_dict, tmp_path):
         write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
     write_run(exp / "other" / "seed_1", condition="other", seed=1, end=_END, config=_valid(smoke_dict, [1]))
     df = summarize_experiment(exp)
-    before = experiment_warnings(df)
-    assert experiment_warnings(df, exp) == [
-        *before, "warning: condition default: no run for seed(s) [3] of its config (seeds [1, 2, 3])"]
+    warning = "warning: condition default: no run for seed(s) [3] named in its runs' saved configs (seeds [1, 2, 3])"
+    assert experiment_warnings(df) == [warning]
+    assert experiment_warnings(df, exp) == [warning]  # the old signature still works
+    plain = pd.DataFrame(df.to_dict("records"))  # a frame without what summarize_experiment recorded
+    assert experiment_warnings(plain) == [] and experiment_warnings(plain, exp) == [warning]
     assert pd.read_csv(exp / "summary.csv")["run"].tolist() == ["default/seed_1", "default/seed_2", "other/seed_1"]
 
 
@@ -1465,9 +1469,9 @@ def test_missing_seeds_are_taken_over_the_union_of_a_conditions_configs(smoke_di
         write_run(exp / name / "seed_1", experiment="other", condition="default", seed=1, end=_END,
                   config=_valid(smoke_dict, [1, 9]))
     df = summarize_experiment(exp)
-    assert experiment_warnings(df, exp) == [
-        "warning: condition other/default: no run for seed(s) [9] of its config (seeds [1, 9])",
-        "warning: condition town/default: no run for seed(s) [1, 4, 10] of its config (seeds [1, 2, 4, 5, 10])"]
+    assert experiment_warnings(df) == [
+        "warning: condition other/default: no run for seed(s) [9] named in its runs' saved configs (seeds [1, 9])",
+        "warning: condition town/default: no run for seed(s) [1, 4, 10] named in its runs' saved configs (seeds [1, 2, 4, 5, 10])"]
 
 
 def test_no_missing_seed_warning_for_a_complete_experiment(smoke_dict, tmp_path):
@@ -1475,7 +1479,7 @@ def test_no_missing_seed_warning_for_a_complete_experiment(smoke_dict, tmp_path)
     for seed in (1, 2, 3):
         write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
     df = summarize_experiment(exp)
-    assert experiment_warnings(df, exp) == []
+    assert experiment_warnings(df) == []
 
 
 def test_unreadable_or_invalid_configs_are_skipped_for_missing_seeds(smoke_dict, tmp_path):
@@ -1488,7 +1492,7 @@ def test_unreadable_or_invalid_configs_are_skipped_for_missing_seeds(smoke_dict,
     write_run(exp / "default" / "seed_5", seed=5, end=_END, config=_valid(smoke_dict, [5, 6]))
     (exp / "default" / "seed_5" / "config.resolved.yaml").write_text("- not\n- a mapping\n")
     df = summarize_experiment(exp)
-    assert not [w for w in experiment_warnings(df, exp) if "no run for seed" in w]
+    assert not [w for w in experiment_warnings(df) if "no run for seed" in w]
 
 
 def test_a_seed_logged_oddly_counts_as_no_seed(smoke_dict, tmp_path):
@@ -1497,8 +1501,8 @@ def test_a_seed_logged_oddly_counts_as_no_seed(smoke_dict, tmp_path):
     for name, seed in (("odd_str", "2"), ("odd_bool", True), ("odd_list", [2]), ("odd_float", 2.5)):
         write_run(exp / "default" / name, seed=seed, end=_END, config=_valid(smoke_dict, [1, 2]))
     df = summarize_experiment(exp)
-    assert experiment_warnings(df, exp) == [
-        "warning: condition default: no run for seed(s) [2] of its config (seeds [1, 2])"]
+    assert experiment_warnings(df) == [
+        "warning: condition default: no run for seed(s) [2] named in its runs' saved configs (seeds [1, 2])"]
 
 
 def test_a_seed_rerun_records_every_seed_and_warns_only_when_others_are_missing(smoke_dict, tmp_path, monkeypatch):
@@ -1512,11 +1516,11 @@ def test_a_seed_rerun_records_every_seed_and_warns_only_when_others_are_missing(
     rerun = run_experiment(cfg, tmp_path / "full", seeds=[2])
     assert yaml.safe_load((rerun[0] / "config.resolved.yaml").read_text())["seeds"] == [1, 2, 3]
     exp = tmp_path / "full" / "smoke"
-    assert not [w for w in experiment_warnings(summarize_experiment(exp), exp) if "no run for seed" in w]
+    assert not [w for w in experiment_warnings(summarize_experiment(exp)) if "no run for seed" in w]
     run_experiment(cfg, tmp_path / "one", seeds=[2])
     exp = tmp_path / "one" / "smoke"
-    assert [w for w in experiment_warnings(summarize_experiment(exp), exp) if "no run for seed" in w] == [
-        "warning: condition default: no run for seed(s) [1, 3] of its config (seeds [1, 2, 3])"]
+    assert [w for w in experiment_warnings(summarize_experiment(exp)) if "no run for seed" in w] == [
+        "warning: condition default: no run for seed(s) [1, 3] named in its runs' saved configs (seeds [1, 2, 3])"]
 
 
 def test_cli_analyze_warns_about_a_missing_seed_with_exit_code_unchanged(smoke_dict, tmp_path):
@@ -1529,7 +1533,7 @@ def test_cli_analyze_warns_about_a_missing_seed_with_exit_code_unchanged(smoke_d
         write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
     result = CliRunner().invoke(main, ["analyze", str(exp)])
     assert result.exit_code == 0
-    assert result.stderr == "warning: condition default: no run for seed(s) [2] of its config (seeds [1, 2, 3])\n"
+    assert result.stderr == "warning: condition default: no run for seed(s) [2] named in its runs' saved configs (seeds [1, 2, 3])\n"
 
 
 def _write_tone_run(run_dir: Path, utterances, failures=(), *, assignment=("a0", "a1")) -> Path:
@@ -1686,5 +1690,50 @@ def test_count_columns_stay_ints_in_summary_csv_with_missing_values(smoke_run, t
     assert "." in csv.loc["default/seed_1", "net_first_density"]  # float columns are left alone
 
 
-def test_analyzer_version_is_seven():
-    assert ANALYZER_VERSION == 7
+
+# -- round 1: seeds cut after runs completed, one config read, RunData's ratings, modularity ------
+
+
+def test_seeds_cut_after_runs_completed_still_count_as_planned(smoke_dict, tmp_path):
+    """Runs of seeds [1..5] that completed seeds 1-3, the config then cut to [1, 2, 3] and resumed
+    with --skip-completed: their config.resolved.yaml still names 4 and 5 (the README says so)."""
+    exp = tmp_path / "town"
+    for seed in (1, 2, 3):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3, 4, 5]))
+    assert experiment_warnings(summarize_experiment(exp)) == [
+        "warning: condition default: no run for seed(s) [4, 5] named in its runs' saved configs (seeds [1, 2, 3, 4, 5])"]
+
+
+def test_a_string_seed_is_recovered_from_the_directory_name(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_valid(smoke_dict, [1, 2]))
+    write_run(exp / "default" / "seed_2", seed="2", end=_END, config=_valid(smoke_dict, [1, 2]))
+    write_run(exp / "default" / "odd", seed="3", end=_END, config=_valid(smoke_dict, [1, 2]))  # no number to recover
+    df = summarize_experiment(exp)
+    assert dict(zip(df["run"], df["seed"])) == {"default/seed_1": 1, "default/seed_2": 2, "default/odd": "3"}
+    assert experiment_warnings(df) == []
+
+
+def test_each_runs_config_is_read_and_validated_once_per_analyze(smoke_dict, tmp_path, monkeypatch):
+    from llm_island import config as config_mod
+
+    exp = tmp_path / "town"
+    for seed in (1, 2, 3):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3, 4]))
+    reads, validations = [], []
+    real_read, real_identity = config_mod._saved_config_data, config_mod._identity_and_config
+
+    def read(run_dir):
+        reads.append(run_dir)
+        return real_read(run_dir)
+
+    def identity(data):
+        validations.append(1)
+        return real_identity(data)
+
+    monkeypatch.setattr(config_mod, "_saved_config_data", read)
+    monkeypatch.setattr(config_mod, "_identity_and_config", identity)
+    df = summarize_experiment(exp)
+    assert experiment_warnings(df) == [
+        "warning: condition default: no run for seed(s) [4] named in its runs' saved configs (seeds [1, 2, 3, 4])"]
+    assert len(reads) == len(validations) == 3
