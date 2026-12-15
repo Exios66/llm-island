@@ -390,3 +390,37 @@ def test_a_mutation_that_hits_a_meeting_tick_still_plants_it():
     with pytest.raises(ConfigError, match=MUTATION_REASONS["non_finite_number"]):
         _gate(sc)
 
+
+# Each group's (meeting_tick, or None when left out, and meeting_days), as the side stream
+# `[crc32("meetings"), seed, 1 (fast) or 2 (deep)]` draws them: a change to that seed or to the
+# order of the draws fails here, next to the code (the fingerprint test strips these fields).
+MEETING_DRAWS = {
+    ("fast", 0): [(None, [5, 6]), (2, [0, 2, 4]), (2, [0, 1, 6])],
+    ("fast", 1): [(None, [3])],
+    ("fast", 2): [(0, [0]), (None, [6])],
+    ("fast", 3): [(None, []), (None, [1]), (None, [1, 2]), (None, [1, 4, 6])],
+    ("deep", 0): [(None, []), (5, [2]), (None, [0]), (7, [3])],
+    ("deep", 1): [(1, [1]), (None, [])],
+    ("deep", 2): [(1, [0, 6]), (None, []), (None, [1, 5, 6])],
+    ("deep", 3): [(3, [0, 2]), (1, [4])],
+}  # fmt: skip
+
+
+def test_meeting_draws_are_pinned():
+    for (tier, seed), want in MEETING_DRAWS.items():
+        groups = _generated(seed, tier).config["structure"]["groups"]
+        assert [(g.get("meeting_tick"), g["meeting_days"]) for g in groups] == want, (tier, seed)
+
+
+def test_meeting_stream_is_not_a_stats_stream():
+    # numpy pads short seed entropy with zeros, so a trailing 0 would collapse the side stream
+    # into `stats._rng("meetings", seed)`; the tier enters as 1 or 2 so it cannot.
+    import zlib
+
+    import numpy as np
+
+    from llm_island.chaos import stats
+
+    for seed in range(3):
+        side = np.random.default_rng([zlib.crc32(b"meetings"), seed, 1]).random(4)
+        assert not np.array_equal(side, stats._rng("meetings", seed).random(4))

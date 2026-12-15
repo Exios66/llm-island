@@ -595,7 +595,9 @@ def generate(seed: int, tier: str) -> Scenario:
     if mutate:
         notes.append(f"mutation={_mutate(cfg, rng)}")
         expect = "config_error"
-    _meetings(np.random.default_rng([zlib.crc32(b"meetings"), seed, 0 if tier == "fast" else 1]),
+    # The tier enters as 1 or 2, never 0: numpy pads short seed entropy with zeros, so a trailing
+    # 0 would make this `[crc32("meetings"), seed]`, the stream `stats._rng("meetings", seed)` gives.
+    _meetings(np.random.default_rng([zlib.crc32(b"meetings"), seed, 1 if tier == "fast" else 2]),
               structure["groups"], tpd, days)
 
     deep_determinism = _chance(rng, 0.10)

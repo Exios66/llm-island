@@ -22,10 +22,10 @@ AUDIT_SEED = 5  # fast, hostile personas; its audit has both OK and INCOMPLETE d
 # provider error (during persona generation), and one ended by its call budget.
 CLEAN_SEEDS = (7, 4, 11)
 BASE_SEED = 7  # completed, many chaos modes, with determinism and concurrency re-runs
-# Deep seed 11 completes with a narration call whose every attempt failed to parse.
-PARSE_SEED, PARSE_PURPOSE = 11, "narration"
+# Deep seed 12 completes with a narration call whose every attempt failed to parse.
+PARSE_SEED, PARSE_PURPOSE = 12, "narration"
 # Fast seeds whose completed run holds a gave-up group for each parse-checked purpose.
-PARSE_SEEDS = {"intent": 13, "narration": 7, "utterance": 13, "tone": 13, "questionnaire": 3}
+PARSE_SEEDS = {"intent": 13, "narration": 13, "utterance": 97, "tone": 68, "questionnaire": 7}
 PROVIDER_ERROR_SEED = 1  # deep: ends with an injected permanent error on a simulation call
 CONFIG_ERROR_SEED = 10  # expect == "config_error"
 
@@ -719,8 +719,11 @@ def test_locality_unexercised_when_no_comparison_runs(base, tmp_path):
     """A spoken canary with no later prompt of its tick to compare against checks nothing."""
     ctx = _copy(base, tmp_path)
     calls = _records(ctx.run_dir / "llm_calls.jsonl")
-    i, _ = _introduced(calls, "narration")
+    i, canary = _introduced(calls, "narration")
+    for r in calls[:i]:  # earlier canaries would still have later prompts of their own to check
+        r["prompt"], r["response"] = CANARY_RE.sub("", r["prompt"]), CANARY_RE.sub("", r["response"])
     _write(ctx.run_dir / "llm_calls.jsonl", calls[: i + 1])
+    assert _spoken(ctx.run_dir, "narration", canary)  # spoken, but no prompt comes after it
     assert inv.check_locality(ctx) == []
     assert ctx.checks["locality.comparisons"] == 0
     assert "locality" in ctx.unexercised
@@ -790,7 +793,11 @@ def test_isolation_unexercised_without_canary_answers(base, tmp_path):
 
 
 def _ledger_take(records):
-    return next(r for r in records if r["type"] == "ledger" and r["op"] == "take" and not r["forced"])
+    """An unforced take after which (from its own tick on) no other unforced take of its resource
+    comes, so a cap adopted just before it binds that one take only, whatever else the run took."""
+    takes = [r for r in records if r["type"] == "ledger" and r["op"] == "take" and not r["forced"]]
+    return next(t for t in reversed(takes) if sum(
+        u["resource"] == t["resource"] and u["tick"] >= t["tick"] for u in takes) == 1)
 
 
 def _adopted(resource, tick, cap):
