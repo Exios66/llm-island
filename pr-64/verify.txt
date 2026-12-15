@@ -1,0 +1,16 @@
+PR 64 verification at head 8ece62d (base staging e5d48fc)
+
+$ PYTHONPATH=src python -m pytest -q
+2097 passed, 1 skipped in 112.53s (0:01:52)
+$ ruff check .
+All checks passed!
+
+Chaos, head vs staging (fast 0..999, deep 0..499): 0 violations on both trees
+Chaos gate (1500 runs): byte-identical between round 1 and round 2 heads
+Identity: run-log hashes of every example config (1510-line listing), staging vs head: byte-identical (cmp)
+
+Fast tier, alternating on a quiet box (taskset -c 0,1, scripts/ci fast):
+  head run 1: 38.6 s wall-clock
+  staging run 1: 38.1 s wall-clock
+  head run 2: 37.8 s wall-clock
+  staging run 2: 37.8 s wall-clock

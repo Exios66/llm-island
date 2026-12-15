@@ -1,0 +1,29 @@
+BEFORE (staging e5d48fc)
+before_fast.txt: 1000 scenarios, 751 run; violations 0
+  scenarios with a group whose meeting can happen: 211 (with a meeting day in the run's days: 84); with a meeting config_warning: 603; where a member was at the venue at the meeting tick on a meeting day: 65
+  groups 1877: can happen 271, in run 89, met 70; member-absences at a 1..tpd-2 meeting tick 63 (without an own move the tick before: 0)
+before_deep.txt: 500 scenarios, 365 run; violations 0
+  scenarios with a group whose meeting can happen: 167 (with a meeting day in the run's days: 112); with a meeting config_warning: 216; where a member was at the venue at the meeting tick on a meeting day: 88
+  groups 908: can happen 244, in run 142, met 109; member-absences at a 1..tpd-2 meeting tick 192 (without an own move the tick before: 2)
+
+1500 scenarios: 84 identical, 1416 differ
+  config.structure.groups[*].meeting_days: 463
+  config.structure.groups[*].meeting_days[*]: 463
+  config.structure.groups[*].meeting_tick: 3060
+   {'changed': 1532, 'present->absent': 1991, 'absent->present': 463}
+{'groups': 3738, 'was_empty': 929, ('tpd>=3', 'left_out'): 541, ('tpd>=3', 'meets'): 1273, ('tpd>=3', 'edge'): 310, 'filled': 463, ('tpd<=2', 'left_out'): 987, ('tpd<=2', 'edge'): 622}
+
+AFTER (head 8ece62d)
+after_fast.txt: 1000 scenarios, 751 run; violations 0
+  scenarios with a group whose meeting can happen: 327 (with a meeting day in the run's days: 189); with a meeting config_warning: 466; where a member was at the venue at the meeting tick on a meeting day: 151
+  groups 1877: can happen 578, in run 242, met 168; member-absences at a 1..tpd-2 meeting tick 202 (without an own move the tick before: 12)
+after_deep.txt: 500 scenarios, 365 run; violations 0
+  scenarios with a group whose meeting can happen: 201 (with a meeting day in the run's days: 156); with a meeting config_warning: 186; where a member was at the venue at the meeting tick on a meeting day: 116
+  groups 908: can happen 359, in run 228, met 149; member-absences at a 1..tpd-2 meeting tick 262 (without an own move the tick before: 15)
+
+1500 scenarios: 60 identical, 1440 differ
+  config.structure.groups[*].meeting_days: 468
+  config.structure.groups[*].meeting_days[*]: 468
+  config.structure.groups[*].meeting_tick: 3112
+   {'changed': 1565, 'present->absent': 2015, 'absent->present': 468}
+{'groups': 3738, 'was_empty': 929, ('tpd>=3', 'left_out'): 539, ('tpd>=3', 'meets'): 1265, 'filled': 468, ('tpd<=2', 'edge'): 601, ('tpd<=2', 'left_out'): 1008, ('tpd>=3', 'edge'): 320}
