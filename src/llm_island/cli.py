@@ -630,7 +630,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     # Three stages, so each error says whose it is. The inputs (the saved config, the profile, the
     # run's logs, the client): exit 2, and audit/ is left alone.
     try:
-        cfg, note = models_config(raw, resolved)  # may predate today's checks
+        cfg, note = models_config(raw, resolved, model)  # may predate today's checks
         if note:
             click.echo(note, err=True)
         profile = model or cfg.instrument_model

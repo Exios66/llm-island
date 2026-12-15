@@ -192,7 +192,7 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 def api_key_env_problem(name: str, value: str | None) -> str | None:
     """Why a profile's `api_key_env` is not the name of an environment variable, or None. The
     message never holds the value: one that is not a name is most likely the key itself."""
-    if value is None or _ENV_NAME.fullmatch(value):
+    if value is None or (isinstance(value, str) and _ENV_NAME.fullmatch(value)):
         return None
     return (f"models.{name}.api_key_env must name an environment variable (letters, digits and _, not starting "
             "with a digit), not hold the key itself; the value given is not shown")
@@ -230,7 +230,7 @@ class ModelProfile(_Strict):
             return problem
         lo, hi = TEMPERATURE_RANGE
         if not lo <= self.temperature <= hi:
-            return f"models.{name}.temperature must be in [{lo:g}, {hi:g}], got {self.temperature:g}"
+            return f"models.{name}.temperature must be in [{lo:g}, {hi:g}], got {self.temperature!r}"
         return None
 
 
@@ -684,11 +684,14 @@ def _format_errors(e: ValidationError) -> str:
     return "; ".join(parts)
 
 
-def models_config(raw: Any, path: str | Path) -> tuple[ExperimentConfig, str | None]:
+def models_config(raw: Any, path: str | Path, used: str | None = None) -> tuple[ExperimentConfig, str | None]:
     """The config saved with a finished run (`path`, parsed as `raw`), for reading the run with
     its own model profiles (the audit), and None; or, if it no longer passes the current checks
     (it may predate them), a config holding only its validated `models` and `instrument_model`,
-    with a note that says why. Broken models or instrument_model are still a ConfigError."""
+    with a note that says why. Broken models or instrument_model are still a ConfigError.
+    `ModelProfile.problem`'s checks, which postdate some runs, apply only to the profile `used`
+    (default `instrument_model`), the one the audit builds, and only if it is of a network
+    backend: other profiles are never built, and mock and chaos never read those fields."""
     try:
         return ExperimentConfig.model_validate(raw), None
     except ConfigError as e:
@@ -701,12 +704,14 @@ def models_config(raw: Any, path: str | Path) -> tuple[ExperimentConfig, str | N
             profiles[str(name)] = ModelProfile.model_validate(spec)
         except ValidationError as e:
             raise ConfigError("; ".join(f"models.{name}.{part}" for part in _format_errors(e).split("; "))) from e
-        problem = profiles[str(name)].problem(str(name))
-        if problem:
-            raise ConfigError(problem)
     instrument = raw.get("instrument_model")
     if instrument not in profiles:
         raise ConfigError(f"instrument_model: unknown model profile {instrument!r}")
+    used = instrument if used is None else used
+    profile = profiles.get(used)
+    problem = profile.problem(used) if profile is not None and profile.backend in NETWORK_BACKENDS else None
+    if problem:
+        raise ConfigError(problem)
     note = f"note: {path} no longer validates ({_display(reason, 300)}); audit uses only its model profiles"
     return ExperimentConfig.model_construct(models=profiles, instrument_model=instrument), note
 
@@ -1130,6 +1135,8 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
                         else f"{other!r} and {path!r} set some of the same fields")
                 raise ConfigError(f"factors: {given[other]!r} and {key!r} overlap ({what}); keep one")
         paths[path], given[path], parsed[path] = vals, key, segs
+    for path, vals in paths.items():
+        _factor_keys_named(parsed[path], vals)
     base = cfg.model_dump(mode="python")
     base["factors"] = {}
     keys = {p: parsed[p][-1][0] for p in paths}
@@ -1151,6 +1158,26 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
                                     label=",".join(r for _, r in named),
                                     shortened={d: r for d, r in named if d != r}))
     return _models_given(cfg, conditions)
+
+
+def _factor_keys_named(segs: list[tuple[str, str | None]], values: list) -> None:
+    """Refuse a factor value that sets an `api_key_env` that is not a variable name: `models`,
+    `models.<name>` or `models.<name>.api_key_env`. Checked before the condition names are built,
+    since their errors show factor values, and such a value is most likely the key itself."""
+    if segs[0] != ("models", None) or any(index is not None for _, index in segs[1:]):
+        return
+    for value in values:
+        if len(segs) == 1:
+            given = [(n, p.get("api_key_env")) for n, p in value.items() if isinstance(p, dict)] \
+                if isinstance(value, dict) else []  # fmt: skip
+        elif len(segs) == 2:
+            given = [(segs[1][0], value.get("api_key_env"))] if isinstance(value, dict) else []
+        else:
+            given = [(segs[1][0], value)] if len(segs) == 3 and segs[2][0] == "api_key_env" else []
+        for name, key in given:
+            problem = api_key_env_problem(str(name), key)
+            if problem:
+                raise ConfigError(problem)
 
 
 def _models_given(cfg: ExperimentConfig, conditions: list[Condition]) -> list[Condition]:

@@ -2620,10 +2620,62 @@ def test_a_key_pasted_into_api_key_env_is_refused_and_never_shown(tmp_path):
         assert SECRET not in r.stdout + r.stderr
     assert not out.exists()  # so no config.resolved.yaml can hold it
     run_dir = _mock_run(tmp_path)  # a saved config written before the check: audit refuses it too
-    _with_profile(run_dir, "pasted", {"backend": "mock", "api_key_env": SECRET})
+    _with_profile(run_dir, "pasted", {"backend": "anthropic", "model": "m", "api_key_env": SECRET})
     r = _invoke("audit", run_dir, "--sample-agents", "2", "--model", "pasted")
-    assert r.exit_code == 2 and r.stderr == f"error: {KEY_NOT_SHOWN.format(name='pasted')}\n"
+    assert r.exit_code == 2 and r.stderr.endswith(f"error: {KEY_NOT_SHOWN.format(name='pasted')}\n"), r.output
     assert SECRET not in r.stdout + r.stderr
+
+
+def _factor_config(tmp_path, factor) -> Path:
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    cfg["factors"] = factor
+    path = tmp_path / "factor.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+@pytest.mark.parametrize("factor", [
+    {"models.local.api_key_env": [SECRET, SECRET]},  # "condition name ... is given twice"
+    {"models.local.api_key_env": [SECRET, SECRET.upper()]},  # "... differ only in letter case"
+    {"models.local": [{"backend": "mock", "api_key_env": SECRET}] * 2},  # a repeated profile
+])
+def test_a_key_in_a_factor_is_never_shown(tmp_path, factor):
+    path = _factor_config(tmp_path, factor)
+    out = tmp_path / "runs"
+    for args in (["validate", path], ["run", path, "--out", out], ["run", path, "--out", out, "--dry-run"],
+                 ["personas", path, "--out", out]):
+        r = _invoke(*args)
+        assert r.exit_code == 2, r.output
+        assert r.stderr == f"error: {KEY_NOT_SHOWN.format(name='local')}\n"
+        assert SECRET not in r.stdout + r.stderr and SECRET.upper() not in r.stdout + r.stderr
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("name, profile", [
+    ("unused", {"backend": "openai_compatible", "model": "gemma", "base_url": "localhost:8000/v1"}),
+    ("unused", {"backend": "mock", "api_key_env": SECRET}),
+    ("instruments", {"backend": "mock", "temperature": 2.5}),  # the audit's own profile, mock
+])
+def test_audit_scores_a_run_whose_saved_config_fails_only_unused_or_unread_checks(tmp_path, name, profile):
+    """A run that completed before the profile checks is still audited: they apply only to the
+    profile the audit builds, and only to the network backends, which read those fields."""
+    run_dir = _mock_run(tmp_path)
+    _with_profile(run_dir, name, profile)
+    r = _invoke("audit", run_dir, "--sample-agents", "2")
+    assert r.exit_code == 0, r.output
+    assert "no longer validates" in r.stderr and "composite:" in r.stdout
+    assert SECRET not in r.stdout + r.stderr
+
+
+def test_audit_refuses_a_broken_profile_it_would_build(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    _with_profile(run_dir, "net", {"backend": "anthropic", "model": "m", "base_url": "localhost:1",
+                                   "api_key_env": SECRET})
+    before = _snapshot(run_dir)
+    r = _invoke("audit", run_dir, "--sample-agents", "2", "--model", "net")
+    assert r.exit_code == 2, r.output
+    assert r.stderr == "error: models.net.base_url must start with http:// or https://, got 'localhost:1'\n"
+    assert SECRET not in r.stdout + r.stderr and _snapshot(run_dir) == before
 
 
 @pytest.mark.parametrize("profile, error", [
@@ -2633,7 +2685,7 @@ def test_a_key_pasted_into_api_key_env_is_refused_and_never_shown(tmp_path):
     ({"backend": "openai_compatible", "model": "m", "base_url": "127.0.0.1:18001/v1"},
      "models.agents.base_url must start with http:// or https://, got '127.0.0.1:18001/v1'"),
     ({"backend": "mock", "api_key_env": "9KEY"}, KEY_NOT_SHOWN.format(name="agents")),
-    ({"backend": "mock", "temperature": 7}, "models.agents.temperature must be in [0, 2], got 7"),
+    ({"backend": "mock", "temperature": 7}, "models.agents.temperature must be in [0, 2], got 7.0"),
 ])
 def test_validate_and_run_refuse_a_broken_profile_exit_2(tmp_path, profile, error):
     cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)

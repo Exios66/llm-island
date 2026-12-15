@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -137,7 +138,10 @@ def _with_backoff(fn, prompt: str, sleep=None, policy: RetryPolicy = DEFAULT_RET
             if asked is not None:
                 wait = max(wait, min(asked, policy.retry_after_max_s))
             if on_retry is not None:
-                on_retry(exc, attempt + 2)
+                try:
+                    on_retry(exc, attempt + 2)
+                except Exception:  # noqa: BLE001, S110 - a note never costs the call its retry
+                    pass
             if stop is None or threading.current_thread() is threading.main_thread():
                 sleep(wait)
             elif stop.wait(wait):
@@ -172,14 +176,36 @@ def _named_key(name: str, profile: ModelProfile) -> str | None:
 
 
 _STDERR_LOCK = threading.Lock()  # one note line at a time, whichever thread writes it
+NOTE_ERROR_CHARS = 200  # a note shows at most this much of the error's message
+_USERINFO = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@")
+
+
+def shown_url(url: str) -> str:
+    """`url` as errors and notes show it: without any `user:password@` (an SDK may read a URL with
+    credentials from its environment variable), so scheme://host[:port]/path."""
+    return _USERINFO.sub(r"\1", url)
+
+
+def _one_line(text: str, most: int = NOTE_ERROR_CHARS) -> str:
+    """`text` with its runs of whitespace (newlines included) as single spaces, cut to `most`
+    characters with "…" (an HTTP error's message may hold a whole HTML page)."""
+    text = " ".join(text.split())
+    return text if len(text) <= most else text[:most] + "…"
 
 
 def _note(line: str) -> None:
     """`line` on stderr, whole: one write under a lock, so notes from a run's worker threads do
-    not interleave (sys.stderr is looked up at the call, so a test's capture sees it)."""
+    not interleave (sys.stderr is looked up at the call, so a test's capture sees it). Without a
+    usable stderr (None, closed, a broken pipe) the note is dropped."""
     with _STDERR_LOCK:
-        sys.stderr.write(line + "\n")
-        sys.stderr.flush()
+        stream = sys.stderr
+        if stream is None:
+            return
+        try:
+            stream.write(line + "\n")
+            stream.flush()
+        except (OSError, ValueError):
+            pass
 
 
 class _ProviderClient:
@@ -199,10 +225,12 @@ class _ProviderClient:
 
     def _built(self, client) -> None:
         """Keep the SDK's `client`, and its endpoint: the profile's base_url, else the URL the
-        SDK resolved (from its environment variable or its own default)."""
+        SDK resolved (from its environment variable or its own default), without credentials
+        (`shown_url`)."""
         self._client = client
         resolved = getattr(client, "base_url", None)
-        self.endpoint = self.profile.base_url or (str(resolved) if resolved else self.endpoint)
+        url = self.profile.base_url or (str(resolved) if resolved else None)
+        self.endpoint = shown_url(url) if url else self.endpoint
 
     def stop_retries(self) -> None:
         """Make the retry waits of calls on worker threads give up now, and later failures not be
@@ -210,13 +238,14 @@ class _ProviderClient:
         self._stop.set()
 
     def _note_retry(self, exc: Exception, attempt: int) -> None:
-        """On this client's first retry only (one client per run and profile), whichever thread
-        retries first: a `note:` on stderr naming the profile, its endpoint and the error."""
+        """On this client's first retry only, whichever thread retries first: a one-line `note:` on
+        stderr naming the profile, its endpoint and the error. A run has one client per profile,
+        and one more for persona generation (`instrument_model`)."""
         with self._note_lock:
             if self._retry_noted:
                 return
             self._retry_noted = True
-        _note(f"note: model profile {self.name!r} ({self.endpoint}): {type(exc).__name__}: {exc}; "
+        _note(f"note: model profile {self.name!r} ({self.endpoint}): {type(exc).__name__}: {_one_line(str(exc))}; "
               f"retrying (attempt {attempt} of {self.retry.attempts})")
 
     def _call(self, fn, prompt: str):

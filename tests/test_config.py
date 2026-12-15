@@ -1750,18 +1750,37 @@ def test_api_key_env_from_a_factor_and_in_a_saved_config(smoke_dict):
         expand_conditions(build(smoke_dict))
     assert str(e.value) == KEY_NOT_SHOWN.format(name="mock")
     del smoke_dict["factors"]
-    smoke_dict["models"]["mock"]["api_key_env"] = SECRET  # a saved config written before the check
+    # A saved config written before the check: refused when the audit builds that profile.
+    smoke_dict["models"]["net"] = {"backend": "anthropic", "model": "m", "api_key_env": SECRET}
     with pytest.raises(ConfigError) as e:
-        models_config(smoke_dict, "config.resolved.yaml")
-    assert str(e.value) == KEY_NOT_SHOWN.format(name="mock")
+        models_config(smoke_dict, "config.resolved.yaml", "net")
+    assert str(e.value) == KEY_NOT_SHOWN.format(name="net")
+    cfg, note = models_config(smoke_dict, "config.resolved.yaml")  # the instrument profile, mock
+    assert set(cfg.models) == {"mock", "net"} and KEY_NOT_SHOWN.format(name="net") in note
+    assert SECRET not in note
 
 
-@pytest.mark.parametrize("t", [-0.1, 2.5, 7, 1e9])
+@pytest.mark.parametrize("factor", [
+    {"models.net.api_key_env": [SECRET, SECRET]},  # a repeated condition name
+    {"models.net.api_key_env": [SECRET, SECRET.upper()]},  # names that differ only in case
+    {"models.net.api_key_env": [SECRET + "/x", "GOOD"]},  # a value shortened in the name
+    {"models.net": [{"backend": "mock", "api_key_env": SECRET}] * 2},  # a repeated profile
+    {"models": [{"mock": {"backend": "mock"}, "net": {"backend": "mock", "api_key_env": SECRET}}] * 2},
+])
+def test_a_key_in_a_factor_is_refused_before_any_condition_name_can_show_it(smoke_dict, factor):
+    smoke_dict["models"]["net"] = {"backend": "mock", "api_key_env": "GOOD"}
+    smoke_dict["factors"] = factor
+    with pytest.raises(ConfigError) as e:
+        expand_conditions(build(smoke_dict))
+    assert str(e.value) == KEY_NOT_SHOWN.format(name="net")
+
+
+@pytest.mark.parametrize("t", [-0.1, 2.5, 7, 1e9, 2.0000001])
 def test_temperature_outside_0_to_2_is_refused(smoke_dict, t):
     smoke_dict["models"]["mock"]["temperature"] = t
     with pytest.raises(ConfigError) as e:
         build(smoke_dict)
-    assert str(e.value) == f"models.mock.temperature must be in [0, 2], got {t:g}"
+    assert str(e.value) == f"models.mock.temperature must be in [0, 2], got {float(t)!r}"
 
 
 def test_temperature_bounds_are_accepted_and_a_factor_is_checked(smoke_dict):
@@ -1769,7 +1788,7 @@ def test_temperature_bounds_are_accepted_and_a_factor_is_checked(smoke_dict):
         smoke_dict["models"]["mock"]["temperature"] = t
         build(smoke_dict)
     smoke_dict["factors"] = {"models.mock.temperature": [1, 3]}
-    with pytest.raises(ConfigError, match=re.escape("models.mock.temperature must be in [0, 2], got 3")):
+    with pytest.raises(ConfigError, match=re.escape("models.mock.temperature must be in [0, 2], got 3.0")):
         expand_conditions(build(smoke_dict))
 
 
