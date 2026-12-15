@@ -512,6 +512,8 @@ class _CutOff(FakeClient):
     (["length"], "stopped_at_max_tokens"),
     (["max_tokens", "max_tokens", "end_turn"], "parse_failure"),  # its last try ended as usual
     (["end_turn", "end_turn", "max_tokens"], "stopped_at_max_tokens"),
+    (["model_context_window_exceeded"], "stopped_at_context_window"),
+    (["max_tokens", "max_tokens", "model_context_window_exceeded"], "stopped_at_context_window"),  # the last try's
     (["refusal"], "parse_failure"),
     ([None], "parse_failure"),
 ])

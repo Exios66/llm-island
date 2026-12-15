@@ -772,9 +772,16 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         n, k = len(dims), sum(reasons.values())
         why = ", ".join(reason if len(reasons) == 1 else f"{reason} {count}"
                         for reason, count in sorted(reasons.items(), key=lambda rc: (-rc[1], rc[0])))  # fmt: skip
-        # A reply that stopped at max_tokens: the hint says which limit to raise.
-        hint = (f"raise structured_max_tokens of model profile {profile!r} ({AUDIT_MAX_TOKENS} for the audit when unset); "
-                "models that think count their thinking toward it") if "stopped_at_max_tokens" in reasons else None
+        # A reply that stopped at max_tokens: the hint says which limit to raise; one that stopped at
+        # the context window: that raising it will not help.
+        hints = []
+        if "stopped_at_max_tokens" in reasons:
+            hints.append(f"raise structured_max_tokens of model profile {profile!r} ({AUDIT_MAX_TOKENS} for the audit "
+                         "when unset); models that think count their thinking toward it")  # fmt: skip
+        if "stopped_at_context_window" in reasons:
+            hints.append(f"the prompt plus structured_max_tokens of model profile {profile!r} exceed its model's "
+                         "context window (raising structured_max_tokens will not help)")  # fmt: skip
+        hint = "; ".join(hints) or None
         if k == n:
             click.echo(f"warning: no dimension could be scored (all {n} INCOMPLETE: {why}); "
                        + (hint or f"check model profile {profile!r}"), err=True)  # fmt: skip

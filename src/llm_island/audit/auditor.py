@@ -297,6 +297,10 @@ def _check(entry: object, valid_refs: set[str]) -> dict:
             "citations": list(dict.fromkeys(norm))}
 
 
+# The INCOMPLETE reason of a dimension set whose reply never parsed, by how its last try was cut off.
+_STOPPED = {"max_tokens": "stopped_at_max_tokens", "context_window": "stopped_at_context_window"}
+
+
 class _LastStop:
     """`client`, keeping the stop reason of its last reply (`LLMResponse.stop_reason`)."""
 
@@ -321,8 +325,8 @@ def _score_set(client: LLMClient, dims: list[dict], excerpt: str,
     last = _LastStop(client)
     resp = complete_json(last, prompt, purpose="audit", required=("scores",),
                          max_tokens=max_tokens)  # fmt: skip
-    if resp is None:  # its last try stopped at max_tokens: that is why, likely enough to say so
-        why = "stopped_at_max_tokens" if cut_off(last.stop_reason) == "max_tokens" else "parse_failure"
+    if resp is None:  # its last try stopped at max_tokens or the context window: that is why, likely enough
+        why = _STOPPED.get(cut_off(last.stop_reason), "parse_failure")
         return {d["id"]: {"status": "INCOMPLETE", "reason": why} for d in dims}
     scores = resp["scores"] if isinstance(resp["scores"], dict) else {}
     valid = excerpt_refs(excerpt)

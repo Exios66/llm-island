@@ -3198,3 +3198,30 @@ def test_audit_note_of_replies_cut_off_at_max_tokens_says_to_raise_it(tmp_path, 
     r = CliRunner().invoke(main, ["audit", str(_mock_run(tmp_path)), "--sample-agents", "2"])
     assert r.exit_code == 0, r.output
     assert r.stderr == f"note: 7 of 19 dimensions INCOMPLETE (stopped_at_max_tokens); {_AUDIT_RAISE}\n"
+
+
+_AUDIT_WINDOW = ("the prompt plus structured_max_tokens of model profile 'instruments' exceed its model's context "
+                 "window (raising structured_max_tokens will not help)")
+
+
+def test_audit_says_when_its_replies_stopped_at_the_context_window(tmp_path, monkeypatch):
+    run_dir = _mock_run(tmp_path)
+    _cut_off_calls(monkeypatch, {"audit": ("model_context_window_exceeded", True)})
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 1, r.output
+    assert r.stderr == ("warning: no dimension could be scored (all 19 INCOMPLETE: stopped_at_context_window); "
+                        f"{_AUDIT_WINDOW}\n")
+
+
+def test_audit_note_gives_a_hint_for_each_kind_of_stop(tmp_path, monkeypatch):
+    from llm_island.audit import auditor
+
+    dims = {f"d{i}": {"status": "OK", "score": 50.0} for i in range(7)}
+    dims |= {f"p{i}": {"status": "INCOMPLETE", "reason": "stopped_at_context_window"} for i in range(5)}
+    dims |= {f"g{i}": {"status": "INCOMPLETE", "reason": "stopped_at_max_tokens"} for i in range(7)}
+    report = {"paper_composite": None, "band": None, "dimensions": dims}
+    monkeypatch.setattr(auditor, "audit_run", lambda *a, **k: report)
+    r = CliRunner().invoke(main, ["audit", str(_mock_run(tmp_path)), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert r.stderr == ("note: 12 of 19 dimensions INCOMPLETE (stopped_at_max_tokens 7, stopped_at_context_window 5); "
+                        f"{_AUDIT_RAISE}; {_AUDIT_WINDOW}\n")
