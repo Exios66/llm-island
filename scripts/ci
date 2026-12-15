@@ -48,7 +48,8 @@ Fast tier budget (spec §7 and §10.7)
 - The suite runs as n pytest processes (n = one per core, at most FAST_MAX_JOBS = 2), each
   running `python -m pytest -q --durations=15` on whole test files, balanced by the measured
   FILE_SECONDS (so module fixtures are built once; the browser smoke subset weighs
-  BROWSER_CONTENTION_S more), with the PARALLEL_FILES (the files that start worker processes of
+  BROWSER_CONTENTION_S more; a cost the table counts in each file that pays it, SHARED_SECONDS,
+  once per process), with the PARALLEL_FILES (the files that start worker processes of
   their own) spread over the processes first. In one process the suite does not fit. Each process
   gets a `--basetemp` of its own (in pytest's shared default root the two processes' exit-time
   cleanups raced), in one directory that is removed after the run when every process passed,
@@ -244,7 +245,8 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 # to 6.1 s with #71's shorter waits. Under the old table the fast split ran 1111 tests in the process holding
 # test_cli.py, and it ended 5.2-8.5 s after the other (staging, 3 runs). Like the scipy.stats import, the anthropic
 # import counts in each file that pays it, so a process holding both test_cli.py and test_llm.py is overweighted by
-# about 1.1 s, and one holding several viz files by about 0.85 s for each after the first (their town run).
+# about 1.1 s, and one holding several viz files by about 0.9 s for each after the first (their town run):
+# SHARED_SECONDS below takes those off in `_partition`, and the table stays as measured.
 FILE_SECONDS = {
     "tests/test_cli.py": 16.6, "tests/test_chaos_runner.py": 12.4, "tests/test_viz_browser.py": 11.2,
     "tests/test_chaos.py": 8.0, "tests/test_check_pr_body.py": 6.3, "tests/test_ci_script.py": 6.1,
@@ -266,6 +268,17 @@ DEFAULT_FILE_SECONDS = 0.3
 # test_viz_browser.py (Chromium, 1.2) is left to the balance by seconds: it starts no pool, and as
 # a third such file on 2 processes it would force a pair, which can then be the two pool files.
 PARALLEL_FILES = frozenset({"tests/test_chaos.py", "tests/test_chaos_runner.py"})
+# Costs paid once per pytest process that the table counts in each file that pays them (it measures each file in a
+# fresh process): seconds and the files that share them. `_partition` counts each once per process: a file joining a
+# process that already holds another file of the group weighs that much less there. Measured from the PR #71 table's
+# runs (2026-12-15, medians of 9 and 6 readings): the viz town run (tests/conftest.py's session fixture viz_town_run,
+# the setup of the first test that uses it in each viz file), 0.82-1.45 s, median 0.9; the anthropic SDK's import (the
+# first test that imports it in test_llm.py and test_cli.py), 0.97-1.36 s, median 1.1.
+SHARED_SECONDS = (
+    (0.9, frozenset({"tests/test_viz_build.py", "tests/test_viz_digest.py", "tests/test_viz_layout.py",
+                     "tests/test_viz_browser.py"})),
+    (1.1, frozenset({"tests/test_cli.py", "tests/test_llm.py"})),
+)  # fmt: skip
 # Seconds `_partition` adds to the browser smoke subset's weight (not to the table, which stays as
 # measured). With the table alone, the process holding the browser file ended 3.2-5.0 s after the
 # other in all 15 `fast --browser` runs of the H4 tree (f241f1c and the same code before its last
@@ -352,10 +365,12 @@ def _test_files() -> list[str]:
 
 def _partition(files: list[str], jobs: int, full: bool = False) -> list[list[str]]:
     """Whole files over `jobs` processes, balanced by FILE_SECONDS (longest first, each to the
-    least loaded process; ties by name). A file stays in one process, so its module and session
-    fixtures are built once. Every file lands in exactly one part; each part is sorted. With
+    process it leaves least loaded; ties by name). A file stays in one process, so its module and
+    session fixtures are built once. Every file lands in exactly one part; each part is sorted. With
     `full` (--browser-full) the browser file weighs BROWSER_FULL_SECONDS, the whole file's cost,
-    instead of the smoke subset's; otherwise its smoke seconds plus BROWSER_CONTENTION_S.
+    instead of the smoke subset's; otherwise its smoke seconds plus BROWSER_CONTENTION_S. In a
+    process that already holds a file of one of SHARED_SECONDS' groups, a file of that group weighs
+    that cost less (the process pays it once).
 
     The PARALLEL_FILES among them go first, each to the process holding the fewest of them
     (then the least loaded): each crowds the other process's core while it runs, two in one
@@ -369,10 +384,14 @@ def _partition(files: list[str], jobs: int, full: bool = False) -> list[list[str
     parts: list[list[str]] = [[] for _ in range(jobs)]
     load = [0.0] * jobs
     heavy = [0] * jobs
+
+    def weight_in(f: str, j: int) -> float:  # less what process j already pays
+        return weight(f) - sum(s for s, group in SHARED_SECONDS if f in group and group.intersection(parts[j]))
+
     for f in sorted(files, key=lambda f: (f not in PARALLEL_FILES, -weight(f), f)):
-        k = min(range(jobs), key=lambda j: (heavy[j], load[j], j) if f in PARALLEL_FILES else (load[j], j))
+        k = min(range(jobs), key=lambda j: (heavy[j], load[j], j) if f in PARALLEL_FILES else (load[j] + weight_in(f, j), j))
+        load[k] += weight_in(f, k)
         parts[k].append(f)
-        load[k] += weight(f)
         heavy[k] += f in PARALLEL_FILES
     return [sorted(p) for p in parts if p]
 

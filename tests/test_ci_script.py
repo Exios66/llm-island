@@ -407,6 +407,37 @@ def test_partition_balances_by_recorded_seconds(monkeypatch):
                                        ["tests/test_b.py", "tests/test_c.py"]]  # fmt: skip
 
 
+def test_partition_counts_a_shared_cost_once_per_process(monkeypatch):
+    """The table counts a once-per-process cost (a session fixture, a heavy import) in each file
+    that pays it, as a fresh process does; `_partition` counts it once per process, so files that
+    share it weigh less beside each other and the split evens out the real cost."""
+    seconds = {"tests/test_a.py": 10.0, "tests/test_s1.py": 6.0, "tests/test_s2.py": 5.0, "tests/test_b.py": 4.0}
+    monkeypatch.setattr(ci, "FILE_SECONDS", seconds)
+    monkeypatch.setattr(ci, "SHARED_SECONDS", ())
+    # without it: 10 | 6, then 5 to the second (11), then 4 to the first (14 | 11)
+    assert ci._partition(sorted(seconds), 2) == [["tests/test_a.py", "tests/test_b.py"],
+                                                 ["tests/test_s1.py", "tests/test_s2.py"]]  # fmt: skip
+    # sharing 3 s: s2 weighs 2 beside s1 (10 | 8), and b goes to the second too (10 | 12)
+    monkeypatch.setattr(ci, "SHARED_SECONDS", ((3.0, frozenset({"tests/test_s1.py", "tests/test_s2.py"})),))
+    assert ci._partition(sorted(seconds), 2) == [["tests/test_a.py"],
+                                                 ["tests/test_b.py", "tests/test_s1.py", "tests/test_s2.py"]]  # fmt: skip
+    assert ci.FILE_SECONDS == seconds  # the table is not changed
+
+
+def test_shared_seconds_name_files_that_pay_the_cost():
+    """Each SHARED_SECONDS group names existing test files, two or more, with a positive cost; the
+    viz group's files use the town-run session fixture, the other group's import the anthropic SDK."""
+    files = set(ci._test_files())
+    assert ci.SHARED_SECONDS
+    for cost, group in ci.SHARED_SECONDS:
+        assert cost > 0 and len(group) >= 2 and group <= files, (cost, group)
+    viz, sdk = (group for _, group in ci.SHARED_SECONDS)
+    for f in viz:
+        assert "viz_town_run" in (ci.ROOT / f).read_text(), f
+    for f in sdk:
+        assert 'importorskip("anthropic")' in (ci.ROOT / f).read_text(), f
+
+
 def test_partition_spreads_files_that_run_their_own_worker_processes(monkeypatch):
     """Balancing by seconds alone put both multi-process chaos files in one process (Task 9:
     fast --browser 60.8-65.2 s); such files go first, each to the process with the fewest of
