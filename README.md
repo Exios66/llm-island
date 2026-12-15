@@ -180,8 +180,15 @@ structure:
   # A configured `leader` who was not drawn as a member is added to the members; unknown ids in
   # `members` or `leader` are a ConfigError. A workplace's configured leader is never drawn into
   # another workplace; naming one agent as the leader of two workplaces is a ConfigError.
-  # Omit workplaces/groups to get the built-in defaults. venue: town_square, community_centre,
-  # clinic, place_of_worship, park, cafe, market. meeting_days: 0 = Monday (day 1 is a Monday).
+  # Omit workplaces/groups to get the built-in defaults; an explicit empty list (`groups: []`, in the
+  # config, a factor level or a `structure` factor value) means the built-in defaults too, not none
+  # (a config warning says so). venue: town_square, community_centre, clinic, place_of_worship, park,
+  # cafe, market. meeting_days and workdays (default [0, 1, 2, 3, 4]) are weekdays 0..6, 0 = Monday
+  # ... 6 = Sunday (day 1 is a Monday); other entries never match a day. Agents are at home at the
+  # first and last tick of each day (0 and ticks_per_day - 1), whatever their schedule, so work
+  # happens at ticks 1..4 that are neither, and meeting_tick (default 0, which is a home tick: set it)
+  # takes effect only in 1..ticks_per_day - 2 (1..6 in the default 8-tick day); members are told of
+  # the meetings either way. The built-in groups meet at ticks 3 and 6, so they need ticks_per_day >= 8.
 
 resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
@@ -260,8 +267,57 @@ Notes:
     measurement.individual.bfi2s: pre_post, but there is no shock, so there is no pre measurement: it is
     measured once, at the end of the last day (day 10)`.
 
-  Clock warnings come first, then the individual entries a group one replaces, then the `pre_post` ones
-  in config order (individual, group, probes).
+  - Structure that never takes effect, judged with the run's rules (`GameMaster._scheduled`): agents
+    are at home at the first and last tick of each day, a group meets at `meeting_tick` on its
+    `meeting_days`, and a workplace works at ticks 1..4 on its `workdays`. Each names a configured
+    entry as `structure.groups[<name>]` (`structure.workplaces[<name>]`) and a built-in default, used
+    when the list is empty, as `structure.groups (built-in default "<name>")`:
+    - `structure.workplaces` or `structure.groups` given as `[]`: `structure.groups: [] means the
+      built-in defaults, not none: the run has the groups "Community Garden Club" and "Neighbourhood
+      Association"` (for workplaces: `"Harbour Logistics", "Island Clinic" and "Island Market Co-op"`).
+      An omitted list, which asks for the defaults, does not warn.
+    - `<group>.meeting_days: entries <list> are outside 0..6 (0 is Monday, 6 is Sunday) and never match
+      a day, so the group never meets on them, though its members are told it meets on <day names>`
+      (the prompt names day `d % 7`).
+    - `<group>.meeting_tick: <t> is the first tick of the day, when agents are at home, so the group
+      never meets, though its members are told it meets on <days> at <time>; meeting_tick defaults to
+      0, and a meeting needs a tick in 1..<ticks_per_day - 2>`, with `last` (or `only`) for the other
+      home tick, or `<t> is outside the day's ticks 0..<ticks_per_day - 1>` for one the day never
+      reaches. With 2 ticks or fewer the end reads `with ticks_per_day <n> no tick can hold a meeting
+      (agents are at home at the first and last tick of each day)`; for a built-in group it reads
+      `a meeting needs a tick in 1..<n>; give structure.groups to set it`. A group without
+      `meeting_days` never meets and is not told of meetings, so it does not warn. `ticks_per_day: 4`
+      without `structure.groups` warns for both built-in groups (ticks 3 and 6).
+    - `<workplace>.workdays: entries <list> are outside 0..6 (0 is Monday, 6 is Sunday) and never match
+      a day, so members never go to work on them`.
+    - `<workplace>: with ticks_per_day <n> each tick is the first or the last of the day, when agents are
+      at home, so members never go to work (work is at ticks 1..4 of a workday)`, for `ticks_per_day`
+      1 or 2.
+  - A shock whose targets select nobody in every run: `shocks[<i>].targets: <why>, so the <type> shock
+    on day <day> targets nobody: <what>`. `<why>` is `agents is []`, `exclude lists every agent` (`...
+    every agent in agents`), or `fraction <f> of <n> agents rounds to 0` (`round(f x n)`, halves to
+    even, as the run draws: `0.5` of 1 agent is 0). `<n>` counts `agents` (or every agent) less
+    `exclude`; it reads `at most <n>` when the run decides the pool (the employed for `job_loss`, a
+    resource's or scope's members, or a `scope` selector), and only a fraction that rounds to 0 for
+    that upper bound warns, so `job_loss` with `fraction: 0.1` of 6 agents, 3 of them employed, does
+    not. A `scope` whose members are all excluded, a named agent laid off earlier, or a failed
+    betrayal depend on the structure or the run and are not warned about. `<what>` says what still
+    happens: `nobody is laid off`, `nobody is mugged`, `nobody hears the rumour`, `the resource still
+    changes, but nobody is told` (resource_scarcity), `the agent is still excluded, but no other
+    member is told`, `the leader still changes, but nobody is told`, `the resource is still taken, but
+    nobody finds out` (betrayal), `nobody is told` (custom, `, though its effects still apply` when it
+    has effects).
+  - Sociometric, when it is scheduled (in either section), with settings that leave it nobody or not
+    the most familiar others to rate: `measurement.sociometric_max_targets: <n>, so no agent has anyone
+    to rate: sociometric (<path>, <schedule>) records nothing` for `<n>` 0 or less; else
+    `measurement.sociometric_k: 0, so sociometric (<path>, <schedule>) rates no one for being familiar:
+    each agent rates only fellow members of its household, workplace and groups, at most <max>`, or for a
+    negative k `... does not rate the most familiar agents: each agent rates everyone it is familiar
+    with but the <|k|> least familiar, then fellow members ..., at most <max> in all`.
+
+  Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
+  in config order, the individual entries a group one replaces, the `pre_post` ones in config order
+  (individual, group, probes), and the sociometric one.
 - **Condition names** are `key=value` joined by commas (`logic=esa`), `key` being the last field of the
   factor's path; with no `factors` the single condition is `default`. Each condition is one directory,
   so two conditions with the same name are a `ConfigError` that shows both conditions' factor values: a
@@ -392,7 +448,8 @@ Group instruments are asked of each group the respondent belongs to (household, 
 voluntary group), and also of each group an `exclusion` shock removed them from, so the effect of
 being excluded can be measured; those records carry `former_member: true` (all others `false`).
 Sociometric targets are fellow members plus the `sociometric_k` most familiar others, capped at
-`sociometric_max_targets`.
+`sociometric_max_targets` (0 or less records nothing, and `sociometric_k: 0` leaves fellow members
+only: see Config warnings).
 
 ## Outputs
 
