@@ -5,8 +5,8 @@ $ PYTHONPATH=src python -m pytest -q
 $ ruff check .
 All checks passed!
 
-Identity and chaos were measured at 1a0b260 against staging 60634a0 (same src diff;
-later rounds change only CLI messages and the interrupt report):
+Identity and chaos were measured at 1a0b260 against staging 60634a0; the review rounds
+since change only cli.py messages and the interrupt report, which mock and chaos runs never reach:
   run-log hashes of every example config, persona cache cleared per tree: byte-identical (cmp)
   chaos fast 0..999, deep 0..499, gate 1500: byte-identical to staging (cmp)
 
