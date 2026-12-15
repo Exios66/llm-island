@@ -960,6 +960,34 @@ def test_config_warnings_no_temperature_warning_unless_an_anthropic_profile_sets
     assert config_warnings(build(smoke_dict)) == []
 
 
+V1 = ("models.{name}.base_url: {url} ends in /v1, but the Anthropic SDK adds /v1/messages itself, so requests "
+      "would go to {url}/v1/messages; give the gateway's root URL, without /v1")
+
+
+@pytest.mark.parametrize("url", ["http://gw.local/v1", "http://gw.local/anthropic/v1/", "https://gw.local/V1"])
+def test_config_warnings_an_anthropic_base_url_ending_in_v1(smoke_dict, url):
+    smoke_dict["models"]["claude"] = {"backend": "anthropic", "model": "m", "base_url": url, "temperature": 0.2}
+    assert config_warnings(build(smoke_dict)) == [NOT_SENT.format(name="claude", t=0.2),
+                                                  V1.format(name="claude", url=url.rstrip("/"))]
+
+
+@pytest.mark.parametrize("profile", [
+    {"backend": "anthropic", "model": "m", "base_url": "http://gw.local/anthropic"},
+    {"backend": "anthropic", "model": "m", "base_url": "http://gw.local/v1beta"},
+    {"backend": "openai_compatible", "base_url": "http://localhost:8000/v1", "model": "m"},
+])
+def test_config_warnings_no_base_url_warning_without_v1_or_off_anthropic(smoke_dict, profile):
+    smoke_dict["models"]["other"] = profile
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_a_v1_base_url_from_a_factor_names_its_condition(smoke_dict):
+    smoke_dict["models"]["claude"] = {"backend": "anthropic", "model": "m"}
+    smoke_dict["factors"] = {"models.claude.base_url": ["http://gw.local", "http://gw.local/v1"]}
+    warned = config_warnings(build(smoke_dict))
+    assert len(warned) == 1 and warned[0].startswith(V1.format(name="claude", url="http://gw.local/v1") + " (condition ")
+
+
 def test_config_warnings_an_anthropic_temperature_from_a_factor_names_its_conditions(smoke_dict):
     """A condition's config is rebuilt from a full dump, so what the profile gives is read from the
     config as loaded and the factor's values, as for structure lists."""
@@ -982,7 +1010,7 @@ def test_config_warnings_an_anthropic_temperature_from_a_factor_names_its_condit
     named = config_warnings(build(smoke_dict))
     assert len(named) == 1 and named[0].startswith(NOT_SENT.format(name="claude", t=0.3) + " (condition ")
     smoke_dict["factors"] = {"models.claude.backend": ["anthropic", "openai_compatible"]}
-    smoke_dict["models"]["claude"]["base_url"] = "http://localhost:1/v1"
+    smoke_dict["models"]["claude"]["base_url"] = "http://localhost:1"
     assert config_warnings(build(smoke_dict)) == [NOT_SENT.format(name="claude", t=0.9)
                                                   + " (condition 'backend=anthropic')"]
 

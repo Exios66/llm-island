@@ -1416,7 +1416,7 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
                      for path, schedule in effective if schedule == "pre_post"]
     measures += _sociometric_warnings(cfg)
     return (([clock] if clock else []), _structure_warnings(cfg, given), _shock_warnings(cfg), measures,
-            _budget_warnings(cfg), _temperature_warnings(cfg, temperatures))
+            _budget_warnings(cfg), _profile_warnings(cfg, temperatures))
 
 
 def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
@@ -1431,12 +1431,23 @@ def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
              "out for no limit")]
 
 
-def _temperature_warnings(cfg: ExperimentConfig, temperatures: set[str]) -> list[str]:
-    """An anthropic profile that sets `temperature` (one of `temperatures`), in config order:
-    `AnthropicClient` sends none, as current Anthropic SDKs and Claude models take none."""
-    return [(f"models.{name}.temperature: {p.temperature} is not sent: current Anthropic SDKs and Claude "
-             "models accept no sampling settings, so anthropic profiles use the model's default sampling")
-            for name, p in cfg.models.items() if p.backend == "anthropic" and name in temperatures]
+def _profile_warnings(cfg: ExperimentConfig, temperatures: set[str]) -> list[str]:
+    """Of each anthropic profile, in config order: a `temperature` it sets (it is one of
+    `temperatures`), which `AnthropicClient` does not send, as current Anthropic SDKs and Claude
+    models take none; then a `base_url` ending in /v1 (or /v1/), to which the SDK adds
+    /v1/messages, so every call would go to .../v1/v1/messages."""
+    out = []
+    for name, p in cfg.models.items():
+        if p.backend != "anthropic":
+            continue
+        if name in temperatures:
+            out.append(f"models.{name}.temperature: {p.temperature} is not sent: current Anthropic SDKs and Claude "
+                       "models accept no sampling settings, so anthropic profiles use the model's default sampling")
+        url = (p.base_url or "").rstrip("/")
+        if url.lower().endswith("/v1"):
+            out.append(f"models.{name}.base_url: {url} ends in /v1, but the Anthropic SDK adds /v1/messages itself, "
+                       f"so requests would go to {url}/v1/messages; give the gateway's root URL, without /v1")
+    return out
 
 
 def _given_temperatures(cfg: ExperimentConfig, condition: Condition) -> set[str]:
@@ -1495,12 +1506,12 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       group schedule only, and its individual entry gets a warning of its own; and sociometric
       settings that leave it nobody, or not the most familiar, to rate;
     - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick;
-    - an anthropic model profile that sets `temperature`, which is not sent (`_temperature_warnings`;
-      an omitted one is not the user's choice and does not warn);
+    - an anthropic model profile that sets `temperature`, which is not sent (an omitted one is not
+      the user's choice and does not warn), or whose `base_url` ends in /v1 (`_profile_warnings`);
     and, of `cfg` itself, each factor over `runtime` with more than one value (`_factor_warnings`).
     Clock warnings come first, then structure, shocks, those individual entries, the `pre_post`
-    ones in config order (individual, group, probes), sociometric, the budget, the temperatures in
-    the order of `models`, and the factors. A message
+    ones in config order (individual, group, probes), sociometric, the budget, the model profiles'
+    (in the order of `models`, each profile's temperature before its base_url), and the factors. A message
     shared by several conditions is given once; when `cfg` has factors it ends with the conditions it
     holds for, each name quoted (names hold commas), except a factor's, which is about the factor.
     """
@@ -1508,7 +1519,7 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
     found = [_run_warnings(c.config, _given_structure(cfg, c), _given_temperatures(cfg, c)) for c in conds]
     where: dict[str, list[str]] = {}
     for kind in range(6):  # the clock's first, in every condition, then structure, shocks, measurements, budget,
-        # temperatures
+        # model profiles
         for c, messages in zip(conds, found):
             for message in messages[kind]:
                 names = where.setdefault(message, [])

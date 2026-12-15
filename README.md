@@ -151,8 +151,9 @@ models:                          # named profiles
   instruments: {backend: anthropic, model: claude-haiku-5-5}
   # backend: anthropic | openai_compatible | mock | chaos (see Testing);  api_key_env optional
   # (api_key_env: VAR names the key's variable; unset or empty VAR is an error, see Quickstart)
-  # base_url: the server's URL for openai_compatible; for anthropic, optional (a gateway or proxy;
-  # unset, the SDK's ANTHROPIC_BASE_URL or else api.anthropic.com)
+  # base_url: the server's URL for openai_compatible (usually ending in /v1); for anthropic, optional:
+  # a gateway's or proxy's root URL without /v1, since the SDK adds /v1/messages itself (a URL ending
+  # in /v1 warns, see Config warnings); unset, the SDK's ANTHROPIC_BASE_URL or else api.anthropic.com
   # temperature (default 0.8): sent by openai_compatible only; anthropic sends no sampling settings,
   # which current Anthropic SDKs and Claude models refuse, and warns if you set one (Config warnings)
   # structured_max_tokens (optional): output limit for tone ratings, questionnaires and the audit;
@@ -355,6 +356,11 @@ Notes:
     current Anthropic SDKs and Claude models accept no sampling settings, so anthropic profiles use the
     model's default sampling`. A profile that leaves `temperature` out does not warn, nor does any other
     backend; a run's `config.resolved.yaml`, which writes the default `temperature: 0.8` out, does.
+  - An `anthropic` model profile whose `base_url` ends in `/v1` (or `/v1/`, any case): `models.<name>.base_url:
+    <url> ends in /v1, but the Anthropic SDK adds /v1/messages itself, so requests would go to
+    <url>/v1/messages; give the gateway's root URL, without /v1` (`<url>` without a trailing `/`).
+    Every call of such a profile would fail; an `openai_compatible` URL ending in `/v1` is right and
+    does not warn.
   - A factor over `runtime` or a part of it with more than one value, once per such factor and
     without the conditions (it is about the factor). A factor of one value sets `runtime` for every
     condition, which contrasts nothing, and does not warn. `<path>` is the factor's path (`runtime`,
@@ -379,8 +385,9 @@ Notes:
 
   Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
   in config order, the individual entries a group one replaces, the `pre_post` ones in config order
-  (individual, group, probes), the sociometric one, the budget one, the `temperature` ones in the order
-  of `models`, and the `runtime` factor ones in config order.
+  (individual, group, probes), the sociometric one, the budget one, the model profile ones in the order
+  of `models` (each profile's `temperature` before its `base_url`), and the `runtime` factor ones in
+  config order.
 - <a id="factors"></a>**Factors** (this is the factors reference; condition names, shortened values and
   `--condition` follow below): each key of `factors` is a dotted path into the config (`days`,
   `conversation.max_turns`, `population.mix[0].logic`, with `[*]` for every element of a list) or a
