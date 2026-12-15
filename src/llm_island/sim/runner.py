@@ -682,18 +682,56 @@ def approx_size(n: int) -> str:
     raise AssertionError("unreachable")
 
 
-def call_log_note(estimates: dict[str, dict[str, int]], factors: bool) -> str:
+def _per_run_calls(e: dict[str, int]) -> int:
+    """The simulation calls one run of a condition is estimated to make, from its `estimate_calls`
+    (every run of a condition makes the same estimate); 0 without runs."""
+    return (e["total"] - e["personas"]) // e["runs"] if e["runs"] else 0
+
+
+def _capped(calls: int, cap: int | None) -> int:
+    """At most `calls`, and at most `cap` (`budget.max_llm_calls`, None for no limit): the budget
+    stops a run before its call number cap + 1, so a cap of 0 or less allows none."""
+    return calls if cap is None else max(0, min(calls, cap))
+
+
+def budget_notes(estimates: dict[str, dict[str, int]], caps: dict[str, int | None], factors: bool) -> list[str]:
+    """`run --dry-run`'s note for each condition with runs whose `budget.max_llm_calls` (`caps`, by
+    condition name) is above 0 and below the simulation calls estimated per run: the budget, not
+    the estimate, bounds what a run makes. Persona calls are not budgeted. A budget of 0 or less
+    has its config warning instead (`config._budget_warnings`). `factors`: name the conditions."""
+    notes = []
+    for name, e in estimates.items():
+        cap, per_run = caps.get(name), _per_run_calls(e)
+        if name == "experiment" or cap is None or not 0 < cap < per_run:
+            continue
+        notes.append(f"note: budget.max_llm_calls {cap} stops each run" + (f" of {name}" if factors else "")
+                     + f" after at most {cap} simulation calls, fewer than the {per_run} estimated per run; "
+                     f"at most {cap * e['runs']} in total for {e['runs']} run(s), plus persona calls")
+    return notes
+
+
+def call_log_note(estimates: dict[str, dict[str, int]], factors: bool,
+                  caps: dict[str, int | None] | None = None) -> str:
     """The approximate size of llm_calls.jsonl per run of each condition with runs, and in
     total, from `run --dry-run`'s `estimates` (`estimate_calls` per condition, plus key
-    "experiment"); persona calls are logged elsewhere. `factors`: name the conditions."""
-    def size(e: dict[str, int], runs: int = 1) -> str:
-        return approx_size((e["total"] - e["personas"]) * CALL_LOG_BYTES_PER_CALL // runs)
+    "experiment"); persona calls are logged elsewhere. `caps`: each condition's
+    `budget.max_llm_calls`, which, when below the estimate, bounds the calls a run logs
+    (`_capped`). `factors`: name the conditions."""
+    caps = caps or {}
+    capped = {name: _capped(_per_run_calls(e), caps.get(name))
+              for name, e in estimates.items() if name != "experiment"}
 
-    per_run = [f"{size(e, e['runs'])} per run" + (f" for {name}" if factors else "")
+    def size(calls: int) -> str:
+        return approx_size(calls * CALL_LOG_BYTES_PER_CALL)
+
+    per_run = [f"{size(capped[name])} per run" + (f" for {name}" if factors else "")
                for name, e in estimates.items() if name != "experiment" and e["runs"]]
     lead = f"{', '.join(per_run)}; " if per_run else ""
     total = estimates["experiment"]
-    return (f"note: llm_calls.jsonl will take roughly {lead}{size(total)} in total for {total['runs']} run(s) "
+    # The experiment's calls, less what each condition's budget cuts from its runs.
+    calls = total["total"] - total["personas"] - sum(
+        (_per_run_calls(e) - capped[name]) * e["runs"] for name, e in estimates.items() if name != "experiment")
+    return (f"note: llm_calls.jsonl will take roughly {lead}{size(calls)} in total for {total['runs']} run(s) "
             f"({CALL_LOG_BYTES_PER_CALL / 1000:g} KB per estimated call; mock runs of 4 to 240 agents wrote 0.56 "
             "to 1.8 times that, more in larger towns, and real models' longer replies make it bigger)")
 
