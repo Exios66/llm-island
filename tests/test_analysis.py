@@ -1737,3 +1737,17 @@ def test_each_runs_config_is_read_and_validated_once_per_analyze(smoke_dict, tmp
     assert experiment_warnings(df) == [
         "warning: condition default: no run for seed(s) [4] named in its runs' saved configs (seeds [1, 2, 3, 4])"]
     assert len(reads) == len(validations) == 3
+
+
+def test_run_data_derives_its_ratings_from_tone_and_the_unrated_turns(tmp_path):
+    from llm_island.analysis.load import UnratedTurns
+
+    tone = _tone([{"speaker_id": "a", "listeners": ["b"], "turn": t, "label": "warm", "valence": 1} for t in range(3)])
+    common = {"run_dir": tmp_path, "events": pd.DataFrame(), "measures": pd.DataFrame(), "attitudes": pd.DataFrame(),
+              "tone": tone, "resources": pd.DataFrame(), "assignment": {}, "graphs": {}, "structure_groups": {},
+              "shock_events": [], "shock_targets": set(), "excluded_agents": set()}
+    plain = RunData(**common)
+    assert plain.rated_tone["turn"].tolist() == [0, 1, 2] and plain.unrated_utterances == 0
+    run = RunData(**common, unrated_turns=UnratedTurns(turns=frozenset({("c0", 1)})))
+    assert run.rated_tone["turn"].tolist() == [0, 2] and run.rated_tone.index.tolist() == [0, 1]
+    assert run.unrated_utterances == 1 and len(run.tone) == 3

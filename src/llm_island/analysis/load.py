@@ -88,10 +88,23 @@ class RunData:
     # Agents logged as controls by any shock (eligible but not targeted), minus the shocked
     # cohort and minus every agent any shock targeted; everyone when the run had no shock.
     control_cohort: set[str] = field(default_factory=set)
-    # `tone` without the rows of unrated turns (`unrated_tone_turns`), index renumbered: the
-    # ratings. `tone` keeps every row (who spoke to whom); `unrated_utterances` counts the rest.
-    rated_tone: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=TONE_COLUMNS))
-    unrated_utterances: int = 0
+    # The turns whose tone row is the sim's neutral fallback (`unrated_tone_turns`). `tone` keeps
+    # every row (who spoke to whom); `rated_tone`, derived from both, is `tone` without those
+    # rows, index renumbered: the ratings; `unrated_utterances` counts the rows left out.
+    unrated_turns: UnratedTurns = field(default_factory=UnratedTurns)
+    rated_tone: pd.DataFrame = field(init=False)
+    unrated_utterances: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        tone = self.tone
+        if tone.empty or "conversation_id" not in tone or "turn" not in tone:
+            is_unrated = [False] * len(tone)
+        else:
+            is_unrated = [(cid, turn) in self.unrated_turns
+                          for cid, turn in zip(tone["conversation_id"], tone["turn"], strict=True)]
+        self.unrated_utterances = sum(is_unrated)
+        self.rated_tone = (tone[[not u for u in is_unrated]].reset_index(drop=True) if self.unrated_utterances
+                           else tone)
 
 
 def _reject_constant(token: str) -> object:
@@ -282,16 +295,12 @@ def load_run(run_dir: str | Path) -> RunData:
 
     attitudes = _frame(attitude_rows, ATTITUDE_COLUMNS)[ATTITUDE_COLUMNS]
     attitudes["value"] = pd.to_numeric(attitudes["value"])
-    tone = _frame(read_jsonl(run_dir / "tone.jsonl"), TONE_COLUMNS)
-    unrated = unrated_tone_turns(events_rows)
-    is_unrated = [(cid, turn) in unrated for cid, turn in zip(tone["conversation_id"], tone["turn"], strict=True)]
-    rated_tone = tone[[not u for u in is_unrated]].reset_index(drop=True) if any(is_unrated) else tone
     return RunData(
         run_dir=run_dir,
         events=_frame(events_rows, ["type", "day", "tick"]),
         measures=measures_to_long(measure_rows),
         attitudes=attitudes,
-        tone=tone,
+        tone=_frame(read_jsonl(run_dir / "tone.jsonl"), TONE_COLUMNS),
         resources=_frame(read_jsonl(run_dir / "resources.jsonl"), ["type"]),
         assignment=assignment,
         graphs=graphs,
@@ -304,6 +313,5 @@ def load_run(run_dir: str | Path) -> RunData:
         # A focal shock's told targets are not in the shocked cohort, but they were exposed, so a
         # later shock that logs them as controls must not make them controls.
         control_cohort=(controls - cohort - shock_targets) if shock_events else set(assignment),
-        rated_tone=rated_tone,
-        unrated_utterances=sum(is_unrated),
+        unrated_turns=unrated_tone_turns(events_rows),
     )
