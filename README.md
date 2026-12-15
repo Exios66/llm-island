@@ -129,7 +129,8 @@ empty factor value list, two factors that set the same path (`logic` and `popula
 `[*]` factor over an empty list, a factor over `name`, `seeds` or `factors` (see [Factors](#factors)),
 factors that give two conditions one name (see Condition names), a seed
 given twice or outside `0..2**64-1` (also `persona_seed`), a resource name or attitude-probe `id` given
-twice, or a `name` that is not a portable directory name; the message names the field. (The free-form
+twice, a rumour id given twice (see `rumours` below), or a `name` that is not a portable directory name;
+the message names the field. (The free-form
 entries of `population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before
 any LLM call, every shock is also dry-applied (in firing order) to the run's structure, built from
 `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys, malformed
@@ -238,7 +239,12 @@ budget: {max_llm_calls: 20000}   # optional; per run (each run counts its own si
 runtime:                         # optional
   concurrency: 1                 # > 1 runs independent LLM calls of a step on that many threads (not with a budget)
   retry: {attempts: 8, base_s: 2.0, cap_s: 60.0, retry_after_max_s: 300.0}   # provider retries and Retry-After
-rumours: []                      # optional initial rumours [{id, claim, about}]; the rumour shock registers its own
+rumours: []                      # optional [{id, claim, about}]: nobody is told these; the tone rater may recognise
+                                 # them in what agents say (a config warning says so). Use a rumour shock to spread one
+  # A run keys rumours by id: an id given twice, among `rumours`, among rumour shocks or across the two, is a
+  # ConfigError (`shocks[<i>].params.id: rumour id '<id>' given more than once (also rumours[<j>])`). A rumour
+  # shock without `id` gets rum<n>, n counting the rumours registered before it (`rumours` first, then the
+  # rumour shocks in firing order): rum00, rum01, ...; one that repeats another id is refused too, naming that shock.
 
 factors:                         # full-factorial sweep: one condition per combination
   logic: [minimal, rational, esa]          # shorthand for population.mix[*].logic
@@ -343,6 +349,11 @@ Notes:
     member is told`, `the leader still changes, but nobody is told`, `the resource is still taken, but
     nobody finds out` (betrayal), `nobody is told` (custom, `, though its effects still apply` when it
     has effects).
+  - Top-level `rumours` that are not empty: `rumours: nobody is told these; the tone rater may recognise
+    them in what agents say. Use a rumour shock to spread one`. The run only lists them in the tone
+    rater's prompt, which tags an utterance that repeats one; no agent hears of them, so one can only
+    come up if an agent happens to say it, and its reach (`rumour_reach.csv`) counts only the speakers and
+    listeners of utterances the tone rater tags with it.
   - Sociometric (any instrument whose level is dyadic, which the run asks about its sociometric
     targets; today only `sociometric`), when it is scheduled (in either section), with settings that
     leave it nobody or not the most familiar others to rate: `measurement.sociometric_max_targets:
@@ -394,7 +405,7 @@ Notes:
     hold the same results.
 
   Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
-  in config order, the individual entries a group one replaces, the `pre_post` ones in config order
+  in config order, the top-level rumours one, the individual entries a group one replaces, the `pre_post` ones in config order
   (individual, group, probes), the sociometric one, the budget one, the model profile ones in the order
   of `models` (each profile's in the order above), and the `runtime` factor ones in
   config order.
@@ -524,7 +535,7 @@ anything else is a ConfigError. So is a NaN or infinite number anywhere in a con
 | `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice ("you no longer work there"); removed from their workplace; `employed=false`; anyone at the workplace goes home at that tick (paper manipulation). An agent named in `targets.agents` who has no job at that tick is skipped and listed in `details.not_employed` (whether they still have one can depend on the run seed) |
 | `mugging` | `item` (default `phone`), `place` | Targeted agents | Item removed from their possessions; acute personal event (paper manipulation) |
 | `resource_scarcity` | `resource` (required), `quantity`, `regen_per_day` | Targets among the resource's eligible members | Stock and/or regrowth cut; scarcity becomes public knowledge |
-| `rumour` | `claim` (required), `about` (agent id), `id` | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
+| `rumour` | `claim` (required), `about` (agent id), `id` (unique among rumours; default rum<n>, see `rumours`) | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
 | `exclusion` | `agent`, `scope: {kind, id}` (required; a group or workplace the agent belongs or belonged to), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | If the agent is still a member, they are removed and remembered as excluded (a former member, asked the group instruments with `former_member: true`). If they had already left (for example through a custom `remove_member`), the structure does not change and they are not recorded as excluded by this shock, though it is still announced. The situation is announced, not the reaction. Households and agents who never belonged are a ConfigError |
 | `leader_change` | `agent`, `scope: {kind, id}` (required; not households) | Members of the scope (filtered by `targets`) | Agent added to the scope if absent, installed as leader; members are told. A workplace leader moves from any other workplace (membership is exclusive) and is employed again if laid off. `details.left` lists each workplace left as `{id, leader}`, with its leader afterwards (`null` if nobody is left); if the agent led it, the first remaining member takes over and is told |
 | `betrayal` | `agent`, `resource`, `amount` (required) | Targets among the resource's other members (use `targets.agents` for chosen observers) | The agent secretly takes from the resource (forced, secret); observers learn of it |

@@ -1433,6 +1433,11 @@ NOBODY_TARGETED = {
     "betrayal": "the resource is still taken, but nobody finds out",
     "custom": "nobody is told",
 }
+# Top-level `rumours` are only registered with the tone rater, which lists them in its prompt and
+# keeps the ids of those it says an utterance repeats (`sim.tone`); a rumour shock also tells its
+# targets (`sim.shocks._rumour`).
+UNTOLD_RUMOURS = ("rumours: nobody is told these; the tone rater may recognise them in what agents say. Use a "
+                  "rumour shock to spread one")
 # Shocks that draw their targets from every agent (`select_targets` with no pool); the others
 # draw from a pool the run decides (the employed, a scope's or a resource's members).
 EVERYONE_POOL = ("mugging", "rumour", "custom")
@@ -1526,7 +1531,7 @@ def _sociometric_warnings(cfg: ExperimentConfig) -> list[str]:
 def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
                   temperatures: set[str] = frozenset()) -> tuple[list[str], ...]:  # fmt: skip
     """`config_warnings` of one condition's config, without the condition: those about its
-    clock, its structure, its shocks, its measurements, its budget and its model profiles. `given`
+    clock, its structure, its shocks and rumours, its measurements, its budget and its model profiles. `given`
     names the structure lists the condition gives explicitly (`_given_structure`), `temperatures`
     the profiles whose temperature it gives explicitly (`_given_fields`)."""
     clock = _clock_warning(cfg)
@@ -1551,7 +1556,8 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
                      f"the end of the last day (day {cfg.days})"
                      for path, schedule in effective if schedule == "pre_post"]
     measures += _sociometric_warnings(cfg)
-    return (([clock] if clock else []), _structure_warnings(cfg, given), _shock_warnings(cfg), measures,
+    shocks = _shock_warnings(cfg) + ([UNTOLD_RUMOURS] if cfg.rumours else [])
+    return (([clock] if clock else []), _structure_warnings(cfg, given), shocks, measures,
             _budget_warnings(cfg), _profile_warnings(cfg, temperatures))
 
 
@@ -1640,7 +1646,8 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       no work tick; meeting days outside 0..6; a `meeting_tick` that is the first or last tick
       of the day (home) or outside the day, and a left-out one in a day of at most 2 ticks,
       which has no tick before home (`_structure_warnings`);
-    - a shock whose targets select nobody in every run (`_nobody_why`);
+    - a shock whose targets select nobody in every run (`_nobody_why`), and top-level `rumours`,
+      which nobody is told;
     - each `pre_post` instrument or attitude probe without a pre measurement, because the first
       shock (`first_shock_day`, as the run uses it) is on day 1 or there is none, judged on the
       schedule the run uses: an instrument in both `individual` and `group` is measured on the
@@ -1651,7 +1658,7 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       the user's choice and does not warn), or whose `base_url` ends in /v1; an openai_compatible one
       without `base_url`; and `chaos` settings on a profile of another backend (`_profile_warnings`);
     and, of `cfg` itself, each factor over `runtime` with more than one value (`_factor_warnings`).
-    Clock warnings come first, then structure, shocks, those individual entries, the `pre_post`
+    Clock warnings come first, then structure, shocks, top-level rumours, those individual entries, the `pre_post`
     ones in config order (individual, group, probes), sociometric, the budget, the model profiles'
     (in the order of `models`, each profile's in the order above), and the factors. A message
     shared by several conditions is given once; when `cfg` has factors it ends with the conditions it

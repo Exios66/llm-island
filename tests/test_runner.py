@@ -694,6 +694,56 @@ def test_validate_checks_config_rumours(smoke_dict, rumours, field):
         validate_run_config(cfg_of(smoke_dict))
 
 
+def _rumour_shock(day: int, rid: str | None = None) -> dict:
+    params = {"claim": "the well is dry"} | ({"id": rid} if rid is not None else {})
+    return {"type": "rumour", "day": day, "params": params}
+
+
+AUTO = "has no params.id and gets {rid!r} automatically"
+
+
+@pytest.mark.parametrize("rumours, shocks, match", [
+    # Among the top-level rumours.
+    ([{"id": "r1", "claim": "a"}, {"id": "r1", "claim": "b"}], [],
+     "rumours[1].id: rumour id 'r1' given more than once (also rumours[0])"),
+    # Among rumour shocks, named in the order they fire (shocks[1] fires on day 1, before shocks[0]).
+    ([], [_rumour_shock(2, "r1"), _rumour_shock(1, "r1")],
+     "shocks[0].params.id: rumour id 'r1' given more than once (also shocks[1].params.id)"),
+    # Across the two: top-level rumours are registered first.
+    ([{"id": "r1", "claim": "a"}], [_rumour_shock(1, "r1")],
+     "shocks[0].params.id: rumour id 'r1' given more than once (also rumours[0])"),
+    # An id-less rumour shock gets rum<n>, n the rumours before it (`sim.shocks._rumour`).
+    ([{"id": "x", "claim": "a"}, {"id": "rum02", "claim": "b"}], [_rumour_shock(1)],
+     "shocks[0]: rumour id 'rum02' given more than once (also rumours[1])"),
+    ([{"id": "rum01", "claim": "a"}], [_rumour_shock(1)],
+     "shocks[0]: rumour id 'rum01' given more than once (also rumours[0]); shocks[0] " + AUTO.format(rid="rum01")
+     + " (rum<n>, n counting the rumours before it): give it an id of its own"),
+    ([], [_rumour_shock(2, "rum00"), _rumour_shock(1)],
+     "shocks[0].params.id: rumour id 'rum00' given more than once (also shocks[1], which "
+     + AUTO.format(rid="rum00") + ")"),
+])
+def test_validate_refuses_a_repeated_rumour_id(smoke_dict, rumours, shocks, match):
+    # A run keys rumours by id (reach, tone ratings), so two rumours with one id would merge.
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["rumours"] = rumours
+    smoke_dict["shocks"] += shocks
+    smoke_dict["shocks"][0]["day"] = 2  # the fixture's scarcity shock, which registers no rumour
+    shift = len(smoke_dict["shocks"]) - len(shocks)
+    match = re.sub(r"shocks\[(\d+)\]", lambda m: f"shocks[{int(m.group(1)) + shift}]", match)
+    with pytest.raises(ConfigError, match=re.escape(match)):
+        validate_run_config(cfg_of(smoke_dict))
+
+
+def test_validate_accepts_distinct_rumour_ids(smoke_dict):
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["rumours"] = [{"id": "r1", "claim": "a"}, {"id": "R1", "claim": "b"}]
+    # Ids are case-sensitive; the id-less shocks get rum03 and rum04, which no other rumour has.
+    smoke_dict["shocks"] += [_rumour_shock(1, "r2"), _rumour_shock(1), _rumour_shock(2), _rumour_shock(2, "rum01")]
+    validate_run_config(cfg_of(smoke_dict))
+
+
 def test_validate_checks_resource_scope_and_explicit_members(smoke_dict):
     from llm_island.sim.runner import validate_run_config
 

@@ -1613,15 +1613,40 @@ def test_config_warnings_planted_agent_ids_count_for_exclude(smoke_dict):
         NOBODY.format(why="exclude lists every agent", type="mugging", what="nobody is mugged")]
 
 
+UNTOLD = ("rumours: nobody is told these; the tone rater may recognise them in what agents say. Use a rumour "
+          "shock to spread one")
+
+
+def test_config_warnings_top_level_rumours_are_told_to_nobody(smoke_dict):
+    # The run only registers them with the tone rater (`GameMaster`); a rumour shock also tells its targets.
+    smoke_dict["rumours"] = [{"id": "r1", "claim": "the well is dry"}, {"id": "r2", "claim": "the mayor lies"}]
+    assert config_warnings(build(smoke_dict)) == [UNTOLD]
+
+
+@pytest.mark.parametrize("rumours", [None, []])
+def test_config_warnings_no_rumours_warning_without_top_level_rumours(smoke_dict, rumours):
+    if rumours is not None:
+        smoke_dict["rumours"] = rumours
+    smoke_dict["shocks"].append({"type": "rumour", "day": 2, "params": {"claim": "x", "id": "r1"}})
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_top_level_rumours_from_a_factor_name_their_condition(smoke_dict):
+    smoke_dict["factors"] = {"rumours": [[], [{"id": "r1", "claim": "x"}]]}
+    conds = expand_conditions(build(smoke_dict))
+    assert config_warnings(build(smoke_dict)) == [UNTOLD + f" (condition {conds[1].name!r})"]
+
+
 def test_config_warnings_order_clock_structure_shocks_measurements(smoke_dict):
     smoke_dict.update(ticks_per_day=12, tick_minutes=180)
     smoke_dict["shocks"][0]["day"] = 1
     smoke_dict["measurement"]["sociometric_max_targets"] = 0
     smoke_dict["structure"]["groups"] = []
     _mugging(smoke_dict, {"agents": []})
+    smoke_dict["rumours"] = [{"id": "r1", "claim": "x"}]
     warnings = config_warnings(build(smoke_dict))
     assert [w.split(" ", 1)[0] for w in warnings] == [
-        "ticks_per_day", "structure.groups:", "shocks[1].targets:",
+        "ticks_per_day", "structure.groups:", "shocks[1].targets:", "rumours:",
         "measurement.attitude_probes[trust].schedule:", "measurement.sociometric_max_targets:"]
 
 
