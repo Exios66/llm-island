@@ -277,11 +277,26 @@ def test_gave_up_calls_counts_final_attempts():
     assert inv.gave_up_calls(calls) == {("intent", "a00"): 1, ("intent", "a01"): 1}
 
 
+@pytest.fixture(scope="module")
+def parse_context(tmp_path_factory):
+    """The robustness-only context of a fast seed, built once per seed for this module (intent and
+    narration share seed 13). Read-only: tests only look."""
+    built: dict[int, RunContext] = {}
+
+    def get(seed: int) -> RunContext:
+        if seed not in built:
+            built[seed] = build_context(generate(seed, "fast"), tmp_path_factory.mktemp(f"parse_{seed}"),
+                                        only={"robustness"})  # fmt: skip
+        return built[seed]
+
+    return get
+
+
 @pytest.mark.parametrize("purpose", sorted(PARSE_SEEDS))
-def test_parse_check_is_not_vacuous_for_any_purpose(purpose, tmp_path):
+def test_parse_check_is_not_vacuous_for_any_purpose(purpose, parse_context):
     """Guards drift between `PARSE_CHECKED`/`_retry_suffix` and the product's re-ask prompts."""
     assert set(PARSE_SEEDS) == set(inv.PARSE_CHECKED)
-    ctx = build_context(generate(PARSE_SEEDS[purpose], "fast"), tmp_path, only={"robustness"})
+    ctx = parse_context(PARSE_SEEDS[purpose])
     # robustness compares gave-up calls with parse_failure events only in a completed run
     assert json.loads(_lines(ctx.run_dir / "events.jsonl")[-1])["reason"] == "completed"
     gave_up = inv.gave_up_calls(inv.call_records(ctx.run_dir))

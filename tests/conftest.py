@@ -6,6 +6,18 @@ import pytest
 import yaml
 
 FIXTURES = Path(__file__).parent / "fixtures"
+MAX_NODE_ID = 200  # characters
+
+
+@pytest.hookimpl(tryfirst=True)  # before -m and -k deselect anything
+def pytest_collection_modifyitems(items):
+    """Fail collection if a node id is too long to read in a report: a parametrize whose values print
+    long (a 3000-deep YAML list, a whole warning) needs short `ids=`. Every collected test is checked,
+    before deselection and whatever its skip marks, so every run checks every file it collects."""
+    long = [item.nodeid for item in items if len(item.nodeid) > MAX_NODE_ID]
+    if long:
+        raise pytest.UsageError(f"node ids over {MAX_NODE_ID} characters; give their parametrize short ids=:\n"
+                                + "\n".join(f"  {n[:150]}... ({len(n)} characters)" for n in long))
 
 
 @pytest.fixture

@@ -589,14 +589,14 @@ def test_a_scenario_past_the_time_limit_is_stopped_and_a_harness_error(tmp_path,
     """Seed 0 hangs: its worker is stopped after the limit, and seed 1, lost with the pool
     while it ran, runs again and keeps its real result; the batch completes promptly."""
     monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.hangs_on_seed_0)
-    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=1.0)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=0.5)
     assert report.seeds == [0, 1]
     assert [r.scenario_id for r in report.results] == ["seed-0", "stub-1"]
     assert report.harness_errors == [
-        "seed 0: did not finish within the per-scenario limit of 1 s; its worker process was stopped"]
+        "seed 0: did not finish within the per-scenario limit of 0.5 s; its worker process was stopped"]
     assert not (tmp_path / "seed-1-was-not-stopped").exists()  # stopped with the pool, not waited for
     err = capfd.readouterr().err
-    assert "seed 0 ran past its limit of 1 s" in err and "hangs_on_seed_0" in err  # where it hung
+    assert "seed 0 ran past its limit of 0.5 s" in err and "hangs_on_seed_0" in err  # where it hung
 
 
 def test_scenario_timeout_must_be_positive(tmp_path):
@@ -634,11 +634,11 @@ def test_a_frozen_worker_is_killed_after_the_limit_and_its_grace(tmp_path, monke
     once a scenario is `scenario_timeout` plus a grace period overdue. Run alone, seed 0 freezes
     again, so it is a harness error; seed 1 does not, so it keeps its result."""
     monkeypatch.setattr(chaos_runner, "run_one", chaos_pool_tasks.seed_0_freezes_and_seed_1_once)
-    monkeypatch.setattr(chaos_runner, "BACKSTOP_GRACE_S", 0.5)
-    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=0.5)
+    monkeypatch.setattr(chaos_runner, "BACKSTOP_GRACE_S", 0.3)
+    report = run_batch("fast", n=2, budget_minutes=None, seed=0, workers=2, out=tmp_path, scenario_timeout=0.3)
     assert [r.scenario_id for r in report.results] == ["seed-0", "stub-1"]
     assert report.harness_errors == [
-        ("seed 0: did not finish within the per-scenario limit of 0.5 s, and its worker process stopped "
+        ("seed 0: did not finish within the per-scenario limit of 0.3 s, and its worker process stopped "
          "responding, also when it ran alone; the batch killed it")]  # fmt: skip
     assert _runs(tmp_path, 0) == 2 and _runs(tmp_path, 1) == 2
 

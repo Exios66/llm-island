@@ -6,6 +6,7 @@ import ast
 import importlib.machinery
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -183,7 +184,7 @@ def test_processes_past_the_budget_are_stopped_with_their_output_kept(monkeypatc
 
 @pytest.mark.skipif(os.name != "posix", reason="SIGINT and process groups are POSIX")
 def test_a_process_that_ignores_sigint_is_killed_after_the_grace_period(monkeypatch, tmp_path):
-    res, clock = _run_staged(monkeypatch, tmp_path, [_IGNORES_SIGINT, _QUICK_READY], finishing=[1], grace_s=0.5)
+    res, clock = _run_staged(monkeypatch, tmp_path, [_IGNORES_SIGINT, _QUICK_READY], finishing=[1], grace_s=0.2)
     assert res["stopped"] == [1]
     assert res["codes"][0] < 0 and res["codes"][1] == 0  # killed by a signal; the quick one untouched
     assert res["outputs"][0] == "collected\n"
@@ -195,7 +196,7 @@ def test_exiting_ignoring_and_finished_processes_are_told_apart_in_one_run(monke
     """One child exits on SIGINT inside the grace period while another ignores it and is killed
     at its end, and a third has finished before the budget."""
     res, _ = _run_staged(monkeypatch, tmp_path, [_HANGS, _IGNORES_SIGINT, _QUICK_READY],
-                         finishing=[2], exiting=[0], grace_s=0.5)  # fmt: skip
+                         finishing=[2], exiting=[0], grace_s=0.2)  # fmt: skip
     assert res["stopped"] == [1, 2]
     assert res["codes"][0] == 2 and res["codes"][1] < 0 and res["codes"][2] == 0
     assert "tests/test_a.py::test_hangs" in res["outputs"][0]
@@ -405,6 +406,69 @@ def test_partition_balances_by_recorded_seconds(monkeypatch):
     monkeypatch.setattr(ci, "FILE_SECONDS", {"tests/test_a.py": 10.0, "tests/test_b.py": 6.0, "tests/test_c.py": 5.0})
     assert ci._partition(files, 2) == [["tests/test_a.py", "tests/test_d.py"],
                                        ["tests/test_b.py", "tests/test_c.py"]]  # fmt: skip
+
+
+def test_partition_counts_a_shared_cost_once_per_process(monkeypatch):
+    """The table counts a once-per-process cost (a session fixture, a heavy import) in each file
+    that pays it, as a fresh process does; `_partition` counts it once per process, so files that
+    share it weigh less beside each other and the split evens out the real cost."""
+    seconds = {"tests/test_a.py": 10.0, "tests/test_s1.py": 6.0, "tests/test_s2.py": 5.0, "tests/test_b.py": 4.0}
+    monkeypatch.setattr(ci, "FILE_SECONDS", seconds)
+    monkeypatch.setattr(ci, "SHARED_SECONDS", ())
+    # without it: 10 | 6, then 5 to the second (11), then 4 to the first (14 | 11)
+    assert ci._partition(sorted(seconds), 2) == [["tests/test_a.py", "tests/test_b.py"],
+                                                 ["tests/test_s1.py", "tests/test_s2.py"]]  # fmt: skip
+    # sharing 3 s: s2 weighs 2 beside s1 (10 | 8), and b goes to the second too (10 | 12)
+    shared = ((3.0, frozenset({"tests/test_s1.py", "tests/test_s2.py"})),)
+    monkeypatch.setattr(ci, "SHARED_SECONDS", shared)
+    assert ci._partition(sorted(seconds), 2) == [
+        ["tests/test_a.py"], ["tests/test_b.py", "tests/test_s1.py", "tests/test_s2.py"]]  # fmt: skip
+    assert ci.FILE_SECONDS == seconds  # the table is not changed
+    # The choice of process counts the discount, not only the load it adds: s1 11 | a 10, then s2
+    # weighs 2 beside s1 (13) against 5 beside a (15), so it joins s1. Choosing by load alone would
+    # put it beside a (11 | 15).
+    three = {"tests/test_a.py": 10.0, "tests/test_s1.py": 11.0, "tests/test_s2.py": 5.0}
+    monkeypatch.setattr(ci, "FILE_SECONDS", three)
+    assert ci._partition(sorted(three), 2) == [["tests/test_s1.py", "tests/test_s2.py"], ["tests/test_a.py"]]
+
+
+def _paying(pattern: re.Pattern) -> set[str]:
+    """The test files whose source matches `pattern`, this file left out (it names them)."""
+    return {f for f in ci._test_files()
+            if f != "tests/test_ci_script.py" and pattern.search((ci.ROOT / f).read_text())}
+
+
+# How a file is found to pay each shared cost: a search of its source (no collection, which would start
+# a pytest). The town run: the session fixture's name, `viz_town_run`, which a test can only reach by
+# naming it. The anthropic SDK: a real import of the package, as `import anthropic`, `from anthropic ...`
+# or `importorskip("anthropic")` (the real-SDK fixture in test_llm.py, the closed-port tests in
+# test_cli.py). conftest.fake_anthropic puts a fake module in its place and costs nothing, so a file using
+# only it does not pay. Not found: an import only through a variable (`importorskip(sdk)` with "anthropic"
+# as a parameter); test_cli.py and test_llm.py have those beside a direct one.
+_TOWN_RUN = re.compile(r"\bviz_town_run\b")
+_ANTHROPIC = re.compile(r"^\s*(import anthropic|from anthropic)\b"
+                        r"|importorskip\(\s*[\"']anthropic[\"']\s*\)", re.MULTILINE)
+
+
+def test_shared_seconds_name_exactly_the_files_that_pay_the_cost():
+    """Each SHARED_SECONDS group has a positive cost and names exactly the test files that pay it,
+    both ways: a listed file that stopped paying it fails, and so does a new file that pays it
+    unlisted (the split would overweight its process by the cost)."""
+    assert len(ci.SHARED_SECONDS) == 2 and all(cost > 0 for cost, _ in ci.SHARED_SECONDS)
+    (_, viz), (_, sdk) = ci.SHARED_SECONDS
+    assert viz == _paying(_TOWN_RUN) and len(viz) >= 2
+    assert sdk == _paying(_ANTHROPIC) and len(sdk) >= 2
+
+
+def test_shared_cost_search_finds_each_way_of_paying():
+    """The source search behind the test above, on stand-in sources."""
+    town, sdk = _TOWN_RUN, _ANTHROPIC
+    assert town.search("def test_x(viz_town_run, tmp_path):") and not town.search("viz_town_runs = 1")
+    for text in ("import anthropic\n", "    from anthropic import Anthropic\n", 'pytest.importorskip("anthropic")',
+                 "anthropic = pytest.importorskip('anthropic')"):
+        assert sdk.search(text), text
+    for text in ("def test(fake_anthropic):", 'backend: "anthropic"', "import anthropic_tools\n", "# anthropic\n"):
+        assert not sdk.search(text), text
 
 
 def test_partition_spreads_files_that_run_their_own_worker_processes(monkeypatch):
@@ -850,10 +914,10 @@ def test_fast_counts_the_tmp_cleanup_in_its_budget(monkeypatch, capsys, two_core
 
     def slow_rmtree(path, **kw):
         events.append("rmtree")
-        time.sleep(0.6)
+        time.sleep(0.2)
         real_rmtree(path, **kw)
 
-    monkeypatch.setattr(ci, "FAST_BUDGET_S", 0.5)
+    monkeypatch.setattr(ci, "FAST_BUDGET_S", 0.1)
     monkeypatch.setattr(ci, "run_processes", run_processes)
     monkeypatch.setattr(ci.shutil, "rmtree", slow_rmtree)
     monkeypatch.setattr(ci, "_changed_files", lambda base: ["docs/x.md"])
@@ -861,8 +925,8 @@ def test_fast_counts_the_tmp_cleanup_in_its_budget(monkeypatch, capsys, two_core
     out = capsys.readouterr().out
     assert events == ["run", "rmtree"] and not _tmp_roots(seen).exists()
     wall = float(out.split("===== fast tier: ")[1].split(" s wall-clock")[0])
-    assert wall >= 0.6  # the processes (stubbed) took no time: the cleanup is what is counted
-    assert f"FAIL: the fast tier took {wall:.1f} s, over its budget of 0.5 s." in out
+    assert wall >= 0.2  # the processes (stubbed) took no time: the cleanup is what is counted
+    assert f"FAIL: the fast tier took {wall:.1f} s, over its budget of 0.1 s." in out
 
 
 @pytest.mark.parametrize("codes, stopped", [([0, 1], []), ([2, 0], [1])])
@@ -1031,3 +1095,61 @@ def test_deep_requires_browser(monkeypatch, tmp_path, caller):
     (result,) = browser_runs
     assert "1 failed" in result.stdout and "skipped" not in result.stdout, result.stdout + result.stderr
     assert "test_browser_available_when_required" in result.stdout
+
+
+def test_a_node_id_over_200_characters_fails_collection():
+    """tests/conftest.py fails collection if a node id is over MAX_NODE_ID characters, naming it."""
+    import conftest
+
+    items = [types.SimpleNamespace(nodeid="tests/test_x.py::test_y[" + "[" * 175 + "]")]
+    assert len(items[0].nodeid) == conftest.MAX_NODE_ID == 200
+    conftest.pytest_collection_modifyitems(items)  # passes
+    items.append(types.SimpleNamespace(nodeid=items[0].nodeid + "]"))
+    with pytest.raises(pytest.UsageError, match=r"(?s)over 200 characters.*\n  tests/test_x\.py::test_y\[{127}\.\.\. "
+                                                r"\(201 characters\)$"):
+        conftest.pytest_collection_modifyitems(items)
+
+
+LONG_IDS = """
+import pytest
+
+LONG = "x" * 200
+
+
+@pytest.mark.skip(reason="a skip mark")
+@pytest.mark.parametrize("v", [LONG])
+def test_skipped(v):
+    pass
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("v", [LONG])
+def test_deselected_by_mark(v):
+    pass
+
+
+@pytest.mark.parametrize("v", [LONG])
+def test_deselected_by_keyword(v):
+    pass
+
+
+@pytest.mark.parametrize("v", [LONG], ids=["short"])
+def test_short(v):
+    pass
+"""
+
+
+def test_a_skip_mark_or_deselection_hides_no_long_node_id(tmp_path):
+    """The check runs before -m and -k deselect, and skip marks apply only later, at setup: a run of
+    only test_short still fails on the three long ids it does not run."""
+    shutil.copy(Path(__file__).parent / "conftest.py", tmp_path / "conftest.py")
+    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers =\n    slow: deselected below\n")
+    (tmp_path / "test_long_ids.py").write_text(LONG_IDS)
+    r = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-m", "not slow",
+                        "-k", "not by_keyword", str(tmp_path)],
+                       cwd=tmp_path, check=False, capture_output=True, text=True, timeout=60)
+    assert r.returncode == pytest.ExitCode.USAGE_ERROR, r.stdout + r.stderr
+    assert "node ids over 200 characters" in r.stderr and "passed" not in r.stdout
+    for name in ("test_skipped", "test_deselected_by_mark", "test_deselected_by_keyword"):
+        assert f"\n  test_long_ids.py::{name}[xxx" in r.stderr, r.stderr
+    assert "test_short" not in r.stderr

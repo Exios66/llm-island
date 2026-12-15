@@ -1481,7 +1481,7 @@ def test_validate_a_config_that_is_not_utf8_is_exit_2(tmp_path):
     ("name: !!bool foo", "a value YAML cannot build: KeyError: 'foo'"),
     ("name: !!timestamp foo", "a value YAML cannot build: AttributeError: 'NoneType' object has no attribute 'groupdict'"),
     ("seeds: " + "[" * 500 + "]" * 500, "the nesting is too deep to read"),  # as 3000 deep (test_config), 15x faster
-])
+], ids=["bad-date", "bool-tag", "timestamp-tag", "deep-nesting"])
 @pytest.mark.parametrize("command", ["validate", "run", "personas"])
 def test_a_config_yaml_cannot_build_or_nests_too_deep_is_exit_2(tmp_path, line, reason, command):
     path = tmp_path / "bad.yaml"
@@ -2798,7 +2798,7 @@ def test_audit_refuses_a_broken_profile_it_would_build(tmp_path):
      "models.agents.base_url must start with http:// or https://, got '127.0.0.1:18001/v1'"),
     ({"backend": "mock", "api_key_env": "9KEY"}, KEY_NOT_SHOWN.format(name="agents")),
     ({"backend": "mock", "temperature": 7}, "models.agents.temperature must be in [0, 2], got 7.0"),
-])
+], ids=["no-model", "no-scheme", "bad-key-env", "temperature-7"])
 def test_validate_and_run_refuse_a_broken_profile_exit_2(tmp_path, profile, error):
     cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
     cfg["models"]["agents"] = profile

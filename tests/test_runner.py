@@ -731,7 +731,9 @@ OWN = " (rum<n>, n counting the rumours before it): give it an id of its own"
      "shocks[0].params.id: " + DIFFERENT.format(rid="r1", at="rumours[0]")),
     ([], [_rumour_shock(2, "r1", about="a01"), _rumour_shock(1, "r1", about="a00")],
      "shocks[0].params.id: " + DIFFERENT.format(rid="r1", at="shocks[1].params.id")),
-])
+], ids=["two-rumours", "two-shocks", "rumour-and-shock", "no-id-gets-a-taken-id", "empty-id-gets-a-taken-id",
+        "id-taken-by-an-automatic-id", "two-rumours-about-others", "rumour-and-shock-about-no-one",
+        "two-shocks-about-others"])
 def test_validate_refuses_a_rumour_id_given_to_two_rumours(smoke_dict, rumours, shocks, message):
     # A run keys rumours by id (reach, tone ratings), so two rumours with one id would merge.
     from llm_island.sim.runner import validate_run_config
