@@ -1477,18 +1477,18 @@ def test_validate_a_config_that_is_not_utf8_is_exit_2(tmp_path):
 
 
 @pytest.mark.parametrize("line, reason", [
-    ("date: 2024-13-45", "month must be in 1..12"),
-    ("name: !!bool foo", "KeyError: 'foo'"),
-    ("name: !!timestamp foo", "AttributeError: 'NoneType' object has no attribute 'groupdict'"),
-    ("seeds: " + "[" * 500 + "]" * 500, "the nesting is too deep"),  # as 3000 deep (test_config), 15x faster
+    ("date: 2024-13-45", "a value YAML cannot build: month must be in 1..12"),
+    ("name: !!bool foo", "a value YAML cannot build: KeyError: 'foo'"),
+    ("name: !!timestamp foo", "a value YAML cannot build: AttributeError: 'NoneType' object has no attribute 'groupdict'"),
+    ("seeds: " + "[" * 500 + "]" * 500, "the nesting is too deep to read"),  # as 3000 deep (test_config), 15x faster
 ])
 @pytest.mark.parametrize("command", ["validate", "run", "personas"])
-def test_a_config_with_a_value_yaml_cannot_build_is_exit_2(tmp_path, line, reason, command):
+def test_a_config_yaml_cannot_build_or_nests_too_deep_is_exit_2(tmp_path, line, reason, command):
     path = tmp_path / "bad.yaml"
     path.write_bytes((CONFIGS / "smoke_mock.yaml").read_bytes() + line.encode() + b"\n")
     r = _invoke(command, path, *(["--out", tmp_path / "runs"] if command != "validate" else []))
     assert r.exit_code == 2 and r.stdout == "" and isinstance(r.exception, SystemExit)
-    assert r.stderr == f"error: cannot read config {path}: a value YAML cannot build: {reason}\n"
+    assert r.stderr == f"error: cannot read config {path}: {reason}\n"
     assert not (tmp_path / "runs").exists()
 
 
@@ -1786,11 +1786,12 @@ def test_audit_does_not_catch_an_interrupt(tmp_path, monkeypatch):
     assert r.stdout == "" and r.stderr == "\nAborted!\n"
 
 
-BUILD = {  # a line yaml's constructor cannot build, and the reason audit gives
-    "date": ("date: 2024-13-45", "month must be in 1..12"),
-    "bool": ("name: !!bool foo", "KeyError: 'foo'"),
-    "timestamp": ("name: !!timestamp foo", "AttributeError: 'NoneType' object has no attribute 'groupdict'"),
-    "nesting": ("seeds: " + "[" * 500 + "]" * 500, "the nesting is too deep"),
+BUILD = {  # a line yaml cannot build (or parse, nested too deep), and the reason audit gives
+    "date": ("date: 2024-13-45", "a value YAML cannot build: month must be in 1..12"),
+    "bool": ("name: !!bool foo", "a value YAML cannot build: KeyError: 'foo'"),
+    "timestamp": ("name: !!timestamp foo",
+                  "a value YAML cannot build: AttributeError: 'NoneType' object has no attribute 'groupdict'"),
+    "nesting": ("seeds: " + "[" * 500 + "]" * 500, "the nesting is too deep to read"),
 }
 
 
@@ -1802,7 +1803,7 @@ def test_audit_unreadable_saved_config_is_exit_2(tmp_path, damage):
         resolved.write_text("models: [unclosed\n")
     elif damage == "latin-1":  # an edited saved config, in a locale that is not UTF-8
         resolved.write_bytes(resolved.read_bytes() + "# Zoë\n".encode("latin-1"))
-    elif damage in BUILD:  # a value YAML cannot build
+    elif damage in BUILD:  # a value YAML cannot build, or nesting too deep
         resolved.write_bytes(resolved.read_bytes() + BUILD[damage][0].encode() + b"\n")
     else:
         resolved.unlink()
@@ -1813,7 +1814,7 @@ def test_audit_unreadable_saved_config_is_exit_2(tmp_path, damage):
     if damage == "latin-1":
         assert r.stderr.startswith(f"error: cannot read {resolved}: not UTF-8 ('utf-8' codec can't decode byte 0xeb")
     if damage in BUILD:
-        assert r.stderr == f"error: cannot read {resolved}: a value YAML cannot build: {BUILD[damage][1]}\n"
+        assert r.stderr == f"error: cannot read {resolved}: {BUILD[damage][1]}\n"
     assert isinstance(r.exception, SystemExit)
     assert not (run_dir / "audit").exists()
 

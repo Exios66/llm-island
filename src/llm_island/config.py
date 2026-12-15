@@ -727,10 +727,12 @@ YAML_VALUE = "a value YAML cannot build"
 
 def read_yaml_file(path: Path) -> Any:
     """The YAML document in `path`, read as UTF-8 whatever the locale (as the package writes every
-    file). A ConfigError, its message the reason alone, if the file cannot be read or parsed, or
-    holds a value YAML cannot build: yaml's constructor raises what the value's type does (a
-    ValueError for 2024-13-45, a KeyError for `!!bool foo`, RecursionError for deep nesting), so
-    any exception from `yaml.safe_load` is one, and only from that call."""
+    file). A ConfigError, its message the reason alone, if the file cannot be read or parsed (a
+    RecursionError from yaml's parser, for lists nested hundreds deep, is "the nesting is too deep
+    to read"), or holds a value YAML cannot build: yaml's constructor raises what the value's type
+    does (a ValueError for 2024-13-45, a KeyError for `!!bool foo`, an AttributeError for
+    `!!timestamp foo`), so any other exception from `yaml.safe_load` is one, and only from that
+    call."""
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as e:
@@ -742,7 +744,7 @@ def read_yaml_file(path: Path) -> Any:
     except yaml.YAMLError as e:  # includes ConstructorError (an unknown tag)
         raise ConfigError(str(e)) from e
     except RecursionError as e:
-        raise ConfigError(f"{YAML_VALUE}: the nesting is too deep") from e
+        raise ConfigError("the nesting is too deep to read") from e
     except Exception as e:  # whatever the constructor raised
         reason = str(e) if isinstance(e, (ValueError, OverflowError)) else f"{type(e).__name__}: {e}"
         raise ConfigError(f"{YAML_VALUE}: {_display(' '.join(reason.split()), 200)}") from e

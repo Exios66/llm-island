@@ -52,7 +52,7 @@ def test_load_config_reads_utf8_whatever_the_locale(tmp_path, smoke_path, monkey
     ("name: !!bool foo", "a value YAML cannot build: KeyError: 'foo'"),
     ("name: !!timestamp foo", ("a value YAML cannot build: AttributeError: 'NoneType' object has no attribute "
                                "'groupdict'")),
-    ("seeds: " + "[" * 3000 + "]" * 3000, "a value YAML cannot build: the nesting is too deep"),  # RecursionError
+    ("seeds: " + "[" * 3000 + "]" * 3000, "the nesting is too deep to read"),  # RecursionError, from the parser
 ])
 def test_load_config_with_a_value_yaml_cannot_build_is_a_config_error(tmp_path, smoke_path, line, reason):
     path = tmp_path / "bad_value.yaml"
@@ -60,7 +60,7 @@ def test_load_config_with_a_value_yaml_cannot_build_is_a_config_error(tmp_path, 
     with pytest.raises(ConfigError) as e:
         load_config(path)
     assert str(e.value).startswith(f"cannot read config {path}: {reason}"), str(e.value)
-    if reason.startswith("a value"):  # one short line
+    if reason.startswith(("a value", "the nesting")):  # one short line
         assert str(e.value) == f"cannot read config {path}: {reason}"
 
 
