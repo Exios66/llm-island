@@ -17,7 +17,7 @@ ALL_IDS = ["robustness", "locality", "measurement_isolation", "resources", "conf
            "determinism", "concurrency", "budget", "log_schema", "measures", "audit", "analysis"]  # fmt: skip
 CANARY_FREE = ("locality", "measurement_isolation")  # nothing to follow without chaos canaries
 MOCK_SEED = 0  # fast, completed, mock profiles only: no canaries
-AUDIT_SEED = 3  # fast, hostile personas; its audit has both OK and INCOMPLETE dimensions
+AUDIT_SEED = 5  # fast, hostile personas; its audit has both OK and INCOMPLETE dimensions
 # Fixed fast seeds with expect == "runs": a completed run, one ended by an injected permanent
 # provider error (during persona generation), and one ended by its call budget.
 CLEAN_SEEDS = (7, 4, 11)
@@ -25,7 +25,7 @@ BASE_SEED = 7  # completed, many chaos modes, with determinism and concurrency r
 # Deep seed 11 completes with a narration call whose every attempt failed to parse.
 PARSE_SEED, PARSE_PURPOSE = 11, "narration"
 # Fast seeds whose completed run holds a gave-up group for each parse-checked purpose.
-PARSE_SEEDS = {"intent": 95, "narration": 7, "utterance": 53, "tone": 181, "questionnaire": 40}
+PARSE_SEEDS = {"intent": 13, "narration": 7, "utterance": 13, "tone": 13, "questionnaire": 3}
 PROVIDER_ERROR_SEED = 1  # deep: ends with an injected permanent error on a simulation call
 CONFIG_ERROR_SEED = 10  # expect == "config_error"
 

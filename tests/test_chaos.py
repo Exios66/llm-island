@@ -47,9 +47,9 @@ def test_fast_sample(fast_sample):
     assert report.checks.get("resources.cap_checks"), shown
 
 
-@pytest.mark.parametrize("seed", [37, 42])
+@pytest.mark.parametrize("seed", [11, 42])
 def test_documented_seeds_reach_the_resources_cap_check(fast_sample, seed):
-    """Seeds 37 and 42 are the fast seeds that hit the cap check; losing a hit must fail.
+    """Seeds 11 and 42 are the fast seeds that hit the cap check; losing a hit must fail.
 
     Read from the fast sample's own result for the seed (a seed's outcome does not depend on
     the seeds that ran beside it, `run_batch`), rather than from a batch of its own."""

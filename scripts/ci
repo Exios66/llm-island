@@ -76,8 +76,8 @@ when the branch moved, and CI clones have no reflog. A manual `scripts/ci deep` 
 - tests/test_chaos.py::test_fast_sample runs FAST_N = 43 scenarios, fast seeds 0..42
   (FAST_SEED = 0; both set in llm_island/chaos/__init__.py, and tests/test_ci_script.py checks
   that this line agrees), with 2 worker processes, then the fast statistical checks. Every chaos mode
-  and every invariant is hit by seed 7 (seed 3 misses only concurrency); FAST_N = 43 is the
-  smallest count that also reaches the resources cap check twice (seeds 37 and 42), at about
+  and every invariant is hit by seed 7 (seed 13 misses only concurrency); FAST_N = 43 is the
+  smallest count that also reaches the resources cap check twice (seeds 11 and 42), at about
   0.1 s wall per scenario.
 
 Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinned with
