@@ -192,8 +192,9 @@ def test_no_wall_clock_in_logged_files(smoke_dict, tmp_path):
 def test_a_group_meets_at_its_tick_or_the_last_before_home(smoke_dict, tmp_path, meeting_tick, meets_at):
     # Left out, meeting_tick is ticks_per_day - 2 (tick 6 of 8). An explicit 0 is kept, and what
     # config_warnings says of it is what the run does: members are sent home at the first and last
-    # tick, so the schedule never gathers them at the venue.
-    from llm_island.config import config_warnings
+    # tick, so the schedule never gathers them at the venue. Every agent rests, so only the
+    # schedule moves anyone (a move an agent chose would win over it).
+    from llm_island.config import config_warnings, resolved_config_yaml
 
     smoke_dict.update(days=1, measurement={}, shocks=[])
     smoke_dict["population"].update(size=4, mix=[{"fraction": 1.0, "model": "mock", "logic": "minimal"}])
@@ -204,23 +205,24 @@ def test_a_group_meets_at_its_tick_or_the_last_before_home(smoke_dict, tmp_path,
     cfg = cfg_of(smoke_dict)
     assert any(w.startswith("structure.groups[Club].meeting_tick: 0 ") for w in config_warnings(cfg)) == (
         meets_at is None)
-    run_dir = run_single(cfg, "default", 1, tmp_path)
-    saved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    saved = yaml.safe_load(resolved_config_yaml(cfg))
     assert saved["structure"]["groups"][0]["meeting_tick"] == meeting_tick  # null when left out
-    [g] = json.loads((run_dir / "structure.json").read_text())["groups"]
-    assert g["meeting_tick"] == (6 if meeting_tick is None else meeting_tick)
-    ticks = events_of(run_dir, "tick")
-    at_park = [sum(loc == "park" for loc in e["locations"].values()) for e in ticks]
+    gm, logger = make_gm(cfg, tmp_path)
+    [g] = gm.world.structure.groups
+    assert g.meeting_tick == (6 if meeting_tick is None else meeting_tick)
+    assert len(g.member_ids) == 4
+    for agent in gm.world.agents.values():
+        agent.logic = ScriptedLogic(Intent.rest())
+    for tick in range(8):
+        gm.step(tick)
+    logger.close()
+    at_park = [sorted(a for a, loc in e["locations"].items() if loc == "park")
+               for e in events_of(tmp_path / "run", "tick")]  # fmt: skip
     assert len(at_park) == 8
     if meets_at is None:
-        assert max(at_park) <= 1  # never two members together there
+        assert at_park == [[]] * 8
     else:
-        # Every member but those who chose a move at the tick before (it wins over the schedule) is there.
-        moved = {e["agent_id"] for e in events_of(run_dir, "action")
-                 if e["tick"] == meets_at - 1 and e["kind"] == "move" and e["ok"]}  # fmt: skip
-        assert at_park[meets_at] >= 2
-        assert all(ticks[meets_at]["locations"][a] == "park" for a in g["member_ids"] if a not in moved)
-        assert max(at_park[:meets_at] + at_park[meets_at + 1:]) <= 1
+        assert at_park[meets_at - 1] == [] and at_park[meets_at] == g.member_ids
 
 
 def test_a_factor_over_ticks_per_day_gives_each_condition_its_own_meeting_tick(smoke_dict, tmp_path):
