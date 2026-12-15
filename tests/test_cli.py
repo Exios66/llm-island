@@ -1379,7 +1379,7 @@ def test_dry_run_prints_warnings_once_and_its_json_unchanged(tmp_path):
     assert r.stdout == json.dumps(expected, indent=2, sort_keys=True) + "\n"
     warnings = _warning_lines(path)
     assert r.stderr.startswith(warnings) and r.stderr.count("warning: ") == 2
-    assert r.stderr[len(warnings):].startswith("note: llm_calls.jsonl will take about ")
+    assert r.stderr[len(warnings):].startswith("note: llm_calls.jsonl will take roughly ")
     assert not out.exists()
 
 
@@ -1417,7 +1417,8 @@ def test_dry_run_estimates_the_size_of_llm_calls_jsonl_from_the_calls(tmp_path, 
     per_run = {k: approx_size(calls[k] * CALL_LOG_BYTES_PER_CALL // est[k]["runs"]) for k in ("size=4", "size=8")}
     total = approx_size(calls["experiment"] * CALL_LOG_BYTES_PER_CALL)
     assert per_run["size=8"] != per_run["size=4"]
-    assert r.stderr == (f"note: llm_calls.jsonl will take about {per_run['size=4']} per run for size=4, "
-                        f"{per_run['size=8']} per run for size=8; {total} in total for 4 run(s) (approximate: "
-                        "2.5 KB per estimated call, measured on the mock backend; real models' longer "
-                        "replies make it bigger)\n")  # fmt: skip
+    assert CALL_LOG_BYTES_PER_CALL == 2100
+    assert r.stderr == (f"note: llm_calls.jsonl will take roughly {per_run['size=4']} per run for size=4, "
+                        f"{per_run['size=8']} per run for size=8; {total} in total for 4 run(s) (2.1 KB per "
+                        "estimated call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in "
+                        "larger towns, and real models' longer replies make it bigger)\n")  # fmt: skip

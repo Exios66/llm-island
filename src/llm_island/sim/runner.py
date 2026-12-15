@@ -616,12 +616,15 @@ def run_experiment(
 
 # --- cost estimate ------------------------------------------------------------------------
 
-# Bytes of llm_calls.jsonl per simulation call that `estimate_calls` counts, measured on the
-# mock backend: 1.6 to 2.0 KB on the 20-agent, 12-day examples, 2.5 KB on an 80-agent, 20-day
-# ESA run (313 MB for 123,840 estimated calls). A logged call averages 2.4 to 4.6 KB (prompts
-# grow with the town), but the estimate counts more calls than a run makes. Real models write
-# longer replies, so their logs are bigger.
-CALL_LOG_BYTES_PER_CALL = 2500
+# Bytes of llm_calls.jsonl per simulation call that `estimate_calls` counts. It is a rough figure:
+# the bytes per call grow with the town (prompts list more people) and the estimate counts more
+# calls than a run makes. Measured on the mock backend, one seed each, bytes written per estimated
+# call: 4 agents x 3 days 1.2-1.5 KB; the 6-agent smoke config 1.3 KB; 10 x 5 days 1.4-1.7 KB;
+# the 20-agent, 10-12-day examples 1.6-2.0 KB; 40 x 20 days 1.8-2.4 KB; 80 x 20 days 2.5-3.6 KB
+# (313 MB written by the ESA run); 160 x 10-20 days 3.3-3.7 KB; 240 x 10 days (ESA) 3.8 KB. The
+# constant is about their geometric middle, so runs of 4 to 240 agents wrote 0.56 to 1.8 times
+# the estimate. Real models write longer replies, so their logs are bigger.
+CALL_LOG_BYTES_PER_CALL = 2100
 
 
 def approx_size(n: int) -> str:
@@ -649,9 +652,9 @@ def call_log_note(estimates: dict[str, dict[str, int]], factors: bool) -> str:
                for name, e in estimates.items() if name != "experiment" and e["runs"]]
     lead = f"{', '.join(per_run)}; " if per_run else ""
     total = estimates["experiment"]
-    return (f"note: llm_calls.jsonl will take about {lead}{size(total)} in total for {total['runs']} run(s) "
-            f"(approximate: {CALL_LOG_BYTES_PER_CALL / 1000:g} KB per estimated call, measured on the mock "
-            "backend; real models' longer replies make it bigger)")
+    return (f"note: llm_calls.jsonl will take roughly {lead}{size(total)} in total for {total['runs']} run(s) "
+            f"({CALL_LOG_BYTES_PER_CALL / 1000:g} KB per estimated call; mock runs of 4 to 240 agents wrote 0.56 "
+            "to 1.8 times that, more in larger towns, and real models' longer replies make it bigger)")
 
 
 def _estimate_run(cfg: ExperimentConfig) -> dict[str, int]:
