@@ -297,8 +297,8 @@ Notes:
     on day <day> targets nobody: <what>`. `<why>` is `agents is []`, `exclude lists every agent` (`...
     every agent in agents`), or `fraction <f> of <n> agents rounds to 0` (`round(f x n)`, halves to
     even, as the run draws: `0.5` of 1 agent is 0). `<n>` counts `agents` (or every agent) less
-    `exclude`; it reads `at most <n>` when the run decides the pool (the employed for `job_loss`, a
-    resource's or scope's members, or a `scope` selector), and only a fraction that rounds to 0 for
+    `exclude`; it reads `at most <n>` when the run decides the pool (the employed for `job_loss`, of
+    `agents` too, a resource's or scope's members, or a `scope` selector), and only a fraction that rounds to 0 for
     that upper bound warns, so `job_loss` with `fraction: 0.1` of 6 agents, 3 of them employed, does
     not. A `scope` whose members are all excluded, a named agent laid off earlier, or a failed
     betrayal depend on the structure or the run and are not warned about. `<what>` says what still

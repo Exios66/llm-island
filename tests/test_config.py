@@ -1223,6 +1223,7 @@ NOBODY = "shocks[1].targets: {why}, so the {type} shock on day 2 targets nobody:
     ({"exclude": ["a00", "a01", "a02", "a03", "a04", "a05"]}, "exclude lists every agent"),
     ({"agents": ["a01", "a02"], "exclude": ["a02", "a01"]}, "exclude lists every agent in agents"),
     ({"exclude": ["a00", "a01", "a02", "a03"], "fraction": 0.2}, "fraction 0.2 of 2 agents rounds to 0"),
+    ({"fraction": "0.05"}, "fraction 0.05 of 6 agents rounds to 0"),  # text, read as a number as the run does
 ])
 def test_config_warnings_a_shock_that_targets_nobody(smoke_dict, targets, why):
     _mugging(smoke_dict, targets)
@@ -1269,11 +1270,15 @@ def test_config_warnings_a_shock_fraction_of_a_pool_known_only_at_run_time(smoke
     smoke_dict["shocks"].append({"type": "job_loss", "day": 2, "targets": {"fraction": 0.1}})  # 1 of 6, 0 of 3
     smoke_dict["shocks"].append({"type": "mugging", "day": 2,
                                  "targets": {"scope": {"kind": "group", "id": "g00"}, "fraction": 0.05}})
+    # job_loss keeps only the employed of the agents named.
+    smoke_dict["shocks"].append({"type": "job_loss", "day": 2, "targets": {"agents": ["a01", "a02"], "fraction": 0.2}})
     assert config_warnings(build(smoke_dict)) == [
         NOBODY.format(why="fraction 0.08 of at most 6 agents rounds to 0", type="job_loss",
                       what="nobody is laid off"),
         ("shocks[3].targets: fraction 0.05 of at most 6 agents rounds to 0, so the mugging shock on day 2 targets "
-         "nobody: nobody is mugged")]
+         "nobody: nobody is mugged"),
+        ("shocks[4].targets: fraction 0.2 of at most 2 agents rounds to 0, so the job_loss shock on day 2 targets "
+         "nobody: nobody is laid off")]
 
 
 def test_config_warnings_a_shock_fraction_per_condition_population(smoke_dict):

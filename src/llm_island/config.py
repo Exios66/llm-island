@@ -1256,10 +1256,14 @@ def _nobody_why(targets: dict, shock_type: str, ids: list[str]) -> str | None:
     left = pool - set(exclude)
     if pool and not left:
         return "exclude lists every agent" + (" in agents" if listed is not None else "")
-    if fraction is None or isinstance(fraction, bool) or not isinstance(fraction, numbers.Real):
-        return None
-    if left and target_count(fraction, len(left)) <= 0:
-        exact = listed is not None or (shock_type in EVERYONE_POOL and "scope" not in targets)
+    try:  # read as `select_targets` does
+        fraction = None if fraction is None or isinstance(fraction, bool) else float(fraction)
+    except (TypeError, ValueError, OverflowError):
+        return None  # a ConfigError at validation
+    if fraction is not None and left and target_count(fraction, len(left)) <= 0:
+        # `agents` replaces the pool, except that job_loss keeps only the employed of them.
+        exact = (listed is not None and shock_type != "job_loss") or (
+            listed is None and shock_type in EVERYONE_POOL and "scope" not in targets)
         n = len(left)
         return f"fraction {fraction:g} of {'' if exact else 'at most '}{n} agent{'' if n == 1 else 's'} rounds to 0"
     return None
