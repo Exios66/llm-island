@@ -77,7 +77,9 @@ def _check_targets(world: World, targets: Any) -> None:
         raise ConfigError(f"targets: unknown key(s) {unknown}; known: {list(TARGET_KEYS)}")
     for key in ("agents", "exclude"):
         ids = targets.get(key)
-        if ids is None:
+        # `agents` given at all replaces the pool (`select_targets`), so null is not "omitted";
+        # `exclude` is read only when it holds something, so null there removes no one.
+        if ids is None and not (key == "agents" and key in targets):
             continue
         if not isinstance(ids, list) or not all(isinstance(a, str) for a in ids):
             raise ConfigError(f"targets.{key}: expected a list of agent ids (text), got {ids!r}")
