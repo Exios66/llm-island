@@ -1,0 +1,17 @@
+PR 68 verification at head 03eeca2 (on staging 3310632)
+
+$ PYTHONPATH=src python -m pytest -q
+2298 passed, 6 skipped in 115.00s (0:01:54)
+$ ruff check .
+All checks passed!
+
+Mock runs of every example config, persona cache cleared per tree, vs staging (cmp):
+  10 files differ, all summary.csv, only in the config_sha column; every other file identical
+Chaos fast 0..999, deep 0..499, gate 1500: byte-identical to staging (cmp)
+  (both measured at e11cd1b; round 1 changes only a stderr note and docs)
+
+Fast tier (taskset -c 0,1 scripts/ci fast), alternating, under another build's load:
+  head run 1: 43.2 s wall-clock
+  staging run 1: 44.5 s wall-clock
+  head run 2: 44.7 s wall-clock
+  staging run 2: 44.8 s wall-clock

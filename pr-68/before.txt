@@ -1,0 +1,50 @@
+# a.yaml: configs/smoke_mock.yaml with name skipt, seeds [1, 2]
+# b.yaml: a.yaml + models.auditor: {backend: mock, temperature: 0.0}  (no run uses it)
+# c.yaml: b.yaml + models.mock.api_key_env: SOME_KEY_VAR  (only the key's variable name)
+
+$ run a.yaml --out runs --seed 1   [code: staging]
+run 1/1: default seed 1
+runs/skipt/default/seed_1
+exit 0
+
+$ run a.yaml --out runs --skip-completed --dry-run   [code: staging]
+skipped (completed): runs/skipt/default/seed_1
+skipped 1 completed run(s)
+note: llm_calls.jsonl will take roughly 1.6 MB per run; 1.6 MB in total for 1 run(s) (2.1 KB per estimated call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in larger towns, and real models' longer replies make it bigger)
+exit 0
+
+$ run b.yaml --out runs --skip-completed --dry-run   [code: staging]
+note: runs/skipt/default/seed_1 completed with a different config; running it again
+note: llm_calls.jsonl will take roughly 1.6 MB per run; 3.1 MB in total for 2 run(s) (2.1 KB per estimated call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in larger towns, and real models' longer replies make it bigger)
+exit 0
+
+$ run b.yaml --out runs --skip-completed   [code: staging]
+note: runs/skipt/default/seed_1 completed with a different config; running it again
+run 1/2: default seed 1
+runs/skipt/default/seed_1
+run 2/2: default seed 2
+runs/skipt/default/seed_2
+exit 0
+
+$ SOME_KEY_VAR=x run c.yaml --out runs --skip-completed --dry-run   [code: staging]
+note: runs/skipt/default/seed_1 completed with a different config; running it again
+note: runs/skipt/default/seed_2 completed with a different config; running it again
+note: llm_calls.jsonl will take roughly 1.6 MB per run; 3.1 MB in total for 2 run(s) (2.1 KB per estimated call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in larger towns, and real models' longer replies make it bigger)
+exit 0
+
+$ SOME_KEY_VAR=x run c.yaml --out runs --skip-completed   [code: staging]
+note: runs/skipt/default/seed_1 completed with a different config; running it again
+run 1/2: default seed 1
+runs/skipt/default/seed_1
+note: runs/skipt/default/seed_2 completed with a different config; running it again
+run 2/2: default seed 2
+runs/skipt/default/seed_2
+exit 0
+
+$ analyze runs/skipt   [code: staging]
+runs/skipt/summary.csv (2 rows)
+exit 0
+
+$ summary.csv: run, config_sha
+default/seed_1 05926678ecc3
+default/seed_2 05926678ecc3

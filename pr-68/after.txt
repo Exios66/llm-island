@@ -1,0 +1,54 @@
+# a.yaml: configs/smoke_mock.yaml with name skipt, seeds [1, 2]
+# b.yaml: a.yaml + models.auditor: {backend: mock, temperature: 0.0}  (no run uses it)
+# c.yaml: b.yaml + models.mock.api_key_env: SOME_KEY_VAR  (only the key's variable name)
+
+$ run a.yaml --out runs --seed 1   [code: staging]
+run 1/1: default seed 1
+runs/skipt/default/seed_1
+exit 0
+
+$ run a.yaml --out runs --skip-completed --dry-run   [code: head]
+skipped (completed): runs/skipt/default/seed_1
+skipped 1 completed run(s)
+note: llm_calls.jsonl will take roughly 1.6 MB per run; 1.6 MB in total for 1 run(s) (2.1 KB per estimated call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in larger towns, and real models' longer replies make it bigger)
+exit 0
+
+$ run b.yaml --out runs --skip-completed --dry-run   [code: head]
+note: runs/skipt/default/seed_1 completed with this config apart from model profiles no run uses or api_key_env (profile 'auditor' added); left alone, so audit still reads its saved config.resolved.yaml
+skipped (completed): runs/skipt/default/seed_1
+skipped 1 completed run(s)
+note: llm_calls.jsonl will take roughly 1.6 MB per run; 1.6 MB in total for 1 run(s) (2.1 KB per estimated call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in larger towns, and real models' longer replies make it bigger)
+exit 0
+
+$ run b.yaml --out runs --skip-completed   [code: head]
+note: runs/skipt/default/seed_1 completed with this config apart from model profiles no run uses or api_key_env (profile 'auditor' added); left alone, so audit still reads its saved config.resolved.yaml
+skipped (completed): runs/skipt/default/seed_1
+run 1/1: default seed 2
+runs/skipt/default/seed_2
+skipped 1 completed run(s)
+exit 0
+
+$ SOME_KEY_VAR=x run c.yaml --out runs --skip-completed --dry-run   [code: head]
+note: runs/skipt/default/seed_1 completed with this config apart from model profiles no run uses or api_key_env (api_key_env of 'mock' changed, profile 'auditor' added); left alone, so audit still reads its saved config.resolved.yaml
+skipped (completed): runs/skipt/default/seed_1
+note: runs/skipt/default/seed_2 completed with this config apart from model profiles no run uses or api_key_env (api_key_env of 'mock' changed); left alone, so audit still reads its saved config.resolved.yaml
+skipped (completed): runs/skipt/default/seed_2
+skipped 2 completed run(s)
+note: llm_calls.jsonl will take roughly 0 KB in total for 0 run(s) (2.1 KB per estimated call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in larger towns, and real models' longer replies make it bigger)
+exit 0
+
+$ SOME_KEY_VAR=x run c.yaml --out runs --skip-completed   [code: head]
+note: runs/skipt/default/seed_1 completed with this config apart from model profiles no run uses or api_key_env (api_key_env of 'mock' changed, profile 'auditor' added); left alone, so audit still reads its saved config.resolved.yaml
+skipped (completed): runs/skipt/default/seed_1
+note: runs/skipt/default/seed_2 completed with this config apart from model profiles no run uses or api_key_env (api_key_env of 'mock' changed); left alone, so audit still reads its saved config.resolved.yaml
+skipped (completed): runs/skipt/default/seed_2
+skipped 2 completed run(s)
+exit 0
+
+$ analyze runs/skipt   [code: head]
+runs/skipt/summary.csv (2 rows)
+exit 0
+
+$ summary.csv: run, config_sha
+default/seed_1 404813f3eb34
+default/seed_2 404813f3eb34
