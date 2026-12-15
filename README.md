@@ -133,8 +133,8 @@ empty factor value list, two factors that set the same path (`logic` and `popula
 `[*]` factor over an empty list, a factor over `name`, `seeds` or `factors` (see [Factors](#factors)),
 factors that give two conditions one name (see Condition names), a seed
 given twice or outside `0..2**64-1` (also `persona_seed`), a resource name or attitude-probe `id` given
-twice, a rumour id given to two different claims (see `rumours` below), or a `name` that is not a
-portable directory name; the message names the field. (The free-form
+twice, a rumour id given to two different rumours (claim or `about`; see `rumours` below), or a `name`
+that is not a portable directory name; the message names the field. (The free-form
 entries of `population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before
 any LLM call, every shock is also dry-applied (in firing order) to the run's structure, built from
 `persona_seed`: unknown agent, group or resource ids, unknown `params` or `targets` keys, malformed
@@ -248,12 +248,13 @@ runtime:                         # optional
   retry: {attempts: 8, base_s: 2.0, cap_s: 60.0, retry_after_max_s: 300.0}   # provider retries and Retry-After
 rumours: []                      # optional [{id, claim, about}]: nobody is told these; the tone rater may recognise
                                  # them in what agents say (a config warning says so). Use a rumour shock to spread one
-  # A run keys rumours by id: one id given again with the same claim seeds that rumour again (reach counts
-  # every seed), but given to a different claim, among `rumours`, among rumour shocks or across the two, it
-  # is a ConfigError (`shocks[<i>].params.id: rumour id '<id>' is given to a different claim at rumours[<j>];
-  # ...`). A rumour shock without (or with an empty) `id` gets rum<n>, n counting the rumours registered before
-  # it (`rumours` first, then the rumour shocks in firing order): rum00, rum01, ...; one whose rum<n> names
-  # another claim is refused too, naming that shock.
+  # A run keys rumours by id: one id given again with the same claim and `about` (none counts as one) seeds
+  # that rumour again (reach counts every seed), but given to a different claim or `about`, among `rumours`,
+  # among rumour shocks or across the two, it is a ConfigError (`shocks[<i>].params.id: rumour id '<id>' is
+  # given to a different rumour (claim or about) at rumours[<j>]; ...`). A rumour shock without (or with an
+  # empty) `id` gets rum<n>, n counting the rumours registered before it (`rumours` first, then the rumour
+  # shocks in firing order): rum00, rum01, ...; one whose rum<n> names another rumour is refused too, naming
+  # that shock.
 
 factors:                         # full-factorial sweep: one condition per combination
   logic: [minimal, rational, esa]          # shorthand for population.mix[*].logic
@@ -563,7 +564,7 @@ anything else is a ConfigError. So is a NaN or infinite number anywhere in a con
 | `job_loss` | `reason` (default "workplace automation") | Targeted employed agents | Termination notice ("you no longer work there"); removed from their workplace; `employed=false`; anyone at the workplace goes home at that tick (paper manipulation). An agent named in `targets.agents` who has no job at that tick is skipped and listed in `details.not_employed` (whether they still have one can depend on the run seed) |
 | `mugging` | `item` (default `phone`), `place` | Targeted agents | Item removed from their possessions; acute personal event (paper manipulation) |
 | `resource_scarcity` | `resource` (required), `quantity`, `regen_per_day` | Targets among the resource's eligible members | Stock and/or regrowth cut; scarcity becomes public knowledge |
-| `rumour` | `claim` (required), `about` (agent id), `id` (one id, one claim; default rum<n>, see `rumours`) | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
+| `rumour` | `claim` (required), `about` (agent id), `id` (one id, one claim and `about`; default rum<n>, see `rumours`) | Targeted agents | Claim seeded into memory; spreads only by conversation; reach is tracked |
 | `exclusion` | `agent`, `scope: {kind, id}` (required; a group or workplace the agent belongs or belonged to), `text` | Remaining members of the scope (filtered by `targets`) and the excluded agent | If the agent is still a member, they are removed and remembered as excluded (a former member, asked the group instruments with `former_member: true`). If they had already left (for example through a custom `remove_member`), the structure does not change and they are not recorded as excluded by this shock, though it is still announced. The situation is announced, not the reaction. Households and agents who never belonged are a ConfigError |
 | `leader_change` | `agent`, `scope: {kind, id}` (required; not households) | Members of the scope (filtered by `targets`) | Agent added to the scope if absent, installed as leader; members are told. A workplace leader moves from any other workplace (membership is exclusive) and is employed again if laid off. `details.left` lists each workplace left as `{id, leader}`, with its leader afterwards (`null` if nobody is left); if the agent led it, the first remaining member takes over and is told |
 | `betrayal` | `agent`, `resource`, `amount` (required) | Targets among the resource's other members (use `targets.agents` for chosen observers) | The agent secretly takes from the resource (forced, secret); observers learn of it |

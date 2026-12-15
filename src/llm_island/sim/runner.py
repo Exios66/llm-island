@@ -172,19 +172,19 @@ def validate_run_config(cfg: ExperimentConfig) -> None:
                 world.structure.members(r.scope, r.scope_id or "")
             except KeyError as e:
                 raise ConfigError(f"resources[{i}].scope_id: {e.args[0]}") from None
-    # A run keys rumours by id (reach, tone ratings): one id given again with the same claim seeds
-    # that rumour again (reach counts every seed), but with another claim it would merge two
+    # A run keys rumours by id (reach, tone ratings): one id given again to the same rumour (claim
+    # and about) seeds it again (reach counts every seed), but given to another it would merge two
     # rumours. The run registers the top-level ones first, then each rumour shock as it fires; an
     # id-less one gets rum<n>, n counting the rumours before it (`sim.shocks._rumour`).
-    first: dict[str, tuple[str, str]] = {}  # rumour id -> (where it was first given, its claim)
+    first: dict[str, tuple[str, tuple]] = {}  # rumour id -> (where it was first given, (claim, about))
 
-    def different_claim(rid: str, claim: str, where: str) -> str | None:
-        """Why `rid` cannot be given to `claim` at `where`, or None if it can."""
-        if rid not in first or first[rid][1] == claim:
-            first.setdefault(rid, (where, claim))
+    def different_rumour(rid: str, rumour: tuple, where: str) -> str | None:
+        """Why `rid` cannot be given to `rumour` (claim, about) at `where`, or None if it can."""
+        if rid not in first or first[rid][1] == rumour:
+            first.setdefault(rid, (where, rumour))
             return None
-        return (f"rumour id {rid!r} is given to a different claim at {first[rid][0]}; one id names one "
-                "rumour, and may repeat only with the same claim (to seed it again)")
+        return (f"rumour id {rid!r} is given to a different rumour (claim or about) at {first[rid][0]}; one id "
+                "names one rumour, and may repeat only with the same claim and about (to seed it again)")
     for i, rumour in enumerate(cfg.rumours):
         where = f"rumours[{i}]"
         if not isinstance(rumour, dict):
@@ -197,7 +197,7 @@ def validate_run_config(cfg: ExperimentConfig) -> None:
                 raise ConfigError(f"{where}.{key}: required text")
         if rumour.get("about") is not None and rumour["about"] not in world.agents:
             raise ConfigError(f"{where}.about: unknown agent id {rumour['about']!r}")
-        why = different_claim(rumour["id"], rumour["claim"], where)
+        why = different_rumour(rumour["id"], (rumour["claim"], rumour.get("about")), where)
         if why:
             raise ConfigError(f"{where}.id: {why}")
     world.rumours.extend(dict(r) for r in cfg.rumours)
@@ -212,8 +212,8 @@ def validate_run_config(cfg: ExperimentConfig) -> None:
         if event["shock_type"] == "rumour":
             rid, auto = event["details"]["id"], not shock.params.get("id")
             got = f"has no (or an empty) params.id and gets {rid!r} automatically"
-            why = different_claim(rid, event["details"]["claim"],
-                                  f"shocks[{i}], which {got}" if auto else f"shocks[{i}].params.id")
+            why = different_rumour(rid, (event["details"]["claim"], event["details"]["about"]),
+                                   f"shocks[{i}], which {got}" if auto else f"shocks[{i}].params.id")
             if why and auto:
                 raise ConfigError(f"shocks[{i}]: {why}; shocks[{i}] {got} (rum<n>, n counting the rumours "
                                   "before it): give it an id of its own")

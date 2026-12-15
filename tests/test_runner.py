@@ -694,13 +694,13 @@ def test_validate_checks_config_rumours(smoke_dict, rumours, field):
         validate_run_config(cfg_of(smoke_dict))
 
 
-def _rumour_shock(day: int, rid: str | None = None, claim: str = "the well is dry") -> dict:
-    params = {"claim": claim} | ({"id": rid} if rid is not None else {})
+def _rumour_shock(day: int, rid: str | None = None, claim: str = "the well is dry", about: str | None = None) -> dict:
+    params = {"claim": claim} | ({"id": rid} if rid is not None else {}) | ({"about": about} if about else {})
     return {"type": "rumour", "day": day, "params": params}
 
 
-DIFFERENT = ("rumour id {rid!r} is given to a different claim at {at}; one id names one rumour, and may repeat "
-             "only with the same claim (to seed it again)")
+DIFFERENT = ("rumour id {rid!r} is given to a different rumour (claim or about) at {at}; one id names one rumour, "
+             "and may repeat only with the same claim and about (to seed it again)")
 AUTO = "has no (or an empty) params.id and gets {rid!r} automatically"
 OWN = " (rum<n>, n counting the rumours before it): give it an id of its own"
 
@@ -724,9 +724,16 @@ OWN = " (rum<n>, n counting the rumours before it): give it an id of its own"
      + OWN),
     ([], [_rumour_shock(2, "rum00", "b"), _rumour_shock(1)],
      "shocks[0].params.id: " + DIFFERENT.format(rid="rum00", at="shocks[1], which " + AUTO.format(rid="rum00"))),
+    # `about` is part of the rumour: the same claim about someone else, or about no one, is another.
+    ([{"id": "r1", "claim": "a", "about": "a00"}, {"id": "r1", "claim": "a", "about": "a01"}], [],
+     "rumours[1].id: " + DIFFERENT.format(rid="r1", at="rumours[0]")),
+    ([{"id": "r1", "claim": "the well is dry", "about": "a00"}], [_rumour_shock(1, "r1")],
+     "shocks[0].params.id: " + DIFFERENT.format(rid="r1", at="rumours[0]")),
+    ([], [_rumour_shock(2, "r1", about="a01"), _rumour_shock(1, "r1", about="a00")],
+     "shocks[0].params.id: " + DIFFERENT.format(rid="r1", at="shocks[1].params.id")),
 ])
-def test_validate_refuses_a_rumour_id_given_to_two_claims(smoke_dict, rumours, shocks, message):
-    # A run keys rumours by id (reach, tone ratings), so two claims with one id would merge.
+def test_validate_refuses_a_rumour_id_given_to_two_rumours(smoke_dict, rumours, shocks, message):
+    # A run keys rumours by id (reach, tone ratings), so two rumours with one id would merge.
     from llm_island.sim.runner import validate_run_config
 
     smoke_dict["rumours"] = rumours
@@ -748,18 +755,23 @@ def test_validate_accepts_distinct_rumour_ids(smoke_dict):
     validate_run_config(cfg_of(smoke_dict))
 
 
-def test_validate_accepts_a_rumour_id_repeated_with_its_claim(smoke_dict):
-    # The same id and claim again seeds the one rumour again (`rumour_reach` counts every seed),
-    # whether given top-level, by a shock, across the two, or automatically.
+@pytest.mark.parametrize("about", [None, "a02"])
+def test_validate_accepts_a_rumour_id_repeated_with_its_rumour(smoke_dict, about):
+    # The same id, claim and about again seeds the one rumour again (`rumour_reach` counts every
+    # seed), whether given top-level, by a shock, across the two, or automatically.
     from llm_island.sim.runner import validate_run_config
 
-    smoke_dict["rumours"] = [{"id": "r1", "claim": "the well is dry"}, {"id": "r1", "claim": "the well is dry"}]
+    rumour = {"id": "r1", "claim": "the well is dry"} | ({"about": about} if about else {})
+    smoke_dict["rumours"] = [rumour, dict(rumour)]
     # The id-less shock fires after four rumours, so gets rum04, as the shock after it names.
-    smoke_dict["shocks"] += [_rumour_shock(1, "r1"), _rumour_shock(2, "r1"), _rumour_shock(2), _rumour_shock(2, "rum04")]
+    smoke_dict["shocks"] += [_rumour_shock(1, "r1", about=about), _rumour_shock(2, "r1", about=about),
+                             _rumour_shock(2, about=about), _rumour_shock(2, "rum04", about=about)]
     validate_run_config(cfg_of(smoke_dict))
-    smoke_dict["shocks"][-1]["params"]["claim"] = "the well is full"
-    with pytest.raises(ConfigError, match=re.escape("rumour id 'rum04' is given to a different claim at shocks[")):
-        validate_run_config(cfg_of(smoke_dict))
+    for change in ({"claim": "the well is full"}, {"about": "a03"}):
+        smoke_dict["shocks"][-1]["params"] = _rumour_shock(2, "rum04", about=about)["params"] | change
+        with pytest.raises(ConfigError, match=re.escape("rumour id 'rum04' is given to a different rumour (claim or "
+                                                        "about) at shocks[")):
+            validate_run_config(cfg_of(smoke_dict))
 
 
 def test_validate_checks_resource_scope_and_explicit_members(smoke_dict):
