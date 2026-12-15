@@ -800,8 +800,10 @@ def _ledger_take(records):
         u["resource"] == t["resource"] and u["tick"] >= t["tick"] for u in takes) == 1)
 
 
-def _adopted(resource, tick, cap):
-    return {"type": "rule", "event": "adopted", "day": 1, "tick": tick, "location_id": "park",
+def _adopted(resource, tick, cap, ticks_per_day):
+    """A rule adopted at global `tick`, with the day that tick falls on."""
+    day = tick // ticks_per_day + 1
+    return {"type": "rule", "event": "adopted", "day": day, "tick": tick, "location_id": "park",
             "rule_id": "r99", "resource": resource, "max_take_per_agent_per_day": cap,
             "proposer_id": "a00", "votes": {"a00": True}, "status": "adopted"}  # fmt: skip
 
@@ -819,7 +821,8 @@ def test_resources_detects_negative_and_cap_breach_and_leak(base, tmp_path):
     leaked["quantity"] += 0.5  # half a unit appears from nowhere
     _write(path, records)
     with (ctx.run_dir / "events.jsonl").open("a", encoding="utf-8") as f:
-        f.write(json.dumps(_adopted(take["resource"], take["tick"] - 1, take["amount"] / 2)) + "\n")
+        rule = _adopted(take["resource"], take["tick"] - 1, take["amount"] / 2, ctx.cfg.ticks_per_day)
+        f.write(json.dumps(rule) + "\n")
     found = inv.check_resources(ctx)
     assert {v.invariant for v in found} == {"resources"}
     kinds = {v.detail.split(":")[0] for v in found}
@@ -833,7 +836,8 @@ def test_resources_cap_binds_from_the_tick_after_adoption(base, tmp_path, offset
     ctx = _copy(base, tmp_path)
     take = _ledger_take(_records(ctx.run_dir / "resources.jsonl"))
     with (ctx.run_dir / "events.jsonl").open("a", encoding="utf-8") as f:
-        f.write(json.dumps(_adopted(take["resource"], take["tick"] + offset, take["amount"] / 2)) + "\n")
+        rule = _adopted(take["resource"], take["tick"] + offset, take["amount"] / 2, ctx.cfg.ticks_per_day)
+        f.write(json.dumps(rule) + "\n")
     found = inv.check_resources(ctx)
     assert bool(found) == breach
     assert all(v.detail.startswith("cap breach") for v in found)
