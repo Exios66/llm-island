@@ -103,7 +103,7 @@ def test_within_between_ratio():
 def test_network_metrics_empty_and_edgeless():
     assert network_metrics(nx.DiGraph(), {})["density"] is None
     m = network_metrics(_graph([], nodes="abc"), {})
-    assert m["isolates"] == 3 and m["modularity"] == 0.0 and m["within_between_affinity_ratio"] is None
+    assert m["isolates"] == 3 and m["modularity"] is None and m["within_between_affinity_ratio"] is None
 
 
 def _random_weighted(seed, n, p, self_loops=False):
@@ -1751,3 +1751,10 @@ def test_run_data_derives_its_ratings_from_tone_and_the_unrated_turns(tmp_path):
     run = RunData(**common, unrated_turns=UnratedTurns(turns=frozenset({("c0", 1)})))
     assert run.rated_tone["turn"].tolist() == [0, 2] and run.rated_tone.index.tolist() == [0, 1]
     assert run.unrated_utterances == 1 and len(run.tone) == 3
+
+
+def test_modularity_of_no_positive_tie_is_null():
+    one = network_metrics(_graph([], nodes="a"), {})
+    assert one["modularity"] is None and one["n_communities"] == 1
+    assert network_metrics(_graph([("a", "b", -0.5)], nodes="ab"), {})["modularity"] is None
+    assert network_metrics(_graph([("a", "b", 0.5)], nodes="ab"), {})["modularity"] == pytest.approx(0.0)

@@ -109,13 +109,16 @@ def within_between_affinity_ratio(g: nx.DiGraph, structure_groups: dict[str, lis
 
 
 def network_metrics(g: nx.DiGraph, structure_groups: dict[str, list[str]] | None = None) -> dict:
-    """Metrics of the positive-affinity ties. `density` is None below two nodes (no pair that could
-    be tied) and `reciprocity` None without a positive tie (none to return): 0 of 0, where 0 would
-    read as no ties among pairs or none returned."""
+    """Metrics of the positive-affinity ties. A ratio with nothing to divide by is None, not 0:
+    `density` below two nodes (no pair that could be tied: 0 ties of 0 possible; networkx's
+    `density` returns 0 there), and `reciprocity` and `modularity` without a positive tie (no tie
+    to return, no edge weight to divide into communities; networkx's `reciprocity` raises there,
+    its `modularity` returns 0). Clustering stays 0 (a node with fewer than two neighbours has
+    clustering 0 by definition), as do the counts and the mean weighted degree."""
     structure_groups = structure_groups or {}
     n = g.number_of_nodes()
     out = {"n_nodes": n, "density": None, "mean_weighted_degree": 0.0, "clustering": 0.0,
-           "modularity": 0.0, "n_communities": 0, "within_between_affinity_ratio": None,
+           "modularity": None, "n_communities": 0, "within_between_affinity_ratio": None,
            "isolates": 0, "reciprocity": None}
     if n == 0:
         return out
