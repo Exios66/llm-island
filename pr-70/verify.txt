@@ -1,0 +1,35 @@
+PR 70 verification, at head 884a030 (4c94590 changes only one hint's wording, its test
+and README line; CLI tests at 4c94590: 288 passed, 2 skipped), run by the controller
+independently of the implementer, each tree from a fresh working directory, mock backend only.
+
+$ pytest -q (full suite, head 884a030)
+2457 passed, 7 skipped in 128.41s
+
+$ ruff check src tests (head)
+All checks passed!
+
+$ identity: every example config run with the mock backend, files hashed
+events.jsonl, measures.jsonl, llm_calls.jsonl, tone and every other run file: IDENTICAL to staging
+differ: the 46 metrics/summary.json and 10 summary.csv files only, by
+  analyzer_version 7 -> 8 and the new cut_off_calls key / column (0 for mock runs)
+
+$ chaos outcomes, fast seeds 0..999 and deep seeds 0..499
+fast: IDENTICAL to staging (cmp)
+deep: IDENTICAL to staging (cmp)
+
+$ chaos gate, 1500 configs
+head vs staging: IDENTICAL
+
+$ scripts/ci fast, taskset -c 0,1, alternating with staging (the machine ran slow today:
+  staging itself is over the 45 s target in every run)
+pair   head    staging
+1      49.1 s  48.6 s
+2      53.9 s  46.0 s
+3      47.6 s  46.4 s
+4      49.9 s  49.4 s
+5      55.9 s  56.3 s
+all ten runs exit 0; head 1288 + 1111 passed, 6 skipped
+
+Review: task review (spec compliant; 1 Important, 7 Minor), two fix rounds and a
+context-window audit reason, scoped re-review: all resolved; one new Minor (the
+context-window hint names structured_max_tokens too), fixed in 4c94590.

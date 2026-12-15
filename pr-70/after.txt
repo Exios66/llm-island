@@ -1,0 +1,29 @@
+# tree: head (4c94590)
+# the agents' profile 'claude' is anthropic, at a local stub (no network) whose replies stop at
+# max_tokens with JSON cut short ('{"kind": "mo'), and every third is a refusal (no text);
+# the audit's replies all stop at max_tokens
+
+$ llm-island run demo.yaml --out runs
+run 1/1: default seed 1
+runs/demo/default/seed_1
+warning: runs/demo/default/seed_1: 29 model replies could not be parsed and fell back to defaults (intent 24 of 24 by 'claude', questionnaire 3 of 3 by 'claude', utterance 2 of 2 by 'claude'); 58 model calls stopped at max_tokens (retries included: intent 48 by 'claude', questionnaire 6 by 'claude', utterance 4 by 'claude'), 29 were refusals (intent 24 by 'claude', questionnaire 3 by 'claude', utterance 2 by 'claude'); check the model profile and its max_tokens; raise max_tokens of model profile 'claude' (structured_max_tokens for questionnaire and tone replies); models that think count their thinking toward it
+(exit code 0)
+
+$ the first two records of runs/demo/default/seed_1/llm_calls.jsonl, without prompt, system and latency
+{"agent_id": "a00", "client": "claude", "model": "claude-sonnet-5-5", "purpose": "intent", "response": "{\"kind\": \"mo", "stop_reason": "max_tokens", "tokens": {"input": 50, "output": 600}}
+{"agent_id": "a00", "client": "claude", "model": "claude-sonnet-5-5", "purpose": "intent", "response": "{\"kind\": \"mo", "stop_reason": "max_tokens", "tokens": {"input": 50, "output": 600}}
+
+$ tail -n 1 runs/demo/default/seed_1/events.jsonl   # run_end
+{"cut_off": {"calls": 107, "max_tokens": {"intent": {"claude": 48}, "questionnaire": {"claude": 6}, "utterance": {"claude": 4}}, "refusal": {"intent": {"claude": 24}, "questionnaire": {"claude": 3}, "utterance": {"claude": 2}}}, "reason": "completed", "ticks_completed": 8, "type": "run_end"}
+
+$ llm-island audit runs/demo/default/seed_1 --model claude --sample-agents 2
+composite: n/a  band: n/a
+report: runs/demo/default/seed_1/audit/report.md
+warning: no dimension could be scored (all 19 INCOMPLETE: stopped_at_max_tokens); raise structured_max_tokens of model profile 'claude' (4096 for the audit when unset); models that think count their thinking toward it
+(exit code 1)
+$ stop_reason of the audit's calls
+{'max_tokens': 6}
+
+$ llm-island analyze runs/demo   # then the diagnostic columns of summary.csv
+(exit code 0)
+{'run': 'default/seed_1', 'parse_failures': '29', 'unrated_utterances': '0', 'cut_off_calls': '87'}
