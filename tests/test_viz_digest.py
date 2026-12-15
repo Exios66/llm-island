@@ -505,7 +505,7 @@ def test_blank_persona_name_falls_back_to_id(viz_town_run, tmp_path):
     assert a["name"] == a["id"]
 
 
-@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "1" + "0" * 400])
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "1" + "0" * 400], ids=["nan", "inf", "-inf", "1e400"])
 def test_nonfinite_valence_is_none(viz_town_run, tmp_path, bad):
     run_dir = copy_run(viz_town_run, tmp_path)
     lines = (run_dir / "tone.jsonl").read_text().splitlines()

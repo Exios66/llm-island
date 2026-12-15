@@ -315,7 +315,7 @@ def test_cache_key_of_an_anthropic_profile_leaves_out_the_temperature_it_never_s
     ({"backend": "chaos", "temperature": 0.3, "chaos": {"rate": 0.5}},
      ('{"backend":"chaos","base_url":null,"chaos":{"modes":{},"permanent_error_share":0.0,"rate":0.5},'
       '"max_tokens":600,"model":"mock","profile":"mock","temperature":0.3}')),
-])
+], ids=["mock", "openai_compatible", "chaos"])
 def test_cache_key_is_unchanged_for_the_other_backends(smoke_dict, profile, expected):
     """The key as staging e5d48fc wrote it, so no mock, chaos or openai_compatible cache regenerates."""
     from llm_island.config import ExperimentConfig

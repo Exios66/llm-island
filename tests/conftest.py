@@ -6,6 +6,16 @@ import pytest
 import yaml
 
 FIXTURES = Path(__file__).parent / "fixtures"
+MAX_NODE_ID = 200  # characters
+
+
+def pytest_runtest_setup(item):
+    """Fail a test whose node id is too long to read in a report: a parametrize whose values print
+    long (a 3000-deep YAML list, a whole warning) needs short `ids=`. Checked as each test runs, so
+    every run checks the tests it runs, at no cost."""
+    if len(item.nodeid) > MAX_NODE_ID:
+        pytest.fail(f"node id is {len(item.nodeid)} characters, over {MAX_NODE_ID}: give its parametrize short "
+                    f"ids= ({item.nodeid[:120]}...)", pytrace=False)
 
 
 @pytest.fixture

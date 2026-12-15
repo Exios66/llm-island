@@ -53,7 +53,7 @@ def test_load_config_reads_utf8_whatever_the_locale(tmp_path, smoke_path, monkey
     ("name: !!timestamp foo", ("a value YAML cannot build: AttributeError: 'NoneType' object has no attribute "
                                "'groupdict'")),
     ("seeds: " + "[" * 3000 + "]" * 3000, "the nesting is too deep to read"),  # RecursionError, from the parser
-])
+], ids=["bad-date", "bad-hour", "python-tag", "bool-tag", "timestamp-tag", "deep-nesting"])
 def test_load_config_with_a_value_yaml_cannot_build_is_a_config_error(tmp_path, smoke_path, line, reason):
     path = tmp_path / "bad_value.yaml"
     path.write_text(smoke_path.read_text(encoding="utf-8") + line + "\n", encoding="utf-8")
@@ -505,7 +505,7 @@ NORMS = "structure.groups[0].norms"  # a free-text field
      "quantity=1,resource=2,resource=3",
      ("{'shocks[0].params.quantity': '1,resource=2', 'shocks[0].params.resource': '3'} and "
       "{'shocks[0].params.quantity': '1', 'shocks[0].params.resource': '2,resource=3'}")),
-])
+], ids=["days", "logic", "days-int-and-str", "equal-mappings", "comma-in-a-value"])
 def test_repeated_condition_names_are_config_errors_that_show_the_values(smoke_dict, factors, name, values):
     # Both conditions would run into one directory, the second overwriting the first.
     smoke_dict["factors"] = factors
@@ -1217,7 +1217,8 @@ def test_config_warnings_clock_wraps_with_the_times_it_shows(smoke_dict):
     (3, 1500, 0, "", "00:00, 01:00, 02:00"),
     (2, 2000, 0, "", "00:00, 09:20"),
     (2, 1440, 0, "; within a day, some times repeat", "00:00, 00:00"),
-])
+], ids=["12x121min-at0", "12x121min-at7", "2x1000min-at7", "3x1000min-at7", "2x1500min-at0", "3x1500min-at0",
+        "2x2000min-at0", "2x1440min-at0"])
 def test_config_warnings_clock_wrap_says_only_what_the_times_show(smoke_dict, tpd, minutes, start, what, times):
     smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     # Past 24 hours a day always runs past midnight; its ticks show earlier times only when one
@@ -1389,7 +1390,7 @@ def test_a_meeting_tick_left_out_is_resolved_per_condition_and_saved_as_null(smo
     (11, OUTSIDE.format(t=11, last=7, time="13:00", need=UP_TO_6)),
     (-1, OUTSIDE.format(t=-1, last=7, time="21:00", need=UP_TO_6)),
     (1, None), (6, None),  # the first and the last tick a meeting can use
-])
+], ids=["tick7-at-home", "tick8-outside", "tick11-outside", "tick-1-outside", "tick1-ok", "tick6-ok"])
 def test_config_warnings_meeting_tick_agents_spend_at_home_or_never_reach(smoke_dict, tick, warning):
     _garden(smoke_dict, meeting_tick=tick)
     assert config_warnings(build(smoke_dict)) == ([warning] if warning else [])
@@ -1426,7 +1427,7 @@ def test_config_warnings_meeting_tick_of_a_group_without_meeting_days(smoke_dict
     ([0, -1, 7], ("entries [-1, 7] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so the "
                   "meeting never happens on them, though its members are told it meets on Sunday, Monday")),
     ([6], None), ([0, 6], None),
-])
+], ids=["day9-outside", "day-1-and-7-outside", "day6-ok", "days0-and-6-ok"])
 def test_config_warnings_meeting_days_outside_the_week(smoke_dict, days, warning):
     _garden(smoke_dict, meeting_days=days)
     expected = [f"structure.groups[Garden Club].meeting_days: {warning}"] if warning else []
@@ -1439,7 +1440,7 @@ def test_config_warnings_meeting_days_outside_the_week(smoke_dict, days, warning
     ([6, 7], ("entries [7] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so the schedule "
               "never sends members to work on them")),
     ([6], None), ([0, 1, 2, 3, 4, 5, 6], None), ([], None),
-])
+], ids=["day-1-and-12-outside", "day7-outside", "day6-ok", "whole-week-ok", "no-days-ok"])
 def test_config_warnings_workdays_outside_the_week(smoke_dict, days, warning):
     smoke_dict["structure"]["workplaces"][0]["workdays"] = days
     expected = [f"structure.workplaces[Island Shop].workdays: {warning}"] if warning else []
@@ -1575,7 +1576,7 @@ SOCIO = "measurement.group.sociometric, daily"
              "familiar agents: each agent rates everyone it is familiar with but the 2 least familiar, then "
              "fellow members of its household, workplace and groups, at most 3 in all")),
     (1, 1, None),
-])
+], ids=["cap0", "cap-1", "k0", "k-2", "k1-cap1-ok"])
 def test_config_warnings_sociometric_settings(smoke_dict, k, cap, warning):
     smoke_dict["measurement"].update(sociometric_k=k, sociometric_max_targets=cap)
     assert config_warnings(build(smoke_dict)) == ([warning] if warning else [])

@@ -1095,3 +1095,16 @@ def test_deep_requires_browser(monkeypatch, tmp_path, caller):
     (result,) = browser_runs
     assert "1 failed" in result.stdout and "skipped" not in result.stdout, result.stdout + result.stderr
     assert "test_browser_available_when_required" in result.stdout
+
+
+def test_a_node_id_over_200_characters_fails_its_test():
+    """tests/conftest.py fails each test whose node id is over MAX_NODE_ID characters, as it runs:
+    the check every run (fast, deep, a single file) makes of the tests it runs."""
+    import conftest
+
+    item = types.SimpleNamespace(nodeid="tests/test_x.py::test_y[" + "[" * 175 + "]")
+    assert len(item.nodeid) == conftest.MAX_NODE_ID == 200
+    conftest.pytest_runtest_setup(item)  # passes
+    item.nodeid += "]"
+    with pytest.raises(pytest.fail.Exception, match="node id is 201 characters, over 200: give its parametrize"):
+        conftest.pytest_runtest_setup(item)
