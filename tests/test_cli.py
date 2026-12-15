@@ -12,7 +12,7 @@ import yaml
 from click.testing import CliRunner
 
 from llm_island.cli import main
-from llm_island.config import expand_conditions, load_config
+from llm_island.config import ExperimentConfig, expand_conditions, load_config
 from llm_island.sim.runner import run_single, validate_run_config
 
 CONFIGS = Path(__file__).parent.parent / "configs"
@@ -1515,9 +1515,9 @@ def test_dry_run_notes_a_budget_below_the_estimate_per_condition(tmp_path, smoke
     total = approx_size((2 * per_run + 50 + 60) * 2 * CALL_LOG_BYTES_PER_CALL)
     assert r.stderr == (
         f"note: budget.max_llm_calls 50 stops each run of max_llm_calls=50 after at most 50 simulation calls, "
-        f"fewer than the {per_run} estimated per run; at most 100 in total for 2 run(s), plus persona calls\n"
+        f"fewer than the {per_run} estimated per run; at most 100 in total for 2 run(s), plus any persona calls\n"
         f"note: budget.max_llm_calls 60 stops each run of max_llm_calls=60 after at most 60 simulation calls, "
-        f"fewer than the {per_run} estimated per run; at most 120 in total for 2 run(s), plus persona calls\n"
+        f"fewer than the {per_run} estimated per run; at most 120 in total for 2 run(s), plus any persona calls\n"
         + _size_note(f"{size[per_run]} per run for max_llm_calls=None, {size[50]} per run for max_llm_calls=50, "
                      f"{size[per_run]} per run for max_llm_calls=1000000000, {size[60]} per run for "
                      f"max_llm_calls=60", total, 8))
@@ -1525,32 +1525,67 @@ def test_dry_run_notes_a_budget_below_the_estimate_per_condition(tmp_path, smoke
     assert r.exit_code == 0, r.output
     assert r.stderr == (
         f"note: budget.max_llm_calls 50 stops each run of max_llm_calls=50 after at most 50 simulation calls, "
-        f"fewer than the {per_run} estimated per run; at most 50 in total for 1 run(s), plus persona calls\n"
+        f"fewer than the {per_run} estimated per run; at most 50 in total for 1 run(s), plus any persona calls\n"
         + _size_note(f"{size[50]} per run for max_llm_calls=50", size[50], 1))
     assert not out.exists()
 
 
-@pytest.mark.parametrize("budget, note", [
-    (None, False), (10**9, False), (50, True),
-])
-def test_dry_run_budget_note_without_factors(tmp_path, smoke_dict, budget, note):
-    from llm_island.sim.runner import CALL_LOG_BYTES_PER_CALL, approx_size
+@pytest.mark.parametrize("budget", [None, 10**9, "estimate", "estimate - 1", 50])
+def test_dry_run_budget_note_without_factors(tmp_path, smoke_dict, budget):
+    """A note only for a budget below the estimate: none for no budget, one above or equal to it."""
+    from llm_island.sim.runner import (
+        CALL_LOG_BYTES_PER_CALL,
+        approx_size,
+        estimate_calls,
+    )
 
     smoke_dict["seeds"] = [1, 2, 3]
-    smoke_dict["budget"] = {"max_llm_calls": budget}
+    plain = estimate_calls(ExperimentConfig.model_validate(smoke_dict), out_dir=tmp_path / "runs")
+    per_run = (plain["total"] - plain["personas"]) // 3
+    cap = {"estimate": per_run, "estimate - 1": per_run - 1}.get(budget, budget)
+    smoke_dict["budget"] = {"max_llm_calls": cap}
     path = tmp_path / "exp.yaml"
     path.write_text(yaml.safe_dump(smoke_dict))
     r = _run(path, "--out", tmp_path / "runs", "--dry-run")
     assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["default"] == plain  # the JSON is the estimate, whatever the budget
+    calls = per_run if cap is None else min(cap, per_run)
+    size = _size_note(f"{approx_size(calls * CALL_LOG_BYTES_PER_CALL)} per run",
+                      approx_size(3 * calls * CALL_LOG_BYTES_PER_CALL), 3)
+    note = (f"note: budget.max_llm_calls {cap} stops each run after at most {cap} simulation calls, fewer than "
+            f"the {per_run} estimated per run; at most {3 * calls} in total for 3 run(s), plus any persona calls\n")
+    assert r.stderr == (note if calls < per_run else "") + size
+
+
+def test_dry_run_skip_completed_notes_the_budget_of_the_runs_that_would_execute(tmp_path, smoke_dict):
+    from llm_island.sim.runner import CALL_LOG_BYTES_PER_CALL, approx_size
+
+    smoke_dict["budget"] = {"max_llm_calls": 600}  # above what a mock run makes, below the estimate
+    smoke_dict["seeds"] = [1, 2, 3]
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    out = tmp_path / "runs"
+    done = _run(path, "--out", out, "--seed", "1")
+    assert done.exit_code == 0 and "stopped at its LLM call budget" not in done.stderr, done.output
+    r = _run(path, "--out", out, "--dry-run", "--skip-completed")
+    assert r.exit_code == 0, r.output
     est = json.loads(r.stdout)["default"]
-    per_run = (est["total"] - est["personas"]) // 3
-    calls = 50 if note else per_run
-    size = r.stderr.splitlines()[-1] + "\n"
-    assert size == _size_note(f"{approx_size(calls * CALL_LOG_BYTES_PER_CALL)} per run",
-                              approx_size(3 * calls * CALL_LOG_BYTES_PER_CALL), 3)
-    assert r.stderr == (f"note: budget.max_llm_calls 50 stops each run after at most 50 simulation calls, fewer "
-                        f"than the {per_run} estimated per run; at most 150 in total for 3 run(s), plus persona "
-                        "calls\n" if note else "") + size
+    assert est["runs"] == 2 and (est["total"] - est["personas"]) // 2 > 600
+    run_dir = out / smoke_dict["name"] / "default" / "seed_1"
+    assert r.stderr == (f"skipped (completed): {run_dir}\nskipped 1 completed run(s)\n"
+                        f"note: budget.max_llm_calls 600 stops each run after at most 600 simulation calls, fewer "
+                        f"than the {(est['total'] - est['personas']) // 2} estimated per run; at most 1200 in total "
+                        "for 2 run(s), plus any persona calls\n"
+                        + _size_note(f"{approx_size(600 * CALL_LOG_BYTES_PER_CALL)} per run",
+                                     approx_size(1200 * CALL_LOG_BYTES_PER_CALL), 2))
+    smoke_dict["seeds"] = [1]  # every run skipped: no budget note
+    path.write_text(yaml.safe_dump(smoke_dict))
+    r = _run(path, "--out", out, "--dry-run", "--skip-completed")
+    assert r.exit_code == 0, r.output
+    assert r.stderr == (f"skipped (completed): {run_dir}\nskipped 1 completed run(s)\n"
+                        "note: llm_calls.jsonl will take roughly 0 KB in total for 0 run(s) (2.1 KB per estimated "
+                        "call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in larger towns, and "
+                        "real models' longer replies make it bigger)\n")
 
 
 @pytest.mark.parametrize("n", [0, -3])

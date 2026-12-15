@@ -706,7 +706,7 @@ def budget_notes(estimates: dict[str, dict[str, int]], caps: dict[str, int | Non
             continue
         notes.append(f"note: budget.max_llm_calls {cap} stops each run" + (f" of {name}" if factors else "")
                      + f" after at most {cap} simulation calls, fewer than the {per_run} estimated per run; "
-                     f"at most {cap * e['runs']} in total for {e['runs']} run(s), plus persona calls")
+                     f"at most {cap * e['runs']} in total for {e['runs']} run(s), plus any persona calls")
     return notes
 
 
