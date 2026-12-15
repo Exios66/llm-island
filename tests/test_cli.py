@@ -2970,8 +2970,8 @@ def _all_calls(run_dir: Path) -> int:
 
 _RAISE = ("; raise max_tokens of model profile {} (structured_max_tokens for questionnaire and tone replies); "
           "models that think count their thinking toward it")
-_WINDOW = ("; the prompt plus max_tokens of model profile {} exceed its model's context window "
-           "(raising max_tokens will not help)")
+_WINDOW = ("; the prompt plus max_tokens of model profile {} (structured_max_tokens for questionnaire and tone "
+           "replies) exceed its model's context window (raising max_tokens will not help)")
 
 
 def test_run_says_its_unparsed_replies_stopped_at_max_tokens_and_warns_to_raise_it(tmp_path, monkeypatch):
@@ -3143,8 +3143,8 @@ def test_tally_names_every_profile_and_purpose_of_a_cut_off_in_order(tmp_path):
     _with_cut_off(run_dir, {"calls": 4, "context_window": {"narration": {"i": 1}, "tone": {"j": 1}}})
     assert _reply_tally(run_dir, "instruments") == (
         f"warning: {run_dir}: 2 model calls stopped at the model's context window (retries included: narration 1 by "
-        "'i', tone 1 by 'j'); the prompt plus max_tokens of model profiles 'i'/'j' exceed their models' context "
-        "windows (raising max_tokens will not help)")
+        "'i', tone 1 by 'j'); the prompt plus max_tokens of model profiles 'i'/'j' (structured_max_tokens for "
+        "questionnaire and tone replies) exceed their models' context windows (raising max_tokens will not help)")
 
 
 def test_tally_keeps_the_hint_for_the_profile_that_failed_beside_the_one_for_another_cut_off(tmp_path, monkeypatch):

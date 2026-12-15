@@ -369,7 +369,8 @@ def _cut_off_hints(stopped: list[str], window: list[str]) -> str:
                   "replies); models that think count their thinking toward it")  # fmt: skip
     if window:
         their = "their models' context windows" if len(window) > 1 else "its model's context window"
-        hints += f"; the prompt plus max_tokens of {_profiles(window)} exceed {their} (raising max_tokens will not help)"
+        hints += (f"; the prompt plus max_tokens of {_profiles(window)} (structured_max_tokens for questionnaire and "
+                  f"tone replies) exceed {their} (raising max_tokens will not help)")
     return hints
 
 
