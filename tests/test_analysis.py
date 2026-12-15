@@ -684,7 +684,7 @@ def _summarised_run(tmp_path):
     return sj, json.loads(sj.read_text())
 
 
-@pytest.mark.parametrize("version", [None, -1])
+@pytest.mark.parametrize("version", [None, -1, 6])  # 6: before unrated tone was left out
 def test_summary_from_another_analyzer_is_recomputed(tmp_path, version):
     sj, stale = _summarised_run(tmp_path)  # sound but for its version
     stale["headline"]["blame_gini"] = 0.99
@@ -1008,7 +1008,7 @@ def test_summary_reports_run_status_and_isolates_a_broken_run(tmp_path, capsys):
     assert broken["condition"] == "default" and broken["seed"] == "4" and broken["blame_gini"] == ""
     assert broken["error"].startswith("ValueError: ") and f"{exp / 'default' / 'seed_4' / 'measures.jsonl'} line 2" in broken["error"]
     assert all(r["error"] == "" for k, r in rows.items() if k != "default/seed_4")
-    assert rows["default/seed_1"]["blame_gini"] != "" and rows["default/seed_1"]["parse_failures"] == "0"
+    assert rows["default/seed_1"]["unrated_utterances"] == "0" and rows["default/seed_1"]["parse_failures"] == "0"
     assert "parse_failures" in df.columns and str(df["parse_failures"].dtype) == "Int64"  # no 0.0 for a failed row
     assert f"{exp / 'other' / 'seed_1' / 'events.jsonl'} line 3" in capsys.readouterr().err
     assert experiment_warnings(df) == [
@@ -1520,3 +1520,110 @@ def test_cli_analyze_warns_about_a_missing_seed_with_exit_code_unchanged(smoke_d
     result = CliRunner().invoke(main, ["analyze", str(exp)])
     assert result.exit_code == 0
     assert result.stderr == "warning: condition default: no run for seed(s) [2] of its config (seeds [1, 2, 3])\n"
+
+
+def _write_tone_run(run_dir: Path, utterances, failures=(), *, assignment=("a0", "a1")) -> Path:
+    """A run of one conversation `c0` (day 1, tick 0, at `l`) whose utterances are
+    (speaker, label, valence, extra tone fields) in turn order, with a tone row for each turn
+    and the `parse_failure` events `failures`."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    people = sorted({s for s, *_ in utterances} | set(assignment))
+    conv = {"type": "conversation", "id": "c0", "day": 1, "tick": 0, "location_id": "l", "participant_ids": people,
+            "ended_by": "max_turns",
+            "utterances": [{"speaker_id": s, "text": f"t{i}", "turn": i} for i, (s, *_) in enumerate(utterances)]}
+    events = [{"type": "run_start", "condition": "c", "seed": 1},
+              {"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {p: "l" for p in people}},
+              conv, *failures]
+    (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    rows = []
+    for i, (s, label, valence, *extra) in enumerate(utterances):
+        rows.append({"conversation_id": "c0", "tick": 0, "day": 1, "location_id": "l", "speaker": s,
+                     "listeners": [p for p in people if p != s], "turn": i, "speaker_id": s, "label": label,
+                     "valence": valence, "blame": None, "gossip_about": None, "exclusion": False,
+                     "support_offer": False, "mentions": [], "rumour_ids": [], **(extra[0] if extra else {})})
+    (run_dir / "tone.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (run_dir / "assignment.json").write_text(json.dumps({a: {} for a in assignment}))
+    return run_dir
+
+
+def _tone_failure(partial, turns=None, cid="c0"):
+    f = {"type": "parse_failure", "purpose": "tone", "tick": 0, "day": 1, "conversation_id": cid, "partial": partial}
+    return {**f, "unrated_turns": turns} if turns is not None else f
+
+
+def test_unrated_tone_turns_reads_the_tone_parse_failures():
+    from llm_island.analysis.load import unrated_tone_turns
+
+    unrated = unrated_tone_turns([
+        _tone_failure(True, [1, 3]), _tone_failure(False, cid="c9"),
+        {"type": "parse_failure", "purpose": "intent", "conversation_id": "c5", "partial": False},
+        {"type": "parse_failure", "purpose": "tone", "conversation_id": ["c1"], "partial": True, "unrated_turns": [0]},
+        _tone_failure(True, [[0], "x"], cid="c2"), _tone_failure("yes", [0], cid="c3"),
+        {"type": "conversation", "id": "c0"}])
+    assert ("c0", 1) in unrated and ("c0", 3) in unrated and ("c0", 2) not in unrated
+    assert ("c9", 0) in unrated and ("c9", 7) in unrated and ("c5", 0) not in unrated
+    assert ("c2", "x") in unrated and ("c2", 0) not in unrated
+    assert ("c3", 5) in unrated  # partial not `true`: every turn, as the viewer reads it
+    assert (["c0"], 1) not in unrated and ("c0", [1]) not in unrated  # unhashable: never unrated
+
+
+@pytest.mark.parametrize("failures", [
+    [_tone_failure(True, [1])], [_tone_failure(False)], [_tone_failure(True, [0, 2]), _tone_failure(True, [3])], []],
+    ids=["partial", "total", "two_partial", "none"])
+def test_analysis_and_viewer_find_the_same_unrated_turns(tmp_path, failures):
+    from llm_island.viz.digest import build_digest
+    from llm_island.viz.digest import load_run as viz_load_run
+
+    utts = [("a0", "hostile", -2), ("a1", "neutral", 0), ("a0", "warm", 2), ("a1", "neutral", 0)]
+    run_dir = _write_tone_run(tmp_path / "r", utts, failures)
+    shown = [u["tone"] for u in build_digest(viz_load_run(run_dir))["conversations"][0]["u"]]
+    run = load_run(run_dir)
+    rated_turns = set(run.rated_tone["turn"])
+    assert [i in rated_turns for i in range(4)] == [t is not None for t in shown]
+    assert run.unrated_utterances == shown.count(None) and len(run.tone) == 4
+
+
+def test_unrated_rows_are_left_out_of_the_rates_escalation_and_blame(tmp_path):
+    # a0 and a1 alternate; turns 1, 4 and 7 are the sim's neutral fallbacks (turn 4 blames a0)
+    vals = [-2, 0, -1, 1, 0, 2, -2, 0, -1]
+    unrated = {1, 4, 7}
+    utts = [(["a0", "a1"][i % 2], {-2: "hostile", -1: "dismissive", 0: "neutral", 1: "warm", 2: "supportive"}[v], v,
+             {"blame": "a0"} if i == 4 else ({"blame": "a1"} if i == 2 else {}))
+            for i, v in enumerate(vals)]
+    run_dir = _write_tone_run(tmp_path / "r", utts, [_tone_failure(True, sorted(unrated))])
+    s = summarize_run(run_dir)
+    h = s["headline"]
+    rated = [v for i, v in enumerate(vals) if i not in unrated]
+    assert h["unrated_utterances"] == 3
+    assert h["hostile_rate"] == pytest.approx(rated.count(-2) / 6)
+    assert h["negative_rate"] == pytest.approx(sum(v < 0 for v in rated) / 6)
+    assert h["supportive_rate"] == pytest.approx(sum(v > 0 for v in rated) / 6)
+    cs = pd.read_csv(run_dir / "metrics" / "conflict_support.csv")
+    all_row = cs[cs["location_id"] == "ALL"].iloc[0]
+    assert all_row["n_utterances"] == 6
+    from llm_island.analysis.dynamics import dyadic_escalation
+    run = load_run(run_dir)
+    assert all_row["escalation"] == pytest.approx(dyadic_escalation(run.rated_tone))
+    assert dyadic_escalation(run.rated_tone) != pytest.approx(dyadic_escalation(run.tone))
+    blame = pd.read_csv(run_dir / "metrics" / "blame.csv").set_index("agent_id")["blame_count"].to_dict()
+    assert blame == {"a0": 0, "a1": 1}  # the fallback's blame of a0 is not a rating
+    assert h["blame_gini"] == pytest.approx(0.5)
+
+
+def test_unrated_utterances_sits_after_parse_failures_and_is_zero_without_failures(tmp_path):
+    run_dir = _write_tone_run(tmp_path / "r", [("a0", "warm", 1), ("a1", "hostile", -2)])
+    keys = list(summarize_run(run_dir)["headline"])
+    assert keys[keys.index("parse_failures") + 1] == "unrated_utterances"
+    assert summarize_run(run_dir)["headline"]["unrated_utterances"] == 0
+
+
+def test_a_conversation_left_wholly_unrated_has_no_rates(tmp_path):
+    run_dir = _write_tone_run(tmp_path / "r", [("a0", "neutral", 0), ("a1", "neutral", 0)], [_tone_failure(False)])
+    h = summarize_run(run_dir)["headline"]
+    assert h["unrated_utterances"] == 2
+    assert h["hostile_rate"] is None and h["negative_rate"] is None and h["supportive_rate"] is None
+    assert pd.read_csv(run_dir / "metrics" / "conflict_support.csv").empty
+
+
+def test_analyzer_version_is_seven():
+    assert ANALYZER_VERSION == 7

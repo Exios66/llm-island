@@ -24,7 +24,7 @@ from .load import RunData, cut_short_lines, cut_short_warning, load_run
 from .network import network_metrics
 
 # Bump when summary.json's content changes, so cached summaries are recomputed.
-ANALYZER_VERSION = 6
+ANALYZER_VERSION = 7
 # summary.csv: the leading columns, then the headline keys, then these (computed afresh each time,
 # never cached: a run resumed or cut short since its last summary is reported as it is now).
 LEAD_COLUMNS = ("experiment", "run", "condition", "seed")
@@ -178,11 +178,14 @@ def summarize_run(run_dir: str | Path) -> dict:
     first_shock = min(shock_days) if shock_days else None
 
     net = _network_frame(run)
-    blame = dyn.blame_concentration(run.tone, run.agents or None)
+    # Ratings only (`run.rated_tone`) for what reads a tone row's label, valence, blame or gossip;
+    # every row for who talked with whom (contagion partners, the agents listed, rumour reach:
+    # the sim's neutral fallback carries no rumour ids).
+    blame = dyn.blame_concentration(run.rated_tone, run.agents or sorted(dyn._tone_agents(run.tone)))
     ost = (dyn.ostracism_index(run.events, first_shock) if first_shock is not None
            else dyn.ostracism_index(pd.DataFrame(), 1))
     cont = dyn.emotional_contagion(run.measures, run.tone)
-    rates = dyn.conflict_support_rates(run.tone)
+    rates = dyn.conflict_support_rates(run.rated_tone)
     rum = dyn.rumour_reach(run.tone, run.events)
     belief = dyn.belief_convergence(run.attitudes, run.structure_groups)
     res = dyn.resource_behaviour(run.resources, run.agents)
@@ -221,6 +224,7 @@ def summarize_run(run_dir: str | Path) -> dict:
     headline["first_shock_day"] = first_shock
     headline["parse_failures"] = (int((run.events["type"] == "parse_failure").sum())
                                   if not run.events.empty else 0)
+    headline["unrated_utterances"] = run.unrated_utterances
     shocks = _shock_outcomes(run)
     headline["shocks_failed"] = sum(not x["ok"] for x in shocks)
 

@@ -20,6 +20,7 @@ from llm_island.analysis.load import (
     parse_record,
     shock_cohort,
     strict_loads,
+    unrated_tone_turns,
 )
 from llm_island.sim.tone import LABELS
 from llm_island.viz.layout import NAME_MAX, build_layout, clip
@@ -564,22 +565,8 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
         if k is not None and r.get("label") in LABELS:
             tone[k] = r
     # The sim logs neutral fallback tone rows for turns the rating reply did not rate and
-    # names them in a `parse_failure` (purpose "tone"): `unrated_turns` for a partial reply,
-    # every turn of the conversation otherwise (sim/game_master.py `_converse`).
-    unrated_all: set = set()
-    unrated_turns: set = set()
-    for e in events:
-        if e.get("type") != "parse_failure" or e.get("purpose") != "tone":
-            continue
-        cid = e.get("conversation_id")
-        if not isinstance(cid, str):
-            continue
-        if e.get("partial") is True:
-            unrated_turns.update(
-                k for t in _as_list(e.get("unrated_turns")) if (k := _key(cid, t)) is not None
-            )
-        else:
-            unrated_all.add(cid)
+    # names them in a `parse_failure` (purpose "tone"); analysis reads them the same way.
+    unrated = unrated_tone_turns(events)
 
     conversations = []
     for e in events:
@@ -595,7 +582,7 @@ def build_digest(run: RunFiles, detail: str = "full", *, layout: dict | None = N
                 continue
             k = _key(e.get("id"), u.get("turn"))
             row = tone.get(k) if k is not None else None
-            if row and (e.get("id") in unrated_all or k in unrated_turns):
+            if row and k in unrated:
                 row = None  # a fallback row, not a rating
             utterances.append(
                 {
