@@ -1817,6 +1817,8 @@ def test_config_warnings_planted_personas_that_share_a_name(smoke_dict):
         {"name": "Sam Lee"}, {"name": "Ana"}, {"name": " sam lee "}, {}, {"name": "ANA"}, {"name": "SAM LEE"}]
     assert config_warnings(build(smoke_dict)) == [SAME_NAME.format(name='"Sam Lee"', k=3),
                                                   SAME_NAME.format(name='"Ana"', k=2)]
+    smoke_dict["population"]["personas"] = [{"name": "  "}, {"name": " "}]  # kept as given (`generate_personas`)
+    assert config_warnings(build(smoke_dict)) == [SAME_NAME.format(name='"  "', k=2)]
 
 
 @pytest.mark.parametrize("personas", [

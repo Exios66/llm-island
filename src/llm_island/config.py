@@ -1428,14 +1428,14 @@ def _work_warnings(cfg: ExperimentConfig, spec: WorkplaceSpec, where: str) -> li
 
 def _name_warnings(cfg: ExperimentConfig) -> list[str]:
     """A name the population's planted personas share (after strip, case-insensitive), in the order
-    first given: `rate_conversation` maps such a name to no one, so the tone ratings' blame,
-    gossip_about and mentions that give it are dropped. An entry without a name gets a generated
-    one, never exactly a planted one (`generate_personas`)."""
+    first given, shown as first given: `rate_conversation` maps such a name to no one, so the tone
+    ratings' blame, gossip_about and mentions that give it are dropped. An entry without a name
+    gets a generated one, never exactly a planted one (`generate_personas`)."""
     shared: dict[str, list[str]] = {}
     for spec in cfg.population.personas:
         name = spec.get("name") if isinstance(spec, dict) else None
         if isinstance(name, str) and name:
-            shared.setdefault(name.strip().lower(), []).append(name.strip())
+            shared.setdefault(name.strip().lower(), []).append(name)
     return [f'population.personas: "{_display(given[0])}" is given to {len(given)} personas; the tone rater cannot '
             "tell them apart, so blame, gossip and mentions naming them are dropped"
             for given in shared.values() if len(given) > 1]
