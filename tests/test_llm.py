@@ -1246,8 +1246,11 @@ def test_a_note_that_fails_never_costs_the_call_its_retry():
 @pytest.mark.parametrize("url, shown", [
     ("http://user:pw@127.0.0.1:9/v1", "http://127.0.0.1:9/v1"),
     ("https://tok@gw.local/anthropic", "https://gw.local/anthropic"),
-    ("HTTP://a:b@[::1]:8080/x?k=v", "HTTP://[::1]:8080/x?k=v"),
+    ("HTTP://a:b@[::1]:8080/x?k=v", "HTTP://[::1]:8080/x"),
     ("http://gw.local/a@b", "http://gw.local/a@b"),  # an @ in the path is no credential
+    ("https://gw.local/v1?key=sk-abc&x=1", "https://gw.local/v1"),  # a query may hold a key
+    ("https://gw.local/v1#frag?x", "https://gw.local/v1"),
+    ("https://gw.local?u=a@b", "https://gw.local"),
     ("http://127.0.0.1:9", "http://127.0.0.1:9"),
 ])
 def test_shown_url_drops_credentials(url, shown):

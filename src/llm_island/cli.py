@@ -367,6 +367,7 @@ def main() -> None:
 def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ...], dry_run: bool,
         skip_completed: bool) -> None:
     """Run every (condition, seed) of an experiment CONFIG."""
+    from llm_island.llm.base import one_line
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS
     from llm_island.sim.runner import (
         budget_notes,
@@ -444,8 +445,8 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         click.echo(f"skipped {len(skipped)} completed run(s)", err=True)
     if dirs.failed:
         click.echo(f"error: {len(dirs.failed)} run(s) failed:", err=True)
-        for d, error in dirs.failed:
-            click.echo(f"  {d}: {error}", err=True)
+        for d, error in dirs.failed:  # one line each; run_end holds the full error
+            click.echo(f"  {d}: {one_line(str(error))}", err=True)
         sys.exit(EXIT_RUN_FAILED)
 
 

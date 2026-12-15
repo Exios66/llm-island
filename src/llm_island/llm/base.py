@@ -49,6 +49,16 @@ class ProviderError(RuntimeError):
     error is its cause (`raise ... from`)."""
 
 
+ONE_LINE_CHARS = 200  # a retry note or a failure-list entry shows at most this much of an error
+
+
+def one_line(text: str, most: int = ONE_LINE_CHARS) -> str:
+    """`text` with its runs of whitespace (newlines included) as single spaces, cut to `most`
+    characters with "…" (an HTTP error's message may hold a whole HTML page)."""
+    text = " ".join(text.split())
+    return text if len(text) <= most else text[:most] + "…"
+
+
 def error_text(exc: BaseException) -> str:
     """An error as runs and commands report it: "<type>: <message>", or a ProviderError's message,
     which already holds its cause's type."""

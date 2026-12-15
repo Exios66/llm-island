@@ -14,7 +14,7 @@ from datetime import UTC
 from email.utils import parsedate_to_datetime
 
 from llm_island.config import ModelProfile, RetryPolicy, api_key_env_problem
-from llm_island.llm.base import LLMResponse, ProviderError
+from llm_island.llm.base import LLMResponse, ProviderError, one_line
 
 DEFAULT_RETRY = RetryPolicy()  # runtime.retry's defaults
 _TRANSIENT_NAMES = {
@@ -176,21 +176,14 @@ def _named_key(name: str, profile: ModelProfile) -> str | None:
 
 
 _STDERR_LOCK = threading.Lock()  # one note line at a time, whichever thread writes it
-NOTE_ERROR_CHARS = 200  # a note shows at most this much of the error's message
-_USERINFO = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@")
+_USERINFO = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@")
 
 
 def shown_url(url: str) -> str:
-    """`url` as errors and notes show it: without any `user:password@` (an SDK may read a URL with
-    credentials from its environment variable), so scheme://host[:port]/path."""
-    return _USERINFO.sub(r"\1", url)
-
-
-def _one_line(text: str, most: int = NOTE_ERROR_CHARS) -> str:
-    """`text` with its runs of whitespace (newlines included) as single spaces, cut to `most`
-    characters with "…" (an HTTP error's message may hold a whole HTML page)."""
-    text = " ".join(text.split())
-    return text if len(text) <= most else text[:most] + "…"
+    """`url` as errors and notes show it: scheme://host[:port]/path, without any `user:password@`
+    (an SDK may read a URL with credentials from its environment variable) and without its
+    `?query` and `#fragment` (some gateways take a key as a query parameter)."""
+    return _USERINFO.sub(r"\1", re.split(r"[?#]", url, maxsplit=1)[0])
 
 
 def _note(line: str) -> None:
@@ -245,7 +238,7 @@ class _ProviderClient:
             if self._retry_noted:
                 return
             self._retry_noted = True
-        _note(f"note: model profile {self.name!r} ({self.endpoint}): {type(exc).__name__}: {_one_line(str(exc))}; "
+        _note(f"note: model profile {self.name!r} ({self.endpoint}): {type(exc).__name__}: {one_line(str(exc))}; "
               f"retrying (attempt {attempt} of {self.retry.attempts})")
 
     def _call(self, fn, prompt: str):

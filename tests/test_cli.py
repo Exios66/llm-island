@@ -2768,3 +2768,52 @@ def test_personas_provider_error_names_the_profile_and_endpoint(tmp_path, monkey
     assert r.exit_code == 1, r.output
     last = r.stderr.splitlines()[-1]
     assert last.startswith(f"error: model profile 'ins' (anthropic, {url}): APIConnectionError: "), r.stderr
+
+
+@pytest.mark.parametrize("factor", [
+    {"models.local.api_key_env[0]": [SECRET, SECRET]},
+    {"models.local[0]": [{"backend": "mock", "api_key_env": SECRET}] * 2},
+    {"models[*]": [{"local": {"backend": "mock", "api_key_env": SECRET}}] * 2},
+    {"population.mix[0]": [{"fraction": 1.0, "model": "agents", "logic": "minimal", "api_key_env": SECRET}] * 2},
+])
+def test_a_key_in_a_factor_at_any_path_is_never_shown(tmp_path, factor):
+    path = _factor_config(tmp_path, factor)
+    out = tmp_path / "runs"
+    for args in (["validate", path], ["run", path, "--out", out], ["run", path, "--out", out, "--dry-run"],
+                 ["personas", path, "--out", out]):
+        r = _invoke(*args)
+        assert r.exit_code == 2, r.output
+        assert r.stderr.startswith("error: ") and r.stderr.endswith("; the value given is not shown\n")
+        assert SECRET not in r.stdout + r.stderr
+    assert not out.exists()
+
+
+def test_the_failure_list_shows_each_error_on_one_line_and_run_end_keeps_it_whole(tmp_path, monkeypatch):
+    """A provider's error may hold a whole HTML page: stderr lists it collapsed and cut to 200
+    characters; run_end and llm_calls.jsonl keep the full text."""
+    from types import SimpleNamespace
+
+    page = "502 <html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\n" + "x " * 300 + "</body></html>"
+
+    class InternalServerError(Exception):
+        pass
+
+    def create(**kw):
+        raise InternalServerError(page)
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **kw: SimpleNamespace(
+        messages=SimpleNamespace(create=create), base_url=kw.get("base_url"))))
+    path, url = _closed_port_config(tmp_path, "anthropic")
+    cfg = yaml.safe_load(path.read_text())
+    cfg["runtime"]["retry"]["attempts"] = 1
+    path.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setenv("DUMMY_KEY", "dummy-key")
+    out = tmp_path / "runs"
+    r = _invoke("run", path, "--out", out)
+    assert r.exit_code == 1, r.output
+    run_dir = out / "t" / "default" / "seed_1"
+    full = f"model profile 'ins' (anthropic, {url}): InternalServerError: {page}"
+    end = json.loads((run_dir / "events.jsonl").read_text().splitlines()[-1])
+    assert end["error"] == full
+    shown = " ".join(full.split())[:200] + "…"
+    assert r.stderr.endswith(f"error: 1 run(s) failed:\n  {run_dir}: {shown}\n")

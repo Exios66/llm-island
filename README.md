@@ -497,7 +497,9 @@ Notes:
   generation and the simulation each have one). An error that outlasts the retries reads `model profile '<name>' (<backend>, <endpoint>):
   <type>: <message>` in `run_end`, `llm_calls.jsonl` and the commands' `error:` lines, where
   `<endpoint>` is the profile's `base_url`, else the URL the SDK resolved (its environment variable or
-  default), without any `user:password@`. Mock and chaos errors keep their `<type>: <message>`.
+  default), without any `user:password@`, `?query` or `#fragment`. Mock and chaos errors keep their
+  `<type>: <message>`. `run`'s list of failed runs shows each error on one line, cut as in the note;
+  `run_end` keeps it whole.
 - **Movement**: agents follow a schedule (home at the first and last tick of the day, work on workdays,
   group meetings), but a `move` chosen in one tick takes them there at the next tick, whatever the
   schedule says.

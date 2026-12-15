@@ -1836,3 +1836,55 @@ def test_config_warnings_of_profile_settings_from_a_factor_name_their_conditions
     smoke_dict["models"]["mock"]["chaos"] = {"rate": 1.0}
     smoke_dict["factors"] = {"models.mock.backend": ["mock", "chaos"]}
     assert config_warnings(build(smoke_dict)) == [CHAOS_IGNORED.format(name="mock") + " (condition 'backend=mock')"]
+
+
+PROFILE_WITH_KEY = {"backend": "openai_compatible", "model": "m", "base_url": "http://x/v1", "api_key_env": SECRET}
+
+
+@pytest.mark.parametrize("factor, where", [
+    ({"models.net.api_key_env[0]": [SECRET, SECRET]}, "models.net.api_key_env"),
+    ({"models.net[0]": [PROFILE_WITH_KEY] * 2}, "models.net.api_key_env"),
+    ({"models[*]": [{"net": PROFILE_WITH_KEY}] * 2}, "models.net.api_key_env"),
+    # a mix slice has no api_key_env (an extra field), but a key there is refused unshown all the same
+    ({"population.mix[0]": [{"fraction": 1.0, "model": "mock", "logic": "minimal", "api_key_env": SECRET}] * 2},
+     "population.mix.api_key_env"),
+    ({"shocks[0].params": [{"nested": [{"api_key_env": SECRET}]}] * 2}, "shocks.params.nested.api_key_env"),
+])
+def test_a_key_anywhere_in_a_factor_value_is_refused_whatever_the_path(smoke_dict, factor, where):
+    """Paths the factor expansion refuses later (an index on a mapping) still reach the condition
+    names first, whose errors show the values: every api_key_env is checked before."""
+    smoke_dict["models"]["net"] = {"backend": "mock", "api_key_env": "GOOD"}
+    smoke_dict["factors"] = factor
+    with pytest.raises(ConfigError) as e:
+        expand_conditions(build(smoke_dict))
+    assert str(e.value) == KEY_NOT_SHOWN.replace("models.{name}.api_key_env", where)
+
+
+def test_condition_name_errors_never_show_an_api_key_env(smoke_dict):
+    """Defence in depth: a repeated name, which the name check refuses, shows `<not shown>`."""
+    smoke_dict["models"]["net"] = {"backend": "mock", "api_key_env": "TEAM_KEY"}
+    smoke_dict["factors"] = {"models.net.api_key_env": ["TEAM_KEY", "TEAM_KEY"]}
+    with pytest.raises(ConfigError, match="is given twice") as e:
+        expand_conditions(build(smoke_dict))
+    assert "TEAM_KEY" not in str(e.value) and "api_key_env=<not shown>" in str(e.value)
+    smoke_dict["factors"] = {"models.net": [{"backend": "mock", "api_key_env": "TEAM_KEY"}] * 2}
+    with pytest.raises(ConfigError, match="is given twice") as e:
+        expand_conditions(build(smoke_dict))
+    assert "TEAM_KEY" not in str(e.value) and "'api_key_env': '<not shown>'" in str(e.value)
+
+
+def test_audit_reads_an_anthropic_temperature_it_never_sends(smoke_dict):
+    """A saved anthropic audit profile with a temperature outside [0, 2] was only warned about
+    (it is not sent); openai_compatible sends it, so there it is refused."""
+    from llm_island.config import models_config
+
+    smoke_dict["models"]["aud"] = {"backend": "anthropic", "model": "claude-x", "temperature": 2.5}
+    cfg, note = models_config(smoke_dict, "config.resolved.yaml", "aud")
+    assert cfg.models["aud"].temperature == 2.5 and "got 2.5" in note
+    smoke_dict["models"]["aud"]["base_url"] = "localhost:1"  # its other checks still apply
+    with pytest.raises(ConfigError, match=r"^models\.aud\.base_url must start"):
+        models_config(smoke_dict, "config.resolved.yaml", "aud")
+    smoke_dict["models"]["aud"] = {"backend": "openai_compatible", "model": "m", "base_url": "http://x/v1",
+                                   "temperature": 2.5}
+    with pytest.raises(ConfigError, match=re.escape("models.aud.temperature must be in [0, 2], got 2.5")):
+        models_config(smoke_dict, "config.resolved.yaml", "aud")
