@@ -11,7 +11,7 @@ AGENTS = [f"a{i}" for i in range(12)]
 
 def build(cfg=None, agents=AGENTS, seed=1):
     town = default_island_map()
-    s = build_structure(cfg or StructureConfig(), agents, town, np.random.default_rng(seed))
+    s = build_structure(cfg or StructureConfig(), agents, town, np.random.default_rng(seed), ticks_per_day=8)
     return s, town
 
 
@@ -75,10 +75,15 @@ def test_an_omitted_meeting_tick_is_the_last_tick_before_home(tpd, default):
     s = build_structure(cfg, AGENTS, default_island_map(), np.random.default_rng(1), ticks_per_day=tpd)
     assert [g.meeting_tick for g in s.groups] == [default, 0]
     assert cfg.groups[0].meeting_tick is None  # resolved in the run's structure, not in the config
-    assert [g.meeting_tick for g in build(cfg)[0].groups] == [6, 0]  # the default day of 8 ticks
     defaults = build_structure(StructureConfig(), AGENTS, default_island_map(), np.random.default_rng(1),
                                ticks_per_day=tpd)
     assert [g.meeting_tick for g in defaults.groups] == [3, 6]  # the built-in groups' own ticks
+
+
+def test_build_structure_needs_the_runs_ticks_per_day():
+    # No default: a caller that left it out would resolve a left-out meeting_tick for the wrong day.
+    with pytest.raises(TypeError, match="ticks_per_day"):
+        build_structure(StructureConfig(), AGENTS, default_island_map(), np.random.default_rng(1))
 
 
 def test_groups_of_lists_all_memberships():

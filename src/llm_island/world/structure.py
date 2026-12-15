@@ -190,9 +190,10 @@ def _leader(spec: WorkplaceSpec | GroupSpec, members: list[str], known: set[str]
 
 
 def build_structure(cfg: StructureConfig, agent_ids: list[str], town: TownMap,
-                    rng: np.random.Generator, *, ticks_per_day: int = 8) -> SocialStructure:
+                    rng: np.random.Generator, *, ticks_per_day: int) -> SocialStructure:
     """The run's households, workplaces and groups; a group's meeting tick is resolved for a day
-    of `ticks_per_day` ticks (`GroupSpec.meeting_tick_in`)."""
+    of `ticks_per_day` ticks, the run's (`GroupSpec.meeting_tick_in`). It has no default: one
+    assumed would put a left-out meeting_tick at the wrong tick of the run's day."""
     agents = sorted(agent_ids)
     known = set(agents)
     n = len(agents)
