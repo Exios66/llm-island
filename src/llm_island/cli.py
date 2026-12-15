@@ -396,8 +396,10 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
                 plan = plan_runs(cfg, out, seeds=list(seeds) or None, conditions=list(conditions) or None,
                                  skip_completed=True)  # fmt: skip
                 for p in plan:
-                    if p.skip or p.note:
-                        click.echo(f"skipped (completed): {p.run_dir}" if p.skip else p.note, err=True)
+                    if p.note:
+                        click.echo(p.note, err=True)
+                    if p.skip:
+                        click.echo(f"skipped (completed): {p.run_dir}", err=True)
                 skipped = sum(p.skip for p in plan)
                 if skipped:
                     click.echo(f"skipped {skipped} completed run(s)", err=True)

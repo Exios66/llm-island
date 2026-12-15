@@ -1998,3 +1998,24 @@ def test_config_identity_of_a_config_that_no_longer_validates_keeps_every_profil
         written = json.dumps({k: v for k, v in edited.items() if k != "seeds"}, sort_keys=True, separators=(",", ":"))
         assert identity.valid is False and identity.digest == hashlib.sha256(written.encode()).hexdigest()
         assert identity != config_identity(invalid)
+
+
+def test_ignored_profile_changes_names_each_profile_that_differs(smoke_dict):
+    """What `run --skip-completed` notes for a run it leaves alone: how the current profiles
+    differ from the saved config's, which `audit` reads."""
+    import copy
+
+    from llm_island.config import ignored_profile_changes
+
+    saved = build(_used_and_unused(smoke_dict))
+    assert ignored_profile_changes(saved, saved) == []
+    for edits, changes in [
+        (["unused profile added", "used api_key_env renamed", "unused profile removed"],
+         ["api_key_env of 'agents' changed", "profile 'extra' added", "profile 'audit' removed"]),
+        (["unused profile edited", "unused api_key_env given"], ["profile 'audit' edited"]),
+        (["unused api_key_env given"], ["api_key_env of 'audit' changed"]),
+    ]:
+        now = copy.deepcopy(smoke_dict)
+        for edit in edits:
+            SAME_RUN[edit](now)
+        assert ignored_profile_changes(saved, build(now)) == changes

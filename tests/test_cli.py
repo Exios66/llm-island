@@ -1099,12 +1099,14 @@ def test_skip_completed_skips_a_completed_run_whose_runtime_settings_differ(tmp_
     assert _snapshot(out / "t" / "default") == before
 
 
-@pytest.mark.parametrize("change", ["unused profile added", "api_key_env renamed"])
+@pytest.mark.parametrize("change, differs", [("unused profile added", "profile 'auditor' added"),
+                                             ("api_key_env renamed", "api_key_env of 'agents' changed")])
 def test_skip_completed_skips_a_completed_run_whose_unused_profiles_or_key_variable_differ(tmp_path, monkeypatch,
-                                                                                           change):
+                                                                                           change, differs):
     """A profile no run uses (one kept for `audit --model`) and the name of a key's variable
     cannot change what a run writes, so they are left out of the comparison, and analyze keeps
-    one config_sha for the condition."""
+    one config_sha for the condition. The skipped run's config.resolved.yaml is left as it was,
+    and `audit` reads only that file, so a note says what it lacks (with --dry-run too)."""
     monkeypatch.setenv("AGENTS_KEY", "x")
     monkeypatch.setenv("TEAM_KEY", "x")
     path, out = _two_seed_config(tmp_path), tmp_path / "runs"
@@ -1119,13 +1121,21 @@ def test_skip_completed_skips_a_completed_run_whose_unused_profiles_or_key_varia
         assert _run(path, "--out", out, "--seed", "1").exit_code == 0  # saved with AGENTS_KEY
         models["agents"]["api_key_env"] = "TEAM_KEY"
     before = _snapshot(done)
-    r = _run(_two_seed_config(tmp_path, models=models), "--out", out, "--skip-completed")
+    note = (f"note: {done} completed with this config apart from model profiles no run uses or api_key_env "
+            f"({differs}); left alone, so audit still reads its saved config.resolved.yaml\n")
+    edited = _two_seed_config(tmp_path, models=models)
+    r = _run(edited, "--out", out, "--skip-completed", "--dry-run")
+    assert r.exit_code == 0, r.output
+    assert r.stderr.startswith(f"{note}skipped (completed): {done}\nskipped 1 completed run(s)\n")
+    r = _run(edited, "--out", out, "--skip-completed")
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(other)]
-    assert r.stderr == "run 1/1: default seed 2\nskipped 1 completed run(s)\n"
+    assert r.stderr == f"{note}run 1/1: default seed 2\nskipped 1 completed run(s)\n"
     assert _snapshot(done) == before
     assert _analyze_stderr(out / "t") == ""
     assert len(set(_shas(out / "t"))) == 1
+    r = _run(edited, "--out", out, "--skip-completed")  # seed_2 was saved with this config: no note
+    assert r.stderr == f"{note}skipped 2 completed run(s)\n"
 
 
 @pytest.mark.parametrize("drop", ["retry", "runtime"])

@@ -800,9 +800,31 @@ def config_identity(data: Any) -> ConfigIdentity | None:
     `IDENTITY_IGNORED_KEYS`, and with only the profiles a run uses (`run_profiles`), each without
     `IDENTITY_IGNORED_PROFILE_KEYS`; `valid` is True. If it no longer validates, the mapping as
     written is digested without `seeds` only (which profiles a run used cannot be known), so runs
-    saved with different such configs still differ; `valid` is False. None if `data` is not a mapping or cannot be written as JSON.
+    saved with different such configs still differ; `valid` is False. None if `data` is not a
+    mapping or cannot be written as JSON.
     """
     return _identity_and_config(data)[0]
+
+
+def ignored_profile_changes(saved: ExperimentConfig, cfg: ExperimentConfig) -> list[str]:
+    """How the model profiles of `cfg` differ from those of `saved`, a run's saved config: each
+    profile added, edited or removed, or only its `api_key_env` changed (in `cfg.models` order, then
+    the removed ones). When their identities are equal (`config_identity`), these are differences
+    the identity leaves out, which the run's saved config, read by `audit`, does not have."""
+    old = {name: p.model_dump(mode="json") for name, p in saved.models.items()}
+    new = {name: p.model_dump(mode="json") for name, p in cfg.models.items()}
+
+    def keyless(profile: dict) -> dict:
+        return {k: v for k, v in profile.items() if k not in IDENTITY_IGNORED_PROFILE_KEYS}
+
+    changes = []
+    for name, profile in new.items():
+        if name not in old:
+            changes.append(f"profile {name!r} added")
+        elif profile != old[name]:
+            same = keyless(profile) == keyless(old[name])
+            changes.append(f"api_key_env of {name!r} changed" if same else f"profile {name!r} edited")
+    return changes + [f"profile {name!r} removed" for name in old if name not in new]
 
 
 def current_config_identity(cfg: ExperimentConfig) -> ConfigIdentity:
@@ -823,19 +845,20 @@ def _saved_config_data(run_dir: str | Path) -> Any:
 @dataclass(frozen=True)
 class SavedConfig:
     """What a run's config.resolved.yaml says, read and validated once (`read_saved_config`):
-    its `identity` (`config_identity`) and its `seeds` as the config loader reads them (a run
+    its `identity` (`config_identity`), its `seeds` as the config loader reads them (a run
     started with `--seed` records the config's full list, not the seeds it ran; None unless the
-    file validates)."""
+    file validates) and the `config` it validates to (None unless it does)."""
 
     identity: ConfigIdentity | None
     seeds: list[int] | None
+    config: ExperimentConfig | None = None
 
 
 def read_saved_config(run_dir: str | Path) -> SavedConfig:
     """The run's `SavedConfig`; both None if the file is missing or unreadable (not YAML, or not a
     mapping)."""
     identity, cfg = _identity_and_config(_saved_config_data(run_dir))
-    return SavedConfig(identity, list(cfg.seeds) if cfg is not None else None)
+    return SavedConfig(identity, list(cfg.seeds) if cfg is not None else None, cfg)
 
 
 def saved_config_identity(run_dir: str | Path) -> ConfigIdentity | None:

@@ -41,8 +41,9 @@ from llm_island.config import (
     current_config_identity,
     expand_conditions,
     first_shock_day,
+    ignored_profile_changes,
+    read_saved_config,
     resolved_config_yaml,
-    saved_config_identity,
     select_conditions,
 )
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient, error_text
@@ -554,28 +555,35 @@ def run_dir_of(cfg: ExperimentConfig, condition_name: str, seed: int, out_dir: s
     return Path(out_dir) / cfg.name / condition_name / f"seed_{seed}"
 
 
-def completed_check(run_dir: Path, current: ConfigIdentity) -> tuple[bool, str | None]:
+def completed_check(run_dir: Path, current: ConfigIdentity, cfg: ExperimentConfig) -> tuple[bool, str | None]:
     """For `run --skip-completed`: whether `run_dir` holds a run that completed with the config
-    whose identity is `current` (`config.current_config_identity`), so it can be left alone; and,
-    when it completed with another config (or one that is missing, unreadable or no longer
-    valid), a note saying it runs again.
+    `cfg`, whose identity is `current` (`config.current_config_identity`), so it can be left
+    alone; and a note: when it completed with another config (or one that is missing, unreadable
+    or no longer valid), saying it runs again; when it is left alone but its saved model profiles
+    differ from `cfg`'s (`config.ignored_profile_changes`), saying what differs, since `audit`
+    reads the saved file, which is never rewritten.
 
     Completed means the last line of its events.jsonl is a run_end with reason "completed"
     (`sim.logging.run_end`). Its config.resolved.yaml is compared by `config.config_identity`, as
-    analyze's `config_sha` compares runs: read with today's defaults, without `seeds` and
-    `runtime`. Any other run (interrupted, error, budget_exhausted, cut short, missing) is simply
-    run again: (False, None).
+    analyze's `config_sha` compares runs: read with today's defaults, without `seeds`, `runtime`,
+    the profiles a run does not use and `api_key_env`. Any other run (interrupted, error,
+    budget_exhausted, cut short, missing) is simply run again: (False, None).
     """
     end = run_end(run_dir)
     if end is None or end.get("reason") != "completed":
         return False, None
-    saved = saved_config_identity(run_dir)
-    if saved is None or not saved.valid:
+    saved = read_saved_config(run_dir)
+    if saved.identity is None or not saved.identity.valid:
         return False, (f"note: {run_dir} completed but its config.resolved.yaml is missing, unreadable or no "
                        "longer valid; running it again")  # fmt: skip
-    if saved == current:
+    if saved.identity != current:
+        return False, f"note: {run_dir} completed with a different config; running it again"
+    changes = ignored_profile_changes(saved.config, cfg)
+    if not changes:
         return True, None
-    return False, f"note: {run_dir} completed with a different config; running it again"
+    return True, (f"note: {run_dir} completed with this config apart from model profiles no run uses or "
+                  f"api_key_env ({', '.join(changes)}); left alone, so audit still reads its saved "
+                  "config.resolved.yaml")  # fmt: skip
 
 
 @dataclass
@@ -586,7 +594,7 @@ class PlannedRun:
     seed: int
     run_dir: Path
     skip: bool = False
-    note: str | None = None  # why a completed run is run again (`completed_check`)
+    note: str | None = None  # why a completed run runs again, or how a skipped one differs (`completed_check`)
 
 
 def plan_runs(cfg: ExperimentConfig, out_dir: str | Path, *, seeds: list[int] | None = None,
@@ -606,7 +614,7 @@ def plan_runs(cfg: ExperimentConfig, out_dir: str | Path, *, seeds: list[int] | 
         for seed in (list(seeds) if seeds is not None else c.config.seeds):
             run = PlannedRun(c, seed, run_dir_of(c.config, c.name, seed, out_dir))
             if skip_completed:
-                run.skip, run.note = completed_check(run.run_dir, current)
+                run.skip, run.note = completed_check(run.run_dir, current, c.config)
             plan.append(run)
     return plan
 
@@ -658,6 +666,8 @@ def run_experiment(
     for run in plan:
         runs.append(run.run_dir)
         if run.skip:
+            if run.note:
+                print(run.note, file=sys.stderr)
             runs.skipped.append(run.run_dir)
             if on_run_end is not None:
                 on_run_end(run, None)
