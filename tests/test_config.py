@@ -151,6 +151,46 @@ def test_overlapping_factor_paths_are_config_errors(smoke_dict, a, b):
         expand_conditions(build(smoke_dict))
 
 
+FACTOR_REFUSED = {
+    "name": ("sets name: it names the experiment's directory under --out, so a factor over it splits one "
+             "experiment into several; use one config per name"),
+    "seeds": ("sets seeds: every condition runs the config's seeds; set the top-level seeds list, or use "
+              "run --seed"),
+    "factors": "sets factors: a factor cannot set the factors themselves; list each factor under factors",
+}
+
+
+@pytest.mark.parametrize("key, values, field", [
+    ("name", ["a", "b"], "name"),
+    ("name[0]", ["a"], "name"),
+    ("seeds", [[1], [2]], "seeds"),
+    ("seeds", [[1, 2], [4, 4]], "seeds"),  # refused before the repeated seed is noticed
+    ("seeds[0]", [1, 2], "seeds"),
+    ("seeds[*]", [1, 2], "seeds"),
+    ("factors", [{"days": [1]}, {"days": [2]}], "factors"),  # got through: each condition had factors
+    ("factors", [{}, {}], "factors"),  # was a repeated condition name
+    ("factors.logic", [["esa"]], "factors"),
+])
+def test_factors_over_name_seeds_or_factors_are_config_errors(smoke_dict, key, values, field):
+    smoke_dict["factors"] = {"days": [2, 3], key: values}
+    with pytest.raises(ConfigError, match=f"^{re.escape(f'factors: {key!r} {FACTOR_REFUSED[field]}')}$"):
+        expand_conditions(build(smoke_dict))
+
+
+def test_no_factor_shorthand_names_a_refused_path(smoke_dict):
+    """With the code's own refusal (its FACTOR_REFUSED, through `_overlap`): no shorthand reaches
+    a refused field, and each expands; every refused field has its message here."""
+    from llm_island import config
+
+    assert set(config.FACTOR_REFUSED) == set(FACTOR_REFUSED)
+    values = {"logic": ["minimal", "esa"], "model": ["mock"]}
+    assert set(config.FACTOR_SHORTHAND) == set(values)
+    for key, path in config.FACTOR_SHORTHAND.items():
+        assert not any(config._overlap(config._parse_path(path), [(f, None)]) for f in config.FACTOR_REFUSED)
+        smoke_dict["factors"] = {key: values[key]}
+        assert len(expand_conditions(build(smoke_dict))) == len(values[key])
+
+
 def test_disjoint_factor_paths_on_one_list_are_allowed(smoke_dict):
     smoke_dict["factors"] = {"population.mix[0].logic": ["minimal", "rational"],
                              "population.mix[1].logic": ["esa"],
@@ -324,10 +364,6 @@ def test_duplicate_seeds_are_config_errors(smoke_dict, seeds, shown):
         build(smoke_dict)
 
 
-def test_duplicate_seeds_set_by_a_factor_are_config_errors(smoke_dict):
-    smoke_dict["factors"] = {"seeds": [[1, 2], [4, 4]]}
-    with pytest.raises(ConfigError, match=r"seeds: seed\(s\) \[4\] given more than once"):
-        expand_conditions(build(smoke_dict))
 
 
 @pytest.mark.parametrize("seed", [-1, 2**64])
@@ -839,6 +875,74 @@ def test_config_warnings_budget_comes_last_and_names_its_conditions(smoke_dict):
         + " (conditions 'max_llm_calls=0', 'max_llm_calls=100')",
         NO_CALL.format(n=0) + " (condition 'max_llm_calls=0')",
     ]
+
+
+RUNTIME_FACTOR = {
+    "concurrency": ("factors.{key}: sets {path}, which changes no run's output (only wall time and the line order "
+                    "of llm_calls.jsonl), so its conditions differ only in how fast they run"),
+    "sequential": ("factors.{key}: sets {path}, which changes no run's output, and budget.max_llm_calls makes "
+                   "every run sequential whatever runtime.concurrency is, so its conditions do not even differ in "
+                   "how fast they run"),
+    "retry": ("factors.{key}: sets {path}, which changes no simulation result, only how provider errors are "
+              "retried, so its conditions differ in wall time and, when a provider keeps failing, in whether a "
+              "run completes or ends with an error"),
+    "both": ("factors.{key}: sets {path}, which changes no simulation result, only wall time, the line order of "
+             "llm_calls.jsonl and, when a provider keeps failing, whether a run completes or ends with an error"),
+}
+
+
+@pytest.mark.parametrize("key, values, kind", [
+    ("runtime.concurrency", [1, 2], "concurrency"),
+    ("runtime", [{}, {"concurrency": 2}], "concurrency"),
+    ("runtime", [{"concurrency": 2}, {"concurrency": 2, "retry": {"attempts": 8}}], "both"),  # no contrast
+    ("runtime.retry", [{}, {"attempts": 2}], "retry"),
+    ("runtime.retry.cap_s", [60, 120], "retry"),
+    ("runtime", [{}, {"retry": {"attempts": 2}}], "retry"),
+    ("runtime", [{"concurrency": 1}, {"concurrency": 2, "retry": {"attempts": 2}}], "both"),
+])
+def test_config_warnings_a_factor_over_runtime(smoke_dict, key, values, kind):
+    smoke_dict["factors"] = {key: values}
+    assert config_warnings(build(smoke_dict)) == [RUNTIME_FACTOR[kind].format(key=key, path=key)]
+
+
+@pytest.mark.parametrize("key, values, kind", [
+    ("runtime.concurrency", [1, 2], "sequential"),
+    ("runtime", [{}, {"concurrency": 2}], "sequential"),
+    ("runtime.retry.attempts", [1, 2], "retry"),  # a budget does not stop retries
+    ("runtime", [{"concurrency": 1}, {"concurrency": 2, "retry": {"attempts": 2}}], "both"),
+])
+def test_config_warnings_a_concurrency_factor_with_a_budget_changes_not_even_the_wall_time(
+        smoke_dict, key, values, kind):
+    smoke_dict["budget"] = {"max_llm_calls": 1000}
+    smoke_dict["factors"] = {key: values}
+    assert config_warnings(build(smoke_dict)) == [RUNTIME_FACTOR[kind].format(key=key, path=key)]
+    smoke_dict["factors"]["budget.max_llm_calls"] = [None, 1000]  # one condition runs in parallel
+    assert config_warnings(build(smoke_dict))[-1] == RUNTIME_FACTOR[
+        "concurrency" if kind == "sequential" else kind].format(key=key, path=key)
+
+
+@pytest.mark.parametrize("key, values", [("runtime.concurrency", [2]), ("runtime", [{"concurrency": 4}])])
+def test_config_warnings_no_runtime_warning_for_a_factor_of_one_value(smoke_dict, key, values):
+    smoke_dict["factors"] = {key: values, "logic": ["esa", "minimal"]}  # sets runtime for all: no contrast
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_one_per_runtime_factor_after_the_others(smoke_dict):
+    smoke_dict["budget"] = {"max_llm_calls": 0}
+    smoke_dict["factors"] = {"runtime.retry.attempts": [1, 2], "days": [2, 3], "runtime.concurrency": [1, 2]}
+    conds = expand_conditions(build(smoke_dict))
+    runtime = [RUNTIME_FACTOR["retry"].format(key="runtime.retry.attempts", path="runtime.retry.attempts"),
+               RUNTIME_FACTOR["sequential"].format(key="runtime.concurrency", path="runtime.concurrency")]
+    assert config_warnings(build(smoke_dict)) == [
+        NO_CALL.format(n=0) + f" (conditions {', '.join(repr(c.name) for c in conds)})", *runtime]
+    # About the factor, not a condition: also with one condition selected.
+    assert config_warnings(build(smoke_dict), conds[:1])[1:] == runtime
+
+
+def test_config_warnings_no_runtime_warning_without_a_runtime_factor(smoke_dict):
+    smoke_dict["runtime"] = {"concurrency": 2}
+    smoke_dict["factors"] = {"days": [2, 3], "conversation.max_turns": [2, 3]}
+    assert config_warnings(build(smoke_dict)) == []
 
 
 def test_config_warnings_pre_post_with_the_first_shock_on_day_1(smoke_dict):

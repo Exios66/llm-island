@@ -785,6 +785,15 @@ FACTOR_SHORTHAND = {
 
 _SEGMENT = re.compile(r"^([A-Za-z_]\w*)(?:\[(\*|\d+)\])?$")
 
+# Fields no factor may set, or any part of (`_overlap`), and why: each condition would mean nothing
+# a condition should (`expand_conditions`).
+FACTOR_REFUSED = {
+    "name": ("it names the experiment's directory under --out, so a factor over it splits one experiment into "
+             "several; use one config per name"),
+    "seeds": "every condition runs the config's seeds; set the top-level seeds list, or use run --seed",
+    "factors": "a factor cannot set the factors themselves; list each factor under factors",
+}
+
 
 @dataclass
 class Condition:
@@ -1047,8 +1056,9 @@ def _check_labels(named: list[tuple[str, str, dict[str, Any]]]) -> None:
 def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     """Full-factorial product of ``cfg.factors``; one default condition if none.
 
-    A condition is named `key=value` for each factor, joined by commas, where `key` is the last
-    field of the factor's path. Short values that hold no set and whose `key=value` is a portable
+    A factor over `name`, `seeds` or `factors`, or any part of them, is a ConfigError
+    (`FACTOR_REFUSED`). A condition is named `key=value` for each factor, joined by commas, where
+    `key` is the last field of the factor's path. Short values that hold no set and whose `key=value` is a portable
     directory name are written as `str(value)`; values holding a set, and unsafe or long ones,
     are shortened
     (`_value_texts`). The full values are in `Condition.factor_values`, and `Condition.label` is the
@@ -1062,6 +1072,9 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     for key, vals in cfg.factors.items():
         path = FACTOR_SHORTHAND.get(key, key)
         segs = _parse_path(path)
+        for field_name, why in FACTOR_REFUSED.items():
+            if _overlap(segs, [(field_name, None)]):
+                raise ConfigError(f"factors: {key!r} sets {field_name}: {why}")
         for other, other_segs in parsed.items():
             if _overlap(segs, other_segs):
                 what = (f"both set {path!r}" if other == path
@@ -1440,11 +1453,12 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       schedule the run uses: an instrument in both `individual` and `group` is measured on the
       group schedule only, and its individual entry gets a warning of its own; and sociometric
       settings that leave it nobody, or not the most familiar, to rate;
-    - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick.
+    - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick;
+    and, of `cfg` itself, each factor over `runtime` with more than one value (`_factor_warnings`).
     Clock warnings come first, then structure, shocks, those individual entries, the `pre_post`
-    ones in config order (individual, group, probes), sociometric, and the budget. A message shared by several
-    conditions is given once; when `cfg` has factors it ends with the conditions it holds for,
-    each name quoted (names hold commas).
+    ones in config order (individual, group, probes), sociometric, the budget, and the factors. A message
+    shared by several conditions is given once; when `cfg` has factors it ends with the conditions it
+    holds for, each name quoted (names hold commas), except a factor's, which is about the factor.
     """
     conds = expand_conditions(cfg) if conditions is None else conditions
     found = [_run_warnings(c.config, _given_structure(cfg, c)) for c in conds]
@@ -1458,4 +1472,51 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
     if not cfg.factors:
         return list(where)
     return [f"{message} ({'condition' if len(names) == 1 else 'conditions'} {', '.join(map(repr, names))})"
-            for message, names in where.items()]
+            for message, names in where.items()] + _factor_warnings(cfg, conds)
+
+
+def _runtime_varies(path: str, values: list) -> set[str]:
+    """Which of `concurrency` and `retry` a factor over `path` (in `runtime`) varies: the field
+    its path names, or, for the whole block, the fields its values set differently (both when
+    they cannot be read, or set neither differently)."""
+    segs = _parse_path(path)
+    if len(segs) > 1:
+        return {segs[1][0]}
+    try:
+        blocks = [RuntimeConfig.model_validate(v) for v in values]
+    except (ValueError, TypeError):  # a ConfigError at expansion; warnings never raise
+        return {"concurrency", "retry"}
+    varies = {f for f in ("concurrency", "retry") if len({repr(getattr(b, f)) for b in blocks}) > 1}
+    return varies or {"concurrency", "retry"}
+
+
+def _factor_warnings(cfg: ExperimentConfig, conds: list[Condition]) -> list[str]:
+    """A factor over `runtime` or a part of it with more than one value, one message each, in
+    config order. `runtime` never changes a simulation result (`IDENTITY_IGNORED_KEYS`):
+    `concurrency` changes only the wall time and the line order of llm_calls.jsonl, and none of it
+    when every condition (of `conds`) has a finite `budget.max_llm_calls`, which makes a run
+    sequential (`GameMaster`); `retry` changes the wall time and, when a real provider keeps
+    failing, whether a call gives up, so whether the run completes. Benchmarking concurrency is a
+    fair use, so the message says what the factor means, not that it is wrong."""
+    sequential = bool(conds) and all(c.config.budget.max_llm_calls is not None for c in conds)
+    out = []
+    for key, values in cfg.factors.items():
+        path = FACTOR_SHORTHAND.get(key, key)
+        if _parse_path(path)[0][0] != "runtime" or len(values) < 2:  # one value: no contrast
+            continue
+        varies = _runtime_varies(path, values)
+        if varies == {"concurrency"} and sequential:
+            what = ("which changes no run's output, and budget.max_llm_calls makes every run sequential whatever "
+                    "runtime.concurrency is, so its conditions do not even differ in how fast they run")
+        elif varies == {"concurrency"}:
+            what = ("which changes no run's output (only wall time and the line order of llm_calls.jsonl), so its "
+                    "conditions differ only in how fast they run")
+        elif varies == {"retry"}:
+            what = ("which changes no simulation result, only how provider errors are retried, so its conditions "
+                    "differ in wall time and, when a provider keeps failing, in whether a run completes or ends "
+                    "with an error")
+        else:
+            what = ("which changes no simulation result, only wall time, the line order of llm_calls.jsonl and, "
+                    "when a provider keeps failing, whether a run completes or ends with an error")
+        out.append(f"factors.{key}: sets {path}, {what}")
+    return out
