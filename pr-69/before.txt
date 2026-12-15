@@ -1,0 +1,227 @@
+# configs: smoke_mock.yaml (6 agents, 2 days, mock) plus, per item:
+#  rumours.yaml: rumours [{id: r1, claim: the well is dry}]
+#  rumour_dup.yaml: that, plus a rumour shock on day 1 with id r1 and another claim (the mayor lies)
+#  rumour_reseed.yaml: that, but the shock's claim is the well is dry, as rumours[0]'s
+#  rumour_about.yaml: rumours [{id: r1, claim: the well is dry, about: a00}] plus a rumour shock with id r1, that claim, about a01
+#  rumour_auto.yaml: rumours [{id: rum01, ...}] plus an id-less rumour shock of another claim (it gets rum01)
+#  unicode.yaml: rumours with the UTF-8 claim 'Zoë says the Café is closing'; latin1.yaml: the same, Zoë in Latin-1
+#  conc_budget.yaml: runtime.concurrency 4, budget.max_llm_calls 100000
+#  conc_factor.yaml: budget.max_llm_calls 100000, factors {runtime.concurrency: [1, 4]}
+#  bad_date.yaml: smoke_mock.yaml plus the line 'date: 2024-13-45'
+#  bad_bool.yaml, bad_ts.yaml, deep.yaml: smoke_mock.yaml plus 'name: !!bool foo', 'name: !!timestamp foo',
+#    or 'seeds: ' and a list nested 3000 deep
+#  tpd3.yaml: ticks_per_day 3 (no shock; Garden Club meeting_tick 1); esm_affect is twice_daily
+#  dupnames.yaml: population.personas [{name: Sam Lee}, {name: sam lee}]
+#  mixed_models.yaml: configs/mixed_models.yaml (persona_cache comment)
+
+## 1. rumours
+
+$ llm-island validate rumours.yaml
+rumours.yaml: OK, 1 condition(s): default
+exit 0
+
+$ llm-island run rumours.yaml --out runs
+run 1/1: default seed 1
+runs/rumours/default/seed_1
+exit 0
+
+$ llm-island validate rumour_dup.yaml
+warning: measurement.attitude_probes[trust].schedule: pre_post, but the first shock is on day 1, so there is no pre measurement: it is measured once, at the end of the last day (day 2)
+rumour_dup.yaml: OK, 1 condition(s): default
+exit 0
+
+$ llm-island run rumour_dup.yaml --out runs
+warning: measurement.attitude_probes[trust].schedule: pre_post, but the first shock is on day 1, so there is no pre measurement: it is measured once, at the end of the last day (day 2)
+run 1/1: default seed 1
+runs/rumour_dup/default/seed_1
+exit 0
+
+$ llm-island validate rumour_reseed.yaml
+warning: measurement.attitude_probes[trust].schedule: pre_post, but the first shock is on day 1, so there is no pre measurement: it is measured once, at the end of the last day (day 2)
+rumour_reseed.yaml: OK, 1 condition(s): default
+exit 0
+
+$ llm-island run rumour_reseed.yaml --out runs
+warning: measurement.attitude_probes[trust].schedule: pre_post, but the first shock is on day 1, so there is no pre measurement: it is measured once, at the end of the last day (day 2)
+run 1/1: default seed 1
+runs/rumour_reseed/default/seed_1
+exit 0
+$ rumour shocks in runs/rumour_reseed/default/seed_1/events.jsonl: (day, id, targets)
+(1, 'r1', ['a00', 'a01', 'a02', 'a03', 'a04', 'a05'])
+
+$ llm-island validate rumour_about.yaml
+warning: measurement.attitude_probes[trust].schedule: pre_post, but the first shock is on day 1, so there is no pre measurement: it is measured once, at the end of the last day (day 2)
+rumour_about.yaml: OK, 1 condition(s): default
+exit 0
+
+$ llm-island validate rumour_auto.yaml
+warning: measurement.attitude_probes[trust].schedule: pre_post, but the first shock is on day 1, so there is no pre measurement: it is measured once, at the end of the last day (day 2)
+rumour_auto.yaml: OK, 1 condition(s): default
+exit 0
+
+$ llm-island run rumour_auto.yaml --out runs
+warning: measurement.attitude_probes[trust].schedule: pre_post, but the first shock is on day 1, so there is no pre measurement: it is measured once, at the end of the last day (day 2)
+run 1/1: default seed 1
+runs/rumour_auto/default/seed_1
+exit 0
+
+## 2. UTF-8 config reads
+
+$ llm-island validate unicode.yaml   (LC_ALL=C, UTF-8 mode off)
+  File "/usr/local/lib/python3.13/encodings/ascii.py", line 26, in decode
+    return codecs.ascii_decode(input, self.errors)[0]
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+UnicodeDecodeError: 'ascii' codec can't decode byte 0xc3 in position 904: ordinal not in range(128)
+exit 1
+
+$ llm-island run unicode.yaml --out runs   (LC_ALL=C, UTF-8 mode off)
+  File "/usr/local/lib/python3.13/encodings/ascii.py", line 26, in decode
+    return codecs.ascii_decode(input, self.errors)[0]
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+UnicodeDecodeError: 'ascii' codec can't decode byte 0xc3 in position 904: ordinal not in range(128)
+exit 1
+
+$ llm-island validate latin1.yaml
+           ~~~~~~^^
+  File "<frozen codecs>", line 325, in decode
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xeb in position 904: invalid continuation byte
+exit 1
+
+$ llm-island run latin1.yaml --out runs
+           ~~~~~~^^
+  File "<frozen codecs>", line 325, in decode
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xeb in position 904: invalid continuation byte
+exit 1
+$ (latin-1 byte appended to runs/rumours/default/seed_1/config.resolved.yaml)
+
+$ llm-island audit runs/rumours/default/seed_1 --sample-agents 1
+error: 'utf-8' codec can't decode byte 0xeb in position 1650: invalid continuation byte
+exit 2
+
+## 3. persona_cache (comment only)
+$ grep -B2 persona_cache mixed_models.yaml
+  size: 20
+  persona_seed: 0
+  persona_cache: personas/mixed_models.json
+
+$ llm-island validate mixed_models.yaml
+mixed_models.yaml: OK, 3 condition(s): logic=minimal, logic=rational, logic=esa
+exit 0
+$ config identity of mixed_models.yaml
+97bf99c57644
+
+## 4. concurrency with a budget
+
+$ llm-island validate conc_budget.yaml
+conc_budget.yaml: OK, 1 condition(s): default
+exit 0
+
+$ llm-island run conc_budget.yaml --out runs
+run 1/1: default seed 1
+budget.max_llm_calls is set, so runtime.concurrency 4 is ignored and the run is sequential (concurrency 1)
+runs/conc_budget/default/seed_1
+exit 0
+
+$ llm-island validate conc_factor.yaml
+warning: factors.runtime.concurrency: sets runtime.concurrency, which changes no run's output, and budget.max_llm_calls makes every run sequential whatever runtime.concurrency is, so its conditions do not even differ in how fast they run
+conc_factor.yaml: OK, 2 condition(s): concurrency=1, concurrency=4
+exit 0
+
+$ llm-island run conc_factor.yaml --out runs --dry-run   (warning, error and exit lines only)
+warning: factors.runtime.concurrency: sets runtime.concurrency, which changes no run's output, and budget.max_llm_calls makes every run sequential whatever runtime.concurrency is, so its conditions do not even differ in how fast they run
+exit 0
+
+## 5. twice_daily with ticks_per_day 3
+
+$ llm-island validate tpd3.yaml
+warning: measurement.attitude_probes[trust].schedule: pre_post, but there is no shock, so there is no pre measurement: it is measured once, at the end of the last day (day 2)
+tpd3.yaml: OK, 1 condition(s): default
+exit 0
+
+$ llm-island run tpd3.yaml --out runs
+warning: measurement.attitude_probes[trust].schedule: pre_post, but there is no shock, so there is no pre measurement: it is measured once, at the end of the last day (day 2)
+run 1/1: default seed 1
+runs/tpd3/default/seed_1
+exit 0
+$ measures.jsonl: (day, tick of the run) at which esm_affect was measured; tick 3 is day 2 tick 0
+[(1, 0), (1, 2), (2, 3), (2, 5)]
+
+## 6. planted personas that share a name
+
+$ llm-island validate dupnames.yaml
+dupnames.yaml: OK, 1 condition(s): default
+exit 0
+
+$ llm-island run dupnames.yaml --out runs
+run 1/1: default seed 1
+runs/dupnames/default/seed_1
+exit 0
+
+## 7. a YAML value that cannot be built
+
+$ llm-island validate bad_date.yaml
+           ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+ValueError: month must be in 1..12
+exit 1
+
+$ llm-island validate bad_bool.yaml
+           ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+KeyError: 'foo'
+exit 1
+
+$ llm-island run bad_bool.yaml --out runs2
+           ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+KeyError: 'foo'
+exit 1
+
+$ llm-island personas bad_bool.yaml --out runs2
+           ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+KeyError: 'foo'
+exit 1
+
+$ llm-island validate bad_ts.yaml
+             ^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'groupdict'
+exit 1
+
+$ llm-island run bad_ts.yaml --out runs2
+             ^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'groupdict'
+exit 1
+
+$ llm-island personas bad_ts.yaml --out runs2
+             ^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'groupdict'
+exit 1
+
+$ llm-island validate deep.yaml
+            self.buffer, self.pointer)
+RecursionError: maximum recursion depth exceeded
+exit 1
+
+$ llm-island run deep.yaml --out runs2
+            self.buffer, self.pointer)
+RecursionError: maximum recursion depth exceeded
+exit 1
+
+$ llm-island personas deep.yaml --out runs2
+            self.buffer, self.pointer)
+RecursionError: maximum recursion depth exceeded
+exit 1
+$ (date: 2024-13-45 appended to runs/dupnames/default/seed_1/config.resolved.yaml)
+
+$ llm-island audit runs/dupnames/default/seed_1 --sample-agents 1
+error: month must be in 1..12
+exit 2
+$ (config.resolved.yaml of runs/dupnames/default/seed_1 with 'name: !!bool foo' in place of the date)
+
+$ llm-island audit runs/dupnames/default/seed_1 --sample-agents 1
+           ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+KeyError: 'foo'
+exit 1
+$ (config.resolved.yaml of runs/dupnames/default/seed_1 with 'name: !!timestamp foo' in place of the date)
+
+$ llm-island audit runs/dupnames/default/seed_1 --sample-agents 1
+             ^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'groupdict'
+exit 1

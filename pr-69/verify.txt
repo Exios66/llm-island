@@ -1,0 +1,28 @@
+PR 69 verification, at head 65798a3 (12 commits on staging 3ceac3b), run by the controller
+independently of the implementer, each tree from a fresh working directory, mock backend only.
+
+$ pytest -q (full suite, head)
+2376 passed, 6 skipped in 119.70s
+
+$ ruff check src tests (head)
+All checks passed!
+
+$ identity: every example config run with the mock backend, files hashed (config_sha included)
+head vs staging: IDENTICAL (cmp of the two hash lists)
+
+$ chaos outcomes, fast seeds 0..999 and deep seeds 0..499
+fast: 1000 scenarios, 0 violations; differ from staging: 95, 214, 728
+deep:  500 scenarios, 0 violations; differ from staging: 69
+(each of the four draws one rumour id twice for different rumours; the generator now
+ renames the second to the lowest unused rum<k>, without changing any draw)
+
+$ chaos gate, 1500 configs
+head vs staging: IDENTICAL
+
+$ scripts/ci fast, taskset -c 0,1, alternating with staging
+head    run 1  44.2 s   run 2  41.7 s   mean 43.0 s
+staging run 1  42.7 s   run 2  43.1 s   mean 42.9 s
+(all four runs exit 0; head: 1246 + 1072 passed, 5 skipped)
+
+Review: one task review (spec compliant; 2 Important, 4 Minor), two fix rounds,
+scoped re-review: all six findings resolved, no new findings.
