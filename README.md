@@ -192,12 +192,15 @@ structure:
   # at the tick before takes it elsewhere), so work happens at ticks 1..4 that are neither, and
   # meeting_tick takes effect only in 1..ticks_per_day - 2 (1..6 in the default 8-tick day; none
   # with ticks_per_day below 3); members are told of the meetings either way. A meeting takes the
-  # work slot it overlaps. Left out, meeting_tick is ticks_per_day - 2, the last tick before home
-  # (6 in the default day; 0 with ticks_per_day below 3), worked out per condition, so a factor over
-  # ticks_per_day moves it; config.resolved.yaml writes it as null. A run saved when the default was
-  # 0 (`meeting_tick: 0` in its config.resolved.yaml) is no longer the same config for
-  # `run --skip-completed` and `config_sha`, so it runs again. The built-in groups meet at ticks 3
-  # and 6, so they need ticks_per_day >= 8.
+  # work slot it overlaps. Left out (or `meeting_tick: null`), meeting_tick is ticks_per_day - 2,
+  # the last tick before home (6 in the default day; 0 with ticks_per_day below 3), worked out per
+  # condition, so a factor over ticks_per_day moves it; config.resolved.yaml writes it as null.
+  # Runs saved before this default (when it was 0) wrote `meeting_tick: 0` whether the group left
+  # the tick out or gave 0, so the saved file cannot tell them apart: `run --skip-completed` runs
+  # such a run again when the config now leaves that group's meeting_tick out (null is not 0), and
+  # still skips it when the config gives 0; likewise its `config_sha` differs from a new run's of a
+  # config that leaves it out. The built-in groups meet at ticks 3 and 6, so they need
+  # ticks_per_day >= 8.
 
 resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
