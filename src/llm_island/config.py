@@ -313,11 +313,19 @@ class GroupSpec(_Strict):
     leader: str | None = None
     venue: str = "town_square"
     meeting_days: list[int] = []
-    meeting_tick: int = 0
+    # None (left out): the last tick before agents go home, resolved per run (`meeting_tick_in`).
+    meeting_tick: int | None = None
     norms: str = ""
 
     _size = field_validator("size")(_check_size)
     _fraction = field_validator("fraction")(_check_fraction)
+
+    def meeting_tick_in(self, ticks_per_day: int) -> int:
+        """The tick of day the group meets at in a day of `ticks_per_day` ticks: `meeting_tick` as
+        given, else `ticks_per_day - 2`, the last tick before the schedule sends agents home (0 in a
+        day of at most 2 ticks, which has no such tick). Resolved where the run's structure is built,
+        not at load, so a factor over `ticks_per_day` gives each condition its own tick."""
+        return self.meeting_tick if self.meeting_tick is not None else max(ticks_per_day - 2, 0)
 
 
 class StructureConfig(_Strict):
@@ -1217,21 +1225,21 @@ def _meeting_warnings(cfg: ExperimentConfig, spec: GroupSpec, where: str, built_
         told = ", ".join(DAY_NAMES[d % 7] for d in bad)
         out.append(f"{where}.meeting_days: {OFF_WEEK.format(bad=bad)}the meeting never happens on them, though "
                    f"its members are told it meets on {told}")
-    tpd, t = cfg.ticks_per_day, spec.meeting_tick
-    if not 0 < t < tpd - 1:
+    tpd, t = cfg.ticks_per_day, spec.meeting_tick_in(cfg.ticks_per_day)
+    if not 0 < t < tpd - 1:  # a left-out tick only in a day of at most 2 ticks
         if 0 <= t < tpd:
             which = "only" if tpd == 1 else "first" if t == 0 else "last"
-            why = f"{t} is the {which} tick of the day, {HOME_TICK}"
+            given = f"{t} is" if spec.meeting_tick is not None else f"left out, it is {t},"
+            why = f"{given} the {which} tick of the day, {HOME_TICK}"
         else:
             why = f"{t} is outside the day's ticks 0..{tpd - 1}"
         days = ", ".join(DAY_NAMES[d % 7] for d in spec.meeting_days)
         if tpd > 2:
             room = "a meeting needs " + ("tick 1" if tpd == 3 else f"a tick in 1..{tpd - 2}")
-            fix = f"{room}; give structure.groups to set it" if built_in else f"meeting_tick defaults to 0, and {room}"
+            fix = f"{room}; give structure.groups to set it" if built_in else room
         else:  # no meeting_tick can help, built-in groups or not
-            room = (f"with ticks_per_day {tpd} no tick can hold a meeting (the schedule sends agents home at the first "
-                    "and last tick of each day): a meeting needs ticks_per_day of at least 3")
-            fix = room if built_in else f"meeting_tick defaults to 0, and {room}"
+            fix = (f"with ticks_per_day {tpd} no tick can hold a meeting (the schedule sends agents home at the first "
+                   "and last tick of each day): a meeting needs ticks_per_day of at least 3")
         out.append(f"{where}.meeting_tick: {why}, so the meeting never happens, though its members are told it "
                    f"meets on {days} at {_tick_time(cfg, t)}; {fix}")
     return out
@@ -1446,7 +1454,8 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       built-in defaults an empty list gives: `structure.workplaces` or `groups` given as `[]`
       (it means the defaults); workdays outside 0..6; a day of at most 2 ticks, which leaves
       no work tick; meeting days outside 0..6; a `meeting_tick` that is the first or last tick
-      of the day (home) or outside the day, the default 0 included (`_structure_warnings`);
+      of the day (home) or outside the day, and a left-out one in a day of at most 2 ticks,
+      which has no tick before home (`_structure_warnings`);
     - a shock whose targets select nobody in every run (`_nobody_why`);
     - each `pre_post` instrument or attitude probe without a pre measurement, because the first
       shock (`first_shock_day`, as the run uses it) is on day 1 or there is none, judged on the

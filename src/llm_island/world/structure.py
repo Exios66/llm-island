@@ -49,7 +49,7 @@ class Group:
     leader_id: str | None
     venue_id: str
     meeting_days: list[int] = field(default_factory=list)
-    meeting_tick: int = 0
+    meeting_tick: int = 0  # resolved for the run's ticks_per_day (`GroupSpec.meeting_tick_in`)
     norms: str = ""
 
 
@@ -190,7 +190,9 @@ def _leader(spec: WorkplaceSpec | GroupSpec, members: list[str], known: set[str]
 
 
 def build_structure(cfg: StructureConfig, agent_ids: list[str], town: TownMap,
-                    rng: np.random.Generator) -> SocialStructure:
+                    rng: np.random.Generator, *, ticks_per_day: int = 8) -> SocialStructure:
+    """The run's households, workplaces and groups; a group's meeting tick is resolved for a day
+    of `ticks_per_day` ticks (`GroupSpec.meeting_tick_in`)."""
     agents = sorted(agent_ids)
     known = set(agents)
     n = len(agents)
@@ -247,6 +249,6 @@ def build_structure(cfg: StructureConfig, agent_ids: list[str], town: TownMap,
         leader = _leader(spec, members, known, where)
         groups.append(Group(
             f"g{i:02d}", spec.name, spec.kind, members, leader, spec.venue,
-            list(spec.meeting_days), spec.meeting_tick, spec.norms))
+            list(spec.meeting_days), spec.meeting_tick_in(ticks_per_day), spec.norms))
 
     return SocialStructure(households, workplaces, groups)

@@ -1157,16 +1157,43 @@ def _garden(smoke_dict, **fields):
 
 AT_HOME = ("structure.groups[Garden Club].meeting_tick: {t} is the {which} tick of the day, when the schedule "
            "sends agents home, so the meeting never happens, though its members are told it meets on Monday, "
-           "Tuesday at {time}; meeting_tick defaults to 0, and a meeting needs {need}")
+           "Tuesday at {time}; a meeting needs {need}")
 OUTSIDE = ("structure.groups[Garden Club].meeting_tick: {t} is outside the day's ticks 0..{last}, so the meeting "
-           "never happens, though its members are told it meets on Monday, Tuesday at {time}; meeting_tick "
-           "defaults to 0, and a meeting needs {need}")
+           "never happens, though its members are told it meets on Monday, Tuesday at {time}; a meeting needs "
+           "{need}")
 UP_TO_6 = "a tick in 1..6"
 
 
-def test_config_warnings_meeting_tick_left_at_its_default_0(smoke_dict):
+@pytest.mark.parametrize("tpd", [8, 5, 3])
+def test_config_warnings_none_for_a_meeting_tick_left_out(smoke_dict, tpd):
+    # Left out, the group meets at ticks_per_day - 2, the last tick before home (`build_structure`).
+    smoke_dict["ticks_per_day"] = tpd
     _garden(smoke_dict, meeting_tick=None)
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_meeting_tick_0_given(smoke_dict):
+    _garden(smoke_dict, meeting_tick=0)
     assert config_warnings(build(smoke_dict)) == [AT_HOME.format(t=0, which="first", time="07:00", need=UP_TO_6)]
+
+
+def test_a_meeting_tick_left_out_is_resolved_per_condition_and_saved_as_null(smoke_dict):
+    # A factor over ticks_per_day must give each condition its own default, so the config keeps
+    # None (config.resolved.yaml: null) and the run's structure resolves it (`build_structure`).
+    import yaml
+
+    from llm_island.config import config_identity, resolved_config_yaml
+
+    _garden(smoke_dict, meeting_tick=None)
+    smoke_dict["factors"] = {"ticks_per_day": [8, 5]}
+    for c in expand_conditions(build(smoke_dict)):
+        assert c.config.structure.groups[0].meeting_tick is None
+        saved = yaml.safe_load(resolved_config_yaml(c.config))
+        assert saved["structure"]["groups"][0]["meeting_tick"] is None
+        # A run saved when the default was 0 is not the same config: its meetings never happened.
+        old = yaml.safe_load(resolved_config_yaml(c.config))
+        old["structure"]["groups"][0]["meeting_tick"] = 0
+        assert config_identity(old) != config_identity(saved)
 
 
 @pytest.mark.parametrize("tick, warning", [
@@ -1181,16 +1208,20 @@ def test_config_warnings_meeting_tick_agents_spend_at_home_or_never_reach(smoke_
     assert config_warnings(build(smoke_dict)) == ([warning] if warning else [])
 
 
-@pytest.mark.parametrize("tpd, tick, which", [(2, 1, "last"), (1, 0, "only")])
+@pytest.mark.parametrize("tpd, tick, which", [
+    (2, 1, "last"), (1, 0, "only"),
+    (2, None, "first"), (1, None, "only"),  # left out: no tick before home, so tick 0
+])
 def test_config_warnings_meeting_tick_in_a_day_with_no_tick_free(smoke_dict, tpd, tick, which):
     smoke_dict["ticks_per_day"] = tpd
     smoke_dict["structure"]["workplaces"][0]["workdays"] = []  # no work warning
     _garden(smoke_dict, meeting_tick=tick)
     time = "09:00" if tick else "07:00"
+    what = f"{tick} is" if tick is not None else "left out, it is 0,"
     assert config_warnings(build(smoke_dict)) == [
-        (f"structure.groups[Garden Club].meeting_tick: {tick} is the {which} tick of the day, when the schedule "
+        (f"structure.groups[Garden Club].meeting_tick: {what} the {which} tick of the day, when the schedule "
          f"sends agents home, so the meeting never happens, though its members are told it meets on Monday, "
-         f"Tuesday at {time}; meeting_tick defaults to 0, and with ticks_per_day {tpd} no tick can hold a meeting "
+         f"Tuesday at {time}; with ticks_per_day {tpd} no tick can hold a meeting "
          "(the schedule sends agents home at the first and last tick of each day): a meeting needs ticks_per_day "
          "of at least 3")]
 

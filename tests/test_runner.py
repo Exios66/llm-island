@@ -188,10 +188,11 @@ def test_no_wall_clock_in_logged_files(smoke_dict, tmp_path):
         assert not re.search(r"20\d\d-\d\d-\d\d", text)
 
 
-@pytest.mark.parametrize("meeting_tick, meets", [(None, False), (3, True)])
-def test_a_group_meeting_at_the_default_tick_never_gathers_its_members(smoke_dict, tmp_path, meeting_tick, meets):
-    # What config_warnings says of the default meeting_tick (0) is what the run does: members are
-    # sent home at the first and last tick, so the schedule never gathers them at the venue.
+@pytest.mark.parametrize("meeting_tick, meets_at", [(None, 6), (3, 3), (0, None)])
+def test_a_group_meets_at_its_tick_or_the_last_before_home(smoke_dict, tmp_path, meeting_tick, meets_at):
+    # Left out, meeting_tick is ticks_per_day - 2 (tick 6 of 8). An explicit 0 is kept, and what
+    # config_warnings says of it is what the run does: members are sent home at the first and last
+    # tick, so the schedule never gathers them at the venue.
     from llm_island.config import config_warnings
 
     smoke_dict.update(days=1, measurement={}, shocks=[])
@@ -201,14 +202,35 @@ def test_a_group_meeting_at_the_default_tick_never_gathers_its_members(smoke_dic
         group["meeting_tick"] = meeting_tick
     smoke_dict["structure"]["groups"] = [group]
     cfg = cfg_of(smoke_dict)
-    assert any(w.startswith("structure.groups[Club].meeting_tick: 0 ") for w in config_warnings(cfg)) != meets
+    assert any(w.startswith("structure.groups[Club].meeting_tick: 0 ") for w in config_warnings(cfg)) == (
+        meets_at is None)
     run_dir = run_single(cfg, "default", 1, tmp_path)
+    saved = yaml.safe_load((run_dir / "config.resolved.yaml").read_text())
+    assert saved["structure"]["groups"][0]["meeting_tick"] == meeting_tick  # null when left out
+    [g] = json.loads((run_dir / "structure.json").read_text())["groups"]
+    assert g["meeting_tick"] == (6 if meeting_tick is None else meeting_tick)
     at_park = [sum(loc == "park" for loc in e["locations"].values()) for e in events_of(run_dir, "tick")]
     assert len(at_park) == 8
-    if meets:
-        assert at_park[3] >= 2  # members gather at the meeting tick (a move chosen earlier wins over it)
-    else:
+    if meets_at is None:
         assert max(at_park) <= 1  # never two members together there
+    else:
+        assert at_park[meets_at] >= 2  # members gather at the meeting tick (a move chosen earlier wins over it)
+        assert max(at_park[:meets_at] + at_park[meets_at + 1:]) <= 1
+
+
+def test_a_factor_over_ticks_per_day_gives_each_condition_its_own_meeting_tick(smoke_dict, tmp_path):
+    from llm_island.config import agent_ids, expand_conditions
+    from llm_island.sim.runner import _dry_world
+
+    smoke_dict["structure"]["groups"][0].pop("meeting_tick")
+    smoke_dict["factors"] = {"ticks_per_day": [8, 5, 3]}
+    for c, tick in zip(expand_conditions(cfg_of(smoke_dict)), (6, 3, 1)):
+        gm, logger = make_gm(c.config, tmp_path / c.name)
+        logger.close()
+        assert gm.world.structure.groups[0].meeting_tick == tick
+        assert _dry_world(c.config, agent_ids(c.config)).structure.groups[0].meeting_tick == tick  # validate's
+        member = gm.world.structure.groups[0].member_ids[0]
+        assert f"on Monday, Tuesday at {gm.world.clock.time_str(tick).split(', ')[1]}." in gm._groups_desc(member)
 
 
 # --- robustness -----------------------------------------------------------------------------

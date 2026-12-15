@@ -1386,7 +1386,8 @@ def test_validate_prints_warnings_about_settings_that_never_take_effect(tmp_path
     path = _warned_config(
         tmp_path, ticks_per_day=8, tick_minutes=120, measurement={"group": {"sociometric": "daily"},
                                                                   "sociometric_max_targets": 0},
-        structure={"workplaces": [], "groups": [{"name": "Club", "size": 2, "meeting_days": [0, 9]}]},
+        structure={"workplaces": [], "groups": [{"name": "Club", "size": 2, "meeting_days": [0, 9],
+                                                 "meeting_tick": 0}]},
         shocks=[{"type": "mugging", "day": 1, "targets": {"fraction": 0.1}}])
     r = _invoke("validate", path)
     assert r.exit_code == 0, r.output
@@ -1399,7 +1400,7 @@ def test_validate_prints_warnings_about_settings_that_never_take_effect(tmp_path
         "Wednesday\n"
         "warning: structure.groups[Club].meeting_tick: 0 is the first tick of the day, when the schedule sends "
         "agents home, so the meeting never happens, though its members are told it meets on Monday, Wednesday at "
-        "07:00; meeting_tick defaults to 0, and a meeting needs a tick in 1..6\n"
+        "07:00; a meeting needs a tick in 1..6\n"
         "warning: shocks[0].targets: fraction 0.1 of 3 agents rounds to 0, so the mugging shock on day 1 targets "
         "nobody: nobody is mugged\n"
         "warning: measurement.sociometric_max_targets: 0, so no agent has anyone to rate: sociometric "
