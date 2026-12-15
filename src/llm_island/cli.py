@@ -285,11 +285,12 @@ def _tally(run_dir: Path, instrument_model: str | None, parse_failures: bool = T
             asked["utterance"] += said + (e.get("ended_by") == "parse_failure")
             asked["tone"] += said > 0
     if not failed and not empty and not partial and not parsed_q:  # every reply parsed: cut off, though?
-        cut = _cut_off_said(end, lead=True)
+        cut = _cut_off_said(end)
         if cut is None:
             return None
-        said_cut, stopped, many = cut
-        return f"{'warning' if many else 'note'}: {run_dir}: {said_cut}" + (_raise_hint(stopped) if many else "")
+        said_cut, stopped, window, many = cut
+        return f"{'warning' if many else 'note'}: {run_dir}: {said_cut}" + (_cut_off_hints(stopped, window)
+                                                                            if many else "")  # fmt: skip
     unsure: Counter[str] = Counter()  # parsed, but measures.jsonl cannot say how much was usable
     if failed["questionnaire"] or parsed_q:
         replies, usable, incomplete = set(), set(), []
@@ -342,33 +343,44 @@ def _tally(run_dir: Path, instrument_model: str | None, parse_failures: bool = T
                          (unsure, "fell back to defaults in whole or in part")):  # fmt: skip
         if +counts:
             said.append(f"{sum(counts.values())} {'more' if said else 'model replies'} {what} ({listed(counts)})")
-    stopped: list[str] = []
-    cut = _cut_off_said(end, lead=False)
-    if cut is not None:  # a reply that stopped at max_tokens may be why some did not parse: a warning
+    hints = ""
+    cut = _cut_off_said(end)
+    if cut is not None:  # a call cut off may be why some replies did not parse: a warning
         said.append(cut[0])
-        stopped, bad = cut[1], bad or bool(cut[1]) or cut[2]
-    line = f"{'warning' if bad else 'note'}: {run_dir}: " + "; ".join(said)
+        hints = _cut_off_hints(cut[1], cut[2])
+    warn = bad or bool(hints) or (cut is not None and cut[3])
+    # The usual hint for the replies that failed stays beside those for the calls cut off (another
+    # profile's, maybe); a warning for refusals alone gets it too.
+    usual = "; check the model profile and its max_tokens" if bad or (warn and not hints) else ""
+    return f"{'warning' if warn else 'note'}: {run_dir}: " + "; ".join(said) + usual + hints
+
+
+def _profiles(profiles: list[str]) -> str:
+    return f"model profile{'s' if len(profiles) > 1 else ''} {'/'.join(map(repr, profiles))}"
+
+
+def _cut_off_hints(stopped: list[str], window: list[str]) -> str:
+    """The hints for calls cut off: to raise max_tokens of the profiles whose calls stopped there
+    (`stopped`), and that the prompt plus max_tokens exceed the context window of those whose
+    calls stopped at it (`window`)."""
+    hints = ""
     if stopped:
-        return line + _raise_hint(stopped)
-    return line + ("; check the model profile and its max_tokens" if bad else "")
+        hints += (f"; raise max_tokens of {_profiles(stopped)} (structured_max_tokens for questionnaire and tone "
+                  "replies); models that think count their thinking toward it")  # fmt: skip
+    if window:
+        their = "their models' context windows" if len(window) > 1 else "its model's context window"
+        hints += f"; the prompt plus max_tokens of {_profiles(window)} exceed {their} (raising max_tokens will not help)"
+    return hints
 
 
-def _raise_hint(profiles: list[str]) -> str:
-    """The hint of a warning about replies that stopped at max_tokens, naming their `profiles`."""
-    if not profiles:
-        return ""
-    return (f"; raise max_tokens of model profile{'s' if len(profiles) > 1 else ''} {'/'.join(map(repr, profiles))} "
-            "(structured_max_tokens for questionnaire and tone replies); models that think count their thinking "
-            "toward it")  # fmt: skip
-
-
-def _cut_off_said(end: dict | None, lead: bool) -> tuple[str, list[str], bool] | None:
+def _cut_off_said(end: dict | None) -> tuple[str, list[str], list[str], bool] | None:
     """From a run_end's `cut_off` (`CallLog.cut_off`), or None without one (or with one that is
-    malformed, `llm.base.valid_cut_off`): the clause `<k> replies stopped at max_tokens (<purpose>
-    <n> by '<profile>'[/'<profile>'...], ...), <r> were refusals (...)` (`<k> model replies ...`
-    when it `lead`s the line, `<r> replies were refusals` alone), the profiles of the replies that
-    stopped at max_tokens, and whether the cut-off replies are more than a quarter of the run's
-    calls."""
+    malformed, `llm.base.valid_cut_off`): the clause `<k> model calls stopped at max_tokens
+    (retries included: <purpose> <n> by '<profile>'[/'<profile>'...], ...), <w> stopped at the
+    model's context window (...), <r> were refusals (...)`, any of the three left out when it has
+    none; the profiles of the calls that stopped at max_tokens and of those that stopped at the
+    context window; and whether the calls cut off are more than a quarter of the run's calls.
+    It counts model calls, retries included, so it is not a part of the replies that failed."""
     from llm_island.llm.base import valid_cut_off
 
     value = None if end is None else end.get("cut_off")
@@ -381,22 +393,25 @@ def _cut_off_said(end: dict | None, lead: bool) -> tuple[str, list[str], bool] |
                          for p in sorted(purposes, key=lambda p: (rank.get(p, len(rank)), p)))  # fmt: skip
 
     said, total = [], 0
-    for kind in ("max_tokens", "refusal"):
+    for kind, what in (("max_tokens", "stopped at max_tokens"),
+                       ("context_window", "stopped at the model's context window"),
+                       ("refusal", "were refusals")):  # fmt: skip
         purposes = value.get(kind)
         if not purposes:
             continue
         n = sum(sum(by.values()) for by in purposes.values())
         total += n
-        replies = ("model " if lead and not said else "") + ("reply" if n == 1 else "replies")
-        if kind == "max_tokens":
-            what = f"{n} {replies} stopped at max_tokens"
-        elif said:
-            what = f"{n} {'was a refusal' if n == 1 else 'were refusals'}"
+        if n == 1:
+            what = what.replace("were refusals", "was a refusal")
+        if said:
+            said.append(f"{n} {what} ({listed(purposes)})")
         else:
-            what = f"{n} {replies} {'was a refusal' if n == 1 else 'were refusals'}"
-        said.append(f"{what} ({listed(purposes)})")
-    stopped = sorted({p for by in value.get("max_tokens", {}).values() for p in by})
-    return ", ".join(said), stopped, 4 * total > value["calls"]
+            said.append(f"{n} model {'call' if n == 1 else 'calls'} {what} (retries included: {listed(purposes)})")
+
+    def profiles(kind: str) -> list[str]:
+        return sorted({p for by in value.get(kind, {}).values() for p in by})
+
+    return ", ".join(said), profiles("max_tokens"), profiles("context_window"), 4 * total > value["calls"]
 
 
 def _completed_a_tick(run_dir: Path, end: dict | None) -> bool:

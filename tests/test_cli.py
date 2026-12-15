@@ -2970,12 +2970,14 @@ def _all_calls(run_dir: Path) -> int:
 
 _RAISE = ("; raise max_tokens of model profile {} (structured_max_tokens for questionnaire and tone replies); "
           "models that think count their thinking toward it")
+_WINDOW = ("; the prompt plus max_tokens of model profile {} exceed its model's context window "
+           "(raising max_tokens will not help)")
 
 
 def test_run_says_its_unparsed_replies_stopped_at_max_tokens_and_warns_to_raise_it(tmp_path, monkeypatch):
-    """Every questionnaire reply stopped at max_tokens before its JSON: the tally adds how many replies
-    stopped there (each retry is a reply), and its warning says to raise the profile's max_tokens in
-    place of the usual hint."""
+    """Every questionnaire reply stopped at max_tokens before its JSON: the tally adds how many model
+    calls stopped there (retries included), and its warning keeps the usual hint and adds one to
+    raise the profile's max_tokens."""
     _cut_off_replies(monkeypatch, {"questionnaire": ("max_tokens", True)})
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
@@ -2984,12 +2986,13 @@ def test_run_says_its_unparsed_replies_stopped_at_max_tokens_and_warns_to_raise_
     stopped = _stopped(run_dir, "max_tokens")
     assert stopped == {"questionnaire": 18}  # 6 replies asked for, each tried 3 times
     assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 6 model replies {_UNPARSED} "
-                        "(questionnaire 6 of 6 by 'agents'); 18 replies stopped at max_tokens (questionnaire 18 "
-                        f"by 'agents'){_RAISE.format(repr('agents'))}\n")  # fmt: skip
+                        "(questionnaire 6 of 6 by 'agents'); 18 model calls stopped at max_tokens (retries included: "
+                        f"questionnaire 18 by 'agents'){_HINT}{_RAISE.format(repr('agents'))}\n")  # fmt: skip
 
 
 def test_run_with_a_few_unparsed_replies_cut_off_at_max_tokens_warns_too(tmp_path, monkeypatch):
-    """Narration alone failing is a note; once its replies stopped at max_tokens, a warning."""
+    """Narration alone failing is a note; once its replies stopped at max_tokens, a warning, with only
+    the hint to raise max_tokens (the parse failures alone would not have warned)."""
     _cut_off_replies(monkeypatch, {"narration": ("length", True), "utterance": ("content_filter", False)})
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
@@ -2998,12 +3001,12 @@ def test_run_with_a_few_unparsed_replies_cut_off_at_max_tokens_warns_too(tmp_pat
     n, u = _stopped(run_dir, "length")["narration"], _stopped(run_dir, "content_filter")["utterance"]
     assert n == 3 * 21 and u > 0
     assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 21 model replies {_UNPARSED} "
-                        f"(narration 21 of 21 by 'instruments'); {n} replies stopped at max_tokens (narration {n} "
-                        f"by 'instruments'), {u} were refusals (utterance {u} by 'agents')"
+                        f"(narration 21 of 21 by 'instruments'); {n} model calls stopped at max_tokens (retries "
+                        f"included: narration {n} by 'instruments'), {u} were refusals (utterance {u} by 'agents')"
                         f"{_RAISE.format(repr('instruments'))}\n")  # fmt: skip
 
 
-def test_run_notes_replies_cut_off_that_still_parsed(tmp_path, monkeypatch):
+def test_run_notes_calls_cut_off_whose_replies_still_parsed(tmp_path, monkeypatch):
     """A refused or cut-off reply that still parsed is reported, as a note while they are at most
     a quarter of the run's calls."""
     _cut_off_replies(monkeypatch, {"utterance": ("refusal", False), "tone": ("max_tokens", False)})
@@ -3011,14 +3014,10 @@ def test_run_notes_replies_cut_off_that_still_parsed(tmp_path, monkeypatch):
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
     run_dir = _run_dirs(out)[0]
-    t, u = _stopped(run_dir, "max_tokens").get("tone", 0), _stopped(run_dir, "refusal")["utterance"]
-    assert 4 * (t + u) <= _all_calls(run_dir)
-    if t:
-        said = (f"{t} model {'reply' if t == 1 else 'replies'} stopped at max_tokens (tone {t} by 'instruments'), "
-                f"{u} {'was a refusal' if u == 1 else 'were refusals'} (utterance {u} by 'agents')")
-    else:
-        said = f"{u} model {'reply was a refusal' if u == 1 else 'replies were refusals'} (utterance {u} by 'agents')"
-    assert r.stderr == f"run 1/1: default seed 1\nnote: {run_dir}: {said}\n"
+    t, u = _stopped(run_dir, "max_tokens")["tone"], _stopped(run_dir, "refusal")["utterance"]
+    assert t > 1 and u > 1 and 4 * (t + u) <= _all_calls(run_dir)
+    assert r.stderr == (f"run 1/1: default seed 1\nnote: {run_dir}: {t} model calls stopped at max_tokens (retries "
+                        f"included: tone {t} by 'instruments'), {u} were refusals (utterance {u} by 'agents')\n")
 
 
 def test_run_warns_when_more_than_a_quarter_of_its_calls_were_cut_off_though_they_parsed(tmp_path, monkeypatch):
@@ -3028,8 +3027,8 @@ def test_run_warns_when_more_than_a_quarter_of_its_calls_were_cut_off_though_the
     assert r.exit_code == 0, r.output
     run_dir = _run_dirs(out)[0]
     assert 4 * 24 > _all_calls(run_dir)
-    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 24 model replies stopped at max_tokens "
-                        f"(intent 24 by 'agents'){_RAISE.format(repr('agents'))}\n")  # fmt: skip
+    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 24 model calls stopped at max_tokens "
+                        f"(retries included: intent 24 by 'agents'){_RAISE.format(repr('agents'))}\n")  # fmt: skip
 
 
 def test_run_refusals_alone_over_a_quarter_of_the_calls_warn_without_the_max_tokens_hint(tmp_path, monkeypatch):
@@ -3038,11 +3037,37 @@ def test_run_refusals_alone_over_a_quarter_of_the_calls_warn_without_the_max_tok
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
     run_dir = _run_dirs(out)[0]
-    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 24 model replies were refusals "
-                        "(intent 24 by 'agents')\n")  # fmt: skip
+    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 24 model calls were refusals "
+                        "(retries included: intent 24 by 'agents')\n")  # fmt: skip
 
 
-def test_run_interrupted_says_its_replies_cut_off(tmp_path, monkeypatch):
+def test_run_refusals_over_a_quarter_make_a_parse_failure_note_a_warning_with_the_usual_hint(tmp_path, monkeypatch):
+    """Tone failing alone is a note; refusals of more than a quarter of the calls (intents that still
+    parsed) make it a warning, which ends with the usual hint (no max_tokens one)."""
+    _cut_off_replies(monkeypatch, {"tone": ("end_turn", True), "intent": ("refusal", False)})
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    assert 4 * 24 > _all_calls(run_dir)
+    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 2 model replies {_NOTHING_USABLE} (tone 2 "
+                        "of 2 by 'instruments'); 24 model calls were refusals (retries included: intent 24 by "
+                        f"'agents'){_HINT}\n")  # fmt: skip
+
+
+def test_run_says_calls_stopped_at_the_context_window_and_that_more_max_tokens_will_not_help(tmp_path,
+                                                                                            monkeypatch):
+    _cut_off_replies(monkeypatch, {"narration": ("model_context_window_exceeded", True)})
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 21 model replies {_UNPARSED} (narration 21 "
+                        "of 21 by 'instruments'); 63 model calls stopped at the model's context window (retries "
+                        f"included: narration 63 by 'instruments'){_WINDOW.format(repr('instruments'))}\n")
+
+
+def test_run_interrupted_says_its_calls_cut_off(tmp_path, monkeypatch):
     _cut_off_replies(monkeypatch, {"intent": ("max_tokens", True)})
     _interrupt_at_end_of_day(monkeypatch)
     path, out = _measured_config(tmp_path), tmp_path / "runs"
@@ -3052,10 +3077,11 @@ def test_run_interrupted_says_its_replies_cut_off(tmp_path, monkeypatch):
     assert r.stderr == ("run 1/1: default seed 1\n"
                         f"interrupted (SIGINT) during run {run_dir}; no further run was started\n"
                         f"warning: {run_dir}: 24 model replies {_UNPARSED} (intent 24 of 24 by 'agents'); "
-                        f"72 replies stopped at max_tokens (intent 72 by 'agents'){_RAISE.format(repr('agents'))}\n")
+                        "72 model calls stopped at max_tokens (retries included: intent 72 by 'agents')"
+                        f"{_HINT}{_RAISE.format(repr('agents'))}\n")
 
 
-def test_run_interrupted_with_logs_too_large_still_says_its_replies_cut_off(tmp_path, monkeypatch):
+def test_run_interrupted_with_logs_too_large_still_says_its_calls_cut_off(tmp_path, monkeypatch):
     """The too-large note stands for the parse-failure tally; run_end's cut_off is read anyway (only
     the end of events.jsonl is read)."""
     from llm_island import cli
@@ -3074,7 +3100,7 @@ def test_run_interrupted_with_logs_too_large_still_says_its_replies_cut_off(tmp_
     assert r.stderr.splitlines()[2:] == [
         (f"note: {run_dir}: its logs are too large to count its unusable model replies while it stops; "
          "`llm-island analyze` counts them (parse_failures)"),
-        f"warning: {run_dir}: 72 model replies stopped at max_tokens (intent 72 by 'agents')"
+        f"warning: {run_dir}: 72 model calls stopped at max_tokens (retries included: intent 72 by 'agents')"
         + _RAISE.format(repr("agents"))]
 
 
@@ -3097,16 +3123,43 @@ def test_tally_names_every_profile_and_purpose_of_a_cut_off_in_order(tmp_path):
     _with_cut_off(run_dir, {"calls": 100, "max_tokens": {"zeta": {"b": 1}, "tone": {"i": 2},
                                                         "intent": {"b": 3, "a": 1}}})
     assert _reply_tally(run_dir, "instruments") == (
-        f"note: {run_dir}: 7 model replies stopped at max_tokens (intent 4 by 'a'/'b', tone 2 by 'i', zeta 1 by 'b')")
+        f"note: {run_dir}: 7 model calls stopped at max_tokens (retries included: intent 4 by 'a'/'b', tone 2 by 'i', "
+        "zeta 1 by 'b')")
     _with_cut_off(run_dir, {"calls": 4, "refusal": {"intent": {"a": 1}}})
-    assert _reply_tally(run_dir, "instruments") == f"note: {run_dir}: 1 model reply was a refusal (intent 1 by 'a')"
+    assert _reply_tally(run_dir, "instruments") == (f"note: {run_dir}: 1 model call was a refusal (retries included: "
+                                                    "intent 1 by 'a')")
     _with_cut_off(run_dir, {"calls": 3, "max_tokens": {"intent": {"a": 1}}})
-    assert _reply_tally(run_dir, "instruments") == (f"warning: {run_dir}: 1 model reply stopped at max_tokens "
-                                                    f"(intent 1 by 'a'){_RAISE.format(repr('a'))}")
+    assert _reply_tally(run_dir, "instruments") == (f"warning: {run_dir}: 1 model call stopped at max_tokens "
+                                                    f"(retries included: intent 1 by 'a'){_RAISE.format(repr('a'))}")
     _with_cut_off(run_dir, {"calls": 3, "max_tokens": {"intent": {"a": 1, "b": 1}}})
     assert _reply_tally(run_dir, "instruments").endswith(
         "; raise max_tokens of model profiles 'a'/'b' (structured_max_tokens for questionnaire and tone replies); "
         "models that think count their thinking toward it")
+    _with_cut_off(run_dir, {"calls": 40, "max_tokens": {"intent": {"a": 1}}, "context_window": {"narration": {"i": 2}},
+                            "refusal": {"utterance": {"a": 3}}})
+    assert _reply_tally(run_dir, "instruments") == (
+        f"note: {run_dir}: 1 model call stopped at max_tokens (retries included: intent 1 by 'a'), 2 stopped at the "
+        "model's context window (narration 2 by 'i'), 3 were refusals (utterance 3 by 'a')")
+    _with_cut_off(run_dir, {"calls": 4, "context_window": {"narration": {"i": 1}, "tone": {"j": 1}}})
+    assert _reply_tally(run_dir, "instruments") == (
+        f"warning: {run_dir}: 2 model calls stopped at the model's context window (retries included: narration 1 by "
+        "'i', tone 1 by 'j'); the prompt plus max_tokens of model profiles 'i'/'j' exceed their models' context "
+        "windows (raising max_tokens will not help)")
+
+
+def test_tally_keeps_the_hint_for_the_profile_that_failed_beside_the_one_for_another_cut_off(tmp_path, monkeypatch):
+    """Every intent of 'agents' failed (a warning with the usual hint); one tone call of 'instruments'
+    stopped at max_tokens: both hints are given, so the broken profile is still pointed at."""
+    from llm_island.cli import _reply_tally
+
+    _unusable(monkeypatch, ["intent"])
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    run_dir = _run_dirs(out)[0]
+    _with_cut_off(run_dir, {"calls": 1000, "max_tokens": {"tone": {"instruments": 1}}})
+    assert _reply_tally(run_dir, "instruments") == (
+        f"warning: {run_dir}: 24 model replies {_UNPARSED} (intent 24 of 24 by 'agents'); 1 model call stopped at "
+        f"max_tokens (retries included: tone 1 by 'instruments'){_HINT}{_RAISE.format(repr('instruments'))}")
 
 
 @pytest.mark.parametrize("cut_off", [{"calls": 3}, {"calls": 1, "max_tokens": {"intent": {"a": 2}}}, "x",
