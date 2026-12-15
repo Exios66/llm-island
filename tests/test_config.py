@@ -876,6 +876,14 @@ MIDNIGHT = ("start_hour {h} with ticks_per_day x tick_minutes {tpd} x {m}: the d
             "and its ticks after midnight keep the day's number, so each day shows the times {times}")
 
 
+def _no_meetings_or_work(smoke_dict):
+    """No meeting days and no workdays, so that a day of 1 to 3 ticks, which has no tick for the
+    smoke config's meeting (tick 3) or for work (ticks 1..4 that are neither its first nor its
+    last), warns only about its clock."""
+    del smoke_dict["structure"]["groups"][0]["meeting_days"]
+    smoke_dict["structure"]["workplaces"][0]["workdays"] = []
+
+
 def test_config_warnings_clock_wraps_with_the_times_it_shows(smoke_dict):
     smoke_dict.update(ticks_per_day=12, tick_minutes=180)
     times = "07:00, 10:00, 13:00, 16:00, 19:00, 22:00, 01:00, 04:00, 07:00, 10:00, 13:00, 16:00"
@@ -899,6 +907,7 @@ def test_config_warnings_clock_wrap_says_only_what_the_times_show(smoke_dict, tp
     # starts after midnight, and times repeat only when two ticks are 24 hours apart.
     smoke_dict.update(ticks_per_day=tpd, tick_minutes=minutes, start_hour=start)
     smoke_dict["shocks"][0]["tick"] = 0
+    _no_meetings_or_work(smoke_dict)
     assert config_warnings(build(smoke_dict)) == [WRAP.format(tpd=tpd, m=minutes, day=tpd * minutes,
                                                               start=f"{start:02d}:00", what=what, times=times)]
 
@@ -907,6 +916,7 @@ def test_config_warnings_clock_wrap_says_only_what_the_times_show(smoke_dict, tp
 def test_config_warnings_clock_wrap_boundary_is_exact(smoke_dict, tpd, minutes, warns):
     smoke_dict.update(ticks_per_day=tpd, tick_minutes=minutes, start_hour=0)
     smoke_dict["shocks"][0]["tick"] = 0
+    _no_meetings_or_work(smoke_dict)
     warnings = config_warnings(build(smoke_dict))
     assert len(warnings) == warns
     if warns:
@@ -985,3 +995,332 @@ def test_config_warnings_quote_condition_names_that_hold_commas(smoke_dict):
     smoke_dict["factors"] = {"days": [2], "logic": ["minimal", "esa"]}
     [warning] = config_warnings(build(smoke_dict))
     assert warning.endswith(" (conditions 'days=2,logic=minimal', 'days=2,logic=esa')")
+
+
+# --- config_warnings: structure, sociometric and shock settings that can never take effect ------
+
+def _garden(smoke_dict, **fields):
+    """The smoke config's one group (Garden Club, Monday and Tuesday) with `fields` set (None removes)."""
+    group = smoke_dict["structure"]["groups"][0]
+    for key, value in fields.items():
+        if value is None:
+            group.pop(key, None)
+        else:
+            group[key] = value
+    return smoke_dict
+
+
+AT_HOME = ("structure.groups[Garden Club].meeting_tick: {t} is the {which} tick of the day, when agents are "
+           "at home, so the group never meets, though its members are told it meets on Monday, Tuesday at "
+           "{time}; meeting_tick defaults to 0, and a meeting needs a tick in 1..{hi}")
+OUTSIDE = ("structure.groups[Garden Club].meeting_tick: {t} is outside the day's ticks 0..{last}, so the group "
+           "never meets, though its members are told it meets on Monday, Tuesday at {time}; meeting_tick "
+           "defaults to 0, and a meeting needs a tick in 1..{hi}")
+
+
+def test_config_warnings_meeting_tick_left_at_its_default_0(smoke_dict):
+    _garden(smoke_dict, meeting_tick=None)
+    assert config_warnings(build(smoke_dict)) == [AT_HOME.format(t=0, which="first", time="07:00", hi=6)]
+
+
+@pytest.mark.parametrize("tick, warning", [
+    (7, AT_HOME.format(t=7, which="last", time="21:00", hi=6)),
+    (8, OUTSIDE.format(t=8, last=7, time="07:00", hi=6)),
+    (11, OUTSIDE.format(t=11, last=7, time="13:00", hi=6)),
+    (-1, OUTSIDE.format(t=-1, last=7, time="21:00", hi=6)),
+    (1, None), (6, None),  # the first and the last tick a meeting can use
+])
+def test_config_warnings_meeting_tick_agents_spend_at_home_or_never_reach(smoke_dict, tick, warning):
+    _garden(smoke_dict, meeting_tick=tick)
+    assert config_warnings(build(smoke_dict)) == ([warning] if warning else [])
+
+
+@pytest.mark.parametrize("tpd, tick, which", [(2, 1, "last"), (1, 0, "only")])
+def test_config_warnings_meeting_tick_in_a_day_with_no_tick_free(smoke_dict, tpd, tick, which):
+    smoke_dict["ticks_per_day"] = tpd
+    smoke_dict["structure"]["workplaces"][0]["workdays"] = []  # no work warning
+    _garden(smoke_dict, meeting_tick=tick)
+    time = "09:00" if tick else "07:00"
+    assert config_warnings(build(smoke_dict)) == [
+        (f"structure.groups[Garden Club].meeting_tick: {tick} is the {which} tick of the day, when agents are at "
+         f"home, so the group never meets, though its members are told it meets on Monday, Tuesday at {time}; "
+         f"meeting_tick defaults to 0, and with ticks_per_day {tpd} no tick can hold a meeting (agents are at "
+         "home at the first and last tick of each day)")]
+
+
+def test_config_warnings_meeting_tick_of_a_group_without_meeting_days(smoke_dict):
+    # Members are not told of meetings, and none is scheduled: nothing to warn about.
+    _garden(smoke_dict, meeting_days=None, meeting_tick=None)
+    assert config_warnings(build(smoke_dict)) == []
+
+
+@pytest.mark.parametrize("days, warning", [
+    ([9], ("entries [9] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so the group never "
+           "meets on them, though its members are told it meets on Wednesday")),
+    ([0, -1, 7], ("entries [-1, 7] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so the "
+                  "group never meets on them, though its members are told it meets on Sunday, Monday")),
+    ([6], None), ([0, 6], None),
+])
+def test_config_warnings_meeting_days_outside_the_week(smoke_dict, days, warning):
+    _garden(smoke_dict, meeting_days=days)
+    expected = [f"structure.groups[Garden Club].meeting_days: {warning}"] if warning else []
+    assert config_warnings(build(smoke_dict)) == expected
+
+
+@pytest.mark.parametrize("days, warning", [
+    ([-1, 12], ("entries [-1, 12] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so members "
+                "never go to work on them")),
+    ([6, 7], ("entries [7] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so members never "
+              "go to work on them")),
+    ([6], None), ([0, 1, 2, 3, 4, 5, 6], None), ([], None),
+])
+def test_config_warnings_workdays_outside_the_week(smoke_dict, days, warning):
+    smoke_dict["structure"]["workplaces"][0]["workdays"] = days
+    expected = [f"structure.workplaces[Island Shop].workdays: {warning}"] if warning else []
+    assert config_warnings(build(smoke_dict)) == expected
+
+
+NO_WORK = ("{where}: with ticks_per_day {tpd} each tick is the first or the last of the day, when agents are at "
+           "home, so members never go to work (work is at ticks 1..4 of a workday)")
+
+
+@pytest.mark.parametrize("tpd, warns", [(1, True), (2, True), (3, False)])
+def test_config_warnings_work_never_happens_in_a_day_of_at_most_2_ticks(smoke_dict, tpd, warns):
+    smoke_dict["ticks_per_day"] = tpd
+    smoke_dict["shocks"][0]["tick"] = 0
+    _garden(smoke_dict, meeting_days=None)
+    expected = [NO_WORK.format(where="structure.workplaces[Island Shop]", tpd=tpd)] if warns else []
+    assert config_warnings(build(smoke_dict)) == expected
+
+
+BUILT_IN = 'structure.{kind} (built-in default "{name}")'
+BUILT_IN_AT_HOME = ('{where}.meeting_tick: {t} is the last tick of the day, when agents are at home, so the group '
+                    "never meets, though its members are told it meets on {day} at {time}; a meeting needs a tick "
+                    "in 1..{hi}; give structure.groups to set it")
+BUILT_IN_OUTSIDE = ("{where}.meeting_tick: {t} is outside the day's ticks 0..{last}, so the group never meets, "
+                    "though its members are told it meets on {day} at {time}; a meeting needs a tick in 1..{hi}; "
+                    "give structure.groups to set it")
+GARDEN = BUILT_IN.format(kind="groups", name="Community Garden Club")
+NEIGHBOURS = BUILT_IN.format(kind="groups", name="Neighbourhood Association")
+
+
+def test_config_warnings_built_in_groups_that_never_meet(smoke_dict):
+    del smoke_dict["structure"]["groups"]  # the built-in groups meet at ticks 3 and 6
+    smoke_dict["ticks_per_day"] = 4
+    smoke_dict["shocks"][0]["tick"] = 0
+    assert config_warnings(build(smoke_dict)) == [
+        BUILT_IN_AT_HOME.format(where=GARDEN, t=3, day="Saturday", time="13:00", hi=2),
+        BUILT_IN_OUTSIDE.format(where=NEIGHBOURS, t=6, last=3, day="Wednesday", time="11:00", hi=2),
+    ]
+    smoke_dict["ticks_per_day"] = 7  # the Neighbourhood Association's tick 6 is the last
+    assert config_warnings(build(smoke_dict)) == [
+        BUILT_IN_AT_HOME.format(where=NEIGHBOURS, t=6, day="Wednesday", time="19:00", hi=5)]
+    smoke_dict["ticks_per_day"] = 8
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_built_in_workplaces_where_no_one_works(smoke_dict):
+    smoke_dict["structure"] = {"groups": smoke_dict["structure"]["groups"]}
+    _garden(smoke_dict, meeting_days=None)
+    smoke_dict["ticks_per_day"] = 2
+    smoke_dict["shocks"][0]["tick"] = 0
+    assert config_warnings(build(smoke_dict)) == [
+        NO_WORK.format(where=BUILT_IN.format(kind="workplaces", name=name), tpd=2)
+        for name in ("Harbour Logistics", "Island Clinic", "Island Market Co-op")]
+
+
+EMPTY_GROUPS = ('structure.groups: [] means the built-in defaults, not none: the run has the groups '
+                '"Community Garden Club" and "Neighbourhood Association"')
+EMPTY_WORKPLACES = ('structure.workplaces: [] means the built-in defaults, not none: the run has the workplaces '
+                    '"Harbour Logistics", "Island Clinic" and "Island Market Co-op"')
+
+
+def test_config_warnings_an_explicit_empty_list_gives_the_built_in_defaults(smoke_dict):
+    smoke_dict["structure"].update(workplaces=[], groups=[])
+    assert config_warnings(build(smoke_dict)) == [EMPTY_WORKPLACES, EMPTY_GROUPS]
+    del smoke_dict["structure"]["workplaces"]  # omitted: the defaults, as asked for
+    assert config_warnings(build(smoke_dict)) == [EMPTY_GROUPS]
+    del smoke_dict["structure"]["groups"]
+    assert config_warnings(build(smoke_dict)) == []
+    del smoke_dict["structure"]
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_an_explicit_empty_list_as_a_factor_level(smoke_dict):
+    garden = smoke_dict["structure"]["groups"]
+    smoke_dict["factors"] = {"structure.groups": [[], garden]}
+    conds = expand_conditions(build(smoke_dict))
+    assert config_warnings(build(smoke_dict)) == [f"{EMPTY_GROUPS} (condition {conds[0].name!r})"]
+    # Explicit in the base config, replaced by a factor in one condition.
+    smoke_dict["structure"]["groups"] = []
+    smoke_dict["factors"] = {"days": [2, 3], "structure.groups": [garden, []]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    assert config_warnings(build(smoke_dict)) == [f"{EMPTY_GROUPS} (conditions {names[1]!r}, {names[3]!r})"]
+
+
+def test_config_warnings_an_explicit_empty_list_in_a_structure_factor(smoke_dict):
+    smoke_dict["structure"]["groups"] = []  # replaced in both conditions by the factor
+    groups_only = {"groups": []}  # workplaces omitted: the defaults, as asked for
+    smoke_dict["factors"] = {"structure": [groups_only, {"workplaces": [], "groups": [{"name": "G", "size": 2}]}]}
+    names = [c.name for c in expand_conditions(build(smoke_dict))]
+    assert config_warnings(build(smoke_dict)) == [f"{EMPTY_GROUPS} (condition {names[0]!r})",
+                                                  f"{EMPTY_WORKPLACES} (condition {names[1]!r})"]
+
+
+def test_config_warnings_follow_each_conditions_ticks_per_day(smoke_dict):
+    smoke_dict["shocks"][0]["tick"] = 0
+    smoke_dict["factors"] = {"ticks_per_day": [4, 8, 3]}
+    assert config_warnings(build(smoke_dict)) == [
+        AT_HOME.format(t=3, which="last", time="13:00", hi=2) + " (condition 'ticks_per_day=4')",
+        OUTSIDE.format(t=3, last=2, time="07:00", hi=1) + " (condition 'ticks_per_day=3')",
+    ]
+
+
+SOCIO = "measurement.group.sociometric, daily"
+
+
+@pytest.mark.parametrize("k, cap, warning", [
+    (5, 0, (f"measurement.sociometric_max_targets: 0, so no agent has anyone to rate: sociometric ({SOCIO}) "
+            "records nothing")),
+    (0, -1, (f"measurement.sociometric_max_targets: -1, so no agent has anyone to rate: sociometric ({SOCIO}) "
+             "records nothing")),
+    (0, 10, (f"measurement.sociometric_k: 0, so sociometric ({SOCIO}) rates no one for being familiar: each "
+             "agent rates only fellow members of its household, workplace and groups, at most 10")),
+    (-2, 3, (f"measurement.sociometric_k: -2 is negative, so sociometric ({SOCIO}) does not rate the most "
+             "familiar agents: each agent rates everyone it is familiar with but the 2 least familiar, then "
+             "fellow members of its household, workplace and groups, at most 3 in all")),
+    (1, 1, None),
+])
+def test_config_warnings_sociometric_settings(smoke_dict, k, cap, warning):
+    smoke_dict["measurement"].update(sociometric_k=k, sociometric_max_targets=cap)
+    assert config_warnings(build(smoke_dict)) == ([warning] if warning else [])
+
+
+def test_config_warnings_sociometric_settings_only_when_it_is_measured(smoke_dict):
+    smoke_dict["measurement"].update(sociometric_k=0, sociometric_max_targets=0)
+    del smoke_dict["measurement"]["group"]["sociometric"]
+    assert config_warnings(build(smoke_dict)) == []
+    smoke_dict["measurement"]["individual"]["sociometric"] = [2]  # its level is dyadic, whatever the section
+    assert config_warnings(build(smoke_dict)) == [
+        ("measurement.sociometric_max_targets: 0, so no agent has anyone to rate: sociometric "
+         "(measurement.individual.sociometric, [2]) records nothing")]
+
+
+def _mugging(smoke_dict, targets, **shock):
+    smoke_dict["shocks"].append({"type": "mugging", "day": 2, "targets": targets, **shock})
+    return smoke_dict
+
+
+NOBODY = "shocks[1].targets: {why}, so the {type} shock on day 2 targets nobody: {what}"
+
+
+@pytest.mark.parametrize("targets, why", [
+    ({"agents": []}, "agents is []"),
+    ({"fraction": 0}, "fraction 0 of 6 agents rounds to 0"),
+    ({"fraction": 0.05}, "fraction 0.05 of 6 agents rounds to 0"),
+    ({"fraction": 0.08}, "fraction 0.08 of 6 agents rounds to 0"),  # round(0.48)
+    ({"agents": ["a01"], "fraction": 0.5}, "fraction 0.5 of 1 agent rounds to 0"),  # round half to even
+    ({"exclude": ["a00", "a01", "a02", "a03", "a04", "a05"]}, "exclude lists every agent"),
+    ({"agents": ["a01", "a02"], "exclude": ["a02", "a01"]}, "exclude lists every agent in agents"),
+    ({"exclude": ["a00", "a01", "a02", "a03"], "fraction": 0.2}, "fraction 0.2 of 2 agents rounds to 0"),
+])
+def test_config_warnings_a_shock_that_targets_nobody(smoke_dict, targets, why):
+    _mugging(smoke_dict, targets)
+    assert config_warnings(build(smoke_dict)) == [NOBODY.format(why=why, type="mugging", what="nobody is mugged")]
+
+
+@pytest.mark.parametrize("targets", [
+    {"fraction": 0.09},  # round(0.54) = 1
+    {"agents": ["a01"], "fraction": 0.6},
+    {"agents": ["a01", "a02"], "fraction": 0.5},  # round(1.0)
+    {"exclude": ["a00", "a01", "a02", "a03", "a04"]},
+    {"agents": ["a01", "a02"], "exclude": ["a01"]},
+    {"fraction": 1}, {}, {"scope": {"kind": "group", "id": "g00"}},
+])
+def test_config_warnings_a_shock_that_targets_someone(smoke_dict, targets):
+    _mugging(smoke_dict, targets)
+    assert config_warnings(build(smoke_dict)) == []
+
+
+@pytest.mark.parametrize("type, params, what", [
+    ("job_loss", {}, "nobody is laid off"),
+    ("resource_scarcity", {"resource": "food", "quantity": 5}, "the resource still changes, but nobody is told"),
+    ("rumour", {"claim": "x"}, "nobody hears the rumour"),
+    ("exclusion", {"agent": "a00", "scope": {"kind": "group", "id": "g00"}},
+     "the agent is still excluded, but no other member is told"),
+    ("leader_change", {"agent": "a00", "scope": {"kind": "group", "id": "g00"}},
+     "the leader still changes, but nobody is told"),
+    ("betrayal", {"agent": "a00", "resource": "food", "amount": 1},
+     "the resource is still taken, but nobody finds out"),
+    ("custom", {"text": "x"}, "nobody is told"),
+    ("custom", {"text": "x", "effects": [{"op": "set_param", "resource": "food", "quantity": 1}]},
+     "nobody is told, though its effects still apply"),
+])
+def test_config_warnings_say_what_a_shock_that_targets_nobody_still_does(smoke_dict, type, params, what):
+    smoke_dict["shocks"].append({"type": type, "day": 2, "targets": {"agents": []}, "params": params})
+    assert config_warnings(build(smoke_dict)) == [NOBODY.format(why="agents is []", type=type, what=what)]
+
+
+def test_config_warnings_a_shock_fraction_of_a_pool_known_only_at_run_time(smoke_dict):
+    # job_loss draws from the employed and exclusion from the scope's members: the run decides
+    # who they are, so only the whole population bounds the pool ("at most"), and a fraction
+    # that rounds to 0 only for the smaller pool is not warned about.
+    smoke_dict["shocks"].append({"type": "job_loss", "day": 2, "targets": {"fraction": 0.08}})
+    smoke_dict["shocks"].append({"type": "job_loss", "day": 2, "targets": {"fraction": 0.1}})  # 1 of 6, 0 of 3
+    smoke_dict["shocks"].append({"type": "mugging", "day": 2,
+                                 "targets": {"scope": {"kind": "group", "id": "g00"}, "fraction": 0.05}})
+    assert config_warnings(build(smoke_dict)) == [
+        NOBODY.format(why="fraction 0.08 of at most 6 agents rounds to 0", type="job_loss",
+                      what="nobody is laid off"),
+        ("shocks[3].targets: fraction 0.05 of at most 6 agents rounds to 0, so the mugging shock on day 2 targets "
+         "nobody: nobody is mugged")]
+
+
+def test_config_warnings_a_shock_fraction_per_condition_population(smoke_dict):
+    _mugging(smoke_dict, {"fraction": 0.1})
+    smoke_dict["population"]["mix"] = [{"fraction": 1.0, "model": "mock", "logic": "minimal"}]
+    smoke_dict["structure"]["groups"][0]["size"] = 2
+    smoke_dict["structure"]["workplaces"][0]["size"] = 2
+    smoke_dict["factors"] = {"population.size": [4, 5, 20]}  # 0.4 and 0.5 round to 0, 2.0 to 2
+    assert config_warnings(build(smoke_dict)) == [
+        NOBODY.format(why="fraction 0.1 of 4 agents rounds to 0", type="mugging", what="nobody is mugged")
+        + " (condition 'size=4')",
+        NOBODY.format(why="fraction 0.1 of 5 agents rounds to 0", type="mugging", what="nobody is mugged")
+        + " (condition 'size=5')",
+    ]
+
+
+def test_config_warnings_planted_agent_ids_count_for_exclude(smoke_dict):
+    smoke_dict["population"]["personas"] = [{"id": "zed"}]
+    _mugging(smoke_dict, {"exclude": ["a01", "a02", "a03", "a04", "a05"]})
+    assert config_warnings(build(smoke_dict)) == []  # zed (in a00's place) is left
+    smoke_dict["shocks"][1]["targets"]["exclude"].append("zed")
+    assert config_warnings(build(smoke_dict)) == [
+        NOBODY.format(why="exclude lists every agent", type="mugging", what="nobody is mugged")]
+
+
+def test_config_warnings_order_clock_structure_shocks_measurements(smoke_dict):
+    smoke_dict.update(ticks_per_day=12, tick_minutes=180)
+    smoke_dict["shocks"][0]["day"] = 1
+    smoke_dict["measurement"]["sociometric_max_targets"] = 0
+    smoke_dict["structure"]["groups"] = []
+    _mugging(smoke_dict, {"agents": []})
+    warnings = config_warnings(build(smoke_dict))
+    assert [w.split(" ", 1)[0] for w in warnings] == [
+        "ticks_per_day", "structure.groups:", "shocks[1].targets:",
+        "measurement.attitude_probes[trust].schedule:", "measurement.sociometric_max_targets:"]
+
+
+def test_target_count_is_the_rounding_select_targets_uses():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from llm_island.config import target_count
+    from llm_island.sim.shocks import select_targets
+
+    world = SimpleNamespace(agents={f"a{i}": None for i in range(6)})  # all select_targets reads without a scope
+    for frac in (0, 0.05, 0.08, 0.09, 0.25, 0.5, 0.75, 1):
+        picked = select_targets(world, {"fraction": frac}, np.random.default_rng(0))
+        assert len(picked) == target_count(frac, 6)
+    assert [target_count(0.5, n) for n in (1, 2, 3, 5)] == [0, 1, 2, 2]  # half to even, as round()

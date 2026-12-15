@@ -1316,10 +1316,12 @@ def test_skip_check_and_config_sha_share_one_function(tmp_path, monkeypatch):
 
 
 def _warned_config(tmp_path, **edits) -> Path:
-    """Two seeds, one day, a pre_post instrument and no shock, and a clock that wraps."""
+    """Two seeds, one day, a pre_post instrument and no shock, and a clock that wraps (and a group
+    that meets at tick 1, so that the built-in ones, which never meet in 4 ticks, add no warning)."""
     cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
     del cfg["models"]["local"]
-    cfg.update(seeds=[1, 2], ticks_per_day=4, tick_minutes=480, measurement={"individual": {"swls": "pre_post"}})
+    cfg.update(seeds=[1, 2], ticks_per_day=4, tick_minutes=480, measurement={"individual": {"swls": "pre_post"}},
+               structure={"groups": [{"name": "Club", "size": 2, "meeting_days": [0], "meeting_tick": 1}]})
     cfg.update(edits)
     path = tmp_path / "warned.yaml"
     path.write_text(yaml.safe_dump(cfg))
@@ -1344,6 +1346,30 @@ def test_validate_prints_warnings_on_stderr_and_exits_0(tmp_path):
     assert r.exit_code == 0, r.output
     assert r.stdout == f"{path}: OK, 1 condition(s): default\n"  # as without warnings
     assert r.stderr == _warning_lines(path)
+
+
+def test_validate_prints_warnings_about_settings_that_never_take_effect(tmp_path):
+    path = _warned_config(
+        tmp_path, ticks_per_day=8, tick_minutes=120, measurement={"group": {"sociometric": "daily"},
+                                                                  "sociometric_max_targets": 0},
+        structure={"workplaces": [], "groups": [{"name": "Club", "size": 2, "meeting_days": [0, 9]}]},
+        shocks=[{"type": "mugging", "day": 1, "targets": {"fraction": 0.1}}])
+    r = _invoke("validate", path)
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"{path}: OK, 1 condition(s): default\n"
+    assert r.stderr == (
+        'warning: structure.workplaces: [] means the built-in defaults, not none: the run has the workplaces '
+        '"Harbour Logistics", "Island Clinic" and "Island Market Co-op"\n'
+        "warning: structure.groups[Club].meeting_days: entries [9] are outside 0..6 (0 is Monday, 6 is Sunday) "
+        "and never match a day, so the group never meets on them, though its members are told it meets on "
+        "Wednesday\n"
+        "warning: structure.groups[Club].meeting_tick: 0 is the first tick of the day, when agents are at home, "
+        "so the group never meets, though its members are told it meets on Monday, Wednesday at 07:00; "
+        "meeting_tick defaults to 0, and a meeting needs a tick in 1..6\n"
+        "warning: shocks[0].targets: fraction 0.1 of 3 agents rounds to 0, so the mugging shock on day 1 targets "
+        "nobody: nobody is mugged\n"
+        "warning: measurement.sociometric_max_targets: 0, so no agent has anyone to rate: sociometric "
+        "(measurement.group.sociometric, daily) records nothing\n")
 
 
 def test_validate_prints_no_warnings_for_a_clean_config():
@@ -1384,7 +1410,7 @@ def test_dry_run_prints_warnings_once_and_its_json_unchanged(tmp_path):
 
 
 def test_run_warns_only_about_the_selected_conditions(tmp_path):
-    path = _warned_config(tmp_path, ticks_per_day=2, factors={"days": [1, 2]})
+    path = _warned_config(tmp_path, ticks_per_day=3, factors={"days": [1, 2]})
     r = _run(path, "--out", tmp_path / "runs", "--dry-run", "--condition", "days=2")
     assert r.exit_code == 0, r.output
     assert [x for x in r.stderr.splitlines() if x.startswith("warning: ")] == [
