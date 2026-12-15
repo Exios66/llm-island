@@ -1063,8 +1063,12 @@ def test_skip_completed_reruns_a_run_that_did_not_complete(tmp_path, damage):
 
 @pytest.mark.parametrize("edit", [{"days": 2}, {"conversation": {"max_turns": 3}},
                                   {"models": {"agents": {"backend": "mock", "temperature": 0.2},
-                                              "instruments": {"backend": "mock"}}}],
-                         ids=["days", "conversation", "model-profile"])
+                                              "instruments": {"backend": "mock"}}},
+                                  {"models": {"agents": {"backend": "mock", "model": "other"},
+                                              "instruments": {"backend": "mock"}}},
+                                  {"models": {"agents": {"backend": "mock"},
+                                              "instruments": {"backend": "mock", "model": "other"}}}],
+                         ids=["days", "conversation", "model-profile", "agent-model", "instrument-model"])
 def test_skip_completed_reruns_a_completed_run_whose_config_changed(tmp_path, edit):
     path, out = _two_seed_config(tmp_path), tmp_path / "runs"
     assert _run(path, "--out", out).exit_code == 0
@@ -1093,6 +1097,35 @@ def test_skip_completed_skips_a_completed_run_whose_runtime_settings_differ(tmp_
     assert r.stdout.splitlines() == [f"skipped (completed): {done}", f"skipped (completed): {other}"]
     assert r.stderr == "skipped 2 completed run(s)\n"
     assert _snapshot(out / "t" / "default") == before
+
+
+@pytest.mark.parametrize("change", ["unused profile added", "api_key_env renamed"])
+def test_skip_completed_skips_a_completed_run_whose_unused_profiles_or_key_variable_differ(tmp_path, monkeypatch,
+                                                                                           change):
+    """A profile no run uses (one kept for `audit --model`) and the name of a key's variable
+    cannot change what a run writes, so they are left out of the comparison, and analyze keeps
+    one config_sha for the condition."""
+    monkeypatch.setenv("AGENTS_KEY", "x")
+    monkeypatch.setenv("TEAM_KEY", "x")
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out, "--seed", "1").exit_code == 0
+    done, other = _run_dirs(out)
+    models = yaml.safe_load(path.read_text())["models"]
+    if change == "unused profile added":
+        models["auditor"] = {"backend": "mock", "temperature": 0.0}
+    else:
+        models["agents"]["api_key_env"] = "AGENTS_KEY"
+        path = _two_seed_config(tmp_path, models=models)
+        assert _run(path, "--out", out, "--seed", "1").exit_code == 0  # saved with AGENTS_KEY
+        models["agents"]["api_key_env"] = "TEAM_KEY"
+    before = _snapshot(done)
+    r = _run(_two_seed_config(tmp_path, models=models), "--out", out, "--skip-completed")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(other)]
+    assert r.stderr == "run 1/1: default seed 2\nskipped 1 completed run(s)\n"
+    assert _snapshot(done) == before
+    assert _analyze_stderr(out / "t") == ""
+    assert len(set(_shas(out / "t"))) == 1
 
 
 @pytest.mark.parametrize("drop", ["retry", "runtime"])

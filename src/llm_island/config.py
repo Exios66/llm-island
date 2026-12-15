@@ -734,10 +734,21 @@ def load_config(path: str | Path) -> ExperimentConfig:
 
 # --- the same config ---------------------------------------------------------
 
+def run_profiles(cfg: ExperimentConfig) -> list[str]:
+    """The profiles a run uses, in `cfg.models` order: those of `population.mix` (the agents) and
+    `instrument_model` (personas, narration, tone, questionnaires). Other profiles, such as one
+    kept for `audit --model`, are never built by a run."""
+    used = {s.model for s in cfg.population.mix} | {cfg.instrument_model}
+    return [name for name in cfg.models if name in used]
+
+
 # Left out when two runs' configs are compared (`config_identity`): `seeds` (one config, many
 # runs; `--seed` replaces the seeds run) and `runtime` (concurrency and retry change only the wall
-# time and the line order of llm_calls.jsonl, never what a completed run wrote).
+# time and the line order of llm_calls.jsonl, never what a completed run wrote). So are the
+# profiles a run never builds (not in `run_profiles`) and the used profiles'
+# IDENTITY_IGNORED_PROFILE_KEYS (`api_key_env` only names the variable that holds the key).
 IDENTITY_IGNORED_KEYS = ("seeds", "runtime")
+IDENTITY_IGNORED_PROFILE_KEYS = ("api_key_env",)
 # What was left out before configs were read with today's defaults: the fallback for a saved
 # config that no longer validates.
 WRITTEN_IGNORED_KEYS = ("seeds",)
@@ -773,7 +784,11 @@ def _identity_and_config(data: Any) -> tuple[ConfigIdentity | None, ExperimentCo
             return ConfigIdentity(_json_digest(data, WRITTEN_IGNORED_KEYS), False), None
         except (ValueError, TypeError, RecursionError):
             return None, None
-    return ConfigIdentity(_json_digest(cfg.model_dump(mode="json"), IDENTITY_IGNORED_KEYS), True), cfg
+    data = cfg.model_dump(mode="json")
+    profiles = data["models"]
+    data["models"] = {name: {k: v for k, v in profiles[name].items() if k not in IDENTITY_IGNORED_PROFILE_KEYS}
+                      for name in run_profiles(cfg)}  # fmt: skip
+    return ConfigIdentity(_json_digest(data, IDENTITY_IGNORED_KEYS), True), cfg
 
 
 def config_identity(data: Any) -> ConfigIdentity | None:
@@ -782,9 +797,10 @@ def config_identity(data: Any) -> ConfigIdentity | None:
     `data` is a config as read from a config.resolved.yaml. If it validates (as `load_config`
     validates), its resolved form, every field added since it was written taking today's default,
     is digested as sorted-key compact JSON (1, 1.0 and true stay distinct) without
-    `IDENTITY_IGNORED_KEYS`; `valid` is True. If it no longer validates, the mapping as written is
-    digested without `seeds` only, so runs saved with different such configs still differ;
-    `valid` is False. None if `data` is not a mapping or cannot be written as JSON.
+    `IDENTITY_IGNORED_KEYS`, and with only the profiles a run uses (`run_profiles`), each without
+    `IDENTITY_IGNORED_PROFILE_KEYS`; `valid` is True. If it no longer validates, the mapping as
+    written is digested without `seeds` only (which profiles a run used cannot be known), so runs
+    saved with different such configs still differ; `valid` is False. None if `data` is not a mapping or cannot be written as JSON.
     """
     return _identity_and_config(data)[0]
 
