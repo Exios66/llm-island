@@ -870,8 +870,8 @@ def test_config_warnings_list_the_conditions_a_warning_holds_for(smoke_dict):
 WRAP = ("ticks_per_day x tick_minutes is {tpd} x {m} = {day} minutes, more than 24 hours (1440): each day "
         "runs past midnight under one day number, and the next day starts at {start} again{what}; each day "
         "shows the times {times}")
-EARLIER = ", so its ticks after midnight show earlier times than the ticks before them"
-REPEAT = ", and some times repeat within the day"
+EARLIER = "; within a day, ticks after midnight show earlier times than the ticks before them"
+REPEAT = ", and some times repeat"
 MIDNIGHT = ("start_hour {h} with ticks_per_day x tick_minutes {tpd} x {m}: the day runs past midnight, "
             "and its ticks after midnight keep the day's number, so each day shows the times {times}")
 
