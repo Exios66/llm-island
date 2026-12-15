@@ -3,7 +3,12 @@ import json
 import sys
 
 import pytest
-from conftest import fake_anthropic
+from conftest import (
+    ANTHROPIC_CLIENT_KWARGS,
+    ANTHROPIC_CREATE_KWARGS,
+    ANTHROPIC_CREATE_REQUIRED,
+    fake_anthropic,
+)
 
 from llm_island.config import ExperimentConfig
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMResponse, complete_json
@@ -952,6 +957,20 @@ def test_the_kwargs_sent_fit_the_installed_sdks_messages_create(real_anthropic, 
                                         {"model", "max_tokens", "messages"}]
     for kw in sent:
         signature.bind(None, **kw)  # a TypeError if the installed SDK lacks a name we pass
+
+
+def test_the_fake_sdks_keyword_names_are_the_installed_sdks(real_anthropic):
+    """conftest.fake_anthropic refuses what the real SDK refuses only while its lists are the real
+    SDK's names: each list is a subset of the installed signature, and the required ones match."""
+    def keywords(fn):
+        return {name: q for name, q in inspect.signature(fn).parameters.items() if name != "self"
+                and q.kind in (q.KEYWORD_ONLY, q.POSITIONAL_OR_KEYWORD)}  # fmt: skip
+
+    client = keywords(real_anthropic.Anthropic.__init__)
+    create = keywords(real_anthropic.Anthropic(api_key="dummy-key").messages.create)
+    assert ANTHROPIC_CLIENT_KWARGS <= set(client), ANTHROPIC_CLIENT_KWARGS - set(client)
+    assert ANTHROPIC_CREATE_KWARGS <= set(create), ANTHROPIC_CREATE_KWARGS - set(create)
+    assert ANTHROPIC_CREATE_REQUIRED == {name for name, q in create.items() if q.default is q.empty}
 
 
 def test_a_call_through_the_sdk_sends_no_temperature_to_the_profiles_base_url(real_anthropic, monkeypatch):
