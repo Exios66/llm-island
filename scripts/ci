@@ -175,6 +175,20 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
   48.9 + 47.5 s) against 52.2, 49.4, 50.4 s (median 50.4; 51.2 + 52.1, 49.4 + 48.8, 50.3 + 49.1 s);
   `fast`: 41.6, 39.0, 42.0 s (median 41.6) against 43.0, 41.5, 44.2 s (median 43.0). Summed over
   both processes that is about 4.9 s less work with --browser, and 2.9 s less without.
+- PR #71 (fast-tier headroom), measured 2026-12-15 with `taskset -c 0,1`, no other pytest running,
+  alternating with staging (09451e5), on a box whose speed swung by about 20% within the day.
+  #57-#70 added tests and changed no table entry, so the split was stale: on staging the process
+  holding test_cli.py (1111 tests) ended 5.2-8.5 s after the other in all 9 alternating runs
+  (43.1-50.6 s wall; 57.2 and 62.2 s in a slower hour). Three changes, no test removed or skipped
+  and no assertion weakened: shorter waits in five tests (the chaos pool tests' hang limits, the
+  stop-path tests' grace period and cleanup sleep; 2.3 s summed, each test measured alone) and one
+  shared build in the parse-check test (0.2 s); FILE_SECONDS and BROWSER_FULL_SECONDS re-measured as
+  a whole; and SHARED_SECONDS, which counts once per process the viz town run and the anthropic
+  import that the table counts in each file. Final tree: `fast` 38.2, 39.6, 40.8 s wall (processes
+  37.8 + 38.2, 39.5 + 37.3, 40.8 + 40.3 s) against 43.5, 43.6, 43.8 s (38.1 + 43.4, 36.6 + 43.6,
+  36.8 + 43.8 s); earlier, in a slower hour and with the table alone, 43.1, 46.4, 43.0 s against
+  50.6, 47.7, 48.8 s. `fast --browser` 47.5 and 45.3 s (processes within 1.0 s) against 52.6 s
+  (10.4 s apart).
 """
 
 from __future__ import annotations
@@ -243,7 +257,7 @@ FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its du
 # test_config.py 0.1 to 1.7 s (a 3000-deep YAML read, 0.7 s, and a hash-seed subprocess, 0.5 s), test_analysis.py
 # 4.4 to 5.5 s and test_runner.py 3.9 to 5.4 s. test_chaos_runner.py fell 14.2 to 12.4 s and test_ci_script.py 7.3
 # to 6.1 s with #71's shorter waits. Under the old table the fast split ran 1111 tests in the process holding
-# test_cli.py, and it ended 5.2-8.5 s after the other (staging, 3 runs). Like the scipy.stats import, the anthropic
+# test_cli.py, and it ended 5.2-8.5 s after the other (staging, 9 runs). Like the scipy.stats import, the anthropic
 # import counts in each file that pays it, so a process holding both test_cli.py and test_llm.py is overweighted by
 # about 1.1 s, and one holding several viz files by about 0.9 s for each after the first (their town run):
 # SHARED_SECONDS below takes those off in `_partition`, and the table stays as measured.
@@ -296,7 +310,8 @@ SHARED_SECONDS = (
 # (2026-12-15), alternating: with 2.0 (table difference -2.0 s) the browser process ended 2.2, 0.7, 1.8, 1.5 and
 # 3.1 s after the other (fast --browser 51.6, 50.3, 47.1, 48.0, 48.2 s); with 2.5 (-2.6 s, another split) 2.1, 2.2
 # and 1.5 s after (47.5, 47.3, 45.9 s; each had the one failure of the pinning test). The skew did not move with the
-# allowance, and both stay within about 2 s: 2.0 kept. Re-measuring FILE_SECONDS means re-fitting this. Not added under --browser-full: never measured there, and that run is over the budget on
+# allowance, and both stay within about 2 s: 2.0 kept. With SHARED_SECONDS (a third split) the browser process
+# ended 0.2 and 1.0 s before the other (47.5, 45.3 s). Re-measuring FILE_SECONDS means re-fitting this. Not added under --browser-full: never measured there, and that run is over the budget on
 # 2 cores anyway.
 BROWSER_CONTENTION_S = 2.0
 # The whole of tests/test_viz_browser.py, measured as FILE_SECONDS is (a fresh pytest process on
