@@ -231,9 +231,12 @@ Notes:
   - A day longer than 24 hours (`ticks_per_day x tick_minutes` above 1440; keep it at most 1440):
     `ticks_per_day x tick_minutes is <tpd> x <minutes> = <product> minutes, more than 24 hours (1440):
     each day runs past midnight under one day number, and the next day starts at <start_hour>:00
-    again; each day shows the times <times>`. When a tick of the day starts after midnight, `; each day
-    shows` is preceded by `; within a day, ticks after midnight show earlier times than the ticks before
-    them`, then `, and some times repeat` when two ticks show the same time. For `ticks_per_day: 12`,
+    again; each day shows the times <times>`. When a tick shows an earlier time than the tick before it,
+    `; each day shows` is preceded by `; within a day, some ticks show an earlier time than the tick
+    before them`; when two ticks show the same time, by `, and some times repeat` after that clause, or
+    by `; within a day, some times repeat` alone (`2 x 1440` from 00:00 shows `00:00, 00:00`). Neither is
+    added when every tick shows a later time than the one before it, even past midnight (`2 x 1500`
+    from 00:00 shows `00:00, 01:00`). For `ticks_per_day: 12`,
     `tick_minutes: 180` the times are `07:00, 10:00, 13:00, 16:00, 19:00, 22:00, 01:00, 04:00, 07:00,
     10:00, 13:00, 16:00`, with both clauses; for `2 x 1000` they are `07:00, 23:40`, with neither (the
     day's two ticks are in order, but the next day starts 2000 minutes after this one did). A day of more

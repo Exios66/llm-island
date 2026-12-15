@@ -1104,12 +1104,13 @@ def _clock_warning(cfg: ExperimentConfig) -> str | None:
     tpd, minutes, start = cfg.ticks_per_day, cfg.tick_minutes, cfg.start_hour * 60
     starts = [start + k * minutes for k in range(tpd)]  # minutes since the day's midnight
     if tpd * minutes > DAY_MINUTES:
-        later = [m for m in starts if m >= DAY_MINUTES]
-        what = ""
-        if later:
-            what = "; within a day, ticks after midnight show earlier times than the ticks before them"
-            if len({m % DAY_MINUTES for m in starts}) < tpd:
-                what += ", and some times repeat"
+        shown = [m % DAY_MINUTES for m in starts]  # the time of day each tick shows
+        said = []
+        if any(b < a for a, b in itertools.pairwise(shown)):
+            said.append("some ticks show an earlier time than the tick before them")
+        if len(set(shown)) < tpd:
+            said.append("some times repeat")
+        what = f"; within a day, {', and '.join(said)}" if said else ""
         return (f"ticks_per_day x tick_minutes is {tpd} x {minutes} = {tpd * minutes} minutes, more than 24 hours "
                 f"({DAY_MINUTES}): each day runs past midnight under one day number, and the next day starts at "
                 f"{cfg.start_hour:02d}:00 again{what}; each day shows the times {_day_times(cfg)}")

@@ -870,7 +870,7 @@ def test_config_warnings_list_the_conditions_a_warning_holds_for(smoke_dict):
 WRAP = ("ticks_per_day x tick_minutes is {tpd} x {m} = {day} minutes, more than 24 hours (1440): each day "
         "runs past midnight under one day number, and the next day starts at {start} again{what}; each day "
         "shows the times {times}")
-EARLIER = "; within a day, ticks after midnight show earlier times than the ticks before them"
+EARLIER = "; within a day, some ticks show an earlier time than the tick before them"
 REPEAT = ", and some times repeat"
 MIDNIGHT = ("start_hour {h} with ticks_per_day x tick_minutes {tpd} x {m}: the day runs past midnight, "
             "and its ticks after midnight keep the day's number, so each day shows the times {times}")
@@ -888,6 +888,11 @@ def test_config_warnings_clock_wraps_with_the_times_it_shows(smoke_dict):
     (12, 121, 7, EARLIER, "07:00, 09:01, 11:02, 13:03, 15:04, 17:05, 19:06, 21:07, 23:08, 01:09, 03:10, 05:11"),
     (2, 1000, 7, "", "07:00, 23:40"),
     (3, 1000, 7, EARLIER, "07:00, 23:40, 16:20"),
+    # A tick of a day or more: past midnight but not earlier, or the same time again.
+    (2, 1500, 0, "", "00:00, 01:00"),
+    (3, 1500, 0, "", "00:00, 01:00, 02:00"),
+    (2, 2000, 0, "", "00:00, 09:20"),
+    (2, 1440, 0, "; within a day, some times repeat", "00:00, 00:00"),
 ])
 def test_config_warnings_clock_wrap_says_only_what_the_times_show(smoke_dict, tpd, minutes, start, what, times):
     # Past 24 hours a day always runs past midnight; its ticks show earlier times only when one
