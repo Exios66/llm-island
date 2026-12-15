@@ -2,8 +2,10 @@
 
 A `Scenario` is everything one chaos case needs: a full `ExperimentConfig` mapping (all models
 `chaos` or `mock`), whether it should run or be rejected by the config gate, and which
-re-runs to cross-check. `generate(seed, tier)` draws one from `np.random.default_rng`, so the
-same seed and tier always give byte-identical JSON.
+re-runs to cross-check. `generate(seed, tier)` draws one from two `np.random.default_rng`
+streams seeded by the seed and tier: the main one for everything but the groups' meeting_tick
+and meeting_days, and a side stream of the scenario's own for those (`_meetings`). The same seed
+and tier always give byte-identical JSON.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import copy
 import hashlib
 import json
 import re
+import zlib
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
@@ -21,6 +24,7 @@ from llm_island.chaos import HARNESS_VERSION, MODES
 from llm_island.config import KNOWN_SHOCKS
 from llm_island.measures.instruments import GROUP_INSTRUMENTS, INDIVIDUAL_INSTRUMENTS
 from llm_island.sim.shocks import TEXT_PARAMS
+from llm_island.world.clock import weekday
 
 # --- generation ranges --------------------------------------------------------------------
 
@@ -34,6 +38,14 @@ STORM_RATES = (0.6, 0.9, 1.0)
 QUANTITIES = (0, 1, 1_000_000)
 VENUES = ("park", "community_centre", "town_square", "cafe", "market")
 SCHEDULE_NAMES = ("daily", "twice_daily", "pre_post")
+# A group's meeting_tick (`_meetings`): left out (the default, ticks_per_day - 2), a tick in
+# 1..ticks_per_day - 2, at which the schedule sends members to the venue, or an edge tick, 0 or
+# ticks_per_day - 1, at which it sends everyone home (a group with meeting_days tells its members
+# of a meeting that never happens). With ticks_per_day <= 2 there is no tick in
+# 1..ticks_per_day - 2; the other two keep their ratio.
+MEETING_TICK_SHARES = {"left_out": 0.25, "meets": 0.60, "edge": 0.15}
+# The share of groups drawn without meeting_days that get one of the run's weekdays instead.
+EMPTY_MEETING_DAYS_FILLED = 0.5
 
 MUTATION_KINDS = (
     "typo_key_top", "typo_key_nested", "wrong_type", "day_out_of_range", "tick_out_of_range",
@@ -223,6 +235,8 @@ def _structure(rng: np.random.Generator, n: int, tpd: int) -> tuple[dict, int]:
         spec: dict[str, Any] = {"name": f"Group {i}", "kind": _pick(rng, ("club", "civic")),
                                 "venue": _pick(rng, VENUES),
                                 "meeting_days": sorted({_int(rng, 0, 6) for _ in range(_int(rng, 0, 3))}),
+                                # Redrawn by `_meetings`; drawn here too, so the main stream
+                                # is as it was.
                                 "meeting_tick": _int(rng, 0, tpd - 1)}  # fmt: skip
         shape = _pick(rng, ("size", "empty", "single", "everyone", "overlap"))
         if shape == "size":
@@ -238,6 +252,49 @@ def _structure(rng: np.random.Generator, n: int, tpd: int) -> tuple[dict, int]:
         groups.append(spec)
     structure["groups"] = groups
     return structure, len(groups)
+
+
+def _meeting_rng(seed: int, tier: str) -> np.random.Generator:
+    """The side stream `_meetings` draws from. The tier enters as 1 or 2, never 0: numpy pads short
+    seed entropy with zeros, so a trailing 0 would make it `[crc32("meetings"), seed]`, the stream
+    `stats._rng("meetings", seed)` gives."""
+    return np.random.default_rng([zlib.crc32(b"meetings"), seed, 1 if tier == "fast" else 2])
+
+
+def _meetings(rng: np.random.Generator, groups: list[dict], tpd: int, days: int) -> None:
+    """Redraw each group's meeting_tick (`MEETING_TICK_SHARES`), and give some groups without
+    meeting_days one of the run's weekdays, from `rng`, a stream of the scenario's own.
+
+    The generator calls it after every other config edit, the mutation included, so every other
+    field, and the main stream, is as it was before these draws (`_number_paths`, for one, still
+    sees the old meeting fields). A group whose meeting_tick a mutation replaced (with NaN or an
+    infinity) keeps it."""
+    run_weekdays = sorted({weekday(d) for d in range(1, days + 1)})
+    shares = dict(MEETING_TICK_SHARES)
+    if tpd <= 2:  # no tick in 1..tpd-2
+        del shares["meets"]
+    for spec in groups:
+        u, kind = float(rng.random()) * sum(shares.values()), "edge"
+        for name, share in shares.items():
+            if u < share:
+                kind = name
+                break
+            u -= share
+        tick = None  # left out
+        if kind == "meets":
+            tick = _int(rng, 1, tpd - 2)
+        elif kind == "edge":
+            tick = _pick(rng, (0, tpd - 1))
+        fill = not spec["meeting_days"] and _chance(rng, EMPTY_MEETING_DAYS_FILLED)
+        day = _pick(rng, run_weekdays) if fill else None
+        if isinstance(spec["meeting_tick"], float):  # planted by a non_finite_number mutation
+            continue
+        if tick is None:
+            del spec["meeting_tick"]
+        else:
+            spec["meeting_tick"] = tick
+        if day is not None:
+            spec["meeting_days"] = [day]
 
 
 def _resources(rng: np.random.Generator, n_groups: int) -> list[dict]:
@@ -553,6 +610,7 @@ def generate(seed: int, tier: str) -> Scenario:
     if mutate:
         notes.append(f"mutation={_mutate(cfg, rng)}")
         expect = "config_error"
+    _meetings(_meeting_rng(seed, tier), structure["groups"], tpd, days)
 
     deep_determinism = _chance(rng, 0.10)
     deep_concurrency = _chance(rng, 0.10)

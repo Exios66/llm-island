@@ -36,7 +36,7 @@ from llm_island.sim.runner import _dry_world, agent_ids
 from llm_island.world.resources import Outcome, ResourceSystem
 
 BIG_SEED = 65  # deep: 9 agents, 4 days, shocks rumour + exclusion + job_loss, 3 resources, 8 personas
-BUG_SEED = 0  # fast: with the planted take bug a resource goes negative on day 1
+BUG_SEED = 1  # fast: with the planted take bug a resource goes negative on day 1
 GATE_SEED = 153  # fast, expect == "config_error": mutation=unknown_resource
 
 
@@ -467,7 +467,7 @@ def _two_job_losses() -> Scenario:
     day 3. Valid; but squeezed into fewer days the second one fires first, and the first then
     names an unemployed agent, which the test plants as a second bug (a KeyError, as `_job_loss`
     raised before Task 8)."""
-    sc = generate(BUG_SEED, "fast")
+    sc = generate(0, "fast")
     cfg = copy.deepcopy(sc.config)
     exp = ExperimentConfig.model_validate(cfg)
     world = _dry_world(exp, agent_ids(exp))
@@ -543,9 +543,9 @@ def test_unwritable_failure_is_reported_not_raised(tmp_path, monkeypatch, no_sta
     monkeypatch.setattr(ResourceSystem, "take", _take_without_stock_check)
     monkeypatch.setattr(chaos_runner, "write_failure", broken)
     report = run_batch("fast", n=2, budget_minutes=None, seed=BUG_SEED, workers=1, out=tmp_path)
-    assert report.seeds == [0, 1] and not report.ok and report.failures == []
+    assert report.seeds == [BUG_SEED, BUG_SEED + 1] and not report.ok and report.failures == []
     assert report.harness_errors and all("disk full" in e for e in report.harness_errors)
-    assert report.harness_errors[0].startswith("seed 0:")
+    assert report.harness_errors[0].startswith(f"seed {BUG_SEED}:")
     assert "harness error" in format_report(report)
 
 
