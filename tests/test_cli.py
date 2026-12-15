@@ -1458,6 +1458,14 @@ def test_validate_prints_no_warnings_for_a_clean_config():
     assert r.exit_code == 0 and r.stderr == ""
 
 
+def test_validate_a_config_that_is_not_utf8_is_exit_2(tmp_path):
+    path = tmp_path / "latin1.yaml"
+    path.write_bytes((CONFIGS / "smoke_mock.yaml").read_bytes() + "# Café\n".encode("latin-1"))
+    r = _invoke("validate", path)
+    assert r.exit_code == 2 and r.stdout == ""
+    assert r.stderr.startswith(f"error: cannot read config {path}: not UTF-8 ('utf-8' codec can't decode byte 0xe9")
+
+
 def test_run_prints_warnings_once_before_any_run_starts(tmp_path, monkeypatch):
     from llm_island.sim import runner
 
@@ -1752,20 +1760,42 @@ def test_audit_does_not_catch_an_interrupt(tmp_path, monkeypatch):
     assert r.stdout == "" and r.stderr == "\nAborted!\n"
 
 
-@pytest.mark.parametrize("damage", ["yaml", "directory"])
+@pytest.mark.parametrize("damage", ["yaml", "latin-1", "directory"])
 def test_audit_unreadable_saved_config_is_exit_2(tmp_path, damage):
     run_dir = _mock_run(tmp_path)
     resolved = run_dir / "config.resolved.yaml"
     if damage == "yaml":
         resolved.write_text("models: [unclosed\n")
+    elif damage == "latin-1":  # an edited saved config, in a locale that is not UTF-8
+        resolved.write_bytes(resolved.read_bytes() + "# Zoë\n".encode("latin-1"))
     else:
         resolved.unlink()
         resolved.mkdir()
     r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
     assert r.exit_code == 2, r.output
     assert r.stderr.startswith(f"error: cannot read {resolved}: ")
+    if damage == "latin-1":
+        assert r.stderr.startswith(f"error: cannot read {resolved}: not UTF-8 ('utf-8' codec can't decode byte 0xeb")
     assert isinstance(r.exception, SystemExit)
     assert not (run_dir / "audit").exists()
+
+
+def test_audit_reads_its_saved_config_as_utf8_whatever_the_locale(tmp_path, monkeypatch):
+    import io
+
+    from llm_island.audit import auditor
+
+    run_dir = _mock_run(tmp_path)
+    resolved = run_dir / "config.resolved.yaml"
+    resolved.write_bytes(resolved.read_bytes() + "# Zoë\n".encode())  # edited by hand
+    monkeypatch.setattr(io, "text_encoding", lambda encoding, stacklevel=2: encoding or "ascii")
+
+    def reached(*args, **kwargs):  # the saved config was read: stop there, before any scoring
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(auditor, "audit_run", reached)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 1 and r.stderr == "\nAborted!\n", r.output
 
 
 def test_audit_missing_run_dir_is_exit_2(tmp_path):

@@ -723,8 +723,10 @@ def models_config(raw: Any, path: str | Path, used: str | None = None) -> tuple[
 
 def load_config(path: str | Path) -> ExperimentConfig:
     path = Path(path)
-    try:
-        raw = yaml.safe_load(path.read_text())
+    try:  # UTF-8 whatever the locale, as the package writes every file
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"cannot read config {path}: not UTF-8 ({e})") from e
     except (OSError, yaml.YAMLError) as e:
         raise ConfigError(f"cannot read config {path}: {e}") from e
     if not isinstance(raw, dict):

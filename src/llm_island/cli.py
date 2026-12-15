@@ -624,10 +624,12 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     elif why is not None:
         click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)
     try:
-        raw = yaml.safe_load(resolved.read_text())
-    except (OSError, yaml.YAMLError) as e:  # as `load_config` reports a config it cannot read
+        raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as e:  # as `load_config` reports a config it cannot read
+        _fail(f"cannot read {resolved}: not UTF-8 ({e})")
+    except (OSError, yaml.YAMLError) as e:
         _fail(f"cannot read {resolved}: {e}")
-    except ValueError as e:  # not UTF-8
+    except ValueError as e:  # a value YAML cannot build, such as the date 2020-13-01
         _fail(str(e))
     out = rd / "audit"
     # Three stages, so each error says whose it is. The inputs (the saved config, the profile, the

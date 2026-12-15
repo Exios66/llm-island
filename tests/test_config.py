@@ -29,6 +29,30 @@ def test_load_smoke_config(smoke_path):
     assert cfg.measurement.sociometric_k == 5
 
 
+CAFE = "rumours: [{id: r1, claim: \"Zoë says the Café is closing\"}]\n"
+
+
+def test_load_config_reads_utf8_whatever_the_locale(tmp_path, smoke_path, monkeypatch):
+    # A locale encoding that is not UTF-8 (cp1252 on Windows): what `read_text()` would use without
+    # an explicit encoding. It would read Zoë as ZoÃ«.
+    import io
+
+    monkeypatch.setattr(io, "text_encoding", lambda encoding, stacklevel=2: encoding or "cp1252")
+    path = tmp_path / "unicode.yaml"
+    path.write_bytes(smoke_path.read_bytes() + CAFE.encode("utf-8"))
+    assert "ZoÃ«" in path.read_text()  # the simulated locale is in effect
+    assert load_config(path).rumours[0]["claim"] == "Zoë says the Café is closing"
+
+
+def test_load_config_that_is_not_utf8_is_a_config_error(tmp_path, smoke_path):
+    path = tmp_path / "latin1.yaml"
+    path.write_bytes(smoke_path.read_bytes() + CAFE.encode("latin-1"))
+    with pytest.raises(ConfigError) as e:
+        load_config(path)
+    assert re.fullmatch(re.escape(f"cannot read config {path}: not UTF-8 ('utf-8' codec can't decode byte 0xeb ")
+                        + r"in position \d+: invalid continuation byte\)", str(e.value)), str(e.value)
+
+
 def test_load_config_raises_config_error(smoke_dict, tmp_path):
     import yaml
 
