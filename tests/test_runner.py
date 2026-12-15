@@ -1775,7 +1775,7 @@ def test_structured_max_tokens_must_be_positive(smoke_dict):
             cfg_of(smoke_dict)
 
 
-def test_finite_budget_runs_sequentially_with_warning(smoke_dict, tmp_path, caplog):
+def test_finite_budget_runs_sequentially(smoke_dict, tmp_path, caplog):
     smoke_dict["population"]["mix"] = [
         {"fraction": 0.5, "model": "mock", "logic": "rational"},
         {"fraction": 0.5, "model": "mock", "logic": "esa"},
@@ -1786,7 +1786,8 @@ def test_finite_budget_runs_sequentially_with_warning(smoke_dict, tmp_path, capl
     smoke_dict["runtime"] = {"concurrency": 3}
     with caplog.at_level("WARNING"):
         b = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "par")
-    assert any("budget" in r.getMessage() and "concurrency" in r.getMessage() for r in caplog.records)
+    # A config warning says so once (`config._budget_warnings`), not a log line per run.
+    assert not [r for r in caplog.records if "concurrency" in r.getMessage()]
     for f in ("events.jsonl", "measures.jsonl"):
         assert (a / f).read_bytes() == (b / f).read_bytes(), f
 
@@ -1797,12 +1798,16 @@ def test_finite_budget_runs_sequentially_with_warning(smoke_dict, tmp_path, capl
     assert calls(a) == calls(b)
 
 
-def test_budgeted_game_master_has_no_pool(smoke_dict, tmp_path):
+def test_budgeted_game_master_has_no_pool(smoke_dict, tmp_path, caplog):
     smoke_dict["budget"] = {"max_llm_calls": 1000}
     smoke_dict["runtime"] = {"concurrency": 4}
-    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    with caplog.at_level("DEBUG", logger="llm_island"):
+        gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
     assert gm._pool is None
     logger.close()
+    # Only at debug level: logging's last-resort handler would print a warning on stderr for every run.
+    said = [r for r in caplog.records if "concurrency" in r.getMessage()]
+    assert said and all(r.levelname == "DEBUG" for r in said)
 
 
 def _job_loss_then_workplace_leader(smoke_dict, leader, job_loss_targets):

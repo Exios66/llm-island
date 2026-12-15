@@ -1566,13 +1566,19 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
 def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
     """A `budget.max_llm_calls` of 0 or less: the budget is checked before each simulation call
     (`CallLog.reserve`), and every tick starts with each agent's decision, which calls its model,
-    so the run stops at its first decision having completed no tick."""
-    n = cfg.budget.max_llm_calls
-    if n is None or n > 0:
-        return []
-    return [(f"budget.max_llm_calls: {n} allows no LLM call, so every run stops at its first decision, with "
-             "run_end reason budget_exhausted after 0 ticks (persona generation is not budgeted); leave budget "
-             "out for no limit")]
+    so the run stops at its first decision having completed no tick. Then a `runtime.concurrency`
+    above 1 with any budget, which `GameMaster` ignores: budget slots go to calls in completion
+    order, so a budgeted run is sequential to keep its logs deterministic."""
+    n, workers = cfg.budget.max_llm_calls, cfg.runtime.concurrency
+    out = []
+    if n is not None and n <= 0:
+        out.append(f"budget.max_llm_calls: {n} allows no LLM call, so every run stops at its first decision, with "
+                   "run_end reason budget_exhausted after 0 ticks (persona generation is not budgeted); leave "
+                   "budget out for no limit")
+    if n is not None and workers > 1:
+        out.append(f"runtime.concurrency: {workers} is ignored because budget.max_llm_calls is set: runs with a call "
+                   "budget are sequential")
+    return out
 
 
 def _profile_warnings(cfg: ExperimentConfig, temperatures: set[str]) -> list[str]:
@@ -1655,14 +1661,16 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       schedule the run uses: an instrument in both `individual` and `group` is measured on the
       group schedule only, and its individual entry gets a warning of its own; and sociometric
       settings that leave it nobody, or not the most familiar, to rate;
-    - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick;
+    - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick, and a
+      `runtime.concurrency` above 1 with a budget, which makes the run sequential;
     - an anthropic model profile that sets `temperature`, which is not sent (an omitted one is not
       the user's choice and does not warn), or whose `base_url` ends in /v1; an openai_compatible one
       without `base_url`; and `chaos` settings on a profile of another backend (`_profile_warnings`);
     and, of `cfg` itself, each factor over `runtime` with more than one value (`_factor_warnings`).
-    Clock warnings come first, then structure, shocks, top-level rumours, those individual entries, the `pre_post`
-    ones in config order (individual, group, probes), sociometric, the budget, the model profiles'
-    (in the order of `models`, each profile's in the order above), and the factors. A message
+    Clock warnings come first, then structure, shocks, top-level rumours, those individual entries,
+    the `pre_post` ones in config order (individual, group, probes), sociometric, the budget,
+    concurrency with a budget, the model profiles' (in the order of `models`, each profile's in the
+    order above), and the factors. A message
     shared by several conditions is given once; when `cfg` has factors it ends with the conditions it
     holds for, each name quoted (names hold commas), except a factor's, which is about the factor.
     """

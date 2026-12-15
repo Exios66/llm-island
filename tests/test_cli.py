@@ -631,6 +631,16 @@ def test_validate_warns_once_about_a_factor_over_runtime(tmp_path):
                         "only in how fast they run\n")
 
 
+def test_validate_and_dry_run_warn_once_about_concurrency_with_a_budget(tmp_path):
+    path = _two_seed_config(tmp_path, runtime={"concurrency": 4}, budget={"max_llm_calls": 50})
+    want = ("warning: runtime.concurrency: 4 is ignored because budget.max_llm_calls is set: runs with a call "
+            "budget are sequential\n")
+    r = _invoke("validate", path)
+    assert r.exit_code == 0 and r.stderr == want, r.output
+    r = _invoke("run", path, "--out", tmp_path / "runs", "--dry-run")  # once for both seeds
+    assert r.exit_code == 0 and r.stderr.startswith(want) and r.stderr.count("concurrency") == 1, r.output
+
+
 def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_logged(tmp_path, smoke_dict):
     # A custom shock's text in a condition name gave a file name too long (OSError mid-run); a
     # mapping put ':' and quotes in it (invalid on Windows).

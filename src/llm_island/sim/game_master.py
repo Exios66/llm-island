@@ -130,9 +130,10 @@ class GameMaster:
         workers = cfg.runtime.concurrency
         if workers > 1 and cfg.budget.max_llm_calls is not None:
             # Budget slots go to calls in completion order, so which calls fit a finite budget
-            # would depend on thread timing; run sequentially to keep the logs deterministic.
-            log.warning("budget.max_llm_calls is set, so runtime.concurrency %d is ignored and the "
-                        "run is sequential (concurrency 1)", workers)
+            # would depend on thread timing; run sequentially to keep the logs deterministic. A
+            # config warning says so once (`config._budget_warnings`), not this log line per run.
+            log.debug("budget.max_llm_calls is set, so runtime.concurrency %d is ignored and the "
+                      "run is sequential (concurrency 1)", workers)
             workers = 1
         self._pool = ThreadPoolExecutor(workers, "llm") if workers > 1 else None
 

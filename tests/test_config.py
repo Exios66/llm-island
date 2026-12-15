@@ -901,6 +901,49 @@ def test_config_warnings_budget_comes_last_and_names_its_conditions(smoke_dict):
     ]
 
 
+IGNORED = ("runtime.concurrency: {n} is ignored because budget.max_llm_calls is set: runs with a call budget are "
+           "sequential")
+
+
+@pytest.mark.parametrize("n, budget", [(2, 1000), (8, 1), (4, 0)])
+def test_config_warnings_concurrency_with_a_budget_is_ignored(smoke_dict, n, budget):
+    # `GameMaster` runs a budgeted run sequentially, so which calls fit the budget never depends on timing.
+    smoke_dict["runtime"] = {"concurrency": n}
+    smoke_dict["budget"] = {"max_llm_calls": budget}
+    assert config_warnings(build(smoke_dict)) == [NO_CALL.format(n=0)] * (budget == 0) + [IGNORED.format(n=n)]
+
+
+@pytest.mark.parametrize("runtime, budget", [
+    ({"concurrency": 1}, {"max_llm_calls": 1000}), ({}, {"max_llm_calls": 1000}),
+    ({"concurrency": 4}, {}), ({"concurrency": 4}, {"max_llm_calls": None}),
+])
+def test_config_warnings_no_concurrency_warning_unless_both_are_set(smoke_dict, runtime, budget):
+    smoke_dict["runtime"], smoke_dict["budget"] = runtime, budget
+    assert config_warnings(build(smoke_dict)) == []
+
+
+@pytest.mark.parametrize("factors, budget, warned", [
+    ({"budget.max_llm_calls": [None, 100]}, {}, [1]),  # the budget from a factor
+    ({"budget": [{}, {"max_llm_calls": 100}]}, {}, [1]),
+    ({"budget.max_llm_calls": [None, 100]}, {"max_llm_calls": 5}, [1]),  # the factor lifts it in the first
+    ({"logic": ["esa", "minimal"]}, {"max_llm_calls": 100}, [0, 1]),  # neither from a factor: one message
+])
+def test_config_warnings_concurrency_with_a_budget_per_condition(smoke_dict, factors, budget, warned):
+    smoke_dict["runtime"] = {"concurrency": 4}
+    smoke_dict["budget"] = budget
+    smoke_dict["factors"] = factors
+    names = [repr(c.name) for i, c in enumerate(expand_conditions(build(smoke_dict))) if i in warned]
+    which = "condition" if len(names) == 1 else "conditions"
+    assert config_warnings(build(smoke_dict)) == [IGNORED.format(n=4) + f" ({which} {', '.join(names)})"]
+
+
+def test_config_warnings_concurrency_from_a_factor_with_a_budget(smoke_dict):
+    smoke_dict["budget"] = {"max_llm_calls": 100}
+    smoke_dict["factors"] = {"runtime": [{"concurrency": 1}, {"concurrency": 3}]}
+    conds = expand_conditions(build(smoke_dict))
+    assert config_warnings(build(smoke_dict))[0] == IGNORED.format(n=3) + f" (condition {conds[1].name!r})"
+
+
 RUNTIME_FACTOR = {
     "concurrency": ("factors.{key}: sets {path}, which changes no run's output (only wall time and the line order "
                     "of llm_calls.jsonl), so its conditions differ only in how fast they run"),
@@ -939,7 +982,10 @@ def test_config_warnings_a_concurrency_factor_with_a_budget_changes_not_even_the
         smoke_dict, key, values, kind):
     smoke_dict["budget"] = {"max_llm_calls": 1000}
     smoke_dict["factors"] = {key: values}
-    assert config_warnings(build(smoke_dict)) == [RUNTIME_FACTOR[kind].format(key=key, path=key)]
+    conds = expand_conditions(build(smoke_dict))
+    ignored = [IGNORED.format(n=2) + f" (condition {c.name!r})" for c in conds
+               if c.config.runtime.concurrency > 1]  # each condition's own, before the factor's
+    assert config_warnings(build(smoke_dict)) == [*ignored, RUNTIME_FACTOR[kind].format(key=key, path=key)]
     smoke_dict["factors"]["budget.max_llm_calls"] = [None, 1000]  # one condition runs in parallel
     assert config_warnings(build(smoke_dict))[-1] == RUNTIME_FACTOR[
         "concurrency" if kind == "sequential" else kind].format(key=key, path=key)
@@ -957,8 +1003,10 @@ def test_config_warnings_one_per_runtime_factor_after_the_others(smoke_dict):
     conds = expand_conditions(build(smoke_dict))
     runtime = [RUNTIME_FACTOR["retry"].format(key="runtime.retry.attempts", path="runtime.retry.attempts"),
                RUNTIME_FACTOR["sequential"].format(key="runtime.concurrency", path="runtime.concurrency")]
+    parallel = [c.name for c in conds if c.config.runtime.concurrency == 2]
     assert config_warnings(build(smoke_dict)) == [
-        NO_CALL.format(n=0) + f" (conditions {', '.join(repr(c.name) for c in conds)})", *runtime]
+        NO_CALL.format(n=0) + f" (conditions {', '.join(repr(c.name) for c in conds)})",
+        IGNORED.format(n=2) + f" (conditions {', '.join(map(repr, parallel))})", *runtime]
     # About the factor, not a condition: also with one condition selected.
     assert config_warnings(build(smoke_dict), conds[:1])[1:] == runtime
 
@@ -1021,6 +1069,7 @@ def test_config_warnings_an_anthropic_temperature_from_a_factor_names_its_condit
     conds = [c.name for c in expand_conditions(build(smoke_dict))]
     assert config_warnings(build(smoke_dict)) == [  # after the budget, before the runtime factor
         NO_CALL.format(n=0) + f" (conditions {', '.join(map(repr, conds))})",
+        IGNORED.format(n=2) + " (conditions 'temperature=0.2,concurrency=2', 'temperature=0.5,concurrency=2')",
         NOT_SENT.format(name="claude", t=0.2) + " (conditions 'temperature=0.2,concurrency=1', "
                                                 "'temperature=0.2,concurrency=2')",
         NOT_SENT.format(name="claude", t=0.5) + " (conditions 'temperature=0.5,concurrency=1', "
@@ -1668,10 +1717,14 @@ def test_config_warnings_order_clock_structure_shocks_measurements(smoke_dict):
     smoke_dict["structure"]["groups"] = []
     _mugging(smoke_dict, {"agents": []})
     smoke_dict["rumours"] = [{"id": "r1", "claim": "x"}]
+    smoke_dict["budget"] = {"max_llm_calls": 0}
+    smoke_dict["runtime"] = {"concurrency": 2}
+    smoke_dict["models"]["local"] = {"backend": "openai_compatible", "model": "m"}
     warnings = config_warnings(build(smoke_dict))
     assert [w.split(" ", 1)[0] for w in warnings] == [
         "ticks_per_day", "structure.groups:", "shocks[1].targets:", "rumours:",
-        "measurement.attitude_probes[trust].schedule:", "measurement.sociometric_max_targets:"]
+        "measurement.attitude_probes[trust].schedule:", "measurement.sociometric_max_targets:",
+        "budget.max_llm_calls:", "runtime.concurrency:", "models.local.base_url"]
 
 
 def test_target_count_is_the_rounding_select_targets_uses():

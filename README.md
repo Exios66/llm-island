@@ -372,6 +372,10 @@ Notes:
     ticks (persona generation is not budgeted); leave budget out for no limit`. Every tick starts with
     each agent's decision, which calls its model, and the budget is checked before each call, so such a
     run completes no tick. A small positive budget does not warn, however few ticks it covers.
+  - `runtime.concurrency` above 1 with a `budget.max_llm_calls` (any number), whether the config or a
+    factor sets either: `runtime.concurrency: <n> is ignored because budget.max_llm_calls is set: runs
+    with a call budget are sequential` (see `runtime.concurrency` below). It comes after the budget one;
+    a `runtime` factor gets its own warning besides.
   - An `anthropic` model profile that sets `temperature`: `models.<name>.temperature: <t> is not sent:
     current Anthropic SDKs and Claude models accept no sampling settings, so anthropic profiles use the
     model's default sampling`. A profile that leaves `temperature` out does not warn, nor does any other
@@ -410,7 +414,7 @@ Notes:
 
   Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
   in config order, the top-level rumours one, the individual entries a group one replaces, the `pre_post` ones in config order
-  (individual, group, probes), the sociometric one, the budget one, the model profile ones in the order
+  (individual, group, probes), the sociometric one, the budget one, the concurrency one, the model profile ones in the order
   of `models` (each profile's in the order above), and the `runtime` factor ones in
   config order.
 - <a id="factors"></a>**Factors** (this is the factors reference; condition names, shortened values and
@@ -488,7 +492,8 @@ Notes:
   as with 1, so `events.jsonl` and `measures.jsonl` are byte-identical for mock runs. Only the order of
   lines in `llm_calls.jsonl` may change. Conversations and everything that changes the world stay
   sequential. With a finite `budget.max_llm_calls` the run is sequential whatever N is (concurrency 1,
-  with a logged warning), because which calls fit the budget would otherwise depend on thread timing.
+  with a [config warning](#config-warnings) from `validate` and `run`), because which calls fit the
+  budget would otherwise depend on thread timing.
 - **`runtime.retry`**: how the `anthropic` and `openai_compatible` clients retry a transient error
   (rate limit, timeout, connection error, 5xx). `attempts` (default 8, 1 to 100) is the number of
   tries in all. Before retry k (counting from 0) a call waits min(`cap_s`, `base_s` x 2^k) seconds
