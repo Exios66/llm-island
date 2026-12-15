@@ -1,0 +1,45 @@
+$ pip show anthropic | head -2
+Name: anthropic
+Version: 2.21.0
+
+$ cat repro.yaml (PORT is the stub's port on 127.0.0.1)
+name: repro
+seeds: [1]
+days: 1
+models:
+  claude: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2, max_tokens: 200,
+           base_url: "http://127.0.0.1:PORT"}
+instrument_model: claude
+population:
+  size: 2
+  mix:
+    - {fraction: 1.0, model: claude, logic: minimal}
+measurement: {}
+
+$ env -u ANTHROPIC_BASE_URL ANTHROPIC_API_KEY=dummy llm-island validate repro.yaml
+--- stdout
+repro.yaml: OK, 1 condition(s): default
+--- stderr
+warning: models.claude.temperature: 0.2 is not sent: current Anthropic SDKs and Claude models accept no sampling settings, so anthropic profiles use the model's default sampling
+--- exit 0
+
+$ env -u ANTHROPIC_BASE_URL ANTHROPIC_API_KEY=dummy llm-island run repro.yaml --out out
+--- stdout
+out/repro/default/seed_1
+--- stderr
+warning: models.claude.temperature: 0.2 is not sent: current Anthropic SDKs and Claude models accept no sampling settings, so anthropic profiles use the model's default sampling
+run 1/1: default seed 1
+--- exit 0
+
+--- run_end
+{'reason': 'completed', 'ticks_completed': 8, 'type': 'run_end'}
+
+--- what the stub received: 108 request(s)
+paths: {'/v1/messages': 108}
+hosts: ['127.0.0.1']
+anthropic-version: ['2026-10-21']
+keys: [the dummy key]
+body keys: [('max_tokens', 'messages', 'model')]
+any temperature/top_p/top_k: False
+models: ['claude-haiku-5-5']
+first request body: {"max_tokens": 200, "messages": [{"content": "You are writing a short character profile for a resident of a small simulated town.\n\nName: Ximena Thackeray\nAge: 32\n\nPersonality 

@@ -1,0 +1,44 @@
+$ pip show anthropic | head -2
+Name: anthropic
+Version: 2.21.0
+
+$ cat repro.yaml (PORT is the stub's port on 127.0.0.1)
+name: repro
+seeds: [1]
+days: 1
+models:
+  claude: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2, max_tokens: 200,
+           base_url: "http://127.0.0.1:PORT"}
+instrument_model: claude
+population:
+  size: 2
+  mix:
+    - {fraction: 1.0, model: claude, logic: minimal}
+measurement: {}
+
+$ env -u ANTHROPIC_BASE_URL ANTHROPIC_API_KEY=dummy llm-island validate repro.yaml
+--- stdout
+repro.yaml: OK, 1 condition(s): default
+--- stderr
+--- exit 0
+
+$ env -u ANTHROPIC_BASE_URL ANTHROPIC_API_KEY=dummy llm-island run repro.yaml --out out
+--- stdout
+out/repro/default/seed_1
+--- stderr
+run 1/1: default seed 1
+error: 1 run(s) failed:
+  out/repro/default/seed_1: TypeError: Messages.create() got an unexpected keyword argument 'temperature'
+--- exit 1
+
+--- run_end
+{'error': "TypeError: Messages.create() got an unexpected keyword argument 'temperature'", 'reason': 'error', 'ticks_completed': 0, 'type': 'run_end'}
+
+--- what the stub received: 0 request(s)
+paths: {}
+hosts: []
+anthropic-version: []
+keys: [the dummy key]
+body keys: []
+any temperature/top_p/top_k: False
+models: []

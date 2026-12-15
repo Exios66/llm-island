@@ -1,0 +1,27 @@
+PR 65 verification at head 8c23efb (rebased onto staging 60634a0)
+
+$ PYTHONPATH=src python -m pytest -q -rs
+2118 passed, 2 skipped in 109.93s (0:01:49)
+  skipped: root ignores directory permissions; VIZ_REQUIRE_BROWSER is not 1
+  real-SDK tests (anthropic 2.21.0): 3 ran and passed
+$ ruff check .
+All checks passed!
+
+Identity and chaos were measured at e01b6b5 against staging e5d48fc; later commits change only
+warnings and tests, and the rebase adds #64, which touches only the chaos generator.
+
+Identity (mock runs of every example config, persona cache cleared per tree):
+  events, measures, tone, resources, llm_calls, personas, structure, graph, metrics: identical
+  differ: config.resolved.yaml of 45 runs (instruments temperature 0.2 -> default 0.8)
+          and the config_sha column of 9 summary.csv files, from dropping temperature: 0.2
+  staging code on head's configs: byte-identical to head
+
+Chaos fast 0..999, deep 0..499, gate 1500: byte-identical to staging e5d48fc (cmp)
+
+Fast tier (taskset -c 0,1 scripts/ci fast), alternating, before rebase on a quiet box:
+  head 38.0 s, staging 39.3 s, head 38.8 s, staging 39.3 s
+After rebase (load rose to 5.5 from another build during the 2nd pair):
+  head run 1: 39.0 s wall-clock
+  staging run 1: 47.0 s wall-clock
+  head run 2: 57.4 s wall-clock
+  staging run 2: 47.1 s wall-clock
