@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import math
 import os
@@ -491,3 +492,32 @@ def test_audit_reexports_run_end():
     from llm_island.sim import logging
 
     assert auditor.run_end is logging.run_end
+
+
+class _CutOff(FakeClient):
+    """Replies `text` with the stop reason `stops[i]` for its i-th call (the last for later ones)."""
+
+    def __init__(self, text, stops):
+        super().__init__(text=text)
+        self.stops = list(stops)
+
+    def complete(self, prompt, **kw):
+        resp = super().complete(prompt, **kw)
+        i = min(len(self.prompts), len(self.stops)) - 1
+        return dataclasses.replace(resp, stop_reason=self.stops[i])
+
+
+@pytest.mark.parametrize("stops, reason", [
+    (["max_tokens"], "stopped_at_max_tokens"),
+    (["length"], "stopped_at_max_tokens"),
+    (["max_tokens", "max_tokens", "end_turn"], "parse_failure"),  # its last try ended as usual
+    (["end_turn", "end_turn", "max_tokens"], "stopped_at_max_tokens"),
+    (["model_context_window_exceeded"], "stopped_at_context_window"),
+    (["max_tokens", "max_tokens", "model_context_window_exceeded"], "stopped_at_context_window"),  # the last try's
+    (["refusal"], "parse_failure"),
+    ([None], "parse_failure"),
+])
+def test_a_reply_that_stopped_at_max_tokens_says_so_in_its_incomplete_reason(smoke_run_dir, stops, reason):
+    rep = audit_run(smoke_run_dir, _CutOff('{"scores": {', stops))
+    assert rep["n_incomplete"] == 19
+    assert {r["reason"] for r in rep["dimensions"].values()} == {reason}

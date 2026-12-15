@@ -23,6 +23,54 @@ class LLMResponse:
     # logged on the call's record so they are not invisible. Empty for most clients. A client
     # whose call fails in the end may set the same attribute on the exception it raises.
     retried_errors: tuple[str, ...] = ()
+    # Why the provider stopped, as it says: anthropic's `stop_reason` ("end_turn", "max_tokens",
+    # "refusal", ...) or an OpenAI-compatible server's `finish_reason` ("stop", "length",
+    # "content_filter", ...); a string, else None. None for the mock and chaos clients. `cut_off`
+    # tells a reply cut off at max_tokens, or refused, from the others.
+    stop_reason: str | None = None
+
+
+# The stop reasons of a reply that is cut off: it reached max_tokens (anthropic "max_tokens",
+# OpenAI "length"), the prompt and output filled the model's context window (anthropic
+# "model_context_window_exceeded"), or the model refused it (anthropic "refusal", OpenAI
+# "content_filter").
+CUT_OFF_KINDS = ("max_tokens", "context_window", "refusal")
+_CUT_OFF = {"max_tokens": "max_tokens", "length": "max_tokens", "model_context_window_exceeded": "context_window",
+            "refusal": "refusal", "content_filter": "refusal"}
+
+
+def cut_off(stop_reason: str | None) -> str | None:
+    """How a reply with this `stop_reason` was cut off: "max_tokens" (it reached the output limit),
+    "context_window" (the prompt and its output reached the model's context window), "refusal"
+    (the model refused it), or None (it ended as usual, or the reason is unknown)."""
+    return _CUT_OFF.get(stop_reason) if isinstance(stop_reason, str) else None
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def valid_cut_off(value: Any) -> bool:
+    """Whether `value` is a run_end's `cut_off` as `CallLog.cut_off` writes it: `calls` an int, at
+    least one of CUT_OFF_KINDS, each a non-empty {purpose: {profile: n > 0}}, and no more replies
+    cut off than `calls`."""
+    if not isinstance(value, dict) or not set(value) <= {"calls", *CUT_OFF_KINDS} or len(value) < 2:
+        return False
+    calls = value.get("calls")
+    if not isinstance(calls, int) or isinstance(calls, bool):
+        return False
+    total = 0
+    for kind in CUT_OFF_KINDS:
+        if kind not in value:
+            continue
+        purposes = value[kind]
+        if not isinstance(purposes, dict) or not purposes:
+            return False
+        for by in purposes.values():
+            if not isinstance(by, dict) or not by or not all(_positive_int(n) for n in by.values()):
+                return False
+            total += sum(by.values())
+    return total <= calls
 
 
 class LLMClient(Protocol):
@@ -116,7 +164,11 @@ class _LoggedClient:
         }
         if resp.retried_errors:
             record["retried_errors"] = list(resp.retried_errors)
+        stop = resp.stop_reason if isinstance(resp.stop_reason, str) else None
+        if stop is not None:  # absent for the mock and chaos clients: their logs stay as before
+            record["stop_reason"] = stop
         log.write(record)
+        log.answered(cut_off(stop), purpose, self.name)
         return resp
 
 
@@ -131,6 +183,8 @@ class CallLog:
         self.path = Path(path) if path is not None else None
         self.max_calls = max_calls
         self.count = 0
+        self._answered = 0  # calls that got an answer (`count` also holds those in flight)
+        self._cut_off: dict[tuple[str, str, str], int] = {}  # (kind, purpose, profile) -> calls
         self._lock = threading.Lock()
 
     def wrap(self, client: LLMClient) -> LLMClient:
@@ -146,6 +200,28 @@ class CallLog:
     def release(self) -> None:
         with self._lock:
             self.count -= 1
+
+    def answered(self, kind: str | None, purpose: str, profile: str) -> None:
+        """Count one answered call of `purpose` by model profile `profile`, and, when it was cut
+        off (`kind`, by `cut_off`), under that kind."""
+        with self._lock:
+            self._answered += 1
+            if kind is not None:
+                key = (kind, str(purpose), str(profile))
+                self._cut_off[key] = self._cut_off.get(key, 0) + 1
+
+    def cut_off(self) -> dict[str, Any] | None:
+        """The answered calls that were cut off, for the run's `run_end`, or None when there were
+        none: `{"calls": <answered calls>, "max_tokens": {<purpose>: {<profile>: <n>}},
+        "context_window": {...}, "refusal": {...}}`, a kind with none left out. Both counts are
+        taken at once: a call still in flight (or one that failed) is in neither."""
+        with self._lock:
+            if not self._cut_off:
+                return None
+            out: dict[str, Any] = {"calls": self._answered}
+            for (kind, purpose, profile), n in sorted(self._cut_off.items()):
+                out.setdefault(kind, {}).setdefault(purpose, {})[profile] = n
+            return out
 
     def write(self, record: dict[str, Any]) -> None:
         if self.path is None:
