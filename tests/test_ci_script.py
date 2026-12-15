@@ -1097,14 +1097,59 @@ def test_deep_requires_browser(monkeypatch, tmp_path, caller):
     assert "test_browser_available_when_required" in result.stdout
 
 
-def test_a_node_id_over_200_characters_fails_its_test():
-    """tests/conftest.py fails each test whose node id is over MAX_NODE_ID characters, as it runs:
-    the check every run (fast, deep, a single file) makes of the tests it runs."""
+def test_a_node_id_over_200_characters_fails_collection():
+    """tests/conftest.py fails collection if a node id is over MAX_NODE_ID characters, naming it."""
     import conftest
 
-    item = types.SimpleNamespace(nodeid="tests/test_x.py::test_y[" + "[" * 175 + "]")
-    assert len(item.nodeid) == conftest.MAX_NODE_ID == 200
-    conftest.pytest_runtest_setup(item)  # passes
-    item.nodeid += "]"
-    with pytest.raises(pytest.fail.Exception, match="node id is 201 characters, over 200: give its parametrize"):
-        conftest.pytest_runtest_setup(item)
+    items = [types.SimpleNamespace(nodeid="tests/test_x.py::test_y[" + "[" * 175 + "]")]
+    assert len(items[0].nodeid) == conftest.MAX_NODE_ID == 200
+    conftest.pytest_collection_modifyitems(items)  # passes
+    items.append(types.SimpleNamespace(nodeid=items[0].nodeid + "]"))
+    with pytest.raises(pytest.UsageError, match=r"(?s)over 200 characters.*\n  tests/test_x\.py::test_y\[{127}\.\.\. "
+                                                r"\(201 characters\)$"):
+        conftest.pytest_collection_modifyitems(items)
+
+
+LONG_IDS = """
+import pytest
+
+LONG = "x" * 200
+
+
+@pytest.mark.skip(reason="a skip mark")
+@pytest.mark.parametrize("v", [LONG])
+def test_skipped(v):
+    pass
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("v", [LONG])
+def test_deselected_by_mark(v):
+    pass
+
+
+@pytest.mark.parametrize("v", [LONG])
+def test_deselected_by_keyword(v):
+    pass
+
+
+@pytest.mark.parametrize("v", [LONG], ids=["short"])
+def test_short(v):
+    pass
+"""
+
+
+def test_a_skip_mark_or_deselection_hides_no_long_node_id(tmp_path):
+    """The check runs before -m and -k deselect, and skip marks apply only later, at setup: a run of
+    only test_short still fails on the three long ids it does not run."""
+    shutil.copy(Path(__file__).parent / "conftest.py", tmp_path / "conftest.py")
+    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers =\n    slow: deselected below\n")
+    (tmp_path / "test_long_ids.py").write_text(LONG_IDS)
+    r = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-m", "not slow",
+                        "-k", "not by_keyword", str(tmp_path)],
+                       cwd=tmp_path, check=False, capture_output=True, text=True, timeout=60)
+    assert r.returncode == pytest.ExitCode.USAGE_ERROR, r.stdout + r.stderr
+    assert "node ids over 200 characters" in r.stderr and "passed" not in r.stdout
+    for name in ("test_skipped", "test_deselected_by_mark", "test_deselected_by_keyword"):
+        assert f"\n  test_long_ids.py::{name}[xxx" in r.stderr, r.stderr
+    assert "test_short" not in r.stderr
