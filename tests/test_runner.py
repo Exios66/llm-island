@@ -1860,6 +1860,8 @@ def test_ctrl_c_during_a_concurrent_runs_retry_waits_stops_promptly(smoke_dict, 
     import time
     from types import SimpleNamespace
 
+    from conftest import fake_anthropic
+
     from llm_island.sim.runner import run_single_checked
 
     class RateLimitError(Exception):
@@ -1877,8 +1879,7 @@ def test_ctrl_c_during_a_concurrent_runs_retry_waits_stops_promptly(smoke_dict, 
             waiting.set()  # two decisions are under way on the pool
         raise RateLimitError()
 
-    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(
-        Anthropic=lambda **kw: SimpleNamespace(messages=SimpleNamespace(create=create))))
+    monkeypatch.setitem(sys.modules, "anthropic", fake_anthropic(create=create))
     smoke_dict["models"]["remote"] = {"backend": "anthropic", "model": "m"}
     for s in smoke_dict["population"]["mix"]:
         s["model"] = "remote"

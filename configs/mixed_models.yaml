@@ -10,7 +10,7 @@ days: 10
 models:
   claude: {backend: anthropic, model: claude-sonnet-5-5}
   gemma: {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
-  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  instruments: {backend: anthropic, model: claude-haiku-5-5}
 instrument_model: instruments
 population:
   size: 20

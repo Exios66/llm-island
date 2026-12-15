@@ -939,6 +939,82 @@ def test_config_warnings_one_per_runtime_factor_after_the_others(smoke_dict):
     assert config_warnings(build(smoke_dict), conds[:1])[1:] == runtime
 
 
+NOT_SENT = ("models.{name}.temperature: {t} is not sent: current Anthropic SDKs and Claude models accept no "
+            "sampling settings, so anthropic profiles use the model's default sampling")
+
+
+def test_config_warnings_an_anthropic_temperature_is_not_sent(smoke_dict):
+    smoke_dict["models"]["claude"] = {"backend": "anthropic", "model": "m", "temperature": 0.2}
+    smoke_dict["models"]["haiku"] = {"backend": "anthropic", "model": "m", "temperature": 1}
+    assert config_warnings(build(smoke_dict)) == [NOT_SENT.format(name="claude", t=0.2),
+                                                  NOT_SENT.format(name="haiku", t=1.0)]
+
+
+@pytest.mark.parametrize("profile", [
+    {"backend": "anthropic", "model": "m"},  # omitted: the default is not the user's choice
+    {"backend": "openai_compatible", "base_url": "http://localhost:1/v1", "model": "m", "temperature": 0.2},
+    {"backend": "mock", "temperature": 0.2},
+])
+def test_config_warnings_no_temperature_warning_unless_an_anthropic_profile_sets_it(smoke_dict, profile):
+    smoke_dict["models"]["other"] = profile
+    assert config_warnings(build(smoke_dict)) == []
+
+
+V1 = ("models.{name}.base_url: {url} ends in /v1, but the Anthropic SDK adds /v1/messages itself, so requests "
+      "would go to {url}/v1/messages; give the gateway's root URL, without /v1")
+
+
+@pytest.mark.parametrize("url", ["http://gw.local/v1", "http://gw.local/anthropic/v1/", "https://gw.local/V1"])
+def test_config_warnings_an_anthropic_base_url_ending_in_v1(smoke_dict, url):
+    smoke_dict["models"]["claude"] = {"backend": "anthropic", "model": "m", "base_url": url, "temperature": 0.2}
+    assert config_warnings(build(smoke_dict)) == [NOT_SENT.format(name="claude", t=0.2),
+                                                  V1.format(name="claude", url=url.rstrip("/"))]
+
+
+@pytest.mark.parametrize("profile", [
+    {"backend": "anthropic", "model": "m", "base_url": "http://gw.local/anthropic"},
+    {"backend": "anthropic", "model": "m", "base_url": "http://gw.local/v1beta"},
+    {"backend": "openai_compatible", "base_url": "http://localhost:8000/v1", "model": "m"},
+])
+def test_config_warnings_no_base_url_warning_without_v1_or_off_anthropic(smoke_dict, profile):
+    smoke_dict["models"]["other"] = profile
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_a_v1_base_url_from_a_factor_names_its_condition(smoke_dict):
+    smoke_dict["models"]["claude"] = {"backend": "anthropic", "model": "m"}
+    smoke_dict["factors"] = {"models.claude.base_url": ["http://gw.local", "http://gw.local/v1"]}
+    warned = config_warnings(build(smoke_dict))
+    assert len(warned) == 1 and warned[0].startswith(V1.format(name="claude", url="http://gw.local/v1") + " (condition ")
+
+
+def test_config_warnings_an_anthropic_temperature_from_a_factor_names_its_conditions(smoke_dict):
+    """A condition's config is rebuilt from a full dump, so what the profile gives is read from the
+    config as loaded and the factor's values, as for structure lists."""
+    smoke_dict["budget"] = {"max_llm_calls": 0}
+    smoke_dict["models"]["claude"] = {"backend": "anthropic", "model": "m"}
+    smoke_dict["factors"] = {"models.claude.temperature": [0.2, 0.5], "runtime.concurrency": [1, 2]}
+    conds = [c.name for c in expand_conditions(build(smoke_dict))]
+    assert config_warnings(build(smoke_dict)) == [  # after the budget, before the runtime factor
+        NO_CALL.format(n=0) + f" (conditions {', '.join(map(repr, conds))})",
+        NOT_SENT.format(name="claude", t=0.2) + " (conditions 'temperature=0.2,concurrency=1', "
+                                                "'temperature=0.2,concurrency=2')",
+        NOT_SENT.format(name="claude", t=0.5) + " (conditions 'temperature=0.5,concurrency=1', "
+                                                "'temperature=0.5,concurrency=2')",
+        RUNTIME_FACTOR["sequential"].format(key="runtime.concurrency", path="runtime.concurrency"),
+    ]
+    smoke_dict["factors"] = {"models.claude": [{"backend": "anthropic", "model": "m"},
+                                               {"backend": "anthropic", "model": "n", "temperature": 0.3}]}
+    smoke_dict["models"]["claude"]["temperature"] = 0.9  # replaced by each value
+    del smoke_dict["budget"]
+    named = config_warnings(build(smoke_dict))
+    assert len(named) == 1 and named[0].startswith(NOT_SENT.format(name="claude", t=0.3) + " (condition ")
+    smoke_dict["factors"] = {"models.claude.backend": ["anthropic", "openai_compatible"]}
+    smoke_dict["models"]["claude"]["base_url"] = "http://localhost:1"
+    assert config_warnings(build(smoke_dict)) == [NOT_SENT.format(name="claude", t=0.9)
+                                                  + " (condition 'backend=anthropic')"]
+
+
 def test_config_warnings_no_runtime_warning_without_a_runtime_factor(smoke_dict):
     smoke_dict["runtime"] = {"concurrency": 2}
     smoke_dict["factors"] = {"days": [2, 3], "conversation.max_turns": [2, 3]}

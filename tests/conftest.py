@@ -93,3 +93,53 @@ def write_run(run_dir: Path, *, condition: str = "default", seed: int = 1, end: 
     if measures is not None:
         (run_dir / "measures.jsonl").write_text(measures)
     return run_dir
+
+
+# Keyword names of the real SDK's `Anthropic(...)` and `Messages.create(...)` (anthropic 2.21.0, a
+# subset; 1.0.0 and later have no `temperature`, `top_p` or `top_k`), and those `create` requires.
+ANTHROPIC_CLIENT_KWARGS = frozenset({"api_key", "auth_token", "base_url", "timeout", "max_retries",
+                                     "default_headers", "default_query", "http_client"})
+ANTHROPIC_CREATE_KWARGS = frozenset({"max_tokens", "messages", "model", "metadata", "stop_sequences", "stream",
+                                     "system", "thinking", "tool_choice", "tools", "output_config",
+                                     "extra_headers", "extra_query", "extra_body", "timeout"})
+ANTHROPIC_CREATE_REQUIRED = frozenset({"max_tokens", "messages", "model"})
+
+
+def _strict_kwargs(what: str, kw: dict, allowed: frozenset, required: frozenset = frozenset()) -> None:
+    """The TypeError the real SDK raises for a keyword its signature lacks, or a missing one."""
+    unknown = sorted(set(kw) - allowed)
+    if unknown:
+        raise TypeError(f"{what}() got an unexpected keyword argument {unknown[0]!r}")
+    missing = sorted(required - set(kw))
+    if missing:
+        raise TypeError(f"{what}() missing required keyword-only argument: {missing[0]!r}")
+
+
+def fake_anthropic(built: list | None = None, create=None):
+    """A stand-in `anthropic` module (no network) whose `Anthropic(...)` and `messages.create(...)`
+    take only the real SDK's keyword names (`ANTHROPIC_CLIENT_KWARGS`, `ANTHROPIC_CREATE_KWARGS`):
+    any other, such as `temperature`, is the TypeError the real SDK raises.
+    tests/test_llm.py also checks the client against the installed SDK itself.
+
+    `built` (if given) collects each client's keyword arguments, as passed. `create(**kwargs)`
+    answers each call; by default a reply "hi" of 1 input and 1 output token.
+    """
+    from types import SimpleNamespace
+
+    def reply(**kw):
+        return SimpleNamespace(content=[SimpleNamespace(text="hi")],
+                               usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+
+    answer = reply if create is None else create
+
+    def messages_create(**kw):
+        _strict_kwargs("Messages.create", kw, ANTHROPIC_CREATE_KWARGS, ANTHROPIC_CREATE_REQUIRED)
+        return answer(**kw)
+
+    def client(**kw):
+        _strict_kwargs("Anthropic.__init__", kw, ANTHROPIC_CLIENT_KWARGS)
+        if built is not None:
+            built.append(kw)
+        return SimpleNamespace(messages=SimpleNamespace(create=messages_create))
+
+    return SimpleNamespace(Anthropic=client)

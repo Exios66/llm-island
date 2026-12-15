@@ -288,6 +288,42 @@ def test_cache_key_changes_with_generator_sampling_settings(smoke_dict):
     assert len(keys) == 1 + len(changes)
 
 
+def test_cache_key_of_an_anthropic_profile_leaves_out_the_temperature_it_never_sends(smoke_dict):
+    """The anthropic backend sends no temperature, so it changes nothing persona generation
+    writes; base_url, which it now uses, still changes the key."""
+    from llm_island.config import ExperimentConfig
+    from llm_island.sim.runner import persona_generator
+
+    def key(**change):
+        d = json.loads(json.dumps(smoke_dict))
+        d["models"]["mock"] = {"backend": "anthropic", "model": "m", **change}
+        return persona_generator(ExperimentConfig.model_validate(d))
+
+    assert key() == key(temperature=0.2) == key(temperature=1.0)
+    assert "temperature" not in json.loads(key())
+    assert key(base_url="http://gw.local") != key() and key(max_tokens=50) != key()
+
+
+@pytest.mark.parametrize("profile, expected", [
+    ({"backend": "mock"},
+     ('{"backend":"mock","base_url":null,"chaos":null,"max_tokens":600,"model":"mock","profile":"mock",'
+      '"temperature":0.8}')),
+    ({"backend": "openai_compatible", "base_url": "http://x/v1", "model": "g", "temperature": 0.2},
+     ('{"backend":"openai_compatible","base_url":"http://x/v1","chaos":null,"max_tokens":600,"model":"g",'
+      '"profile":"mock","temperature":0.2}')),
+    ({"backend": "chaos", "temperature": 0.3, "chaos": {"rate": 0.5}},
+     ('{"backend":"chaos","base_url":null,"chaos":{"modes":{},"permanent_error_share":0.0,"rate":0.5},'
+      '"max_tokens":600,"model":"mock","profile":"mock","temperature":0.3}')),
+])
+def test_cache_key_is_unchanged_for_the_other_backends(smoke_dict, profile, expected):
+    """The key as staging e5d48fc wrote it, so no mock, chaos or openai_compatible cache regenerates."""
+    from llm_island.config import ExperimentConfig
+    from llm_island.sim.runner import persona_generator
+
+    smoke_dict["models"]["mock"] = profile
+    assert persona_generator(ExperimentConfig.model_validate(smoke_dict)) == expected
+
+
 def test_cache_key_uses_the_chaos_settings_in_effect(smoke_dict):
     from llm_island.config import ExperimentConfig
     from llm_island.sim.runner import persona_generator

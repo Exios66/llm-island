@@ -145,11 +145,17 @@ tick_minutes: 120                # default 120 (ticks start 07:00 .. 21:00; the 
                                  # keep ticks_per_day x tick_minutes <= 1440 (see Config warnings)
 
 models:                          # named profiles
-  agents:      {backend: anthropic, model: claude-sonnet-5-5, temperature: 0.8, max_tokens: 600}
-  local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
-  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  agents:      {backend: anthropic, model: claude-sonnet-5-5, max_tokens: 600}
+  local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b,
+                temperature: 0.8}
+  instruments: {backend: anthropic, model: claude-haiku-5-5}
   # backend: anthropic | openai_compatible | mock | chaos (see Testing);  api_key_env optional
   # (api_key_env: VAR names the key's variable; unset or empty VAR is an error, see Quickstart)
+  # base_url: the server's URL for openai_compatible (usually ending in /v1); for anthropic, optional:
+  # a gateway's or proxy's root URL without /v1, since the SDK adds /v1/messages itself (a URL ending
+  # in /v1 warns, see Config warnings); unset, the SDK's ANTHROPIC_BASE_URL or else api.anthropic.com
+  # temperature (default 0.8): sent by openai_compatible only; anthropic sends no sampling settings,
+  # which current Anthropic SDKs and Claude models refuse, and warns if you set one (Config warnings)
   # structured_max_tokens (optional): output limit for tone ratings, questionnaires and the audit;
   # default max(max_tokens, 1500) in a run and 4096 for the audit. Set it if your server's limit is lower.
 instrument_model: instruments    # profile for personas, tone rating, narration, questionnaires
@@ -346,6 +352,15 @@ Notes:
     ticks (persona generation is not budgeted); leave budget out for no limit`. Every tick starts with
     each agent's decision, which calls its model, and the budget is checked before each call, so such a
     run completes no tick. A small positive budget does not warn, however few ticks it covers.
+  - An `anthropic` model profile that sets `temperature`: `models.<name>.temperature: <t> is not sent:
+    current Anthropic SDKs and Claude models accept no sampling settings, so anthropic profiles use the
+    model's default sampling`. A profile that leaves `temperature` out does not warn, nor does any other
+    backend; a run's `config.resolved.yaml`, which writes the default `temperature: 0.8` out, does.
+  - An `anthropic` model profile whose `base_url` ends in `/v1` (or `/v1/`, any case): `models.<name>.base_url:
+    <url> ends in /v1, but the Anthropic SDK adds /v1/messages itself, so requests would go to
+    <url>/v1/messages; give the gateway's root URL, without /v1` (`<url>` without a trailing `/`).
+    Every call of such a profile would fail; an `openai_compatible` URL ending in `/v1` is right and
+    does not warn.
   - A factor over `runtime` or a part of it with more than one value, once per such factor and
     without the conditions (it is about the factor). A factor of one value sets `runtime` for every
     condition, which contrasts nothing, and does not warn. `<path>` is the factor's path (`runtime`,
@@ -370,7 +385,8 @@ Notes:
 
   Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
   in config order, the individual entries a group one replaces, the `pre_post` ones in config order
-  (individual, group, probes), the sociometric one, the budget one, and the `runtime` factor ones in
+  (individual, group, probes), the sociometric one, the budget one, the model profile ones in the order
+  of `models` (each profile's `temperature` before its `base_url`), and the `runtime` factor ones in
   config order.
 - <a id="factors"></a>**Factors** (this is the factors reference; condition names, shortened values and
   `--condition` follow below): each key of `factors` is a dotted path into the config (`days`,
@@ -429,7 +445,9 @@ Notes:
   the longest reply is kept. `--dry-run` counts first attempts only.
 - The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the
   instrument profile that writes personas (name, backend, `base_url`, model, temperature, `max_tokens`
-  and, for the `chaos` backend, the chaos settings in effect); a mismatch regenerates it. Upgrading
+  and, for the `chaos` backend, the chaos settings in effect; for the `anthropic` backend, which sends
+  no temperature, not the temperature); a mismatch regenerates it. A cache an `anthropic` profile
+  wrote before its temperature left the key (and stopped being sent) is regenerated once. Upgrading
   from a version whose key held only the profile name and model: every existing cache stops matching
   and is regenerated once on its next run, so with a paid model the persona calls are paid again
   once (`--dry-run` shows how many). Concurrent

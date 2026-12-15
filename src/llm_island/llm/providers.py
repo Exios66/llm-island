@@ -173,9 +173,12 @@ class AnthropicClient:
         self.retry = DEFAULT_RETRY if retry is None else retry  # runtime.retry, from the registry
         self._stop = threading.Event()  # set by stop_retries
         key = _named_key(name, profile) or os.environ.get("ANTHROPIC_API_KEY")
-        # Retries are ours (_with_backoff); the SDK's own would multiply them.
-        self._client = (anthropic.Anthropic(api_key=key, max_retries=0) if key
-                        else anthropic.Anthropic(max_retries=0))  # fmt: skip
+        # Retries are ours (_with_backoff); the SDK's own would multiply them. Without a key or a
+        # base_url, the SDK's own defaults (its other credentials, ANTHROPIC_BASE_URL) stay.
+        options = {"api_key": key} if key else {}
+        if profile.base_url:
+            options["base_url"] = profile.base_url
+        self._client = anthropic.Anthropic(**options, max_retries=0)
 
     def stop_retries(self) -> None:
         """Make the retry waits of calls on worker threads give up now, and later failures not be
@@ -183,11 +186,13 @@ class AnthropicClient:
         self._stop.set()
 
     def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        """One Messages call. It sends no `temperature` (nor `top_p` or `top_k`): anthropic 1.x and
+        later have none on `messages.create`, and current Claude models refuse them, so the
+        model's default sampling is used whatever the profile says (`config_warnings` says so)."""
         p = self.profile
         kwargs = {
             "model": p.model,
             "max_tokens": max_tokens or p.max_tokens,
-            "temperature": p.temperature,
             "messages": [{"role": "user", "content": prompt}],
         }
         if system:
