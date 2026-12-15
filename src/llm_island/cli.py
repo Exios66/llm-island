@@ -197,6 +197,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS
     from llm_island.sim.runner import (
         call_log_note,
+        check_persona_cache_path,
         estimate_calls,
         plan_runs,
         run_experiment,
@@ -208,6 +209,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
         for c in conds:
             validate_run_config(c.config)
+            check_persona_cache_path(c.config, out)
         _warn(cfg, conds)
         if dry_run:
             for line in shortened_lines(conds):
@@ -273,6 +275,7 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
         _PERSONA_STREAM,
         _persona_key,
         _stream,
+        check_persona_cache_path,
         persona_cache_path,
         persona_generator,
         validate_run_config,
@@ -283,16 +286,17 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
         conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
         for c in conds:  # what run would refuse is refused before anything is generated
             validate_run_config(c.config)
+            check_persona_cache_path(c.config, out)
     except ConfigError as e:
         _fail(str(e))
     # One population per (cache file, cache key), as runs share them (`estimate_calls`); files
     # compared by resolved path. Conditions in order; each population by its first condition.
     first: dict[tuple[str, str], Condition] = {}
-    users: dict[str, list[Condition]] = {}  # conditions by file
+    users: dict[str, list[tuple[Condition, str]]] = {}  # (condition, key) by file
     for c in conds:
-        file = str(persona_cache_path(c.config, out).resolve())
-        first.setdefault((file, _persona_key(c.config)), c)
-        users.setdefault(file, []).append(c)
+        file, key = str(persona_cache_path(c.config, out).resolve()), _persona_key(c.config)
+        first.setdefault((file, key), c)
+        users.setdefault(file, []).append((c, key))
     try:
         # Every client first: a setup error writes nothing.
         clients = [build_client_checked(c.config, c.config.instrument_model, c.config.population.persona_seed,
@@ -308,14 +312,18 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
         _fail(f"{e}")
     except OSError as e:  # an --out that is a file, an unwritable cache directory
         _fail(f"{type(e).__name__}: {e}")
-    for file, cs in users.items():
+    except Exception as e:  # noqa: BLE001 - a provider error that outlasted the retries, say; not Ctrl-C
+        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        sys.exit(EXIT_RUN_FAILED)
+    for file, used in users.items():
         keys = [key for (f, key) in first if f == file]
         if len(keys) > 1:
-            last = first[(file, keys[-1])]
-            click.echo(f"note: conditions {', '.join(repr(c.name) for c in cs)} share the persona cache "
-                       f"{persona_cache_path(last.config, out)} with different populations: only the last one "
-                       f"generated (condition {last.name!r}) stays, and run regenerates the others' as their "
-                       "runs need them", err=True)  # fmt: skip
+            kept = [c.name for c, key in used if key == keys[-1]]  # every condition of the last population
+            which = f"condition {kept[0]!r}" if len(kept) == 1 else f"conditions {', '.join(map(repr, kept))}"
+            click.echo(f"note: conditions {', '.join(repr(c.name) for c, _ in used)} share the persona cache "
+                       f"{persona_cache_path(first[(file, keys[-1])].config, out)} with different populations: "
+                       f"only the last one generated, that of {which}, stays, and run regenerates the others "
+                       "as their runs need them", err=True)  # fmt: skip
 
 
 @main.command()

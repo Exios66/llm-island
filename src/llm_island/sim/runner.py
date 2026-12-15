@@ -126,6 +126,18 @@ def _check_persona_cache(cfg: ExperimentConfig) -> None:
                           "e.g. personas/<name>.json")
 
 
+def check_persona_cache_path(cfg: ExperimentConfig, out_dir: str | Path) -> None:
+    """The persona cache a run of `cfg` under `out_dir` uses (`persona_cache_path`), the default
+    `<out_dir>/<name>/personas.json` included, must not be a directory: every run would fail on it.
+    An explicit one is also checked by `validate_run_config`, which knows no `out_dir`."""
+    _check_persona_cache(cfg)
+    cache = persona_cache_path(cfg, out_dir)
+    if cache.is_dir():
+        which = "" if cfg.population.persona_cache else " (the default, as persona_cache is not set)"
+        raise ConfigError(f"population.persona_cache: the persona cache {cache}{which} is a directory; remove it, "
+                          "or set population.persona_cache to a file")
+
+
 def validate_run_config(cfg: ExperimentConfig) -> None:
     """Checks that need more than the schema, all without any LLM call.
 
@@ -559,13 +571,15 @@ class PlannedRun:
 
 def plan_runs(cfg: ExperimentConfig, out_dir: str | Path, *, seeds: list[int] | None = None,
               conditions: list[str] | None = None, skip_completed: bool = False) -> list[PlannedRun]:
-    """Every (condition, seed) run of `run_experiment`, in order, checked (`validate_run_config`);
+    """Every (condition, seed) run of `run_experiment`, in order, checked (`validate_run_config`,
+    and `check_persona_cache_path` under `out_dir`);
     with `skip_completed`, those that completed with the config they would run with now are
     marked `skip` (`completed_check`). Reads run directories only to check them; writes nothing."""
     check_seeds(seeds)
     conds = _select(cfg, conditions)
     for c in conds:
         validate_run_config(c.config)
+        check_persona_cache_path(c.config, out_dir)
     plan = []
     for c in conds:
         current = current_config_identity(c.config) if skip_completed else None

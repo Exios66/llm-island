@@ -725,6 +725,17 @@ def test_validate_accepts_a_persona_cache_file_that_does_not_exist_yet(smoke_dic
     validate_run_config(cfg_of(smoke_dict))
 
 
+def test_plan_runs_refuses_an_effective_persona_cache_that_is_a_directory(smoke_dict, tmp_path):
+    from llm_island.sim.runner import plan_runs
+
+    (tmp_path / "smoke" / "personas.json").mkdir(parents=True)
+    with pytest.raises(ConfigError, match=r"population\.persona_cache: the persona cache .* \(the default"):
+        plan_runs(cfg_of(smoke_dict), tmp_path)
+    with pytest.raises(ConfigError, match="the default"):
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    plan_runs(cfg_of(smoke_dict), tmp_path / "elsewhere")  # a file still to be written is fine
+
+
 class DropsAnswers:
     """Mock-backed client whose questionnaire replies miss one item and garble another."""
 

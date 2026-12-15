@@ -1665,9 +1665,22 @@ def test_personas_notes_conditions_that_share_a_cache_file_with_different_popula
     r = _invoke("personas", path, "--out", tmp_path / "runs")
     assert r.exit_code == 0, r.output
     assert r.stdout == f"2 personas cached at {cache}\n4 personas cached at {cache}\n"
-    assert r.stderr.startswith(f"note: conditions 'size=2', 'size=4' share the persona cache {cache} with "
-                               "different populations: only the last one generated (condition 'size=4') stays")
+    assert r.stderr == (f"note: conditions 'size=2', 'size=4' share the persona cache {cache} with different "
+                        "populations: only the last one generated, that of condition 'size=4', stays, and run "
+                        "regenerates the others as their runs need them\n")
     assert _cached_size(cache) == 4
+
+
+def test_personas_note_names_every_condition_holding_the_population_that_stays(tmp_path):
+    path = _personas_config(tmp_path, factors={"logic": ["minimal", "esa"], "population.size": [2, 4]})
+    names = [c.name for c in expand_conditions(load_config(path))]
+    big = [n for n in names if n.endswith("size=4")]
+    assert len(big) == 2
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.count("personas cached at") == 2  # one per population
+    assert (f"only the last one generated, that of conditions {', '.join(map(repr, big))}, stays"
+            in r.stderr), r.stderr
 
 
 def test_personas_condition_selects_like_run(tmp_path):
@@ -1767,3 +1780,40 @@ def test_audit_unreadable_run_log_is_exit_2_before_touching_audit(tmp_path):
     assert r.exit_code == 2, r.output
     assert r.stderr.startswith(f"error: {events} line 2: not valid JSON")
     assert old.read_text() == '{"old": true}\n'  # refused before any client call or clearing
+
+
+def test_personas_provider_error_is_an_error_line_exit_1(tmp_path):
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    cfg["models"] = {"agents": {"backend": "mock"}, "instruments": _FAILING}
+    path = tmp_path / "p.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 1, r.output
+    assert r.stdout == "" and r.stderr.startswith("error: ChaosPermanentError: ") and r.stderr.count("\n") == 1
+    assert isinstance(r.exception, SystemExit)
+
+
+def test_personas_does_not_catch_an_interrupt(tmp_path, monkeypatch):
+    from llm_island.agents import persona
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(persona, "load_or_generate_personas", interrupted)
+    r = _invoke("personas", _personas_config(tmp_path), "--out", tmp_path / "runs")
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit)
+    assert r.stdout == "" and r.stderr == "\nAborted!\n"
+
+
+@pytest.mark.parametrize("command", ["run", "dry-run", "personas"])
+def test_a_default_persona_cache_that_is_a_directory_is_refused(tmp_path, command):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    cache = out / "t" / "personas.json"
+    cache.mkdir(parents=True)
+    args = ["personas", path, "--out", out] if command == "personas" else ["run", path, "--out", out]
+    r = _invoke(*args, *(["--dry-run"] if command == "dry-run" else []))
+    assert r.exit_code == 2, r.output
+    assert r.stderr.endswith(f"error: population.persona_cache: the persona cache {cache} (the default, "
+                             "as persona_cache is not set) is a directory; remove it, or set "
+                             "population.persona_cache to a file\n")
+    assert sorted(p.name for p in (out / "t").iterdir()) == ["personas.json"]  # no run started
