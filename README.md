@@ -190,9 +190,14 @@ structure:
   # Monday); other entries never match a day. The schedule sends agents home at the first and last
   # tick of each day (0 and ticks_per_day - 1), over work and meetings (only a move an agent chose
   # at the tick before takes it elsewhere), so work happens at ticks 1..4 that are neither, and
-  # meeting_tick (default 0, which is a home tick: set it) takes effect only in 1..ticks_per_day - 2
-  # (1..6 in the default 8-tick day; none with ticks_per_day below 3); members are told of the
-  # meetings either way. The built-in groups meet at ticks 3 and 6, so they need ticks_per_day >= 8.
+  # meeting_tick takes effect only in 1..ticks_per_day - 2 (1..6 in the default 8-tick day; none
+  # with ticks_per_day below 3); members are told of the meetings either way. A meeting takes the
+  # work slot it overlaps. Left out, meeting_tick is ticks_per_day - 2, the last tick before home
+  # (6 in the default day; 0 with ticks_per_day below 3), worked out per condition, so a factor over
+  # ticks_per_day moves it; config.resolved.yaml writes it as null. A run saved when the default was
+  # 0 (`meeting_tick: 0` in its config.resolved.yaml) is no longer the same config for
+  # `run --skip-completed` and `config_sha`, so it runs again. The built-in groups meet at ticks 3
+  # and 6, so they need ticks_per_day >= 8.
 
 resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
@@ -288,16 +293,19 @@ Notes:
       a day, so the meeting never happens on them, though its members are told it meets on <day
       names>` (the prompt names day `d % 7`).
     - `<group>.meeting_tick: <t> is the first tick of the day, when the schedule sends agents home, so
-      the meeting never happens, though its members are told it meets on <days> at <time>;
-      meeting_tick defaults to 0, and a meeting needs a tick in 1..<ticks_per_day - 2>` (`a meeting
-      needs tick 1` for 3 ticks a day), with `last` (or `only`) for the other home tick, or `<t> is
-      outside the day's ticks 0..<ticks_per_day - 1>` for one the day never reaches. With 2 ticks or
-      fewer the end reads `with ticks_per_day <n> no tick can hold a meeting (the schedule sends agents
-      home at the first and last tick of each day): a meeting needs ticks_per_day of at least 3`. For
-      a built-in group it reads `a meeting needs a tick in 1..<n>; give structure.groups to set it`,
-      or, with 2 ticks or fewer, only the `ticks_per_day` clause. A group without `meeting_days` never
-      meets and is not told of meetings, so it does not warn. `ticks_per_day: 4` without
-      `structure.groups` warns for both built-in groups (ticks 3 and 6).
+      the meeting never happens, though its members are told it meets on <days> at <time>; a meeting
+      needs a tick in 1..<ticks_per_day - 2>` (`a meeting needs tick 1` for 3 ticks a day), with
+      `last` (or `only`) for the other home tick, or `<t> is outside the day's ticks
+      0..<ticks_per_day - 1>` for one the day never reaches. A left-out `meeting_tick` is
+      `ticks_per_day - 2`, which always holds a meeting with 3 ticks a day or more, so it does not
+      warn there. With 2 ticks or fewer no tick can: the end reads `with ticks_per_day <n> no tick can
+      hold a meeting (the schedule sends agents home at the first and last tick of each day): a
+      meeting needs ticks_per_day of at least 3`, and a left-out tick starts `left out, it is 0, the
+      first tick of the day` (`only` with 1 tick). For a built-in group it reads `a meeting needs a
+      tick in 1..<n>; give structure.groups to set it`, or, with 2 ticks or fewer, only the
+      `ticks_per_day` clause. A group without `meeting_days` never meets and is not told of meetings,
+      so it does not warn. `ticks_per_day: 4` without `structure.groups` warns for both built-in
+      groups (ticks 3 and 6).
     - `<workplace>.workdays: entries <list> are outside 0..6 (0 is Monday, 6 is Sunday) and never match
       a day, so the schedule never sends members to work on them`.
     - `<workplace>: with ticks_per_day <n> each tick is the first or the last of the day, when the
