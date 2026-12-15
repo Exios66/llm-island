@@ -145,9 +145,10 @@ tick_minutes: 120                # default 120 (ticks start 07:00 .. 21:00; the 
                                  # keep ticks_per_day x tick_minutes <= 1440 (see Config warnings)
 
 models:                          # named profiles
-  agents:      {backend: anthropic, model: claude-sonnet-5-5, temperature: 0.8, max_tokens: 600}
-  local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
-  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  agents:      {backend: anthropic, model: claude-sonnet-5-5, max_tokens: 600}
+  local:       {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b,
+                temperature: 0.8}
+  instruments: {backend: anthropic, model: claude-haiku-5-5}
   # backend: anthropic | openai_compatible | mock | chaos (see Testing);  api_key_env optional
   # (api_key_env: VAR names the key's variable; unset or empty VAR is an error, see Quickstart)
   # base_url: the server's URL for openai_compatible; for anthropic, optional (a gateway or proxy;

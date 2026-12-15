@@ -11,7 +11,7 @@ seeds: [1, 2, 3]
 days: 10
 models:
   agents: {backend: anthropic, model: claude-sonnet-5-5}
-  instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
+  instruments: {backend: anthropic, model: claude-haiku-5-5}
   # A local model behind an OpenAI-compatible server (vLLM, Ollama, ...) is declared the same way:
   #   gemma: {backend: openai_compatible, base_url: "http://localhost:8000/v1", model: gemma-3-27b}
   # Point a population slice at it (see mixed_models.yaml).
