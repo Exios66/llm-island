@@ -11,6 +11,7 @@ import numbers
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import UnionType
@@ -1545,12 +1546,14 @@ def _sociometric_warnings(cfg: ExperimentConfig) -> list[str]:
     return []
 
 
-def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
-                  temperatures: set[str] = frozenset()) -> tuple[list[str], ...]:  # fmt: skip
+def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(), temperatures: set[str] = frozenset(),
+                  sequential_said: bool = False) -> tuple[list[str], ...]:  # fmt: skip
     """`config_warnings` of one condition's config, without the condition: those about its
-    clock, its planted names, its structure, its shocks and rumours, its measurements, its budget and its model profiles. `given`
-    names the structure lists the condition gives explicitly (`_given_structure`), `temperatures`
-    the profiles whose temperature it gives explicitly (`_given_fields`)."""
+    clock, its planted names, its structure, its shocks and rumours, its measurements, its budget
+    and its model profiles. `given` names the structure lists the condition gives explicitly
+    (`_given_structure`), `temperatures` the profiles whose temperature it gives explicitly
+    (`_given_fields`); `sequential_said`, that a runtime factor's warning says its run is
+    sequential (`_budget_warnings`)."""
     clock = _clock_warning(cfg)
     m = cfg.measurement
     measures: list[str] = []
@@ -1576,7 +1579,7 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
     measures += _sociometric_warnings(cfg)
     shocks = _shock_warnings(cfg) + ([UNTOLD_RUMOURS] if cfg.rumours else [])
     return (([clock] if clock else []), _name_warnings(cfg), _structure_warnings(cfg, given), shocks, measures,
-            _budget_warnings(cfg), _profile_warnings(cfg, temperatures))
+            _budget_warnings(cfg, sequential_said), _profile_warnings(cfg, temperatures))
 
 
 def _twice_daily_warnings(cfg: ExperimentConfig, effective: list[tuple[str, str | list[int]]]) -> list[str]:
@@ -1594,19 +1597,20 @@ def _twice_daily_warnings(cfg: ExperimentConfig, effective: list[tuple[str, str 
             for path, schedule in effective if schedule == "twice_daily"]
 
 
-def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
+def _budget_warnings(cfg: ExperimentConfig, sequential_said: bool = False) -> list[str]:
     """A `budget.max_llm_calls` of 0 or less: the budget is checked before each simulation call
     (`CallLog.reserve`), and every tick starts with each agent's decision, which calls its model,
     so the run stops at its first decision having completed no tick. Then a `runtime.concurrency`
     above 1 with any budget, which `GameMaster` ignores: budget slots go to calls in completion
-    order, so a budgeted run is sequential to keep its logs deterministic."""
+    order, so a budgeted run is sequential to keep its logs deterministic. Not when
+    `sequential_said`: a factor's warning says so for every condition (`config_warnings`)."""
     n, workers = cfg.budget.max_llm_calls, cfg.runtime.concurrency
     out = []
     if n is not None and n <= 0:
         out.append(f"budget.max_llm_calls: {n} allows no LLM call, so every run stops at its first decision, with "
                    "run_end reason budget_exhausted after 0 ticks (persona generation is not budgeted); leave "
                    "budget out for no limit")
-    if n is not None and workers > 1:
+    if n is not None and workers > 1 and not sequential_said:
         out.append(f"runtime.concurrency: {workers} is ignored because budget.max_llm_calls is set: runs with a call "
                    "budget are sequential")
     return out
@@ -1709,7 +1713,11 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
     holds for, each name quoted (names hold commas), except a factor's, which is about the factor.
     """
     conds = expand_conditions(cfg) if conditions is None else conditions
-    found = [_run_warnings(c.config, _given_structure(cfg, c), _given_fields(cfg, c, "temperature")) for c in conds]
+    # A concurrency-only runtime factor whose warning already says the budget makes every run
+    # sequential (`_factor_warnings`) stands for each condition's own concurrency warning.
+    said = _all_budgeted(conds) and any(varies == {"concurrency"} for _, _, varies in _runtime_factors(cfg))
+    found = [_run_warnings(c.config, _given_structure(cfg, c), _given_fields(cfg, c, "temperature"), said)
+             for c in conds]
     where: dict[str, list[str]] = {}
     for kind in range(7):  # the clock's first, in every condition, then planted names, structure, shocks,
         # measurements, budget, model profiles
@@ -1739,6 +1747,20 @@ def _runtime_varies(path: str, values: list) -> set[str]:
     return varies or {"concurrency", "retry"}
 
 
+def _all_budgeted(conds: list[Condition]) -> bool:
+    """Whether every condition of `conds` has a `budget.max_llm_calls`, which makes its runs sequential."""
+    return bool(conds) and all(c.config.budget.max_llm_calls is not None for c in conds)
+
+
+def _runtime_factors(cfg: ExperimentConfig) -> Iterator[tuple[str, str, set[str]]]:
+    """(key, path, what it varies: `_runtime_varies`) of each factor over `runtime` or a part of it
+    with more than one value (one value is no contrast), in config order."""
+    for key, values in cfg.factors.items():
+        path = FACTOR_SHORTHAND.get(key, key)
+        if _parse_path(path)[0][0] == "runtime" and len(values) >= 2:
+            yield key, path, _runtime_varies(path, values)
+
+
 def _factor_warnings(cfg: ExperimentConfig, conds: list[Condition]) -> list[str]:
     """A factor over `runtime` or a part of it with more than one value, one message each, in
     config order. `runtime` never changes a simulation result (`IDENTITY_IGNORED_KEYS`):
@@ -1747,13 +1769,9 @@ def _factor_warnings(cfg: ExperimentConfig, conds: list[Condition]) -> list[str]
     sequential (`GameMaster`); `retry` changes the wall time and, when a real provider keeps
     failing, whether a call gives up, so whether the run completes. Benchmarking concurrency is a
     fair use, so the message says what the factor means, not that it is wrong."""
-    sequential = bool(conds) and all(c.config.budget.max_llm_calls is not None for c in conds)
+    sequential = _all_budgeted(conds)
     out = []
-    for key, values in cfg.factors.items():
-        path = FACTOR_SHORTHAND.get(key, key)
-        if _parse_path(path)[0][0] != "runtime" or len(values) < 2:  # one value: no contrast
-            continue
-        varies = _runtime_varies(path, values)
+    for key, path, varies in _runtime_factors(cfg):
         if varies == {"concurrency"} and sequential:
             what = ("which changes no run's output, and budget.max_llm_calls makes every run sequential whatever "
                     "runtime.concurrency is, so its conditions do not even differ in how fast they run")

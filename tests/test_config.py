@@ -937,11 +937,20 @@ def test_config_warnings_concurrency_with_a_budget_per_condition(smoke_dict, fac
     assert config_warnings(build(smoke_dict)) == [IGNORED.format(n=4) + f" ({which} {', '.join(names)})"]
 
 
-def test_config_warnings_concurrency_from_a_factor_with_a_budget(smoke_dict):
-    smoke_dict["budget"] = {"max_llm_calls": 100}
-    smoke_dict["factors"] = {"runtime": [{"concurrency": 1}, {"concurrency": 3}]}
-    conds = expand_conditions(build(smoke_dict))
-    assert config_warnings(build(smoke_dict))[0] == IGNORED.format(n=3) + f" (condition {conds[1].name!r})"
+@pytest.mark.parametrize("runtime, budget, factors, says", [
+    ({"concurrency": 4}, {"max_llm_calls": 100}, {}, "runtime.concurrency: 4 is ignored"),  # from the config
+    ({}, {"max_llm_calls": 100}, {"runtime.concurrency": [1, 4]}, "factors.runtime.concurrency: sets"),
+    ({}, {"max_llm_calls": 100}, {"runtime": [{"concurrency": 1}, {"concurrency": 3}]}, "factors.runtime: sets"),
+    ({"concurrency": 4}, {}, {"budget.max_llm_calls": [None, 100]}, "runtime.concurrency: 4 is ignored"),
+])
+def test_config_warnings_say_once_that_a_budget_makes_concurrency_sequential(smoke_dict, runtime, budget, factors,
+                                                                             says):
+    """Exactly one warning says it, whether the config or a factor sets the concurrency or the budget:
+    a factor over concurrency says it about the factor, and the conditions' own warnings are left out."""
+    smoke_dict.update(runtime=runtime, budget=budget, factors=factors)
+    about = [w for w in config_warnings(build(smoke_dict)) if "concurrency" in w]
+    assert len(about) == 1 and about[0].startswith(says), about
+    assert "sequential" in about[0]
 
 
 RUNTIME_FACTOR = {
@@ -983,8 +992,9 @@ def test_config_warnings_a_concurrency_factor_with_a_budget_changes_not_even_the
     smoke_dict["budget"] = {"max_llm_calls": 1000}
     smoke_dict["factors"] = {key: values}
     conds = expand_conditions(build(smoke_dict))
+    # The sequential factor warning stands for each condition's own; one that varies retry too does not say it.
     ignored = [IGNORED.format(n=2) + f" (condition {c.name!r})" for c in conds
-               if c.config.runtime.concurrency > 1]  # each condition's own, before the factor's
+               if c.config.runtime.concurrency > 1 and kind != "sequential"]
     assert config_warnings(build(smoke_dict)) == [*ignored, RUNTIME_FACTOR[kind].format(key=key, path=key)]
     smoke_dict["factors"]["budget.max_llm_calls"] = [None, 1000]  # one condition runs in parallel
     assert config_warnings(build(smoke_dict))[-1] == RUNTIME_FACTOR[
@@ -1003,10 +1013,8 @@ def test_config_warnings_one_per_runtime_factor_after_the_others(smoke_dict):
     conds = expand_conditions(build(smoke_dict))
     runtime = [RUNTIME_FACTOR["retry"].format(key="runtime.retry.attempts", path="runtime.retry.attempts"),
                RUNTIME_FACTOR["sequential"].format(key="runtime.concurrency", path="runtime.concurrency")]
-    parallel = [c.name for c in conds if c.config.runtime.concurrency == 2]
     assert config_warnings(build(smoke_dict)) == [
-        NO_CALL.format(n=0) + f" (conditions {', '.join(repr(c.name) for c in conds)})",
-        IGNORED.format(n=2) + f" (conditions {', '.join(map(repr, parallel))})", *runtime]
+        NO_CALL.format(n=0) + f" (conditions {', '.join(repr(c.name) for c in conds)})", *runtime]
     # About the factor, not a condition: also with one condition selected.
     assert config_warnings(build(smoke_dict), conds[:1])[1:] == runtime
 
@@ -1069,7 +1077,6 @@ def test_config_warnings_an_anthropic_temperature_from_a_factor_names_its_condit
     conds = [c.name for c in expand_conditions(build(smoke_dict))]
     assert config_warnings(build(smoke_dict)) == [  # after the budget, before the runtime factor
         NO_CALL.format(n=0) + f" (conditions {', '.join(map(repr, conds))})",
-        IGNORED.format(n=2) + " (conditions 'temperature=0.2,concurrency=2', 'temperature=0.5,concurrency=2')",
         NOT_SENT.format(name="claude", t=0.2) + " (conditions 'temperature=0.2,concurrency=1', "
                                                 "'temperature=0.2,concurrency=2')",
         NOT_SENT.format(name="claude", t=0.5) + " (conditions 'temperature=0.5,concurrency=1', "

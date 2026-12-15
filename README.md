@@ -386,8 +386,9 @@ Notes:
     run completes no tick. A small positive budget does not warn, however few ticks it covers.
   - `runtime.concurrency` above 1 with a `budget.max_llm_calls` (any number), whether the config or a
     factor sets either: `runtime.concurrency: <n> is ignored because budget.max_llm_calls is set: runs
-    with a call budget are sequential` (see `runtime.concurrency` below). It comes after the budget one;
-    a `runtime` factor gets its own warning besides.
+    with a call budget are sequential` (see `runtime.concurrency` below). It comes after the budget one.
+    When a `runtime` factor that varies only `concurrency` already says every run is sequential (below),
+    that warning stands for this one, which is then not given.
   - An `anthropic` model profile that sets `temperature`: `models.<name>.temperature: <t> is not sent:
     current Anthropic SDKs and Claude models accept no sampling settings, so anthropic profiles use the
     model's default sampling`. A profile that leaves `temperature` out does not warn, nor does any other
