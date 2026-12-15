@@ -1140,21 +1140,19 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
                         else f"{other!r} and {path!r} set some of the same fields")
                 raise ConfigError(f"factors: {given[other]!r} and {key!r} overlap ({what}); keep one")
         paths[path], given[path], parsed[path] = vals, key, segs
-    keys_given = [key for path, vals in paths.items() for key in _factor_keys(parsed[path], vals)]
+    for path, vals in paths.items():  # before the names, whose errors show factor values
+        _factor_keys_named(parsed[path], vals)
     base = cfg.model_dump(mode="python")
     base["factors"] = {}
     keys = {p: parsed[p][-1][0] for p in paths}
-    try:  # these errors show factor values: never an api_key_env one (`_factor_keys` refused all but names)
-        parts = [list(zip((f"{keys[p]}={t}" for t in _value_texts(given[p], keys[p], vals)),
-                          (f"{keys[p]}={_full_text(v)}" for v in vals)))
-                 for p, vals in paths.items()]  # (directory part, readable part) per value
-        combos = list(zip(itertools.product(*paths.values()), itertools.product(*parts)))
-        checked = [(",".join(d for d, _ in named), ",".join(r for _, r in named),
-                    {given[p]: v for p, v in zip(paths, combo)}) for combo, named in combos]
-        _check_names([(name, values) for name, _, values in checked])
-        _check_labels(checked)
-    except ConfigError as e:
-        raise ConfigError(_not_shown(str(e), keys_given)) from None
+    parts = [list(zip((f"{keys[p]}={t}" for t in _value_texts(given[p], keys[p], vals)),
+                      (f"{keys[p]}={_full_text(v)}" for v in vals)))
+             for p, vals in paths.items()]  # (directory part, readable part) per value
+    combos = list(zip(itertools.product(*paths.values()), itertools.product(*parts)))
+    checked = [(",".join(d for d, _ in named), ",".join(r for _, r in named),
+                {given[p]: v for p, v in zip(paths, combo)}) for combo, named in combos]
+    _check_names([(name, values) for name, _, values in checked])
+    _check_labels(checked)
     conditions = []
     for combo, named in combos:
         data = copy.deepcopy(base)
@@ -1167,13 +1165,13 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     return _models_given(cfg, conditions)
 
 
-def _factor_keys(segs: list[tuple[str, str | None]], values: list) -> list[str]:
-    """The `api_key_env` values a factor's values hold: each value itself when the path's last
-    field is `api_key_env` (with or without an index), and, at any depth, the value of every
-    `api_key_env` key of a mapping, whatever the path. One that is not a variable name is refused
-    (`api_key_env_problem`, which never shows it), before the condition names are built, since
-    their errors show factor values, and such a value is most likely the key itself. The others,
-    names, are returned, for `_not_shown`."""
+def _factor_keys_named(segs: list[tuple[str, str | None]], values: list) -> None:
+    """Refuse a factor whose values hold an `api_key_env` that is not a variable name: each value
+    itself when the path's last field is `api_key_env` (with or without an index), and, at any
+    depth, the value of every `api_key_env` key of a mapping, whatever the path. Such a value is
+    most likely the key itself, and the condition names' errors show factor values, so this runs
+    before they are built; the message (`api_key_env_problem`) never shows it. A name may be shown:
+    it is no secret."""
     found: list[tuple[str, Any]] = []
 
     def walk(value: Any, where: str) -> None:
@@ -1196,17 +1194,6 @@ def _factor_keys(segs: list[tuple[str, str | None]], values: list) -> list[str]:
         problem = api_key_env_problem("", value, here)
         if problem:
             raise ConfigError(problem)
-    return [value for _, value in found if isinstance(value, str)]
-
-
-def _not_shown(message: str, keys: list[str]) -> str:
-    """`message` with each of `keys` (`api_key_env` values), as given and as `repr` writes it,
-    replaced by `<not shown>`: errors that show factor values never show an `api_key_env`."""
-    for key in sorted(set(keys), key=len, reverse=True):
-        for text in (key, repr(key)[1:-1]):
-            if text:
-                message = message.replace(text, "<not shown>")
-    return message
 
 
 def _models_given(cfg: ExperimentConfig, conditions: list[Condition]) -> list[Condition]:

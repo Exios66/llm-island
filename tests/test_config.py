@@ -1860,17 +1860,17 @@ def test_a_key_anywhere_in_a_factor_value_is_refused_whatever_the_path(smoke_dic
     assert str(e.value) == KEY_NOT_SHOWN.replace("models.{name}.api_key_env", where)
 
 
-def test_condition_name_errors_never_show_an_api_key_env(smoke_dict):
-    """Defence in depth: a repeated name, which the name check refuses, shows `<not shown>`."""
-    smoke_dict["models"]["net"] = {"backend": "mock", "api_key_env": "TEAM_KEY"}
-    smoke_dict["factors"] = {"models.net.api_key_env": ["TEAM_KEY", "TEAM_KEY"]}
-    with pytest.raises(ConfigError, match="is given twice") as e:
+@pytest.mark.parametrize("name", ["e", "TEAM_KEY"])
+def test_condition_name_errors_show_an_api_key_env_name_as_given(smoke_dict, name):
+    """Only variable names get this far (any other value is refused first), and a name is no
+    secret: a repeated one is shown as it is, however short."""
+    smoke_dict["models"]["net"] = {"backend": "mock", "api_key_env": "GOOD"}
+    smoke_dict["factors"] = {"models.net.api_key_env": [name, name]}
+    with pytest.raises(ConfigError) as e:
         expand_conditions(build(smoke_dict))
-    assert "TEAM_KEY" not in str(e.value) and "api_key_env=<not shown>" in str(e.value)
-    smoke_dict["factors"] = {"models.net": [{"backend": "mock", "api_key_env": "TEAM_KEY"}] * 2}
-    with pytest.raises(ConfigError, match="is given twice") as e:
-        expand_conditions(build(smoke_dict))
-    assert "TEAM_KEY" not in str(e.value) and "'api_key_env': '<not shown>'" in str(e.value)
+    assert str(e.value).startswith(f"factors: condition name 'api_key_env={name}' is given twice, by factor "
+                                   f"values {{'models.net.api_key_env': {name!r}}} and ")
+    assert "<not shown>" not in str(e.value)
 
 
 def test_audit_reads_an_anthropic_temperature_it_never_sends(smoke_dict):
