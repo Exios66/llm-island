@@ -15,6 +15,7 @@ import os
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +23,12 @@ import numpy as np
 from llm_island.agents.agent import Agent
 from llm_island.agents.logics import make_logic
 from llm_island.agents.memory import AssociativeMemory
-from llm_island.agents.persona import Persona, cache_key, load_or_generate_personas
+from llm_island.agents.persona import (
+    Persona,
+    PersonaFallbacks,
+    cache_key,
+    load_or_generate_personas,
+)
 from llm_island.config import (
     ChaosSettings,
     Condition,
@@ -238,12 +244,15 @@ def build_world(
     *,
     persona_client: LLMClient,
     persona_cache: Path | None = None,
+    persona_fallbacks: PersonaFallbacks | None = None,
 ) -> tuple[World, list[Persona], dict[str, dict]]:
-    """Personas, structure, relationships, resources and agents; returns (world, personas, assignment)."""
+    """Personas, structure, relationships, resources and agents; returns (world, personas, assignment).
+    `persona_fallbacks`, if given, counts what persona generation could not get from the model."""
     ps = cfg.population.persona_seed
     personas = load_or_generate_personas(cfg.population, persona_client,
                                          _stream(ps, _PERSONA_STREAM), persona_cache,
-                                         generator_model=persona_generator(cfg))  # fmt: skip
+                                         generator_model=persona_generator(cfg),
+                                         fallbacks=persona_fallbacks)  # fmt: skip
     personas = sorted(personas, key=lambda p: p.id)
     ids = [p.id for p in personas]
 
@@ -417,8 +426,12 @@ def run_single_checked(
     out_dir: Path,
     *,
     factor_values: dict | None = None,
+    on_personas: Callable[[PersonaFallbacks], None] | None = None,
 ) -> tuple[Path, str | None]:
     """Like `run_single`, also returning the error ("<type>: <message>") if the run failed.
+
+    `on_personas(fallbacks)` is called once the run's personas are built, if generating them fell
+    back (`PersonaFallbacks.degraded`; they are then not cached).
 
     A KeyboardInterrupt (Ctrl-C) or `Terminated` (SIGTERM under the `run` command) ends the run
     with a `run_end` whose reason is "interrupted" and whose error is `interrupt_error(exc)`, and
@@ -468,8 +481,11 @@ def run_single_checked(
             # logged apart and not budgeted, so a cold or warm cache leaves the simulation unchanged.
             persona_client = build_client(cfg, cfg.instrument_model, cfg.population.persona_seed,
                                           persona_log)  # fmt: skip
+            fallbacks = PersonaFallbacks()
             world, personas, assignment = build_world(cfg, seed, clients, persona_client=persona_client,
-                                                      persona_cache=cache)  # fmt: skip
+                                                      persona_cache=cache, persona_fallbacks=fallbacks)  # fmt: skip
+            if fallbacks.degraded and on_personas is not None:
+                on_personas(fallbacks)
             _write_json(run_dir / "personas.json", [p.to_dict() for p in personas])
             _write_json(run_dir / "assignment.json", assignment)
             _write_json(run_dir / "structure.json", _structure_dict(world.structure))
@@ -614,6 +630,7 @@ def run_experiment(
     skip_completed: bool = False,
     on_run_start: Callable[[PlannedRun, int, int], None] | None = None,
     on_run_end: Callable[[PlannedRun, str | None], None] | None = None,
+    on_personas: Callable[[PlannedRun, PersonaFallbacks], None] | None = None,
 ) -> ExperimentRuns:
     """Every (condition, seed) run in order; `conditions` selects by name, `seeds` replaces the config's.
 
@@ -630,7 +647,8 @@ def run_experiment(
     to report as it goes: `on_run_start(run, i, n)` just before the `i`-th of the `n` runs that
     execute (skipped ones not counted), and `on_run_end(run, error)` as soon as a run has ended,
     with its error or None (completed, or out of budget), and for a skipped run at its place in
-    the order. An interrupted run raises instead (no `on_run_end`).
+    the order. An interrupted run raises instead (no `on_run_end`). `on_personas(run, fallbacks)` is
+    called during a run whose persona generation fell back (`run_single_checked`).
     """
     plan = plan_runs(cfg, out_dir, seeds=seeds, conditions=conditions, skip_completed=skip_completed)
     preflight_clients(run.condition.config for run in plan if not run.skip)
@@ -650,8 +668,9 @@ def run_experiment(
         if on_run_start is not None:
             on_run_start(run, started, total)
         c = run.condition
+        personas = None if on_personas is None else partial(on_personas, run)
         run_dir, error = run_single_checked(c.config, c.name, run.seed, out_dir,
-                                            factor_values=c.factor_values)  # fmt: skip
+                                            factor_values=c.factor_values, on_personas=personas)  # fmt: skip
         if error is not None:
             runs.failed.append((run_dir, error))
         if on_run_end is not None:

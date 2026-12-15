@@ -151,9 +151,35 @@ def _memory_list(data: dict) -> list[str]:
     return [m for m in raw if isinstance(m, str) and m.strip()][:_MAX_MEMORIES]
 
 
-def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Persona]:
+@dataclass
+class PersonaFallbacks:
+    """What one generation (`generate_personas`) could not get from the model: the personas that
+    got `_fallback_worldview`, and the generated memory lists left below `_MIN_MEMORIES`. Fields
+    given in the config are never counted. `size` is the number of personas generated (0 when
+    none were, e.g. on a cache hit). Pass a fresh one per call: generation may run in threads."""
+
+    size: int = 0
+    worldviews: int = 0
+    memories: int = 0
+
+    @property
+    def degraded(self) -> bool:
+        return bool(self.worldviews or self.memories)
+
+    def warning(self, where: object, profile: str) -> str:
+        """The `warning:` line `run` and `personas` print for a degraded population."""
+        return (f"warning: personas for {where}: {self.worldviews} of {self.size} got the fallback worldview, "
+                f"{self.memories} of {self.size} have fewer than {_MIN_MEMORIES} formative memories "
+                f"(model profile {profile!r}); not cached, so the next run generates them again")  # fmt: skip
+
+
+def generate_personas(pop: PopulationConfig, client: LLMClient, rng,
+                      fallbacks: PersonaFallbacks | None = None) -> list[Persona]:  # fmt: skip
+    """`pop.size` personas; `fallbacks`, if given, counts what fell back (`PersonaFallbacks`)."""
     check_planted_traits(pop.personas)  # also run by the config; repeated for direct callers
     n = pop.size
+    if fallbacks is not None:
+        fallbacks.size = n
     matrix = sample_traits(n, pop.persona_seed)
     pool = _load_names()
     rng.shuffle(pool)
@@ -193,6 +219,8 @@ def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Per
             )
             if data is None:
                 worldview = _fallback_worldview(traits)
+                if fallbacks is not None:
+                    fallbacks.worldviews += 1
             else:
                 worldview = str(data["worldview"])
                 reaction_style = reaction_style or str(data.get("reaction_style", ""))
@@ -223,6 +251,8 @@ def generate_personas(pop: PopulationConfig, client: LLMClient, rng) -> list[Per
             )
             # Too few memories count as a failed parse; after the retries keep the longest reply.
             memories = _memory_list(data) if data is not None else max(replies, key=len, default=[])
+            if fallbacks is not None and len(memories) < _MIN_MEMORIES:
+                fallbacks.memories += 1
         else:
             memories = [str(m) for m in memories]
 
@@ -354,8 +384,13 @@ def load_or_generate_personas(
     cache_path: Path | None,
     *,
     generator_model: str = "",
+    fallbacks: PersonaFallbacks | None = None,
 ) -> list[Persona]:
     """Personas from `cache_path` if its key matches, else generated (and cached).
+
+    A generation in which any persona fell back (`PersonaFallbacks.degraded`, counted in
+    `fallbacks` if given) is returned but not cached, so a later call generates it again; an
+    existing cache file is then left as it was.
 
     A matching cache is read without a lock, so a warm cache loads from a read-only directory
     (the file is only ever replaced atomically, so a reader never sees half a write). On a miss,
@@ -363,8 +398,10 @@ def load_or_generate_personas(
     starts (threads, or processes such as one per `--condition`) generate once and share the result.
     """
     key = cache_key(pop, generator_model)
+    if fallbacks is None:
+        fallbacks = PersonaFallbacks()
     if cache_path is None:
-        return generate_personas(pop, client, rng)
+        return generate_personas(pop, client, rng, fallbacks)
     cache_path = Path(cache_path)
     cached = _read_cache(cache_path, key)
     if cached is not None:
@@ -374,7 +411,8 @@ def load_or_generate_personas(
         cached = _read_cache(cache_path, key)
         if cached is not None:
             return cached
-        personas = generate_personas(pop, client, rng)
-        blob = {**key, "personas": [p.to_dict() for p in personas]}
-        _write_atomic(cache_path, json.dumps(blob, indent=2, sort_keys=True))
+        personas = generate_personas(pop, client, rng, fallbacks)
+        if not fallbacks.degraded:
+            blob = {**key, "personas": [p.to_dict() for p in personas]}
+            _write_atomic(cache_path, json.dumps(blob, indent=2, sort_keys=True))
     return personas
