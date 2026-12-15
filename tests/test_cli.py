@@ -614,11 +614,17 @@ def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_lo
         f"  {names[1].split(',')[1]} -> shocks=[{{'day': 1, 'params': {{'text': 'A long notice. A long... (372 characters)"]
     assert re.fullmatch(r"conversation=[0-9a-f]{8},shocks=\[\]", names[0])  # factors in key order
     assert re.fullmatch(r"conversation=[0-9a-f]{8},shocks=[0-9a-f]{8}", names[1])
+    probe = "warning: measurement.attitude_probes[trust].schedule: pre_post, but "
+    last = ", so there is no pre measurement: it is measured once, at the end of the last day (day 1)"
+    warned = {names[0]: f"{probe}there is no shock{last} (condition {names[0]!r})\n",
+              names[1]: f"{probe}the first shock is on day 1{last} (condition {names[1]!r})\n"}
+    assert r.stderr == warned[names[0]] + warned[names[1]]  # and nothing else
     out = tmp_path / "runs"
     r = CliRunner().invoke(main, ["run", str(path), "--out", str(out), "--condition", names[1]])
     assert r.exit_code == 0, r.output
     run_dir = out / smoke_dict["name"] / names[1] / "seed_1"
     assert r.stdout.split() == [str(run_dir)]
+    assert r.stderr == warned[names[1]]  # only the condition that ran
     start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
     assert start["condition"] == names[1]
     assert start["factor_values"] == {"shocks": [shock], "conversation": {"max_turns": 1}}
@@ -1383,7 +1389,7 @@ def test_run_warns_only_about_the_selected_conditions(tmp_path):
     assert r.exit_code == 0, r.output
     assert [x for x in r.stderr.splitlines() if x.startswith("warning: ")] == [
         ("warning: measurement.individual.swls: pre_post, but there is no shock, so there is no pre "
-         "measurement: it is measured once, at the end of the last day (day 2) (condition days=2)")]
+         "measurement: it is measured once, at the end of the last day (day 2) (condition 'days=2')")]
 
 
 def test_approx_size():

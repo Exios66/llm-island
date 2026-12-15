@@ -1099,42 +1099,67 @@ def _day_times(cfg: ExperimentConfig) -> str:
     return ", ".join("..." if t is None else clock.time_str(t).split(", ", 1)[1] for t in ticks)
 
 
+def _clock_warning(cfg: ExperimentConfig) -> str | None:
+    """A warning about the clock of `cfg`'s days, as `Clock.time_str` shows them, or None."""
+    tpd, minutes, start = cfg.ticks_per_day, cfg.tick_minutes, cfg.start_hour * 60
+    starts = [start + k * minutes for k in range(tpd)]  # minutes since the day's midnight
+    if tpd * minutes > DAY_MINUTES:
+        later = [m for m in starts if m >= DAY_MINUTES]
+        what = ""
+        if later:
+            what = ", so its ticks after midnight show earlier times than the ticks before them"
+            if len({m % DAY_MINUTES for m in starts}) < tpd:
+                what += ", and some times repeat within the day"
+        return (f"ticks_per_day x tick_minutes is {tpd} x {minutes} = {tpd * minutes} minutes, more than 24 hours "
+                f"({DAY_MINUTES}): each day runs past midnight under one day number, and the next day starts at "
+                f"{cfg.start_hour:02d}:00 again{what}; each day shows the times {_day_times(cfg)}")
+    if starts[-1] >= DAY_MINUTES:
+        return (f"start_hour {cfg.start_hour} with ticks_per_day x tick_minutes {tpd} x {minutes}: the day runs "
+                "past midnight, and its ticks after midnight keep the day's number, so each day shows the "
+                f"times {_day_times(cfg)}")
+    return None
+
+
 def _run_warnings(cfg: ExperimentConfig) -> tuple[list[str], list[str]]:
     """`config_warnings` of one condition's config, without the condition: those about its
     clock, and those about its measurements."""
-    clock: list[str] = []
+    clock = _clock_warning(cfg)
+    m = cfg.measurement
     measures: list[str] = []
-    tpd, minutes = cfg.ticks_per_day, cfg.tick_minutes
-    if tpd * minutes > DAY_MINUTES:
-        clock.append(f"ticks_per_day x tick_minutes is {tpd} x {minutes} = {tpd * minutes} minutes, more than "
-                   f"24 hours ({DAY_MINUTES}): the clock wraps, and each day shows the times {_day_times(cfg)}")
-    elif cfg.start_hour * 60 + (tpd - 1) * minutes >= DAY_MINUTES:
-        clock.append(f"start_hour {cfg.start_hour} with ticks_per_day x tick_minutes {tpd} x {minutes}: the day "
-                   "runs past midnight, and its ticks after midnight keep the day's number, so each day "
-                   f"shows the times {_day_times(cfg)}")
+    # The run keys instruments by name, the group section's schedule replacing the individual one
+    # (`GameMaster.schedules`); `effective` holds each schedule the run uses, by config path.
+    effective: list[tuple[str, str | list[int]]] = []
+    for name, schedule in m.individual.items():
+        if name in m.group:
+            measures.append(f"measurement.individual.{name}: {name} is also in measurement.group, and the run "
+                            f"measures it once, on the group schedule ({m.group[name]}); this schedule "
+                            f"({schedule}) is ignored")
+        else:
+            effective.append((f"measurement.individual.{name}", schedule))
+    effective += [(f"measurement.group.{name}", schedule) for name, schedule in m.group.items()]
+    effective += [(f"measurement.attitude_probes[{p.id}].schedule", p.schedule) for p in m.attitude_probes]
     first = first_shock_day(cfg)
     if first is None or first == 1:
         why = "there is no shock" if first is None else "the first shock is on day 1"
-        m = cfg.measurement
-        paths = [f"measurement.{section}.{name}" for section in ("individual", "group")
-                 for name, schedule in getattr(m, section).items() if schedule == "pre_post"]
-        paths += [f"measurement.attitude_probes[{p.id}].schedule" for p in m.attitude_probes
-                  if p.schedule == "pre_post"]
         measures += [f"{path}: pre_post, but {why}, so there is no pre measurement: it is measured once, at "
-                f"the end of the last day (day {cfg.days})" for path in paths]
-    return clock, measures
+                     f"the end of the last day (day {cfg.days})"
+                     for path, schedule in effective if schedule == "pre_post"]
+    return ([clock] if clock else []), measures
 
 
 def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = None) -> list[str]:
     """What in `cfg` runs but likely not as meant, as readable messages; never an error.
 
     Per condition (`conditions`, default all of `cfg`'s): a clock whose day is longer than
-    24 hours (`time_str` wraps and repeats times), or whose last tick passes midnight (those
-    ticks keep the day's number); and each `pre_post` instrument or attitude probe without a
+    24 hours, or whose last tick passes midnight (`time_str` keeps the day's number after
+    midnight); and each `pre_post` instrument or attitude probe without a
     pre measurement, because the first shock (`first_shock_day`, as the run uses it) is on
-    day 1 or there is none. Clock warnings come first, then the measurements in config order.
-    A message shared by several conditions is given once; when `cfg` has factors it ends with
-    the conditions it holds for.
+    day 1 or there is none, judged on the schedule the run uses: an instrument in both
+    `individual` and `group` is measured on the group schedule only, and its individual entry
+    gets a warning of its own. Clock warnings come first, then those individual entries, then
+    the `pre_post` ones in config order (individual, group, probes). A message shared by several conditions is
+    given once; when `cfg` has factors it ends with the conditions it holds for, each name
+    quoted (names hold commas).
     """
     conds = expand_conditions(cfg) if conditions is None else conditions
     found = [_run_warnings(c.config) for c in conds]
@@ -1145,5 +1170,5 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
                 where.setdefault(message, []).append(c.name)
     if not cfg.factors:
         return list(where)
-    return [f"{message} ({'condition' if len(names) == 1 else 'conditions'} {', '.join(names)})"
+    return [f"{message} ({'condition' if len(names) == 1 else 'conditions'} {', '.join(map(repr, names))})"
             for message, names in where.items()]
