@@ -44,6 +44,19 @@ def test_load_config_reads_utf8_whatever_the_locale(tmp_path, smoke_path, monkey
     assert load_config(path).rumours[0]["claim"] == "Zoë says the Café is closing"
 
 
+@pytest.mark.parametrize("line, reason", [
+    ("date: 2024-13-45", "a value YAML cannot build: month must be in 1..12"),  # a ValueError in yaml's constructor
+    ("when: 2024-01-01 25:00:00", "a value YAML cannot build: hour must be in 0..23"),
+    ("days: !!python/name:os.system x", "could not determine a constructor for the tag"),  # ConstructorError
+])
+def test_load_config_with_a_value_yaml_cannot_build_is_a_config_error(tmp_path, smoke_path, line, reason):
+    path = tmp_path / "bad_value.yaml"
+    path.write_text(smoke_path.read_text(encoding="utf-8") + line + "\n", encoding="utf-8")
+    with pytest.raises(ConfigError) as e:
+        load_config(path)
+    assert str(e.value).startswith(f"cannot read config {path}: {reason}"), str(e.value)
+
+
 def test_load_config_that_is_not_utf8_is_a_config_error(tmp_path, smoke_path):
     path = tmp_path / "latin1.yaml"
     path.write_bytes(smoke_path.read_bytes() + CAFE.encode("latin-1"))

@@ -22,6 +22,7 @@ from llm_island.chaos import (
     TIMEOUT_CAP_WHY,
 )
 from llm_island.config import (
+    YAML_VALUE,
     Condition,
     ConfigError,
     ExperimentConfig,
@@ -629,8 +630,8 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         _fail(f"cannot read {resolved}: not UTF-8 ({e})")
     except (OSError, yaml.YAMLError) as e:
         _fail(f"cannot read {resolved}: {e}")
-    except ValueError as e:  # a value YAML cannot build, such as the date 2020-13-01
-        _fail(str(e))
+    except (ValueError, OverflowError) as e:  # raised inside yaml's constructor: a date like 2024-13-45
+        _fail(f"cannot read {resolved}: {YAML_VALUE}: {e}")
     out = rd / "audit"
     # Three stages, so each error says whose it is. The inputs (the saved config, the profile, the
     # run's logs, the client): exit 2, and audit/ is left alone.

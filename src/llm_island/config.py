@@ -722,14 +722,19 @@ def models_config(raw: Any, path: str | Path, used: str | None = None) -> tuple[
     return ExperimentConfig.model_construct(models=profiles, instrument_model=instrument), note
 
 
+YAML_VALUE = "a value YAML cannot build"
+
+
 def load_config(path: str | Path) -> ExperimentConfig:
     path = Path(path)
     try:  # UTF-8 whatever the locale, as the package writes every file
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except UnicodeDecodeError as e:
         raise ConfigError(f"cannot read config {path}: not UTF-8 ({e})") from e
-    except (OSError, yaml.YAMLError) as e:
+    except (OSError, yaml.YAMLError) as e:  # yaml.YAMLError includes ConstructorError (an unknown tag)
         raise ConfigError(f"cannot read config {path}: {e}") from e
+    except (ValueError, OverflowError) as e:  # raised inside yaml's constructor: a date like 2024-13-45
+        raise ConfigError(f"cannot read config {path}: {YAML_VALUE}: {e}") from e
     if not isinstance(raw, dict):
         raise ConfigError(f"config {path} must be a YAML mapping")
     return ExperimentConfig.model_validate(raw)
