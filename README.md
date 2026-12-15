@@ -171,6 +171,9 @@ population:
   size: 20
   persona_seed: 0                # drives personas, structure, initial graph, slice assignment; 0..2**64-1
   persona_cache: personas/demo.json   # optional; default <out>/<name>/personas.json; must name a file: an existing directory or a path ending in / is a ConfigError (run and personas also refuse a default path that is a directory)
+  # A relative persona_cache is relative to the working directory you run from, not to the config file's
+  # directory: the same config run from another directory (`cd configs`, a CI job) finds no cache there and
+  # generates the personas again, paying for them and, with a real model, getting a different population.
   mix:                           # fractions must sum to 1
     - {fraction: 0.5, model: agents, logic: esa}      # logic: minimal | rational | esa
     - {fraction: 0.5, model: local,  logic: minimal}
@@ -714,7 +717,8 @@ to its length.
   replicate seeds as independent draws, and record the model identifiers (they are in
   `config.resolved.yaml` and `llm_calls.jsonl`).
 - The persona cache must be shared (or regenerated with the same seed and model) for populations to match
-  across machines.
+  across machines. A relative `population.persona_cache` is found from the working directory, so run
+  from the same directory each time (or give an absolute path).
 
 ## Cost
 
