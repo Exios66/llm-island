@@ -209,12 +209,17 @@ def test_a_group_meets_at_its_tick_or_the_last_before_home(smoke_dict, tmp_path,
     assert saved["structure"]["groups"][0]["meeting_tick"] == meeting_tick  # null when left out
     [g] = json.loads((run_dir / "structure.json").read_text())["groups"]
     assert g["meeting_tick"] == (6 if meeting_tick is None else meeting_tick)
-    at_park = [sum(loc == "park" for loc in e["locations"].values()) for e in events_of(run_dir, "tick")]
+    ticks = events_of(run_dir, "tick")
+    at_park = [sum(loc == "park" for loc in e["locations"].values()) for e in ticks]
     assert len(at_park) == 8
     if meets_at is None:
         assert max(at_park) <= 1  # never two members together there
     else:
-        assert at_park[meets_at] >= 2  # members gather at the meeting tick (a move chosen earlier wins over it)
+        # Every member but those who chose a move at the tick before (it wins over the schedule) is there.
+        moved = {e["agent_id"] for e in events_of(run_dir, "action")
+                 if e["tick"] == meets_at - 1 and e["kind"] == "move" and e["ok"]}  # fmt: skip
+        assert at_park[meets_at] >= 2
+        assert all(ticks[meets_at]["locations"][a] == "park" for a in g["member_ids"] if a not in moved)
         assert max(at_park[:meets_at] + at_park[meets_at + 1:]) <= 1
 
 
