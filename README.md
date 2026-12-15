@@ -319,9 +319,11 @@ Notes:
     member is told`, `the leader still changes, but nobody is told`, `the resource is still taken, but
     nobody finds out` (betrayal), `nobody is told` (custom, `, though its effects still apply` when it
     has effects).
-  - Sociometric, when it is scheduled (in either section), with settings that leave it nobody or not
-    the most familiar others to rate: `measurement.sociometric_max_targets: <n>, so no agent has anyone
-    to rate: sociometric (<path>, <schedule>) records nothing` for `<n>` 0 or less; else
+  - Sociometric (any instrument whose level is dyadic, which the run asks about its sociometric
+    targets; today only `sociometric`), when it is scheduled (in either section), with settings that
+    leave it nobody or not the most familiar others to rate: `measurement.sociometric_max_targets:
+    <n>, so no agent has anyone to rate: sociometric (<path>, <schedule>) records nothing` for `<n>` 0
+    or less (with several such instruments, `<a> and <b> record nothing`); else
     `measurement.sociometric_k: 0, so sociometric (<path>, <schedule>) rates no one for being familiar:
     each agent rates only fellow members of its household, workplace and groups, at most <max>`, or for a
     negative k `... does not rate the most familiar agents: each agent rates everyone it is familiar

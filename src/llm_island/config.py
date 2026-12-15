@@ -1296,26 +1296,38 @@ def _shock_warnings(cfg: ExperimentConfig) -> list[str]:
 
 
 def _sociometric_warnings(cfg: ExperimentConfig) -> list[str]:
-    """Sociometric settings that leave it nothing, or not what was meant, to rate
-    (`measures.instruments.sociometric_targets`): each agent rates its `sociometric_k` most familiar
-    others (`familiar_to` takes `[:k]`), then its fellow members, at most `sociometric_max_targets`."""
+    """Sociometric settings that leave the dyadic instruments nothing, or not what was meant, to
+    rate. The run asks every instrument whose level is dyadic (only `sociometric` today) about
+    `measures.instruments.sociometric_targets`: each agent's `sociometric_k` most familiar others
+    (`familiar_to` takes `[:k]`), then its fellow members, at most `sociometric_max_targets`."""
+    from llm_island.measures.instruments import Instrument
+
     m = cfg.measurement
-    section = "group" if "sociometric" in m.group else "individual" if "sociometric" in m.individual else None
-    if section is None:
+    dyadic = []  # (name, schedule path, schedule) in `GameMaster.schedules` order
+    for name in {**m.individual, **m.group}:
+        try:
+            level = Instrument.load(name).level
+        except (KeyError, OSError, ValueError):  # an unknown instrument: a ConfigError at validation
+            continue
+        if level == "dyadic":
+            section = "group" if name in m.group else "individual"
+            dyadic.append(f"{name} (measurement.{section}.{name}, {getattr(m, section)[name]})")
+    if not dyadic:
         return []
+    one = len(dyadic) == 1
+    measured = " and ".join(dyadic) if len(dyadic) < 3 else f"{', '.join(dyadic[:-1])} and {dyadic[-1]}"
     k, cap = m.sociometric_k, m.sociometric_max_targets
-    measured = f"sociometric (measurement.{section}.sociometric, {getattr(m, section)['sociometric']})"
     fellows = "fellow members of its household, workplace and groups"
     if cap <= 0:
         return [(f"measurement.sociometric_max_targets: {cap}, so no agent has anyone to rate: {measured} "
-                 "records nothing")]
+                 f"{'records' if one else 'record'} nothing")]
     if k == 0:
-        return [(f"measurement.sociometric_k: 0, so {measured} rates no one for being familiar: each agent rates "
-                 f"only {fellows}, at most {cap}")]
+        return [(f"measurement.sociometric_k: 0, so {measured} {'rates' if one else 'rate'} no one for being "
+                 f"familiar: each agent rates only {fellows}, at most {cap}")]
     if k < 0:
-        return [(f"measurement.sociometric_k: {k} is negative, so {measured} does not rate the most familiar "
-                 f"agents: each agent rates everyone it is familiar with but the {-k} least familiar, then "
-                 f"{fellows}, at most {cap} in all")]
+        return [(f"measurement.sociometric_k: {k} is negative, so {measured} {'does' if one else 'do'} not rate "
+                 f"the most familiar agents: each agent rates everyone it is familiar with but the {-k} least "
+                 f"familiar, then {fellows}, at most {cap} in all")]
     return []
 
 
@@ -1391,7 +1403,9 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
     for kind in range(4):  # the clock's first, in every condition, then structure, shocks, measurements
         for c, messages in zip(conds, found):
             for message in messages[kind]:
-                where.setdefault(message, []).append(c.name)
+                names = where.setdefault(message, [])
+                if c.name not in names:  # one condition may give a message twice (groups share names)
+                    names.append(c.name)
     if not cfg.factors:
         return list(where)
     return [f"{message} ({'condition' if len(names) == 1 else 'conditions'} {', '.join(map(repr, names))})"

@@ -990,6 +990,19 @@ def test_config_warnings_names_an_individual_instrument_the_group_one_replaces(s
         "measurement.group.swls: pre_post, but the first shock is on day 1, " + NO_PRE.format(days=2)]
 
 
+def test_config_warnings_name_each_condition_once(smoke_dict):
+    # Two groups may share a name, and then share a message; each condition is named once.
+    smoke_dict["structure"]["groups"].append(dict(smoke_dict["structure"]["groups"][0]))
+    _garden(smoke_dict, meeting_tick=0)
+    smoke_dict["structure"]["groups"][1]["meeting_tick"] = 7
+    smoke_dict["structure"]["groups"].append(dict(smoke_dict["structure"]["groups"][0]))
+    smoke_dict["factors"] = {"days": [2, 3]}
+    assert config_warnings(build(smoke_dict)) == [
+        AT_HOME.format(t=0, which="first", time="07:00", need=UP_TO_6) + " (conditions 'days=2', 'days=3')",
+        AT_HOME.format(t=7, which="last", time="21:00", need=UP_TO_6) + " (conditions 'days=2', 'days=3')",
+    ]
+
+
 def test_config_warnings_quote_condition_names_that_hold_commas(smoke_dict):
     smoke_dict["shocks"] = []
     smoke_dict["factors"] = {"days": [2], "logic": ["minimal", "esa"]}
@@ -1211,6 +1224,31 @@ SOCIO = "measurement.group.sociometric, daily"
 def test_config_warnings_sociometric_settings(smoke_dict, k, cap, warning):
     smoke_dict["measurement"].update(sociometric_k=k, sociometric_max_targets=cap)
     assert config_warnings(build(smoke_dict)) == ([warning] if warning else [])
+
+
+def test_config_warnings_sociometric_settings_follow_the_instruments_level(smoke_dict, monkeypatch):
+    # The run picks targets for every dyadic instrument (`inst.level == "dyadic"`), not by name.
+    import dataclasses
+
+    from llm_island.measures.instruments import Instrument
+
+    real = Instrument.load.__func__
+    level = {"sociometric": "group", "cohesion": "dyadic"}
+
+    def load(cls, name):
+        inst = real(cls, name)
+        return dataclasses.replace(inst, level=level.get(name, inst.level))
+
+    monkeypatch.setattr(Instrument, "load", classmethod(load))
+    smoke_dict["measurement"]["sociometric_max_targets"] = 0
+    assert config_warnings(build(smoke_dict)) == [
+        ("measurement.sociometric_max_targets: 0, so no agent has anyone to rate: cohesion "
+         "(measurement.group.cohesion, daily) records nothing")]
+    level["sociometric"] = "dyadic"  # both: one warning names both
+    assert config_warnings(build(smoke_dict)) == [
+        ("measurement.sociometric_max_targets: 0, so no agent has anyone to rate: cohesion "
+         "(measurement.group.cohesion, daily) and sociometric (measurement.group.sociometric, daily) record "
+         "nothing")]
 
 
 def test_config_warnings_sociometric_settings_only_when_it_is_measured(smoke_dict):
