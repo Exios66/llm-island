@@ -1,4 +1,5 @@
 import json
+import pickle
 import threading
 
 import pytest
@@ -149,11 +150,14 @@ def test_wrong_types_turns_a_string_into_a_non_string():
 def test_chaos_llm_keeps_no_prompt_text_between_calls():
     chaos = ChaosLLM("m", 1, ChaosSettings(rate=0.0))
     before = repr(vars(chaos))
-    # The prompts' text must be one a repr cannot hold by chance: "aaaa" was in an object's hex
-    # address (0x7efcaaaa3020) in that repr, so this probe has letters outside 0-9a-f and "_".
+    # The prompts' text must be one no state can hold by chance: "aaaa" was once in an object's hex
+    # address (0x7efcaaaa3020), so this probe has letters outside 0-9a-f and "_".
     for p in [f"zq_probe_{c}" * 100 for c in "wxy"]:
         chaos.complete(p, purpose="intent")
-    assert repr(vars(chaos)) == before and "zq_probe" not in before
+    assert repr(vars(chaos)) == before
+    # After the calls, nothing reachable from the client holds prompt text, however deep (a repr
+    # shows an attribute's object only as <... at 0x...>; pickling walks into it).
+    assert b"zq_probe" not in pickle.dumps(chaos)
 
 
 def test_identical_concurrent_prompts_are_order_independent():
