@@ -314,12 +314,14 @@ def _score_set(client: LLMClient, dims: list[dict], excerpt: str,
 
 
 def audit_run(run_dir: str | Path, client: LLMClient, *, sample_agents: int = 10,
-              seed: int = 0, max_tokens: int = AUDIT_MAX_TOKENS) -> dict:
-    """Score the run's logs; `max_tokens` is the output limit of each scoring call."""
+              seed: int = 0, max_tokens: int = AUDIT_MAX_TOKENS, run: RunData | None = None) -> dict:
+    """Score the run's logs; `max_tokens` is the output limit of each scoring call. `run` is the
+    run's logs already read (`load_run(run_dir)`), if the caller read them first."""
     run_dir = Path(run_dir)
     if sample_agents < 1:
         raise ValueError("sample_agents must be >= 1")
-    run = load_run(run_dir)
+    if run is None:
+        run = load_run(run_dir)
     agents = list(run.agents)
     if len(agents) > sample_agents:
         rng = np.random.default_rng(seed)

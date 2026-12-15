@@ -382,6 +382,7 @@ def analyze(path: str, force: bool) -> None:
               help="Audit a run that failed, was killed or is still going (refused otherwise).")
 def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete: bool) -> None:
     """Score a finished run with the LLM auditor."""
+    from llm_island.analysis.load import load_run
     from llm_island.audit.auditor import audit_run
     from llm_island.llm.base import CallLog
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
@@ -412,6 +413,8 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     except ValueError as e:  # not UTF-8
         _fail(str(e))
     out = rd / "audit"
+    # Three stages, so each error says whose it is. The inputs (the saved config, the profile, the
+    # run's logs, the client): exit 2, and audit/ is left alone.
     try:
         cfg, note = models_config(raw, resolved)  # may predate today's checks
         if note:
@@ -419,24 +422,34 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         profile = model or cfg.instrument_model
         if profile not in cfg.models:
             raise ConfigError(f"--model: unknown model profile {profile!r}; known: {sorted(cfg.models)}")
+        logs = load_run(rd)
         calls = out / "llm_calls.jsonl"
-        # A setup error leaves audit/ alone.
         client = build_client_checked(cfg, profile, 0, CallLog(calls, None))
-        out.mkdir(exist_ok=True)
-        # The earlier audit's report goes with its calls, so a failed audit never leaves an old
-        # report beside a new calls log.
-        for name in ("llm_calls.jsonl", "report.md", "report.json"):
-            (out / name).unlink(missing_ok=True)
-        tokens = cfg.models[profile].structured_max_tokens
-        report = audit_run(rd, client, sample_agents=sample_agents,
-                           **({} if tokens is None else {"max_tokens": tokens}))
-    except ConfigError as e:
-        _fail(str(e))
-    except ValueError as e:
+    except (ConfigError, ValueError) as e:  # a config or a log line that cannot be used
         _fail(str(e))
     except CLIENT_SETUP_ERRORS as e:
         _fail(f"{e}")
-    except Exception as e:  # noqa: BLE001 - a provider error that outlasted the retries, say; not Ctrl-C
+    except OSError as e:  # a log that cannot be read
+        _fail(f"{type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001 - a log record of an odd shape: as analyze reports it
+        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        sys.exit(EXIT_RUN_FAILED)
+    # audit/ itself (a file of that name, a read-only directory): exit 2, as for the other inputs.
+    # The earlier audit's report goes with its calls, so a failed audit never leaves an old
+    # report beside a new calls log; the calls log starts empty.
+    try:
+        out.mkdir(exist_ok=True)
+        for name in ("report.md", "report.json"):
+            (out / name).unlink(missing_ok=True)
+        calls.write_text("", encoding="utf-8")
+    except OSError as e:
+        _fail(f"{type(e).__name__}: {e}")
+    # Scoring: any error (a provider error that outlasted the retries, an odd reply) is exit 1.
+    tokens = cfg.models[profile].structured_max_tokens
+    try:
+        report = audit_run(rd, client, sample_agents=sample_agents, run=logs,
+                           **({} if tokens is None else {"max_tokens": tokens}))
+    except Exception as e:  # noqa: BLE001 - not Ctrl-C, which click reports
         click.echo(f"error: {type(e).__name__}: {e}", err=True)
         sys.exit(EXIT_RUN_FAILED)
 

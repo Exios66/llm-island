@@ -1554,7 +1554,9 @@ def test_audit_does_not_catch_an_interrupt(tmp_path, monkeypatch):
 
     monkeypatch.setattr(auditor, "audit_run", interrupted)
     r = CliRunner().invoke(main, ["audit", str(_mock_run(tmp_path)), "--sample-agents", "2"])
-    assert "error:" not in r.output and r.exit_code != 0
+    # click's own handling of Ctrl-C: "Aborted!" and exit 1, not the error path
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit)
+    assert r.stdout == "" and r.stderr == "\nAborted!\n"
 
 
 @pytest.mark.parametrize("damage", ["yaml", "directory"])
@@ -1703,3 +1705,43 @@ def test_personas_file_system_error_is_an_error_line_exit_2(tmp_path):
     assert r.exit_code == 2, r.output
     assert r.stderr.startswith("error: NotADirectoryError: ") and r.stderr.count("\n") == 1
     assert isinstance(r.exception, SystemExit)
+
+
+# --- review round 1 -----------------------------------------------------------------------------
+
+
+def test_audit_file_system_error_on_its_directory_is_exit_2(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    (run_dir / "audit").write_text("not a directory")
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith("error: FileExistsError: ") and r.stderr.count("\n") == 1
+    assert isinstance(r.exception, SystemExit)
+    assert (run_dir / "audit").read_text() == "not a directory"
+
+
+def test_audit_value_error_while_scoring_is_exit_1(tmp_path, monkeypatch):
+    from llm_island.audit import auditor
+
+    def bad(*args, **kwargs):
+        raise ValueError("odd reply")
+
+    monkeypatch.setattr(auditor, "_score_set", bad)
+    r = CliRunner().invoke(main, ["audit", str(_mock_run(tmp_path)), "--sample-agents", "2"])
+    assert r.exit_code == 1, r.output
+    assert r.stderr == "error: ValueError: odd reply\n"
+
+
+def test_audit_unreadable_run_log_is_exit_2_before_touching_audit(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    old = run_dir / "audit" / "llm_calls.jsonl"
+    old.parent.mkdir()
+    old.write_text('{"old": true}\n')
+    events = run_dir / "events.jsonl"
+    lines = events.read_text().splitlines()
+    lines[1] = "{not json"
+    events.write_text("\n".join(lines) + "\n")
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith(f"error: {events} line 2: not valid JSON")
+    assert old.read_text() == '{"old": true}\n'  # refused before any client call or clearing
