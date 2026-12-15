@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import itertools
 import json
 import re
 import zlib
@@ -391,7 +392,23 @@ def _shocks(rng: np.random.Generator, n: int, days: int, tpd: int, n_groups: int
         out.append(_shock(rng, kind, n, n_groups, resources, day, tick))
     if len(out) >= 2 and _chance(rng, 0.3):  # shocks that share a target
         out[1]["targets"] = copy.deepcopy(out[0]["targets"])
+    _unique_rumour_ids(out)
     return out
+
+
+def _unique_rumour_ids(shocks: list[dict]) -> None:
+    """A run keys rumours by id, and validation refuses a repeated one: a rumour shock whose drawn
+    id repeats an earlier one gets the lowest rum<k> no rumour shock has. No random draw is used,
+    so every other scenario, and every other field, is as before."""
+    ids = [sh["params"]["id"] for sh in shocks if sh["type"] == "rumour"]
+    seen: set[str] = set()
+    for sh in shocks:
+        if sh["type"] != "rumour":
+            continue
+        if sh["params"]["id"] in seen:
+            sh["params"]["id"] = next(f"rum{k}" for k in itertools.count() if f"rum{k}" not in ids)
+            ids.append(sh["params"]["id"])
+        seen.add(sh["params"]["id"])
 
 
 def _valid_exclusions(cfg: dict) -> None:

@@ -427,3 +427,55 @@ def test_meeting_stream_is_not_a_stats_stream():
         for seed in range(3):
             side = _meeting_rng(seed, tier).random(4)
             assert not np.array_equal(side, stats._rng("meetings", seed).random(4)), (tier, seed)
+
+
+# --- rumour ids ------------------------------------------------------------------------------
+
+FROZEN_RUMOURS = Path(__file__).parent / "fixtures" / "chaos_scenarios_pre_unique_rumours.json"
+
+
+def _rumour_ids(config: dict) -> list:
+    return [sh["params"].get("id") for sh in config["shocks"]
+            if isinstance(sh, dict) and sh.get("type") == "rumour" and isinstance(sh.get("params"), dict)]
+
+
+def test_rumour_ids_never_repeat():
+    """A run keys rumours by id, and validation refuses a repeated one, so the generator never
+    gives two rumour shocks of a scenario one id (an id-less one, from a mutation, gets its own)."""
+    for tier, n in (("fast", 1000), ("deep", 500)):
+        for s in range(n):
+            ids = [i for i in _rumour_ids(_made(s, tier).config) if i is not None]
+            assert len(set(map(repr, ids))) == len(ids), (tier, s, ids)
+
+
+def _rumour_fingerprint(sc: Scenario) -> tuple[str, list]:
+    """sha256 of a scenario's JSON without its rumour shocks' params.id, and those ids, as
+    `tests/fixtures/chaos_scenarios_pre_unique_rumours.json` records them."""
+    data = json.loads(sc.to_json())
+    ids = [sh["params"].pop("id", None) for sh in data["config"]["shocks"] if sh["type"] == "rumour"]
+    blob = json.dumps(data, sort_keys=True, indent=1, ensure_ascii=True)
+    return hashlib.sha256(blob.encode()).hexdigest(), ids
+
+
+def test_unique_rumour_ids_change_nothing_else_against_the_frozen_old_draw():
+    """Making rumour ids unique draws nothing, so every scenario is as the generator of 3310632
+    made it (the fixture: fast and deep seeds 0..4, some with several rumour ids that did not
+    repeat, and the 10 of fast 0..1499 and deep 0..1499 whose ids did: 8 that run, and deep 612
+    and 1391, which a mutation breaks), except that a repeated id becomes the lowest rum<k> no
+    rumour shock of the scenario has."""
+    frozen = json.loads(FROZEN_RUMOURS.read_text(encoding="utf-8"))
+    assert len(frozen) == 26
+    renamed = 0
+    for key, want in frozen.items():
+        tier, seed = key.split(":")
+        sha, ids = _rumour_fingerprint(_generated(int(seed), tier))
+        assert sha == want["sha256"], key
+        old = want["rumour_ids"]
+        expected = []
+        for i in old:
+            if i in expected:
+                i = next(f"rum{k}" for k in range(len(old) + 3) if f"rum{k}" not in old + expected)
+                renamed += 1
+            expected.append(i)
+        assert ids == expected, (key, old, ids)
+    assert renamed == 10
