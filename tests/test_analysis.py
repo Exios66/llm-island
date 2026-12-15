@@ -101,7 +101,7 @@ def test_within_between_ratio():
 
 
 def test_network_metrics_empty_and_edgeless():
-    assert network_metrics(nx.DiGraph(), {})["density"] == 0.0
+    assert network_metrics(nx.DiGraph(), {})["density"] is None
     m = network_metrics(_graph([], nodes="abc"), {})
     assert m["isolates"] == 3 and m["modularity"] == 0.0 and m["within_between_affinity_ratio"] is None
 
@@ -275,7 +275,7 @@ def test_blame_concentration():
     out = blame_concentration(t, ["a", "b", "c", "d"])
     assert out["per_agent"] == {"a": 0, "b": 0, "c": 3, "d": 0}
     assert out["gini"] == pytest.approx(0.75)
-    assert blame_concentration(_tone([]).iloc[0:0])["gini"] == 0.0
+    assert blame_concentration(_tone([]).iloc[0:0])["gini"] is None
 
 
 def _conv(day, parts, first):
@@ -558,7 +558,7 @@ def test_metrics_are_identical_across_hash_seeds_and_blas_threads(tmp_path):
 def test_summarize_run_on_bare_run(tmp_path):
     (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 2}) + "\n")
     s = summarize_run(tmp_path)
-    assert s["headline"]["parse_failures"] == 0 and s["headline"]["blame_gini"] == 0.0
+    assert s["headline"]["parse_failures"] == 0 and s["headline"]["blame_gini"] is None
     assert list(summarize_experiment(tmp_path)["seed"]) == [2]
 
 
@@ -694,7 +694,7 @@ def test_summary_from_another_analyzer_is_recomputed(tmp_path, version):
         stale["analyzer_version"] = version
     sj.write_text(json.dumps(stale))
     df = summarize_experiment(tmp_path / "exp")
-    assert df["blame_gini"].tolist() == [0.0]
+    assert df["blame_gini"].isna().all()  # recomputed: no tone, no blame
     assert json.loads(sj.read_text())["analyzer_version"] == ANALYZER_VERSION
 
 
@@ -706,7 +706,7 @@ def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
         text = json.dumps({k: v for k, v in cached.items() if k != "headline"})
     sj.write_text(text)  # e.g. an interrupted earlier write
     df = summarize_experiment(tmp_path / "exp")
-    assert df["seed"].tolist() == [1] and df["blame_gini"].tolist() == [0.0]
+    assert df["seed"].tolist() == [1] and df["blame_gini"].isna().all()  # recomputed: no tone, no blame
     assert isinstance(json.loads(sj.read_text()), dict)
 
 
@@ -717,8 +717,8 @@ def test_cached_summary_with_non_finite_number_is_recomputed(tmp_path, raw):
     cached["headline"]["blame_gini"] = "@"
     sj.write_text(json.dumps(cached).replace('"@"', raw))
     df = summarize_experiment(tmp_path / "exp")
-    assert df["blame_gini"].tolist() == [0.0]
-    assert json.loads(sj.read_text())["headline"]["blame_gini"] == 0.0
+    assert df["blame_gini"].isna().all()  # recomputed: no tone, no blame
+    assert json.loads(sj.read_text())["headline"]["blame_gini"] is None
 
 
 def test_summary_json_is_written_atomically(tmp_path, monkeypatch):
@@ -1622,7 +1622,27 @@ def test_a_conversation_left_wholly_unrated_has_no_rates(tmp_path):
     h = summarize_run(run_dir)["headline"]
     assert h["unrated_utterances"] == 2
     assert h["hostile_rate"] is None and h["negative_rate"] is None and h["supportive_rate"] is None
+    assert h["blame_gini"] is None
     assert pd.read_csv(run_dir / "metrics" / "conflict_support.csv").empty
+
+
+def test_blame_gini_is_null_without_tone_or_without_blame(tmp_path):
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    assert summarize_run(bare)["headline"]["blame_gini"] is None
+    calm = _write_tone_run(tmp_path / "calm", [("a0", "warm", 1), ("a1", "neutral", 0)])
+    assert summarize_run(calm)["headline"]["blame_gini"] is None
+    assert blame_concentration(_tone([]).iloc[0:0], ["a", "b"]) == {"per_agent": {"a": 0, "b": 0}, "gini": None}
+
+
+def test_network_ratios_of_nothing_are_null():
+    one = network_metrics(_graph([], nodes="a"), {})
+    assert one["density"] is None and one["reciprocity"] is None  # no pair, no tie: 0 of 0
+    assert one["n_nodes"] == 1 and one["isolates"] == 1 and one["mean_weighted_degree"] == 0.0
+    edgeless = network_metrics(_graph([("a", "b", -0.5)], nodes="abc"), {})
+    assert edgeless["density"] == 0.0 and edgeless["reciprocity"] is None  # no positive tie to return
+    assert network_metrics(_graph([("a", "b", 0.5)], nodes="ab"), {})["reciprocity"] == 0.0
 
 
 def test_analyzer_version_is_seven():

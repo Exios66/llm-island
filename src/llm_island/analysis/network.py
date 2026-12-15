@@ -109,16 +109,19 @@ def within_between_affinity_ratio(g: nx.DiGraph, structure_groups: dict[str, lis
 
 
 def network_metrics(g: nx.DiGraph, structure_groups: dict[str, list[str]] | None = None) -> dict:
+    """Metrics of the positive-affinity ties. `density` is None below two nodes (no pair that could
+    be tied) and `reciprocity` None without a positive tie (none to return): 0 of 0, where 0 would
+    read as no ties among pairs or none returned."""
     structure_groups = structure_groups or {}
     n = g.number_of_nodes()
-    out = {"n_nodes": n, "density": 0.0, "mean_weighted_degree": 0.0, "clustering": 0.0,
+    out = {"n_nodes": n, "density": None, "mean_weighted_degree": 0.0, "clustering": 0.0,
            "modularity": 0.0, "n_communities": 0, "within_between_affinity_ratio": None,
-           "isolates": 0, "reciprocity": 0.0}
+           "isolates": 0, "reciprocity": None}
     if n == 0:
         return out
     p = _positive_digraph(g)
     u = _positive_undirected(p)
-    out["density"] = float(nx.density(p)) if n > 1 else 0.0
+    out["density"] = float(nx.density(p)) if n > 1 else None
     out["mean_weighted_degree"] = math.fsum(_weighted_degrees(u, "weight").values()) / n
     out["clustering"] = weighted_average_clustering(u)
     out["isolates"] = int(sum(1 for v in u.nodes if u.degree(v) == 0))
