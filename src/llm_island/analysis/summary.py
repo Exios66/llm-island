@@ -23,6 +23,7 @@ from llm_island.config import (
     saved_config_identity,
     saved_config_seeds,
 )
+from llm_island.llm.base import CUT_OFF_KINDS, valid_cut_off
 from llm_island.sim.logging import run_end
 
 from . import dynamics as dyn
@@ -30,7 +31,7 @@ from .load import RunData, cut_short_lines, cut_short_warning, load_run
 from .network import network_metrics
 
 # Bump when summary.json's content changes, so cached summaries are recomputed.
-ANALYZER_VERSION = 7
+ANALYZER_VERSION = 8
 # summary.csv: the leading columns, then the headline keys, then these (computed afresh each time,
 # never cached: a run resumed or cut short since its last summary is reported as it is now).
 LEAD_COLUMNS = ("experiment", "run", "condition", "seed")
@@ -262,6 +263,7 @@ def summarize_run(run_dir: str | Path) -> dict:
     headline["parse_failures"] = (int((run.events["type"] == "parse_failure").sum())
                                   if not run.events.empty else 0)
     headline["unrated_utterances"] = run.unrated_utterances
+    headline["cut_off_replies"] = _cut_off_replies(run_end(run_dir))
     shocks = _shock_outcomes(run)
     headline["shocks_failed"] = sum(not x["ok"] for x in shocks)
 
@@ -279,6 +281,15 @@ def summarize_run(run_dir: str | Path) -> dict:
     _write_text_atomic(out_dir / "summary.json",
                        json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return summary
+
+
+def _cut_off_replies(end: dict | None) -> int:
+    """The simulation replies that stopped at max_tokens or were refused, as the run's run_end
+    counts them (`cut_off`, `CallLog.cut_off`); 0 without one, or with one that is malformed."""
+    value = None if end is None else end.get("cut_off")
+    if not valid_cut_off(value):
+        return 0
+    return sum(n for kind in CUT_OFF_KINDS for by in value.get(kind, {}).values() for n in by.values())
 
 
 def config_sha(run_dir: str | Path) -> str:

@@ -1783,3 +1783,41 @@ def test_frames_derived_from_the_summary_share_the_planned_seeds_without_copying
     assert dict(pickle.loads(pickle.dumps(df)).attrs[PLANNED_SEEDS]) == dict(held)  # a frame still pickles
     assert experiment_warnings(df) == [
         "warning: condition default: no run for seed(s) [3] named in its runs' saved configs (seeds [1, 2, 3])"]
+
+
+# -- replies cut off at max_tokens or refused (run_end cut_off) -----------------------------------------
+
+
+def _ending(run_dir: Path, end: dict) -> Path:
+    with (run_dir / "events.jsonl").open("a") as f:
+        f.write(json.dumps(end) + "\n")
+    return run_dir
+
+
+def test_cut_off_replies_counts_both_kinds_of_the_run_ends_cut_off(tmp_path):
+    run_dir = _write_tone_run(tmp_path / "r", [("a0", "warm", 1), ("a1", "hostile", -2)])
+    _ending(run_dir, {"type": "run_end", "reason": "completed", "ticks_completed": 1,
+                      "cut_off": {"calls": 20, "max_tokens": {"intent": {"a": 3, "b": 1}, "tone": {"i": 2}},
+                                  "refusal": {"utterance": {"a": 1}}}})
+    h = summarize_run(run_dir)["headline"]
+    assert h["cut_off_replies"] == 7
+    keys = list(h)
+    assert keys[keys.index("unrated_utterances") + 1] == "cut_off_replies"  # with the other diagnostic counts
+
+
+@pytest.mark.parametrize("end", [None, {"type": "run_end", "reason": "completed", "ticks_completed": 1},
+                                 {"type": "run_end", "reason": "completed", "ticks_completed": 1, "cut_off": "x"}],
+                         ids=["no_run_end", "none_cut_off", "malformed"])
+def test_cut_off_replies_is_zero_without_a_well_formed_cut_off(tmp_path, end):
+    run_dir = _write_tone_run(tmp_path / "r", [("a0", "warm", 1)])
+    if end is not None:
+        _ending(run_dir, end)
+    assert summarize_run(run_dir)["headline"]["cut_off_replies"] == 0
+
+
+def test_cut_off_replies_is_a_whole_number_column_of_summary_csv(smoke_run, tmp_path):
+    exp = tmp_path / "exp"
+    shutil.copytree(smoke_run[1], exp / "default" / "seed_1")
+    df = summarize_experiment(exp, force=True)
+    assert str(df["cut_off_replies"].dtype) == "Int64" and df["cut_off_replies"].tolist() == [0]
+    assert ANALYZER_VERSION == 8  # summary.json gained the key: cached summaries are recomputed
