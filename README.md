@@ -302,8 +302,8 @@ Notes:
       schedule sends agents home, so it never sends members to work (work is at ticks 1..4 of a
       workday)`, for `ticks_per_day` 1 or 2.
 
-  A message several entries share (two groups with one name) is given once, and each condition is
-  named once.
+    A message several entries share (two groups with one name) is given once, and each condition is
+    named once.
   - A shock whose targets select nobody in every run: `shocks[<i>].targets: <why>, so the <type> shock
     on day <day> targets nobody: <what>`. `<why>` is `agents is []`, `exclude lists every agent` (`...
     every agent in agents`), or `fraction <f> of <n> agents rounds to 0` (`round(f x n)`, halves to

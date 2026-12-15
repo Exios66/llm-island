@@ -1356,6 +1356,7 @@ def test_config_warnings_a_shock_fraction_per_condition_population(smoke_dict):
 @pytest.mark.parametrize("targets", [
     {"exclude": [["a01"]]}, {"exclude": [{"a": 1}]}, {"agents": [["a01"]], "fraction": 0},
     {"agents": [1, 2]}, {"agents": None}, {"exclude": "a01"}, {"fraction": "half"}, {"fraction": [0]},
+    {"agents": None, "fraction": 0.01},  # null is not "omitted": validation rejects it
 ])
 def test_config_warnings_never_raise_on_targets_that_fail_validation(smoke_dict, targets):
     # The run's checks (`validate_run_config`) reject these with a ConfigError; the warnings,

@@ -1256,8 +1256,9 @@ def _nobody_why(targets: dict, shock_type: str, ids: list[str]) -> str | None:
     if not isinstance(targets, dict):
         return None
     listed, exclude, fraction = targets.get("agents"), targets.get("exclude") or [], targets.get("fraction")
-    if not all(isinstance(ids, list) and all(isinstance(a, str) for a in ids)
-               for ids in (exclude, [] if listed is None else listed)):
+    # `agents` present at all, null included, must be a list of ids, as `_check_targets` requires.
+    given = [exclude, *([listed] if "agents" in targets else [])]
+    if not all(isinstance(seq, list) and all(isinstance(a, str) for a in seq) for seq in given):
         return None  # a ConfigError at validation (`sim.shocks._check_targets`)
     if listed is not None and not listed:
         return "agents is []"
