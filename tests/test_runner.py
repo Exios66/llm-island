@@ -2073,5 +2073,23 @@ def test_an_interrupted_run_end_still_counts_its_cut_off_replies(smoke_dict, tmp
     monkeypatch.setattr(GameMaster, "_end_of_day", interrupted)
     with pytest.raises(KeyboardInterrupt):
         run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
-    end = run_end(tmp_path / "smoke" / "default" / "seed_1")
-    assert end["reason"] == "interrupted" and sum(end["cut_off"]["max_tokens"]["intent"].values()) > 0
+    run_dir = tmp_path / "smoke" / "default" / "seed_1"
+    end = run_end(run_dir)
+    calls = read_jsonl(run_dir / "llm_calls.jsonl")
+    stopped = sum(c.get("stop_reason") == "max_tokens" for c in calls)
+    assert end["reason"] == "interrupted" and stopped > 0
+    assert end["cut_off"] == {"calls": len(calls), "max_tokens": {"intent": {smoke_dict["population"]["mix"][0]["model"]:
+                                                                             stopped}}}
+
+
+def test_a_budget_exhausted_run_end_counts_its_cut_off_calls(smoke_dict, tmp_path, monkeypatch):
+    smoke_dict["days"], smoke_dict["shocks"] = 1, []
+    smoke_dict["budget"] = {"max_llm_calls": 30}
+    _stopping_mock(monkeypatch, lambda purpose, agent_id: "max_tokens" if purpose == "intent" else None)
+    run_dir = run_single(cfg_of(smoke_dict), "default", 1, tmp_path)
+    end = run_end(run_dir)
+    calls = read_jsonl(run_dir / "llm_calls.jsonl")
+    assert end["reason"] == "budget_exhausted" and len(calls) == 30
+    profiles = {c["client"] for c in calls if c["purpose"] == "intent"}
+    assert end["cut_off"] == {"calls": 30, "max_tokens": {"intent": {
+        p: sum(c["client"] == p and c["purpose"] == "intent" for c in calls) for p in profiles}}}
