@@ -149,9 +149,11 @@ def test_wrong_types_turns_a_string_into_a_non_string():
 def test_chaos_llm_keeps_no_prompt_text_between_calls():
     chaos = ChaosLLM("m", 1, ChaosSettings(rate=0.0))
     before = repr(vars(chaos))
-    for p in [c * 1000 for c in "abc"]:
+    # The prompts' text must be one a repr cannot hold by chance: "aaaa" was in an object's hex
+    # address (0x7efcaaaa3020) in that repr, so this probe has letters outside 0-9a-f and "_".
+    for p in [f"zq_probe_{c}" * 100 for c in "wxy"]:
         chaos.complete(p, purpose="intent")
-    assert repr(vars(chaos)) == before and "aaaa" not in before
+    assert repr(vars(chaos)) == before and "zq_probe" not in before
 
 
 def test_identical_concurrent_prompts_are_order_independent():
