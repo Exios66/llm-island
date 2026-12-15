@@ -438,7 +438,9 @@ Notes:
   the longest reply is kept. `--dry-run` counts first attempts only.
 - The persona cache is keyed on `size`, `persona_seed`, a SHA-256 of `population.personas` and the
   instrument profile that writes personas (name, backend, `base_url`, model, temperature, `max_tokens`
-  and, for the `chaos` backend, the chaos settings in effect); a mismatch regenerates it. Upgrading
+  and, for the `chaos` backend, the chaos settings in effect; for the `anthropic` backend, which sends
+  no temperature, not the temperature); a mismatch regenerates it. A cache an `anthropic` profile
+  wrote before its temperature left the key (and stopped being sent) is regenerated once. Upgrading
   from a version whose key held only the profile name and model: every existing cache stops matching
   and is regenerated once on its next run, so with a paid model the persona calls are paid again
   once (`--dry-run` shows how many). Concurrent

@@ -218,14 +218,17 @@ def persona_generator(cfg: ExperimentConfig) -> str:
     backend, base_url, model, temperature, max_tokens (the output limit of persona calls, which
     can truncate them) and, for a chaos backend, the chaos settings in effect (the defaults when
     the block is absent; other backends ignore the block). Not api_key_env, nor
-    structured_max_tokens, which persona generation does not use.
+    structured_max_tokens, which persona generation does not use; nor, for the anthropic backend,
+    temperature, which it does not send (`AnthropicClient.complete`). Every other backend's key
+    is as it was before that.
     """
     p = cfg.models[cfg.instrument_model]
     chaos = (p.chaos or ChaosSettings()).model_dump(mode="json") if p.backend == "chaos" else None
-    return json.dumps({"profile": cfg.instrument_model, "backend": p.backend, "base_url": p.base_url,
-                       "model": p.model, "temperature": p.temperature, "max_tokens": p.max_tokens,
-                       "chaos": chaos},
-                      sort_keys=True, separators=(",", ":"))  # fmt: skip
+    key = {"profile": cfg.instrument_model, "backend": p.backend, "base_url": p.base_url, "model": p.model,
+           "temperature": p.temperature, "max_tokens": p.max_tokens, "chaos": chaos}
+    if p.backend == "anthropic":
+        del key["temperature"]
+    return json.dumps(key, sort_keys=True, separators=(",", ":"))
 
 
 def build_world(
