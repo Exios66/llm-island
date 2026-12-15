@@ -121,7 +121,7 @@ def _check_persona_cache(cfg: ExperimentConfig) -> None:
     if given.endswith(tuple(sep for sep in ("/", os.sep, os.altsep) if sep)):
         raise ConfigError(f"population.persona_cache: {given!r} ends in a path separator; it must name a file, "
                           "e.g. personas/<name>.json")
-    if Path(given).is_dir():
+    if os.path.isdir(given):  # False, not an error, for a path that cannot be stat'ed
         raise ConfigError(f"population.persona_cache: {given!r} is a directory; it must name a file, "
                           "e.g. personas/<name>.json")
 
@@ -132,7 +132,7 @@ def check_persona_cache_path(cfg: ExperimentConfig, out_dir: str | Path) -> None
     An explicit one is also checked by `validate_run_config`, which knows no `out_dir`."""
     _check_persona_cache(cfg)
     cache = persona_cache_path(cfg, out_dir)
-    if cache.is_dir():
+    if os.path.isdir(cache):  # a path that cannot be stat'ed is left to the run, as before this check
         which = "" if cfg.population.persona_cache else " (the default, as persona_cache is not set)"
         raise ConfigError(f"population.persona_cache: the persona cache {cache}{which} is a directory; remove it, "
                           "or set population.persona_cache to a file")

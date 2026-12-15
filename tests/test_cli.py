@@ -1817,3 +1817,19 @@ def test_a_default_persona_cache_that_is_a_directory_is_refused(tmp_path, comman
                              "as persona_cache is not set) is a directory; remove it, or set "
                              "population.persona_cache to a file\n")
     assert sorted(p.name for p in (out / "t").iterdir()) == ["personas.json"]  # no run started
+
+
+def test_dry_run_with_a_persona_cache_that_cannot_be_statted_still_estimates(tmp_path, monkeypatch):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    cache = str(out / "t" / "personas.json")
+    real = os.stat
+
+    def stat(p, *args, **kwargs):
+        if os.fspath(p) == cache:
+            raise PermissionError(13, "Permission denied", cache)
+        return real(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    r = _run(path, "--out", out, "--dry-run")
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["experiment"]["runs"] == 2

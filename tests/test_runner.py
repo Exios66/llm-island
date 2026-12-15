@@ -1873,3 +1873,30 @@ def test_ctrl_c_during_a_concurrent_runs_retry_waits_stops_promptly(smoke_dict, 
     end = run_end(tmp_path / "smoke" / "default" / "seed_1")
     assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGINT)"
     assert [t for t in threading.enumerate() if t.name.startswith("llm")] == []  # the pool is gone
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_a_persona_cache_that_cannot_be_statted_is_not_refused(smoke_dict, tmp_path, monkeypatch, explicit):
+    """A cache path whose directory cannot be searched (stat raises PermissionError; root cannot
+    reproduce that, so os.stat is patched) is not a directory as far as the check knows: the
+    check passes and the run reports whatever then happens, as before the check existed."""
+    from llm_island.sim.runner import (
+        check_persona_cache_path,
+        persona_cache_path,
+        plan_runs,
+    )
+
+    if explicit:
+        smoke_dict["population"]["persona_cache"] = str(tmp_path / "locked" / "p.json")
+    cfg = cfg_of(smoke_dict)
+    cache = str(persona_cache_path(cfg, tmp_path))
+    real = os.stat
+
+    def stat(path, *args, **kwargs):
+        if os.fspath(path) == cache:
+            raise PermissionError(13, "Permission denied", cache)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    check_persona_cache_path(cfg, tmp_path)
+    plan_runs(cfg, tmp_path)
