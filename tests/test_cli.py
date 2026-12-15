@@ -631,6 +631,16 @@ def test_validate_warns_once_about_a_factor_over_runtime(tmp_path):
                         "only in how fast they run\n")
 
 
+def test_validate_and_dry_run_warn_once_about_concurrency_with_a_budget(tmp_path):
+    path = _two_seed_config(tmp_path, runtime={"concurrency": 4}, budget={"max_llm_calls": 50})
+    want = ("warning: runtime.concurrency: 4 is ignored because budget.max_llm_calls is set: runs with a call "
+            "budget are sequential\n")
+    r = _invoke("validate", path)
+    assert r.exit_code == 0 and r.stderr == want, r.output
+    r = _invoke("run", path, "--out", tmp_path / "runs", "--dry-run")  # once for both seeds
+    assert r.exit_code == 0 and r.stderr.startswith(want) and r.stderr.count("concurrency") == 1, r.output
+
+
 def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_logged(tmp_path, smoke_dict):
     # A custom shock's text in a condition name gave a file name too long (OSError mid-run); a
     # mapping put ':' and quotes in it (invalid on Windows).
@@ -1458,6 +1468,30 @@ def test_validate_prints_no_warnings_for_a_clean_config():
     assert r.exit_code == 0 and r.stderr == ""
 
 
+def test_validate_a_config_that_is_not_utf8_is_exit_2(tmp_path):
+    path = tmp_path / "latin1.yaml"
+    path.write_bytes((CONFIGS / "smoke_mock.yaml").read_bytes() + "# Café\n".encode("latin-1"))
+    r = _invoke("validate", path)
+    assert r.exit_code == 2 and r.stdout == ""
+    assert r.stderr.startswith(f"error: cannot read config {path}: not UTF-8 ('utf-8' codec can't decode byte 0xe9")
+
+
+@pytest.mark.parametrize("line, reason", [
+    ("date: 2024-13-45", "a value YAML cannot build: month must be in 1..12"),
+    ("name: !!bool foo", "a value YAML cannot build: KeyError: 'foo'"),
+    ("name: !!timestamp foo", "a value YAML cannot build: AttributeError: 'NoneType' object has no attribute 'groupdict'"),
+    ("seeds: " + "[" * 500 + "]" * 500, "the nesting is too deep to read"),  # as 3000 deep (test_config), 15x faster
+])
+@pytest.mark.parametrize("command", ["validate", "run", "personas"])
+def test_a_config_yaml_cannot_build_or_nests_too_deep_is_exit_2(tmp_path, line, reason, command):
+    path = tmp_path / "bad.yaml"
+    path.write_bytes((CONFIGS / "smoke_mock.yaml").read_bytes() + line.encode() + b"\n")
+    r = _invoke(command, path, *(["--out", tmp_path / "runs"] if command != "validate" else []))
+    assert r.exit_code == 2 and r.stdout == "" and isinstance(r.exception, SystemExit)
+    assert r.stderr == f"error: cannot read config {path}: {reason}\n"
+    assert not (tmp_path / "runs").exists()
+
+
 def test_run_prints_warnings_once_before_any_run_starts(tmp_path, monkeypatch):
     from llm_island.sim import runner
 
@@ -1752,20 +1786,55 @@ def test_audit_does_not_catch_an_interrupt(tmp_path, monkeypatch):
     assert r.stdout == "" and r.stderr == "\nAborted!\n"
 
 
-@pytest.mark.parametrize("damage", ["yaml", "directory"])
+BUILD = {  # a line yaml cannot build (or parse, nested too deep), and the reason audit gives
+    "date": ("date: 2024-13-45", "a value YAML cannot build: month must be in 1..12"),
+    "bool": ("name: !!bool foo", "a value YAML cannot build: KeyError: 'foo'"),
+    "timestamp": ("name: !!timestamp foo",
+                  "a value YAML cannot build: AttributeError: 'NoneType' object has no attribute 'groupdict'"),
+    "nesting": ("seeds: " + "[" * 500 + "]" * 500, "the nesting is too deep to read"),
+}
+
+
+@pytest.mark.parametrize("damage", ["yaml", "latin-1", "date", "bool", "timestamp", "nesting", "directory"])
 def test_audit_unreadable_saved_config_is_exit_2(tmp_path, damage):
     run_dir = _mock_run(tmp_path)
     resolved = run_dir / "config.resolved.yaml"
     if damage == "yaml":
         resolved.write_text("models: [unclosed\n")
+    elif damage == "latin-1":  # an edited saved config, in a locale that is not UTF-8
+        resolved.write_bytes(resolved.read_bytes() + "# Zoë\n".encode("latin-1"))
+    elif damage in BUILD:  # a value YAML cannot build, or nesting too deep
+        resolved.write_bytes(resolved.read_bytes() + BUILD[damage][0].encode() + b"\n")
     else:
         resolved.unlink()
         resolved.mkdir()
     r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
     assert r.exit_code == 2, r.output
     assert r.stderr.startswith(f"error: cannot read {resolved}: ")
+    if damage == "latin-1":
+        assert r.stderr.startswith(f"error: cannot read {resolved}: not UTF-8 ('utf-8' codec can't decode byte 0xeb")
+    if damage in BUILD:
+        assert r.stderr == f"error: cannot read {resolved}: {BUILD[damage][1]}\n"
     assert isinstance(r.exception, SystemExit)
     assert not (run_dir / "audit").exists()
+
+
+def test_audit_reads_its_saved_config_as_utf8_whatever_the_locale(tmp_path, monkeypatch):
+    import io
+
+    from llm_island.audit import auditor
+
+    run_dir = _mock_run(tmp_path)
+    resolved = run_dir / "config.resolved.yaml"
+    resolved.write_bytes(resolved.read_bytes() + "# Zoë\n".encode())  # edited by hand
+    monkeypatch.setattr(io, "text_encoding", lambda encoding, stacklevel=2: encoding or "ascii")
+
+    def reached(*args, **kwargs):  # the saved config was read: stop there, before any scoring
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(auditor, "audit_run", reached)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 1 and r.stderr == "\nAborted!\n", r.output
 
 
 def test_audit_missing_run_dir_is_exit_2(tmp_path):

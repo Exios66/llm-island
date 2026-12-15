@@ -694,6 +694,86 @@ def test_validate_checks_config_rumours(smoke_dict, rumours, field):
         validate_run_config(cfg_of(smoke_dict))
 
 
+def _rumour_shock(day: int, rid: str | None = None, claim: str = "the well is dry", about: str | None = None) -> dict:
+    params = {"claim": claim} | ({"id": rid} if rid is not None else {}) | ({"about": about} if about else {})
+    return {"type": "rumour", "day": day, "params": params}
+
+
+DIFFERENT = ("rumour id {rid!r} is given to a different rumour (claim or about) at {at}; one id names one rumour, "
+             "and may repeat only with the same claim and about (to seed it again)")
+AUTO = "has no (or an empty) params.id and gets {rid!r} automatically"
+OWN = " (rum<n>, n counting the rumours before it): give it an id of its own"
+
+
+@pytest.mark.parametrize("rumours, shocks, message", [
+    # Among the top-level rumours.
+    ([{"id": "r1", "claim": "a"}, {"id": "r1", "claim": "b"}], [],
+     "rumours[1].id: " + DIFFERENT.format(rid="r1", at="rumours[0]")),
+    # Among rumour shocks, named in the order they fire (shocks[1] fires on day 1, before shocks[0]).
+    ([], [_rumour_shock(2, "r1"), _rumour_shock(1, "r1", "b")],
+     "shocks[0].params.id: " + DIFFERENT.format(rid="r1", at="shocks[1].params.id")),
+    # Across the two: top-level rumours are registered first.
+    ([{"id": "r1", "claim": "a"}], [_rumour_shock(1, "r1")],
+     "shocks[0].params.id: " + DIFFERENT.format(rid="r1", at="rumours[0]")),
+    # An id-less (or empty-id) rumour shock gets rum<n>, n the rumours before it (`sim.shocks._rumour`).
+    ([{"id": "x", "claim": "a"}, {"id": "rum02", "claim": "b"}], [_rumour_shock(1)],
+     "shocks[0]: " + DIFFERENT.format(rid="rum02", at="rumours[1]") + "; shocks[0] " + AUTO.format(rid="rum02")
+     + OWN),
+    ([{"id": "rum01", "claim": "a"}], [_rumour_shock(1, "")],
+     "shocks[0]: " + DIFFERENT.format(rid="rum01", at="rumours[0]") + "; shocks[0] " + AUTO.format(rid="rum01")
+     + OWN),
+    ([], [_rumour_shock(2, "rum00", "b"), _rumour_shock(1)],
+     "shocks[0].params.id: " + DIFFERENT.format(rid="rum00", at="shocks[1], which " + AUTO.format(rid="rum00"))),
+    # `about` is part of the rumour: the same claim about someone else, or about no one, is another.
+    ([{"id": "r1", "claim": "a", "about": "a00"}, {"id": "r1", "claim": "a", "about": "a01"}], [],
+     "rumours[1].id: " + DIFFERENT.format(rid="r1", at="rumours[0]")),
+    ([{"id": "r1", "claim": "the well is dry", "about": "a00"}], [_rumour_shock(1, "r1")],
+     "shocks[0].params.id: " + DIFFERENT.format(rid="r1", at="rumours[0]")),
+    ([], [_rumour_shock(2, "r1", about="a01"), _rumour_shock(1, "r1", about="a00")],
+     "shocks[0].params.id: " + DIFFERENT.format(rid="r1", at="shocks[1].params.id")),
+])
+def test_validate_refuses_a_rumour_id_given_to_two_rumours(smoke_dict, rumours, shocks, message):
+    # A run keys rumours by id (reach, tone ratings), so two rumours with one id would merge.
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["rumours"] = rumours
+    smoke_dict["shocks"] += shocks
+    smoke_dict["shocks"][0]["day"] = 2  # the fixture's scarcity shock, which registers no rumour
+    shift = len(smoke_dict["shocks"]) - len(shocks)
+    message = re.sub(r"shocks\[(\d+)\]", lambda m: f"shocks[{int(m.group(1)) + shift}]", message)
+    with pytest.raises(ConfigError) as e:
+        validate_run_config(cfg_of(smoke_dict))
+    assert str(e.value) == message
+
+
+def test_validate_accepts_distinct_rumour_ids(smoke_dict):
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["rumours"] = [{"id": "r1", "claim": "a"}, {"id": "R1", "claim": "b"}]
+    # Ids are case-sensitive; the id-less shocks get rum03 and rum04, which no other rumour has.
+    smoke_dict["shocks"] += [_rumour_shock(1, "r2"), _rumour_shock(1), _rumour_shock(2), _rumour_shock(2, "rum01")]
+    validate_run_config(cfg_of(smoke_dict))
+
+
+@pytest.mark.parametrize("about", [None, "a02"])
+def test_validate_accepts_a_rumour_id_repeated_with_its_rumour(smoke_dict, about):
+    # The same id, claim and about again seeds the one rumour again (`rumour_reach` counts every
+    # seed), whether given top-level, by a shock, across the two, or automatically.
+    from llm_island.sim.runner import validate_run_config
+
+    rumour = {"id": "r1", "claim": "the well is dry"} | ({"about": about} if about else {})
+    smoke_dict["rumours"] = [rumour, dict(rumour)]
+    # The id-less shock fires after four rumours, so gets rum04, as the shock after it names.
+    smoke_dict["shocks"] += [_rumour_shock(1, "r1", about=about), _rumour_shock(2, "r1", about=about),
+                             _rumour_shock(2, about=about), _rumour_shock(2, "rum04", about=about)]
+    validate_run_config(cfg_of(smoke_dict))
+    for change in ({"claim": "the well is full"}, {"about": "a03"}):
+        smoke_dict["shocks"][-1]["params"] = _rumour_shock(2, "rum04", about=about)["params"] | change
+        with pytest.raises(ConfigError, match=re.escape("rumour id 'rum04' is given to a different rumour (claim or "
+                                                        "about) at shocks[")):
+            validate_run_config(cfg_of(smoke_dict))
+
+
 def test_validate_checks_resource_scope_and_explicit_members(smoke_dict):
     from llm_island.sim.runner import validate_run_config
 
@@ -1725,7 +1805,7 @@ def test_structured_max_tokens_must_be_positive(smoke_dict):
             cfg_of(smoke_dict)
 
 
-def test_finite_budget_runs_sequentially_with_warning(smoke_dict, tmp_path, caplog):
+def test_finite_budget_runs_sequentially(smoke_dict, tmp_path, caplog):
     smoke_dict["population"]["mix"] = [
         {"fraction": 0.5, "model": "mock", "logic": "rational"},
         {"fraction": 0.5, "model": "mock", "logic": "esa"},
@@ -1736,7 +1816,8 @@ def test_finite_budget_runs_sequentially_with_warning(smoke_dict, tmp_path, capl
     smoke_dict["runtime"] = {"concurrency": 3}
     with caplog.at_level("WARNING"):
         b = run_single(cfg_of(smoke_dict), "default", 1, tmp_path / "par")
-    assert any("budget" in r.getMessage() and "concurrency" in r.getMessage() for r in caplog.records)
+    # A config warning says so once (`config._budget_warnings`), not a log line per run.
+    assert not [r for r in caplog.records if "concurrency" in r.getMessage()]
     for f in ("events.jsonl", "measures.jsonl"):
         assert (a / f).read_bytes() == (b / f).read_bytes(), f
 
@@ -1747,12 +1828,16 @@ def test_finite_budget_runs_sequentially_with_warning(smoke_dict, tmp_path, capl
     assert calls(a) == calls(b)
 
 
-def test_budgeted_game_master_has_no_pool(smoke_dict, tmp_path):
+def test_budgeted_game_master_has_no_pool(smoke_dict, tmp_path, caplog):
     smoke_dict["budget"] = {"max_llm_calls": 1000}
     smoke_dict["runtime"] = {"concurrency": 4}
-    gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
+    with caplog.at_level("DEBUG", logger="llm_island"):
+        gm, logger = make_gm(cfg_of(smoke_dict), tmp_path)
     assert gm._pool is None
     logger.close()
+    # Only at debug level: logging's last-resort handler would print a warning on stderr for every run.
+    said = [r for r in caplog.records if "concurrency" in r.getMessage()]
+    assert said and all(r.levelname == "DEBUG" for r in said)
 
 
 def _job_loss_then_workplace_leader(smoke_dict, leader, job_loss_targets):

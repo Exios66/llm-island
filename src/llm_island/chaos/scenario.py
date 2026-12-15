@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import itertools
 import json
 import re
 import zlib
@@ -391,7 +392,25 @@ def _shocks(rng: np.random.Generator, n: int, days: int, tpd: int, n_groups: int
         out.append(_shock(rng, kind, n, n_groups, resources, day, tick))
     if len(out) >= 2 and _chance(rng, 0.3):  # shocks that share a target
         out[1]["targets"] = copy.deepcopy(out[0]["targets"])
+    _unique_rumour_ids(out)
     return out
+
+
+def _unique_rumour_ids(shocks: list[dict]) -> None:
+    """A run keys rumours by id, and validation refuses one id given to two different rumours
+    (claim or about; the same rumour again is seeded again): a rumour shock whose drawn id an
+    earlier one gave to another rumour gets the lowest rum<k> no rumour shock drew. No random draw
+    is used, so every other scenario, and every other field, is as before."""
+    drawn = [sh["params"]["id"] for sh in shocks if sh["type"] == "rumour"]
+    rumours: dict[str, tuple] = {}  # id -> its (claim, about)
+    for sh in shocks:
+        if sh["type"] != "rumour":
+            continue
+        p = sh["params"]
+        rumour = (p["claim"], p.get("about"))
+        if rumours.get(p["id"], rumour) != rumour:
+            p["id"] = next(f"rum{k}" for k in itertools.count() if f"rum{k}" not in drawn and f"rum{k}" not in rumours)
+        rumours.setdefault(p["id"], rumour)
 
 
 def _valid_exclusions(cfg: dict) -> None:

@@ -29,6 +29,58 @@ def test_load_smoke_config(smoke_path):
     assert cfg.measurement.sociometric_k == 5
 
 
+CAFE = "rumours: [{id: r1, claim: \"Zoë says the Café is closing\"}]\n"
+
+
+def test_load_config_reads_utf8_whatever_the_locale(tmp_path, smoke_path, monkeypatch):
+    # A locale encoding that is not UTF-8 (cp1252 on Windows): what `read_text()` would use without
+    # an explicit encoding. It would read Zoë as ZoÃ«.
+    import io
+
+    monkeypatch.setattr(io, "text_encoding", lambda encoding, stacklevel=2: encoding or "cp1252")
+    path = tmp_path / "unicode.yaml"
+    path.write_bytes(smoke_path.read_bytes() + CAFE.encode("utf-8"))
+    assert "ZoÃ«" in path.read_text()  # the simulated locale is in effect
+    assert load_config(path).rumours[0]["claim"] == "Zoë says the Café is closing"
+
+
+@pytest.mark.parametrize("line, reason", [
+    ("date: 2024-13-45", "a value YAML cannot build: month must be in 1..12"),  # a ValueError in yaml's constructor
+    ("when: 2024-01-01 25:00:00", "a value YAML cannot build: hour must be in 0..23"),
+    ("days: !!python/name:os.system x", "could not determine a constructor for the tag"),  # ConstructorError
+    # yaml's constructor raises whatever the value's type does:
+    ("name: !!bool foo", "a value YAML cannot build: KeyError: 'foo'"),
+    ("name: !!timestamp foo", ("a value YAML cannot build: AttributeError: 'NoneType' object has no attribute "
+                               "'groupdict'")),
+    ("seeds: " + "[" * 3000 + "]" * 3000, "the nesting is too deep to read"),  # RecursionError, from the parser
+])
+def test_load_config_with_a_value_yaml_cannot_build_is_a_config_error(tmp_path, smoke_path, line, reason):
+    path = tmp_path / "bad_value.yaml"
+    path.write_text(smoke_path.read_text(encoding="utf-8") + line + "\n", encoding="utf-8")
+    with pytest.raises(ConfigError) as e:
+        load_config(path)
+    assert str(e.value).startswith(f"cannot read config {path}: {reason}"), str(e.value)
+    if reason.startswith(("a value", "the nesting")):  # one short line
+        assert str(e.value) == f"cannot read config {path}: {reason}"
+
+
+def test_a_saved_config_yaml_cannot_build_reads_as_none(tmp_path):
+    from llm_island.config import read_saved_config
+
+    for text in ("name: !!bool foo\n", "name: !!timestamp foo\n", "seeds: " + "[" * 500 + "]" * 500 + "\n"):
+        (tmp_path / "config.resolved.yaml").write_text(text, encoding="utf-8")
+        assert read_saved_config(tmp_path).identity is None
+
+
+def test_load_config_that_is_not_utf8_is_a_config_error(tmp_path, smoke_path):
+    path = tmp_path / "latin1.yaml"
+    path.write_bytes(smoke_path.read_bytes() + CAFE.encode("latin-1"))
+    with pytest.raises(ConfigError) as e:
+        load_config(path)
+    assert re.fullmatch(re.escape(f"cannot read config {path}: not UTF-8 ('utf-8' codec can't decode byte 0xeb ")
+                        + r"in position \d+: invalid continuation byte\)", str(e.value)), str(e.value)
+
+
 def test_load_config_raises_config_error(smoke_dict, tmp_path):
     import yaml
 
@@ -877,6 +929,58 @@ def test_config_warnings_budget_comes_last_and_names_its_conditions(smoke_dict):
     ]
 
 
+IGNORED = ("runtime.concurrency: {n} is ignored because budget.max_llm_calls is set: runs with a call budget are "
+           "sequential")
+
+
+@pytest.mark.parametrize("n, budget", [(2, 1000), (8, 1), (4, 0)])
+def test_config_warnings_concurrency_with_a_budget_is_ignored(smoke_dict, n, budget):
+    # `GameMaster` runs a budgeted run sequentially, so which calls fit the budget never depends on timing.
+    smoke_dict["runtime"] = {"concurrency": n}
+    smoke_dict["budget"] = {"max_llm_calls": budget}
+    assert config_warnings(build(smoke_dict)) == [NO_CALL.format(n=0)] * (budget == 0) + [IGNORED.format(n=n)]
+
+
+@pytest.mark.parametrize("runtime, budget", [
+    ({"concurrency": 1}, {"max_llm_calls": 1000}), ({}, {"max_llm_calls": 1000}),
+    ({"concurrency": 4}, {}), ({"concurrency": 4}, {"max_llm_calls": None}),
+])
+def test_config_warnings_no_concurrency_warning_unless_both_are_set(smoke_dict, runtime, budget):
+    smoke_dict["runtime"], smoke_dict["budget"] = runtime, budget
+    assert config_warnings(build(smoke_dict)) == []
+
+
+@pytest.mark.parametrize("factors, budget, warned", [
+    ({"budget.max_llm_calls": [None, 100]}, {}, [1]),  # the budget from a factor
+    ({"budget": [{}, {"max_llm_calls": 100}]}, {}, [1]),
+    ({"budget.max_llm_calls": [None, 100]}, {"max_llm_calls": 5}, [1]),  # the factor lifts it in the first
+    ({"logic": ["esa", "minimal"]}, {"max_llm_calls": 100}, [0, 1]),  # neither from a factor: one message
+])
+def test_config_warnings_concurrency_with_a_budget_per_condition(smoke_dict, factors, budget, warned):
+    smoke_dict["runtime"] = {"concurrency": 4}
+    smoke_dict["budget"] = budget
+    smoke_dict["factors"] = factors
+    names = [repr(c.name) for i, c in enumerate(expand_conditions(build(smoke_dict))) if i in warned]
+    which = "condition" if len(names) == 1 else "conditions"
+    assert config_warnings(build(smoke_dict)) == [IGNORED.format(n=4) + f" ({which} {', '.join(names)})"]
+
+
+@pytest.mark.parametrize("runtime, budget, factors, says", [
+    ({"concurrency": 4}, {"max_llm_calls": 100}, {}, "runtime.concurrency: 4 is ignored"),  # from the config
+    ({}, {"max_llm_calls": 100}, {"runtime.concurrency": [1, 4]}, "factors.runtime.concurrency: sets"),
+    ({}, {"max_llm_calls": 100}, {"runtime": [{"concurrency": 1}, {"concurrency": 3}]}, "factors.runtime: sets"),
+    ({"concurrency": 4}, {}, {"budget.max_llm_calls": [None, 100]}, "runtime.concurrency: 4 is ignored"),
+])
+def test_config_warnings_say_once_that_a_budget_makes_concurrency_sequential(smoke_dict, runtime, budget, factors,
+                                                                             says):
+    """Exactly one warning says it, whether the config or a factor sets the concurrency or the budget:
+    a factor over concurrency says it about the factor, and the conditions' own warnings are left out."""
+    smoke_dict.update(runtime=runtime, budget=budget, factors=factors)
+    about = [w for w in config_warnings(build(smoke_dict)) if "concurrency" in w]
+    assert len(about) == 1 and about[0].startswith(says), about
+    assert "sequential" in about[0]
+
+
 RUNTIME_FACTOR = {
     "concurrency": ("factors.{key}: sets {path}, which changes no run's output (only wall time and the line order "
                     "of llm_calls.jsonl), so its conditions differ only in how fast they run"),
@@ -915,7 +1019,11 @@ def test_config_warnings_a_concurrency_factor_with_a_budget_changes_not_even_the
         smoke_dict, key, values, kind):
     smoke_dict["budget"] = {"max_llm_calls": 1000}
     smoke_dict["factors"] = {key: values}
-    assert config_warnings(build(smoke_dict)) == [RUNTIME_FACTOR[kind].format(key=key, path=key)]
+    conds = expand_conditions(build(smoke_dict))
+    # The sequential factor warning stands for each condition's own; one that varies retry too does not say it.
+    ignored = [IGNORED.format(n=2) + f" (condition {c.name!r})" for c in conds
+               if c.config.runtime.concurrency > 1 and kind != "sequential"]
+    assert config_warnings(build(smoke_dict)) == [*ignored, RUNTIME_FACTOR[kind].format(key=key, path=key)]
     smoke_dict["factors"]["budget.max_llm_calls"] = [None, 1000]  # one condition runs in parallel
     assert config_warnings(build(smoke_dict))[-1] == RUNTIME_FACTOR[
         "concurrency" if kind == "sequential" else kind].format(key=key, path=key)
@@ -1111,6 +1219,7 @@ def test_config_warnings_clock_wraps_with_the_times_it_shows(smoke_dict):
     (2, 1440, 0, "; within a day, some times repeat", "00:00, 00:00"),
 ])
 def test_config_warnings_clock_wrap_says_only_what_the_times_show(smoke_dict, tpd, minutes, start, what, times):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     # Past 24 hours a day always runs past midnight; its ticks show earlier times only when one
     # starts after midnight, and times repeat only when two ticks are 24 hours apart.
     smoke_dict.update(ticks_per_day=tpd, tick_minutes=minutes, start_hour=start)
@@ -1122,6 +1231,7 @@ def test_config_warnings_clock_wrap_says_only_what_the_times_show(smoke_dict, tp
 
 @pytest.mark.parametrize("tpd, minutes, warns", [(10, 144, False), (11, 131, True), (1, 1440, False), (1, 1441, True)])
 def test_config_warnings_clock_wrap_boundary_is_exact(smoke_dict, tpd, minutes, warns):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict.update(ticks_per_day=tpd, tick_minutes=minutes, start_hour=0)
     smoke_dict["shocks"][0]["tick"] = 0
     _no_meetings_or_work(smoke_dict)
@@ -1242,6 +1352,7 @@ UP_TO_6 = "a tick in 1..6"
 
 @pytest.mark.parametrize("tpd", [8, 5, 3])
 def test_config_warnings_none_for_a_meeting_tick_left_out(smoke_dict, tpd):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     # Left out, the group meets at ticks_per_day - 2, the last tick before home (`build_structure`).
     smoke_dict["ticks_per_day"] = tpd
     _garden(smoke_dict, meeting_tick=None)
@@ -1289,6 +1400,7 @@ def test_config_warnings_meeting_tick_agents_spend_at_home_or_never_reach(smoke_
     (2, None, "first"), (1, None, "only"),  # left out: no tick before home, so tick 0
 ])
 def test_config_warnings_meeting_tick_in_a_day_with_no_tick_free(smoke_dict, tpd, tick, which):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict["ticks_per_day"] = tpd
     smoke_dict["structure"]["workplaces"][0]["workdays"] = []  # no work warning
     _garden(smoke_dict, meeting_tick=tick)
@@ -1340,6 +1452,7 @@ NO_WORK = ("{where}: with ticks_per_day {tpd} each tick is the first or the last
 
 @pytest.mark.parametrize("tpd, warns", [(1, True), (2, True), (3, False)])
 def test_config_warnings_work_never_happens_in_a_day_of_at_most_2_ticks(smoke_dict, tpd, warns):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict["ticks_per_day"] = tpd
     smoke_dict["shocks"][0]["tick"] = 0
     _garden(smoke_dict, meeting_days=None)
@@ -1376,6 +1489,7 @@ def test_config_warnings_built_in_groups_that_never_meet(smoke_dict):
 
 
 def test_config_warnings_built_in_groups_in_a_day_with_no_tick_free(smoke_dict):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     # No meeting_tick works in a day of 2 ticks, so giving structure.groups would not help.
     del smoke_dict["structure"]["groups"]
     smoke_dict["structure"]["workplaces"][0]["workdays"] = []  # no work warning
@@ -1389,6 +1503,7 @@ def test_config_warnings_built_in_groups_in_a_day_with_no_tick_free(smoke_dict):
 
 
 def test_config_warnings_built_in_workplaces_where_no_one_works(smoke_dict):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict["structure"] = {"groups": smoke_dict["structure"]["groups"]}
     _garden(smoke_dict, meeting_days=None)
     smoke_dict["ticks_per_day"] = 2
@@ -1437,6 +1552,7 @@ def test_config_warnings_an_explicit_empty_list_in_a_structure_factor(smoke_dict
 
 
 def test_config_warnings_follow_each_conditions_ticks_per_day(smoke_dict):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict["shocks"][0]["tick"] = 0
     smoke_dict["factors"] = {"ticks_per_day": [4, 8, 3]}
     assert config_warnings(build(smoke_dict)) == [
@@ -1613,16 +1729,131 @@ def test_config_warnings_planted_agent_ids_count_for_exclude(smoke_dict):
         NOBODY.format(why="exclude lists every agent", type="mugging", what="nobody is mugged")]
 
 
+UNTOLD = ("rumours: nobody is told these; the tone rater may recognise them in what agents say. Use a rumour "
+          "shock to spread one")
+
+
+def test_config_warnings_top_level_rumours_are_told_to_nobody(smoke_dict):
+    # The run only registers them with the tone rater (`GameMaster`); a rumour shock also tells its targets.
+    smoke_dict["rumours"] = [{"id": "r1", "claim": "the well is dry"}, {"id": "r2", "claim": "the mayor lies"}]
+    assert config_warnings(build(smoke_dict)) == [UNTOLD]
+
+
+@pytest.mark.parametrize("rumours", [None, []])
+def test_config_warnings_no_rumours_warning_without_top_level_rumours(smoke_dict, rumours):
+    if rumours is not None:
+        smoke_dict["rumours"] = rumours
+    smoke_dict["shocks"].append({"type": "rumour", "day": 2, "params": {"claim": "x", "id": "r1"}})
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_top_level_rumours_from_a_factor_name_their_condition(smoke_dict):
+    smoke_dict["factors"] = {"rumours": [[], [{"id": "r1", "claim": "x"}]]}
+    conds = expand_conditions(build(smoke_dict))
+    assert config_warnings(build(smoke_dict)) == [UNTOLD + f" (condition {conds[1].name!r})"]
+
+
+TWICE = "{path}: twice_daily with ticks_per_day {tpd} measures {at}"
+
+
+@pytest.mark.parametrize("tpd, at", [
+    (1, "once a day, at tick 0 (the last tick), not also at mid-day"),
+    (2, "at ticks 0 and 1: the first is tick 0, not mid-day"),
+    (3, "at ticks 0 and 2: the first is tick 0, not mid-day"),
+])
+def test_config_warnings_twice_daily_in_a_short_day(smoke_dict, tpd, at):
+    # `due_instruments` measures twice_daily at ticks ticks_per_day // 2 - 1 and the last.
+    smoke_dict["ticks_per_day"] = tpd
+    smoke_dict["shocks"][0]["tick"] = 0
+    smoke_dict["structure"]["groups"][0].pop("meeting_tick")  # no meeting warnings
+    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 3, "workdays": []}]
+    smoke_dict["measurement"]["attitude_probes"].append(
+        {"id": "fair", "question": "Fair?", "scale": [1, 5], "schedule": "twice_daily"})
+    smoke_dict["measurement"]["group"]["belonging"] = "twice_daily"
+    assert [w for w in config_warnings(build(smoke_dict)) if "twice_daily" in w] == [
+        TWICE.format(path=path, tpd=tpd, at=at) for path in (
+            "measurement.individual.esm_affect", "measurement.group.belonging",
+            "measurement.attitude_probes[fair].schedule")]
+
+
+@pytest.mark.parametrize("tpd", [4, 5, 8])
+def test_config_warnings_no_twice_daily_warning_from_4_ticks(smoke_dict, tpd):
+    smoke_dict["ticks_per_day"] = tpd
+    assert not [w for w in config_warnings(build(smoke_dict)) if "twice_daily" in w]
+
+
+def test_config_warnings_twice_daily_ticks_are_those_the_run_measures_at():
+    from llm_island.measures.instruments import due_instruments
+
+    for tpd in (1, 2, 3):
+        due = [t for t in range(tpd) if due_instruments({"x": "twice_daily"}, 1, t, tpd, None, 5)]
+        assert due == {1: [0], 2: [0, 1], 3: [0, 2]}[tpd]
+
+
+def test_config_warnings_twice_daily_from_a_factor_names_its_condition(smoke_dict):
+    smoke_dict["factors"] = {"ticks_per_day": [8, 3]}
+    smoke_dict["structure"]["groups"][0]["meeting_tick"] = 1
+    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 3, "workdays": []}]
+    assert config_warnings(build(smoke_dict)) == [
+        TWICE.format(path="measurement.individual.esm_affect", tpd=3, at="at ticks 0 and 2: the first is tick 0, not mid-day")
+        + " (condition 'ticks_per_day=3')"]
+
+
+def test_config_warnings_twice_daily_only_on_the_schedule_the_run_uses(smoke_dict):
+    smoke_dict["ticks_per_day"] = 3
+    smoke_dict["structure"]["groups"][0]["meeting_tick"] = 1
+    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 3, "workdays": []}]
+    smoke_dict["measurement"]["group"]["esm_affect"] = "daily"  # replaces the individual schedule
+    assert not [w for w in config_warnings(build(smoke_dict)) if "twice_daily with" in w]
+
+
+SAME_NAME = ("population.personas: {name} is given to {k} personas; the tone rater cannot tell them apart, so "
+             "blame, gossip and mentions naming them are dropped")
+
+
+def test_config_warnings_planted_personas_that_share_a_name(smoke_dict):
+    # `rate_conversation` maps a name that two agents share (after strip and lower) to no one.
+    smoke_dict["population"]["personas"] = [
+        {"name": "Sam Lee"}, {"name": "Ana"}, {"name": " sam lee "}, {}, {"name": "ANA"}, {"name": "SAM LEE"}]
+    assert config_warnings(build(smoke_dict)) == [SAME_NAME.format(name='"Sam Lee"', k=3),
+                                                  SAME_NAME.format(name='"Ana"', k=2)]
+    smoke_dict["population"]["personas"] = [{"name": "  "}, {"name": " "}]  # kept as given (`generate_personas`)
+    assert config_warnings(build(smoke_dict)) == [SAME_NAME.format(name='"  "', k=2)]
+
+
+@pytest.mark.parametrize("personas", [
+    [{"name": "Sam Lee"}, {"name": "Sam Leigh"}],
+    [{"name": "Sam Lee"}, {}, {"id": "zed"}],  # generated names never repeat a planted one
+    [{"name": ""}, {"name": ""}],  # an empty name is generated
+])
+def test_config_warnings_no_name_warning_without_a_shared_planted_name(smoke_dict, personas):
+    smoke_dict["population"]["personas"] = personas
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_planted_names_follow_each_conditions_population(smoke_dict):
+    smoke_dict["population"]["personas"] = [{"name": "Sam"}, {"name": "Kim"}]
+    smoke_dict["factors"] = {"population.personas[1].name": ["Kim", "sam"]}
+    assert config_warnings(build(smoke_dict)) == [SAME_NAME.format(name='"Sam"', k=2) + " (condition 'name=sam')"]
+
+
 def test_config_warnings_order_clock_structure_shocks_measurements(smoke_dict):
-    smoke_dict.update(ticks_per_day=12, tick_minutes=180)
+    smoke_dict.update(ticks_per_day=3, tick_minutes=600)  # a day of 30 hours; twice_daily at ticks 0 and 2
     smoke_dict["shocks"][0]["day"] = 1
     smoke_dict["measurement"]["sociometric_max_targets"] = 0
     smoke_dict["structure"]["groups"] = []
     _mugging(smoke_dict, {"agents": []})
+    smoke_dict["rumours"] = [{"id": "r1", "claim": "x"}]
+    smoke_dict["budget"] = {"max_llm_calls": 0}
+    smoke_dict["runtime"] = {"concurrency": 2}
+    smoke_dict["models"]["local"] = {"backend": "openai_compatible", "model": "m"}
+    smoke_dict["population"]["personas"] = [{"name": "Sam"}, {"name": "Sam"}]
     warnings = config_warnings(build(smoke_dict))
     assert [w.split(" ", 1)[0] for w in warnings] == [
-        "ticks_per_day", "structure.groups:", "shocks[1].targets:",
-        "measurement.attitude_probes[trust].schedule:", "measurement.sociometric_max_targets:"]
+        "ticks_per_day", "population.personas:", "structure.groups:", *["structure.groups"] * 2, "shocks[1].targets:", "rumours:",
+        "measurement.attitude_probes[trust].schedule:", "measurement.individual.esm_affect:",
+        "measurement.sociometric_max_targets:", "budget.max_llm_calls:", "runtime.concurrency:",
+        "models.local.base_url"]
 
 
 def test_target_count_is_the_rounding_select_targets_uses():

@@ -11,6 +11,7 @@ import numbers
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import UnionType
@@ -721,12 +722,40 @@ def models_config(raw: Any, path: str | Path, used: str | None = None) -> tuple[
     return ExperimentConfig.model_construct(models=profiles, instrument_model=instrument), note
 
 
+YAML_VALUE = "a value YAML cannot build"
+
+
+def read_yaml_file(path: Path) -> Any:
+    """The YAML document in `path`, read as UTF-8 whatever the locale (as the package writes every
+    file). A ConfigError, its message the reason alone, if the file cannot be read or parsed (a
+    RecursionError from yaml's parser, for lists nested hundreds deep, is "the nesting is too deep
+    to read"), or holds a value YAML cannot build: yaml's constructor raises what the value's type
+    does (a ValueError for 2024-13-45, a KeyError for `!!bool foo`, an AttributeError for
+    `!!timestamp foo`), so any other exception from `yaml.safe_load` is one, and only from that
+    call."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"not UTF-8 ({e})") from e
+    except OSError as e:
+        raise ConfigError(str(e)) from e
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as e:  # includes ConstructorError (an unknown tag)
+        raise ConfigError(str(e)) from e
+    except RecursionError as e:
+        raise ConfigError("the nesting is too deep to read") from e
+    except Exception as e:  # whatever the constructor raised
+        reason = str(e) if isinstance(e, (ValueError, OverflowError)) else f"{type(e).__name__}: {e}"
+        raise ConfigError(f"{YAML_VALUE}: {_display(' '.join(reason.split()), 200)}") from e
+
+
 def load_config(path: str | Path) -> ExperimentConfig:
     path = Path(path)
     try:
-        raw = yaml.safe_load(path.read_text())
-    except (OSError, yaml.YAMLError) as e:
-        raise ConfigError(f"cannot read config {path}: {e}") from e
+        raw = read_yaml_file(path)
+    except ConfigError as e:
+        raise ConfigError(f"cannot read config {path}: {e}") from e.__cause__
     if not isinstance(raw, dict):
         raise ConfigError(f"config {path} must be a YAML mapping")
     return ExperimentConfig.model_validate(raw)
@@ -837,8 +866,8 @@ def current_config_identity(cfg: ExperimentConfig) -> ConfigIdentity:
 def _saved_config_data(run_dir: str | Path) -> Any:
     """The run's config.resolved.yaml as parsed YAML; None if it is missing or not YAML."""
     try:
-        return yaml.safe_load((Path(run_dir) / "config.resolved.yaml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return read_yaml_file(Path(run_dir) / "config.resolved.yaml")
+    except ConfigError:
         return None
 
 
@@ -1399,6 +1428,21 @@ def _work_warnings(cfg: ExperimentConfig, spec: WorkplaceSpec, where: str) -> li
     return out
 
 
+def _name_warnings(cfg: ExperimentConfig) -> list[str]:
+    """A name the population's planted personas share (after strip, case-insensitive), in the order
+    first given, shown as first given: `rate_conversation` maps such a name to no one, so the tone
+    ratings' blame, gossip_about and mentions that give it are dropped. An entry without a name
+    gets a generated one, never exactly a planted one (`generate_personas`)."""
+    shared: dict[str, list[str]] = {}
+    for spec in cfg.population.personas:
+        name = spec.get("name") if isinstance(spec, dict) else None
+        if isinstance(name, str) and name:
+            shared.setdefault(name.strip().lower(), []).append(name)
+    return [f'population.personas: "{_display(given[0])}" is given to {len(given)} personas; the tone rater cannot '
+            "tell them apart, so blame, gossip and mentions naming them are dropped"
+            for given in shared.values() if len(given) > 1]
+
+
 def _structure_warnings(cfg: ExperimentConfig, given: set[str]) -> list[str]:
     """Workplaces and groups whose settings never take effect, the built-in defaults included
     (`build_structure` uses them for an empty list); `given` names the lists the config gives,
@@ -1433,6 +1477,11 @@ NOBODY_TARGETED = {
     "betrayal": "the resource is still taken, but nobody finds out",
     "custom": "nobody is told",
 }
+# Top-level `rumours` are only registered with the tone rater, which lists them in its prompt and
+# keeps the ids of those it says an utterance repeats (`sim.tone`); a rumour shock also tells its
+# targets (`sim.shocks._rumour`).
+UNTOLD_RUMOURS = ("rumours: nobody is told these; the tone rater may recognise them in what agents say. Use a "
+                  "rumour shock to spread one")
 # Shocks that draw their targets from every agent (`select_targets` with no pool); the others
 # draw from a pool the run decides (the employed, a scope's or a resource's members).
 EVERYONE_POOL = ("mugging", "rumour", "custom")
@@ -1523,12 +1572,14 @@ def _sociometric_warnings(cfg: ExperimentConfig) -> list[str]:
     return []
 
 
-def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
-                  temperatures: set[str] = frozenset()) -> tuple[list[str], ...]:  # fmt: skip
+def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(), temperatures: set[str] = frozenset(),
+                  sequential_said: bool = False) -> tuple[list[str], ...]:  # fmt: skip
     """`config_warnings` of one condition's config, without the condition: those about its
-    clock, its structure, its shocks, its measurements, its budget and its model profiles. `given`
-    names the structure lists the condition gives explicitly (`_given_structure`), `temperatures`
-    the profiles whose temperature it gives explicitly (`_given_fields`)."""
+    clock, its planted names, its structure, its shocks and rumours, its measurements, its budget
+    and its model profiles. `given` names the structure lists the condition gives explicitly
+    (`_given_structure`), `temperatures` the profiles whose temperature it gives explicitly
+    (`_given_fields`); `sequential_said`, that a runtime factor's warning says its run is
+    sequential (`_budget_warnings`)."""
     clock = _clock_warning(cfg)
     m = cfg.measurement
     measures: list[str] = []
@@ -1550,21 +1601,46 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
         measures += [f"{path}: pre_post, but {why}, so there is no pre measurement: it is measured once, at "
                      f"the end of the last day (day {cfg.days})"
                      for path, schedule in effective if schedule == "pre_post"]
+    measures += _twice_daily_warnings(cfg, effective)
     measures += _sociometric_warnings(cfg)
-    return (([clock] if clock else []), _structure_warnings(cfg, given), _shock_warnings(cfg), measures,
-            _budget_warnings(cfg), _profile_warnings(cfg, temperatures))
+    shocks = _shock_warnings(cfg) + ([UNTOLD_RUMOURS] if cfg.rumours else [])
+    return (([clock] if clock else []), _name_warnings(cfg), _structure_warnings(cfg, given), shocks, measures,
+            _budget_warnings(cfg, sequential_said), _profile_warnings(cfg, temperatures))
 
 
-def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
+def _twice_daily_warnings(cfg: ExperimentConfig, effective: list[tuple[str, str | list[int]]]) -> list[str]:
+    """Each `twice_daily` schedule the run uses (`effective`, by config path), when the day has fewer
+    than 4 ticks: `due_instruments` measures it at ticks `ticks_per_day // 2 - 1` and the last, so
+    the first measurement is at tick 0 (when the schedule sends everyone home), or none at all."""
+    from llm_island.measures.instruments import due_instruments
+
+    tpd = cfg.ticks_per_day
+    if tpd >= 4:
+        return []
+    ticks = [t for t in range(tpd) if due_instruments({"x": "twice_daily"}, 1, t, tpd, None, cfg.days)]
+    at = (f"once a day, at tick {ticks[0]} (the last tick), not also at mid-day" if len(ticks) == 1
+          else f"at ticks {ticks[0]} and {ticks[1]}: the first is tick {ticks[0]}, not mid-day")
+    return [f"{path}: twice_daily with ticks_per_day {tpd} measures {at}"
+            for path, schedule in effective if schedule == "twice_daily"]
+
+
+def _budget_warnings(cfg: ExperimentConfig, sequential_said: bool = False) -> list[str]:
     """A `budget.max_llm_calls` of 0 or less: the budget is checked before each simulation call
     (`CallLog.reserve`), and every tick starts with each agent's decision, which calls its model,
-    so the run stops at its first decision having completed no tick."""
-    n = cfg.budget.max_llm_calls
-    if n is None or n > 0:
-        return []
-    return [(f"budget.max_llm_calls: {n} allows no LLM call, so every run stops at its first decision, with "
-             "run_end reason budget_exhausted after 0 ticks (persona generation is not budgeted); leave budget "
-             "out for no limit")]
+    so the run stops at its first decision having completed no tick. Then a `runtime.concurrency`
+    above 1 with any budget, which `GameMaster` ignores: budget slots go to calls in completion
+    order, so a budgeted run is sequential to keep its logs deterministic. Not when
+    `sequential_said`: a factor's warning says so for every condition (`config_warnings`)."""
+    n, workers = cfg.budget.max_llm_calls, cfg.runtime.concurrency
+    out = []
+    if n is not None and n <= 0:
+        out.append(f"budget.max_llm_calls: {n} allows no LLM call, so every run stops at its first decision, with "
+                   "run_end reason budget_exhausted after 0 ticks (persona generation is not budgeted); leave "
+                   "budget out for no limit")
+    if n is not None and workers > 1 and not sequential_said:
+        out.append(f"runtime.concurrency: {workers} is ignored because budget.max_llm_calls is set: runs with a call "
+                   "budget are sequential")
+    return out
 
 
 def _profile_warnings(cfg: ExperimentConfig, temperatures: set[str]) -> list[str]:
@@ -1634,34 +1710,44 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
     Per condition (`conditions`, default all of `cfg`'s), with its factor values applied:
     - a clock whose day is longer than 24 hours, or whose last tick passes midnight (`time_str`
       keeps the day's number after midnight);
+    - a name planted personas share, which the tone rater cannot tell apart (`_name_warnings`);
     - structure that never takes effect, of the configured workplaces and groups or of the
       built-in defaults an empty list gives: `structure.workplaces` or `groups` given as `[]`
       (it means the defaults); workdays outside 0..6; a day of at most 2 ticks, which leaves
       no work tick; meeting days outside 0..6; a `meeting_tick` that is the first or last tick
       of the day (home) or outside the day, and a left-out one in a day of at most 2 ticks,
       which has no tick before home (`_structure_warnings`);
-    - a shock whose targets select nobody in every run (`_nobody_why`);
+    - a shock whose targets select nobody in every run (`_nobody_why`), and top-level `rumours`,
+      which nobody is told;
     - each `pre_post` instrument or attitude probe without a pre measurement, because the first
       shock (`first_shock_day`, as the run uses it) is on day 1 or there is none, judged on the
       schedule the run uses: an instrument in both `individual` and `group` is measured on the
-      group schedule only, and its individual entry gets a warning of its own; and sociometric
+      group schedule only, and its individual entry gets a warning of its own; each `twice_daily`
+      one in a day of fewer than 4 ticks, which is not measured at mid-day; and sociometric
       settings that leave it nobody, or not the most familiar, to rate;
-    - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick;
+    - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick, and a
+      `runtime.concurrency` above 1 with a budget, which makes the run sequential;
     - an anthropic model profile that sets `temperature`, which is not sent (an omitted one is not
       the user's choice and does not warn), or whose `base_url` ends in /v1; an openai_compatible one
       without `base_url`; and `chaos` settings on a profile of another backend (`_profile_warnings`);
     and, of `cfg` itself, each factor over `runtime` with more than one value (`_factor_warnings`).
-    Clock warnings come first, then structure, shocks, those individual entries, the `pre_post`
-    ones in config order (individual, group, probes), sociometric, the budget, the model profiles'
-    (in the order of `models`, each profile's in the order above), and the factors. A message
+    Clock warnings come first, then planted names, structure, shocks, top-level rumours, those individual entries,
+    the `pre_post` ones in config order (individual, group, probes), the `twice_daily` ones in the
+    same order, sociometric, the budget,
+    concurrency with a budget, the model profiles' (in the order of `models`, each profile's in the
+    order above), and the factors. A message
     shared by several conditions is given once; when `cfg` has factors it ends with the conditions it
     holds for, each name quoted (names hold commas), except a factor's, which is about the factor.
     """
     conds = expand_conditions(cfg) if conditions is None else conditions
-    found = [_run_warnings(c.config, _given_structure(cfg, c), _given_fields(cfg, c, "temperature")) for c in conds]
+    # A concurrency-only runtime factor whose warning already says the budget makes every run
+    # sequential (`_factor_warnings`) stands for each condition's own concurrency warning.
+    said = _all_budgeted(conds) and any(varies == {"concurrency"} for _, _, varies in _runtime_factors(cfg))
+    found = [_run_warnings(c.config, _given_structure(cfg, c), _given_fields(cfg, c, "temperature"), said)
+             for c in conds]
     where: dict[str, list[str]] = {}
-    for kind in range(6):  # the clock's first, in every condition, then structure, shocks, measurements, budget,
-        # model profiles
+    for kind in range(7):  # the clock's first, in every condition, then planted names, structure, shocks,
+        # measurements, budget, model profiles
         for c, messages in zip(conds, found):
             for message in messages[kind]:
                 names = where.setdefault(message, [])
@@ -1688,6 +1774,20 @@ def _runtime_varies(path: str, values: list) -> set[str]:
     return varies or {"concurrency", "retry"}
 
 
+def _all_budgeted(conds: list[Condition]) -> bool:
+    """Whether every condition of `conds` has a `budget.max_llm_calls`, which makes its runs sequential."""
+    return bool(conds) and all(c.config.budget.max_llm_calls is not None for c in conds)
+
+
+def _runtime_factors(cfg: ExperimentConfig) -> Iterator[tuple[str, str, set[str]]]:
+    """(key, path, what it varies: `_runtime_varies`) of each factor over `runtime` or a part of it
+    with more than one value (one value is no contrast), in config order."""
+    for key, values in cfg.factors.items():
+        path = FACTOR_SHORTHAND.get(key, key)
+        if _parse_path(path)[0][0] == "runtime" and len(values) >= 2:
+            yield key, path, _runtime_varies(path, values)
+
+
 def _factor_warnings(cfg: ExperimentConfig, conds: list[Condition]) -> list[str]:
     """A factor over `runtime` or a part of it with more than one value, one message each, in
     config order. `runtime` never changes a simulation result (`IDENTITY_IGNORED_KEYS`):
@@ -1696,13 +1796,9 @@ def _factor_warnings(cfg: ExperimentConfig, conds: list[Condition]) -> list[str]
     sequential (`GameMaster`); `retry` changes the wall time and, when a real provider keeps
     failing, whether a call gives up, so whether the run completes. Benchmarking concurrency is a
     fair use, so the message says what the factor means, not that it is wrong."""
-    sequential = bool(conds) and all(c.config.budget.max_llm_calls is not None for c in conds)
+    sequential = _all_budgeted(conds)
     out = []
-    for key, values in cfg.factors.items():
-        path = FACTOR_SHORTHAND.get(key, key)
-        if _parse_path(path)[0][0] != "runtime" or len(values) < 2:  # one value: no contrast
-            continue
-        varies = _runtime_varies(path, values)
+    for key, path, varies in _runtime_factors(cfg):
         if varies == {"concurrency"} and sequential:
             what = ("which changes no run's output, and budget.max_llm_calls makes every run sequential whatever "
                     "runtime.concurrency is, so its conditions do not even differ in how fast they run")
