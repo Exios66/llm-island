@@ -545,6 +545,58 @@ def test_run_experiment_conditions_and_shared_population(smoke_dict, tmp_path):
         run_experiment(cfg, tmp_path / "y", conditions=["logic=nope"])
 
 
+def test_run_experiment_reports_each_run_as_it_ends(smoke_dict, tmp_path):
+    """`on_run_start(run, i, n)` before each run that executes (n counts only those) and
+    `on_run_end(run, error)` as soon as each run ends, or at its place for a skipped one, on the
+    calling thread: seed 1 has ended, and seed 2 not started, when seed 1 is reported."""
+    smoke_dict.update(days=1, shocks=[], seeds=[1, 2])
+    cfg = cfg_of(smoke_dict)
+    seen = []
+
+    def start(run, i, n):
+        seen.append(("start", run.seed, i, n, run.run_dir.exists(), threading.current_thread().name))
+
+    def end(run, error):
+        seen.append(("end", run.seed, run.skip, error, (run.run_dir.parent / "seed_2").exists()))
+
+    dirs = run_experiment(cfg, tmp_path, on_run_start=start, on_run_end=end)
+    main = threading.main_thread().name
+    assert seen == [("start", 1, 1, 2, False, main), ("end", 1, False, None, False),
+                    ("start", 2, 2, 2, False, main), ("end", 2, False, None, True)]
+    assert [d.name for d in dirs] == ["seed_1", "seed_2"]
+
+    seen.clear()
+    _set_reason(dirs[1], "interrupted")  # seed 2 runs again, seed 1 is skipped
+    run_experiment(cfg, tmp_path, skip_completed=True, on_run_start=start, on_run_end=end)
+    assert seen == [("end", 1, True, None, True), ("start", 2, 1, 1, True, main), ("end", 2, False, None, True)]
+
+
+def test_run_experiment_reports_a_failed_run_with_its_error(smoke_dict, tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    smoke_dict.update(days=1, shocks=[], seeds=[1, 2])
+    real = runner.build_world
+
+    def build_world(cfg, seed, *args, **kwargs):
+        if seed == 1:
+            raise RuntimeError("boom")
+        return real(cfg, seed, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "build_world", build_world)
+    ended = []
+    runs = run_experiment(cfg_of(smoke_dict), tmp_path, on_run_end=lambda run, error: ended.append((run.seed, error)))
+    assert ended == [(1, "RuntimeError: boom"), (2, None)]
+    assert runs.failed == [(runs[0], "RuntimeError: boom")]
+
+
+def _set_reason(run_dir, reason):
+    events = run_dir / "events.jsonl"
+    lines = events.read_text().splitlines()
+    end = json.loads(lines[-1])
+    end["reason"] = reason
+    events.write_text("\n".join([*lines[:-1], json.dumps(end)]) + "\n")
+
+
 def test_estimate_calls(smoke_dict):
     est = estimate_calls(cfg_of(smoke_dict))
     for key in ("decisions_minimal", "decisions_esa", "utterances", "tone", "narration",
@@ -645,6 +697,43 @@ def test_validate_accepts_unique_planted_id(smoke_dict):
     smoke_dict["population"]["personas"] = [{"id": "zed"}]
     validate_run_config(cfg_of(smoke_dict))
     assert agent_ids(cfg_of(smoke_dict)) == ["a01", "a02", "a03", "a04", "a05", "zed"]
+
+
+@pytest.mark.parametrize("cache, says", [
+    (".", "is a directory"),
+    ("{tmp}", "is a directory"),
+    ("personas/", "ends in a path separator"),
+    ("{tmp}/new/", "ends in a path separator"),
+])
+def test_validate_refuses_a_persona_cache_that_is_a_directory(smoke_dict, tmp_path, cache, says):
+    """A directory as `persona_cache` would fail every run with IsADirectoryError once its
+    directory was cleared; the check refuses it, and one ending in a separator, up front."""
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["population"]["persona_cache"] = cache.format(tmp=tmp_path)
+    with pytest.raises(ConfigError, match=rf"population\.persona_cache: .*{says}"):
+        validate_run_config(cfg_of(smoke_dict))
+
+
+def test_validate_accepts_a_persona_cache_file_that_does_not_exist_yet(smoke_dict, tmp_path):
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["population"]["persona_cache"] = str(tmp_path / "personas" / "p.json")
+    validate_run_config(cfg_of(smoke_dict))
+    (tmp_path / "p.json").write_text("{}")
+    smoke_dict["population"]["persona_cache"] = str(tmp_path / "p.json")
+    validate_run_config(cfg_of(smoke_dict))
+
+
+def test_plan_runs_refuses_an_effective_persona_cache_that_is_a_directory(smoke_dict, tmp_path):
+    from llm_island.sim.runner import plan_runs
+
+    (tmp_path / "smoke" / "personas.json").mkdir(parents=True)
+    with pytest.raises(ConfigError, match=r"population\.persona_cache: the persona cache .* \(the default"):
+        plan_runs(cfg_of(smoke_dict), tmp_path)
+    with pytest.raises(ConfigError, match="the default"):
+        run_experiment(cfg_of(smoke_dict), tmp_path)
+    plan_runs(cfg_of(smoke_dict), tmp_path / "elsewhere")  # a file still to be written is fine
 
 
 class DropsAnswers:
@@ -1784,3 +1873,30 @@ def test_ctrl_c_during_a_concurrent_runs_retry_waits_stops_promptly(smoke_dict, 
     end = run_end(tmp_path / "smoke" / "default" / "seed_1")
     assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGINT)"
     assert [t for t in threading.enumerate() if t.name.startswith("llm")] == []  # the pool is gone
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_a_persona_cache_that_cannot_be_statted_is_not_refused(smoke_dict, tmp_path, monkeypatch, explicit):
+    """A cache path whose directory cannot be searched (stat raises PermissionError; root cannot
+    reproduce that, so os.stat is patched) is not a directory as far as the check knows: the
+    check passes and the run reports whatever then happens, as before the check existed."""
+    from llm_island.sim.runner import (
+        check_persona_cache_path,
+        persona_cache_path,
+        plan_runs,
+    )
+
+    if explicit:
+        smoke_dict["population"]["persona_cache"] = str(tmp_path / "locked" / "p.json")
+    cfg = cfg_of(smoke_dict)
+    cache = str(persona_cache_path(cfg, tmp_path))
+    real = os.stat
+
+    def stat(path, *args, **kwargs):
+        if os.fspath(path) == cache:
+            raise PermissionError(13, "Permission denied", cache)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    check_persona_cache_path(cfg, tmp_path)
+    plan_runs(cfg, tmp_path)

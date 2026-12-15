@@ -813,6 +813,34 @@ def test_config_warnings_none_on_a_clean_config(smoke_dict):
     assert config_warnings(build(smoke_dict)) == []  # its pre_post probe has a shock on day 2
 
 
+NO_CALL = ("budget.max_llm_calls: {n} allows no LLM call, so every run stops at its first decision, with "
+           "run_end reason budget_exhausted after 0 ticks (persona generation is not budgeted); leave budget "
+           "out for no limit")
+
+
+@pytest.mark.parametrize("n", [0, -1])
+def test_config_warnings_a_budget_that_allows_no_call(smoke_dict, n):
+    smoke_dict["budget"] = {"max_llm_calls": n}
+    assert config_warnings(build(smoke_dict)) == [NO_CALL.format(n=n)]
+
+
+@pytest.mark.parametrize("budget", [None, {}, {"max_llm_calls": None}, {"max_llm_calls": 1}])
+def test_config_warnings_no_budget_warning_for_a_budget_that_allows_a_call(smoke_dict, budget):
+    if budget is not None:
+        smoke_dict["budget"] = budget
+    assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_budget_comes_last_and_names_its_conditions(smoke_dict):
+    smoke_dict["shocks"] = []
+    smoke_dict["factors"] = {"budget.max_llm_calls": [0, 100]}
+    assert config_warnings(build(smoke_dict)) == [
+        "measurement.attitude_probes[trust].schedule: pre_post, but there is no shock, " + NO_PRE.format(days=2)
+        + " (conditions 'max_llm_calls=0', 'max_llm_calls=100')",
+        NO_CALL.format(n=0) + " (condition 'max_llm_calls=0')",
+    ]
+
+
 def test_config_warnings_pre_post_with_the_first_shock_on_day_1(smoke_dict):
     smoke_dict["shocks"][0]["day"] = 1
     smoke_dict["measurement"]["individual"]["bfi2s"] = "pre_post"

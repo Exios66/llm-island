@@ -624,7 +624,7 @@ def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_lo
     assert r.exit_code == 0, r.output
     run_dir = out / smoke_dict["name"] / names[1] / "seed_1"
     assert r.stdout.split() == [str(run_dir)]
-    assert r.stderr == warned[names[1]]  # only the condition that ran
+    assert r.stderr == warned[names[1]] + f"run 1/1: {names[1]} seed 1\n"  # only the condition that ran
     start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
     assert start["condition"] == names[1]
     assert start["factor_values"] == {"shocks": [shock], "conversation": {"max_turns": 1}}
@@ -773,7 +773,8 @@ def test_run_ctrl_c_exits_130_naming_the_interrupted_run(tmp_path, monkeypatch):
     r = CliRunner().invoke(main, ["run", str(_long_mock_config(tmp_path)), "--out", str(out)])
     run_dir = out / "smoke_mock" / "default" / "seed_1"
     assert r.exit_code == 130, r.output
-    assert r.stdout == "" and r.stderr == f"interrupted (SIGINT) during run {run_dir}; no further run was started\n"
+    assert r.stdout == "" and r.stderr == ("run 1/2: default seed 1\n"
+                                           f"interrupted (SIGINT) during run {run_dir}; no further run was started\n")
     end = _events(run_dir)[-1]
     assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGINT)"
     assert not (out / "smoke_mock" / "default" / "seed_2").exists()
@@ -792,7 +793,8 @@ def test_run_ctrl_c_before_a_run_starts_logging_says_so_and_leaves_its_old_logs(
     (run_dir / "events.jsonl").write_text("an earlier run's log\n")
     r = CliRunner().invoke(main, ["run", str(_long_mock_config(tmp_path)), "--out", str(out)])
     assert r.exit_code == 130, r.output
-    assert r.stderr == f"interrupted (SIGINT) before run {run_dir} started logging; no further run was started\n"
+    assert r.stderr == ("run 1/2: default seed 1\n"
+                        f"interrupted (SIGINT) before run {run_dir} started logging; no further run was started\n")
     assert (run_dir / "events.jsonl").read_text() == "an earlier run's log\n"
     assert not (out / "smoke_mock" / "default" / "seed_2").exists()
 
@@ -837,7 +839,8 @@ def test_run_sigterm_mid_run_logs_interrupted_and_exits_143(tmp_path):
         proc.kill()
         proc.wait()
     assert proc.returncode == 143, stderr
-    assert stdout == b"" and stderr.decode().startswith("interrupted (SIGTERM)") and str(run_dir) in stderr.decode()
+    assert stdout == b"" and stderr.decode().startswith("run 1/2: default seed 1\ninterrupted (SIGTERM)")
+    assert str(run_dir) in stderr.decode()
     end = _events(run_dir)[-1]
     assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGTERM)"
     assert 0 <= end["ticks_completed"] < 50 * 8
@@ -989,7 +992,7 @@ def test_skip_completed_leaves_a_completed_run_untouched_and_reruns_an_interrupt
     r = _run(path, "--out", out, "--skip-completed")
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(cut)]
-    assert r.stderr == "skipped 1 completed run(s)\n"
+    assert r.stderr == "run 1/1: default seed 2\nskipped 1 completed run(s)\n"  # n counts the runs that execute
     assert _snapshot(done) == before
     assert json.loads((cut / "events.jsonl").read_text().splitlines()[-1])["reason"] == "completed"
     r = _run(path, "--out", out, "--skip-completed")  # now both completed: nothing runs
@@ -1021,7 +1024,7 @@ def test_skip_completed_reruns_a_run_that_did_not_complete(tmp_path, damage):
     r = _run(path, "--out", out, "--skip-completed")
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(other)]
-    assert r.stderr == "skipped 1 completed run(s)\n"
+    assert r.stderr == "run 1/1: default seed 2\nskipped 1 completed run(s)\n"
     assert json.loads((other / "events.jsonl").read_text().splitlines()[-1])["reason"] == "completed"
 
 
@@ -1038,7 +1041,7 @@ def test_skip_completed_reruns_a_completed_run_whose_config_changed(tmp_path, ed
     r = _run(edited, "--out", out, "--skip-completed", "--seed", "1")
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [str(done)]
-    assert r.stderr == f"note: {done} completed with a different config; running it again\n"
+    assert r.stderr == f"note: {done} completed with a different config; running it again\nrun 1/1: default seed 1\n"
     assert (done / "config.resolved.yaml").read_text() != old_config
 
 
@@ -1099,7 +1102,7 @@ def test_skip_completed_reruns_a_completed_run_whose_saved_config_cannot_be_used
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [str(done)]
     assert r.stderr == (f"note: {done} completed but its config.resolved.yaml is missing, unreadable or no "
-                        "longer valid; running it again\n")
+                        "longer valid; running it again\nrun 1/1: default seed 1\n")
     assert yaml.safe_load(saved_path.read_text())["days"] == 1
 
 
@@ -1125,7 +1128,8 @@ def test_without_skip_completed_a_completed_run_is_run_again(tmp_path):
     time.sleep(0.01)
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
-    assert r.stdout.splitlines() == [str(done), str(other)] and r.stderr == ""
+    assert r.stdout.splitlines() == [str(done), str(other)]
+    assert r.stderr == "run 1/2: default seed 1\nrun 2/2: default seed 2\n"
     after = _snapshot(done)
     assert after.keys() == before.keys()
     assert all(after[k][1] != before[k][1] for k in ("events.jsonl", "config.resolved.yaml"))
@@ -1227,7 +1231,7 @@ def test_analyze_does_not_call_runs_kept_after_a_runtime_only_change_stale(tmp_p
     assert _run(_two_seed_config(tmp_path), "--out", out, "--seed", "1").exit_code == 0
     r = _run(_two_seed_config(tmp_path, runtime={"concurrency": 2, "retry": {"attempts": 3}}), "--out", out,
              "--skip-completed")
-    assert r.exit_code == 0 and r.stderr == "skipped 1 completed run(s)\n", r.output
+    assert r.exit_code == 0 and r.stderr == "run 1/1: default seed 2\nskipped 1 completed run(s)\n", r.output
     assert _analyze_stderr(out / "t") == ""
     first, second = _shas(out / "t")
     assert first == second and re.fullmatch(r"[0-9a-f]{12}", first)
@@ -1390,7 +1394,7 @@ def test_run_prints_warnings_once_before_any_run_starts(tmp_path, monkeypatch):
     path, out = _warned_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
-    assert r.stderr == _warning_lines(path) + "run starts\nrun starts\n"
+    assert r.stderr == _warning_lines(path) + "run 1/2: default seed 1\nrun starts\nrun 2/2: default seed 2\nrun starts\n"
     assert r.stdout == "".join(f"{d}\n" for d in _run_dirs(out))
 
 
@@ -1448,3 +1452,400 @@ def test_dry_run_estimates_the_size_of_llm_calls_jsonl_from_the_calls(tmp_path, 
                         f"{per_run['size=8']} per run for size=8; {total} in total for 4 run(s) (2.1 KB per "
                         "estimated call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in "
                         "larger towns, and real models' longer replies make it bigger)\n")  # fmt: skip
+
+
+# --- run reports as it goes -------------------------------------------------------------------
+
+
+def test_run_prints_each_run_directory_as_it_ends_with_progress_on_stderr(tmp_path):
+    """stdout is as before (each run directory, in order); stderr adds `run i/n` as each run
+    starts. In the interleaved output, a run's directory comes before the next run starts."""
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    one, two = _run_dirs(out)
+    assert r.stdout == f"{one}\n{two}\n"
+    assert r.stderr == "run 1/2: default seed 1\nrun 2/2: default seed 2\n"
+    assert r.output.splitlines() == ["run 1/2: default seed 1", str(one), "run 2/2: default seed 2", str(two)]
+
+
+def test_run_progress_names_the_condition_and_counts_the_selected_runs(tmp_path, smoke_dict):
+    smoke_dict.update(days=1, shocks=[], seeds=[1, 2], factors={"logic": ["minimal", "esa"]})
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    r = _run(path, "--out", tmp_path / "runs", "--condition", "logic=esa", "--seed", 2)
+    assert r.exit_code == 0, r.output
+    assert [line for line in r.stderr.splitlines() if line.startswith("run ")] == ["run 1/1: logic=esa seed 2"]
+    assert r.stdout == f"{tmp_path / 'runs' / 'smoke' / 'logic=esa' / 'seed_2'}\n"
+
+
+@pytest.mark.parametrize("budget", [20, 0])
+def test_run_notes_a_run_stopped_by_its_budget(tmp_path, budget):
+    path, out = _two_seed_config(tmp_path, seeds=[1], budget={"max_llm_calls": budget}), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    end = json.loads((run_dir / "events.jsonl").read_text().splitlines()[-1])
+    assert end["reason"] == "budget_exhausted"
+    assert end["ticks_completed"] == (3 if budget else 0)
+    total = load_config(path).days * load_config(path).ticks_per_day
+    note = (f"note: {run_dir} stopped at its LLM call budget (max_llm_calls {budget}) after "
+            f"{end['ticks_completed']} tick(s) of {total}\n")
+    warning = "warning: budget.max_llm_calls: 0 allows no LLM call" if budget == 0 else None
+    assert r.stdout == f"{run_dir}\n"
+    assert r.stderr.endswith(f"run 1/1: default seed 1\n{note}")
+    assert (warning in r.stderr) if warning else "warning:" not in r.stderr
+
+
+def test_run_reports_a_failed_run_only_in_the_final_list(tmp_path, monkeypatch):
+    """A failed run's directory is printed as it ends, as before; its error only in the list at
+    the end (exit 1), not twice."""
+    from llm_island.sim import runner
+
+    real = runner.build_world
+
+    def build_world(cfg, seed, *args, **kwargs):
+        if seed == 1:
+            raise RuntimeError("boom")
+        return real(cfg, seed, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "build_world", build_world)
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    one, two = _run_dirs(out)
+    assert r.exit_code == 1
+    assert r.stdout == f"{one}\n{two}\n"
+    assert r.stderr == ("run 1/2: default seed 1\nrun 2/2: default seed 2\n"
+                        f"error: 1 run(s) failed:\n  {one}: RuntimeError: boom\n")  # fmt: skip
+
+
+# --- audit robustness ---------------------------------------------------------------------------
+
+_FAILING = {"backend": "chaos", "chaos": {"rate": 1.0, "modes": {"provider_error": 1.0}, "permanent_error_share": 1.0}}
+
+
+def _with_profile(run_dir: Path, name: str, profile: dict) -> None:
+    resolved = run_dir / "config.resolved.yaml"
+    raw = yaml.safe_load(resolved.read_text())
+    raw["models"][name] = profile
+    resolved.write_text(yaml.safe_dump(raw))
+
+
+def test_audit_provider_error_is_an_error_line_exit_1_and_leaves_no_stale_report(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0 and (run_dir / "audit" / "report.md").exists()
+    _with_profile(run_dir, "bad", _FAILING)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2", "--model", "bad"])
+    assert r.exit_code == 1, r.output
+    assert r.stdout == ""
+    assert r.stderr.startswith("error: ChaosPermanentError: ") and r.stderr.count("\n") == 1
+    assert isinstance(r.exception, SystemExit)  # not a traceback
+    audit = run_dir / "audit"
+    assert not (audit / "report.md").exists() and not (audit / "report.json").exists()
+    assert (audit / "llm_calls.jsonl").exists()  # the failed audit's own calls
+
+
+def test_audit_does_not_catch_an_interrupt(tmp_path, monkeypatch):
+    from llm_island.audit import auditor
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(auditor, "audit_run", interrupted)
+    r = CliRunner().invoke(main, ["audit", str(_mock_run(tmp_path)), "--sample-agents", "2"])
+    # click's own handling of Ctrl-C: "Aborted!" and exit 1, not the error path
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit)
+    assert r.stdout == "" and r.stderr == "\nAborted!\n"
+
+
+@pytest.mark.parametrize("damage", ["yaml", "directory"])
+def test_audit_unreadable_saved_config_is_exit_2(tmp_path, damage):
+    run_dir = _mock_run(tmp_path)
+    resolved = run_dir / "config.resolved.yaml"
+    if damage == "yaml":
+        resolved.write_text("models: [unclosed\n")
+    else:
+        resolved.unlink()
+        resolved.mkdir()
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith(f"error: cannot read {resolved}: ")
+    assert isinstance(r.exception, SystemExit)
+    assert not (run_dir / "audit").exists()
+
+
+def test_audit_missing_run_dir_is_exit_2(tmp_path):
+    r = CliRunner().invoke(main, ["audit", str(tmp_path / "nope")])
+    assert r.exit_code == 2
+
+
+def test_audit_refuses_a_run_that_completed_no_tick_before_any_call(tmp_path):
+    path, out = _two_seed_config(tmp_path, seeds=[1], budget={"max_llm_calls": 0}), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    run_dir = _run_dirs(out)[0]
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.stderr == f"error: {run_dir} completed no tick; nothing to audit\n"
+    assert not (run_dir / "audit").exists()  # no client call, no log
+
+
+@pytest.mark.parametrize("keep_ticks, audited", [(0, False), (1, True)])
+def test_audit_allow_incomplete_needs_a_completed_tick_in_the_events(tmp_path, keep_ticks, audited):
+    """A run without run_end (killed) has completed a tick when the events show the next one
+    started: tick 0 alone may be cut short."""
+    run_dir = _mock_run(tmp_path)
+    events = run_dir / "events.jsonl"
+    lines = events.read_text().splitlines()
+    stop = next(i for i, line in enumerate(lines)
+                if json.loads(line)["type"] == "tick" and json.loads(line)["tick"] == keep_ticks + 1)
+    events.write_text("\n".join(lines[:stop]) + "\n")
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2", "--allow-incomplete"])
+    if audited:
+        assert r.exit_code == 0, r.output
+        assert "composite:" in r.stdout
+    else:
+        assert r.exit_code == 2, r.output
+        assert r.stderr == f"error: {run_dir} completed no tick; nothing to audit\n"
+        assert not (run_dir / "audit").exists()
+
+
+def test_audit_prints_n_a_for_a_missing_composite_and_band(tmp_path, monkeypatch):
+    from llm_island.audit import auditor
+
+    monkeypatch.setattr(auditor, "audit_run", lambda *a, **k: {"paper_composite": None, "band": None})
+    run_dir = _mock_run(tmp_path)
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"composite: n/a  band: n/a\nreport: {run_dir / 'audit' / 'report.md'}\n"
+
+
+# --- personas -----------------------------------------------------------------------------------
+
+
+def _personas_config(tmp_path, **edits) -> Path:
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg.update(edits)
+    path = tmp_path / "p.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+def _cached_size(cache: Path) -> int:
+    blob = json.loads(cache.read_text())
+    assert blob["size"] == len(blob["personas"])
+    return blob["size"]
+
+
+def test_personas_generates_each_conditions_cache(tmp_path):
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    path = _personas_config(tmp_path, factors={"population": [
+        {"size": 2, "persona_cache": str(a), "mix": [{"fraction": 1.0, "model": "agents", "logic": "minimal"}]},
+        {"size": 4, "persona_cache": str(b), "mix": [{"fraction": 1.0, "model": "agents", "logic": "minimal"}]},
+    ]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"2 personas cached at {a}\n4 personas cached at {b}\n"
+    assert r.stderr == ""
+    assert (_cached_size(a), _cached_size(b)) == (2, 4)
+
+
+def test_personas_generates_a_population_shared_by_conditions_once(tmp_path):
+    path = _personas_config(tmp_path, factors={"logic": ["minimal", "rational"]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"3 personas cached at {tmp_path / 'runs' / 't' / 'personas.json'}\n"
+    assert r.stderr == ""
+
+
+def test_personas_notes_conditions_that_share_a_cache_file_with_different_populations(tmp_path):
+    path = _personas_config(tmp_path, factors={"population.size": [2, 4]})
+    cache = tmp_path / "runs" / "t" / "personas.json"
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"2 personas cached at {cache}\n4 personas cached at {cache}\n"
+    assert r.stderr == (f"note: conditions 'size=2', 'size=4' share the persona cache {cache} with different "
+                        "populations: only the last one generated, that of condition 'size=4', stays, and run "
+                        "regenerates the others as their runs need them\n")
+    assert _cached_size(cache) == 4
+
+
+def test_personas_note_names_every_condition_holding_the_population_that_stays(tmp_path):
+    path = _personas_config(tmp_path, factors={"logic": ["minimal", "esa"], "population.size": [2, 4]})
+    names = [c.name for c in expand_conditions(load_config(path))]
+    big = [n for n in names if n.endswith("size=4")]
+    assert len(big) == 2
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.count("personas cached at") == 2  # one per population
+    assert (f"only the last one generated, that of conditions {', '.join(map(repr, big))}, stays"
+            in r.stderr), r.stderr
+
+
+def test_personas_condition_selects_like_run(tmp_path):
+    path = _personas_config(tmp_path, factors={"population.size": [2, 4]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs", "--condition", "size=2")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"2 personas cached at {tmp_path / 'runs' / 't' / 'personas.json'}\n" and r.stderr == ""
+    r = _invoke("personas", path, "--out", tmp_path / "runs2", "--condition", "size=3")
+    assert r.exit_code == 2 and r.output.startswith("error: ") and not (tmp_path / "runs2").exists()
+
+
+def test_personas_refuses_a_config_run_would_refuse_before_generating(tmp_path):
+    path = _personas_config(tmp_path, structure={"groups": [{"name": "Club", "size": 2, "venue": "moon"}]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith("error: structure.groups[0].venue: unknown location 'moon'")
+    assert not (tmp_path / "runs").exists()
+
+
+def test_personas_refuses_a_directory_as_persona_cache(tmp_path):
+    path = _personas_config(tmp_path, population={"size": 3, "persona_cache": str(tmp_path),
+                                                  "mix": [{"fraction": 1.0, "model": "agents", "logic": "minimal"}]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith("error: population.persona_cache: ") and "is a directory" in r.stderr
+    assert isinstance(r.exception, SystemExit) and not (tmp_path / "runs").exists()
+    r = _invoke("validate", path)
+    assert r.exit_code == 2 and "population.persona_cache: " in r.stderr
+
+
+def test_personas_file_system_error_is_an_error_line_exit_2(tmp_path):
+    afile = tmp_path / "afile"
+    afile.write_text("")
+    r = _invoke("personas", _personas_config(tmp_path), "--out", afile)
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith("error: NotADirectoryError: ") and r.stderr.count("\n") == 1
+    assert isinstance(r.exception, SystemExit)
+
+
+# --- review round 1 -----------------------------------------------------------------------------
+
+
+def test_run_interrupted_after_a_finished_run_lists_that_run_on_stdout(tmp_path, monkeypatch):
+    """Each run's directory is printed as it ends, so an interrupt in the second run leaves the
+    first one's directory on stdout (staging printed nothing)."""
+    from llm_island.sim import runner
+
+    real = runner.build_clients
+
+    def build(cfg, seed, log):
+        if seed == 2:
+            raise KeyboardInterrupt
+        return real(cfg, seed, log)
+
+    monkeypatch.setattr(runner, "build_clients", build)
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    one, two = _run_dirs(out)
+    assert r.exit_code == 130, r.output
+    assert r.stdout == f"{one}\n"
+    assert r.stderr == ("run 1/2: default seed 1\nrun 2/2: default seed 2\n"
+                        f"interrupted (SIGINT) during run {two}; no further run was started\n")
+
+
+def test_audit_file_system_error_on_its_directory_is_exit_2(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    (run_dir / "audit").write_text("not a directory")
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith("error: FileExistsError: ") and r.stderr.count("\n") == 1
+    assert isinstance(r.exception, SystemExit)
+    assert (run_dir / "audit").read_text() == "not a directory"
+
+
+def test_audit_value_error_while_scoring_is_exit_1(tmp_path, monkeypatch):
+    from llm_island.audit import auditor
+
+    def bad(*args, **kwargs):
+        raise ValueError("odd reply")
+
+    monkeypatch.setattr(auditor, "_score_set", bad)
+    r = CliRunner().invoke(main, ["audit", str(_mock_run(tmp_path)), "--sample-agents", "2"])
+    assert r.exit_code == 1, r.output
+    assert r.stderr == "error: ValueError: odd reply\n"
+
+
+def test_audit_unreadable_run_log_is_exit_2_before_touching_audit(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    old = run_dir / "audit" / "llm_calls.jsonl"
+    old.parent.mkdir()
+    old.write_text('{"old": true}\n')
+    events = run_dir / "events.jsonl"
+    lines = events.read_text().splitlines()
+    lines[1] = "{not json"
+    events.write_text("\n".join(lines) + "\n")
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith(f"error: {events} line 2: not valid JSON")
+    assert old.read_text() == '{"old": true}\n'  # refused before any client call or clearing
+
+
+def test_personas_provider_error_is_an_error_line_exit_1(tmp_path):
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    cfg["models"] = {"agents": {"backend": "mock"}, "instruments": _FAILING}
+    path = tmp_path / "p.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 1, r.output
+    assert r.stdout == "" and r.stderr.startswith("error: ChaosPermanentError: ") and r.stderr.count("\n") == 1
+    assert isinstance(r.exception, SystemExit)
+
+
+def test_personas_does_not_catch_an_interrupt(tmp_path, monkeypatch):
+    from llm_island.agents import persona
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(persona, "load_or_generate_personas", interrupted)
+    r = _invoke("personas", _personas_config(tmp_path), "--out", tmp_path / "runs")
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit)
+    assert r.stdout == "" and r.stderr == "\nAborted!\n"
+
+
+@pytest.mark.parametrize("command", ["run", "dry-run", "personas"])
+def test_a_default_persona_cache_that_is_a_directory_is_refused(tmp_path, command):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    cache = out / "t" / "personas.json"
+    cache.mkdir(parents=True)
+    args = ["personas", path, "--out", out] if command == "personas" else ["run", path, "--out", out]
+    r = _invoke(*args, *(["--dry-run"] if command == "dry-run" else []))
+    assert r.exit_code == 2, r.output
+    assert r.stderr.endswith(f"error: population.persona_cache: the persona cache {cache} (the default, "
+                             "as persona_cache is not set) is a directory; remove it, or set "
+                             "population.persona_cache to a file\n")
+    assert sorted(p.name for p in (out / "t").iterdir()) == ["personas.json"]  # no run started
+
+
+def test_dry_run_with_a_persona_cache_that_cannot_be_statted_still_estimates(tmp_path, monkeypatch):
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    cache = str(out / "t" / "personas.json")
+    real = os.stat
+
+    def stat(p, *args, **kwargs):
+        if os.fspath(p) == cache:
+            raise PermissionError(13, "Permission denied", cache)
+        return real(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    r = _run(path, "--out", out, "--dry-run")
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["experiment"]["runs"] == 2
+
+
+def test_audit_replaces_a_linked_calls_log_without_writing_through_the_link(tmp_path):
+    """The old calls log is unlinked, not truncated: a hard link to it (a backup, say) keeps the
+    old audit's calls."""
+    run_dir = _mock_run(tmp_path)
+    assert CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"]).exit_code == 0
+    calls = run_dir / "audit" / "llm_calls.jsonl"
+    backup = tmp_path / "backup.jsonl"
+    os.link(calls, backup)
+    before = backup.read_bytes()
+    assert before
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert backup.read_bytes() == before
+    assert not os.path.samefile(calls, backup) and calls.read_bytes()

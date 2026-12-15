@@ -127,6 +127,54 @@ def _end_problem(end: dict | None) -> str | None:
             + (f": {end['error']}" if end.get("error") else "") + ")")  # fmt: skip
 
 
+def _run_started(run, i: int, n: int) -> None:
+    """`run`'s progress on stderr as the `i`-th of the `n` runs that execute starts."""
+    click.echo(f"run {i}/{n}: {run.condition.name} seed {run.seed}", err=True)
+
+
+def _run_ended(run, error: str | None) -> None:
+    """A run's directory on stdout as soon as it has ended (`skipped (completed): <dir>` for one
+    `--skip-completed` left alone; click.echo flushes), and a note on stderr when it stopped at
+    its LLM call budget. A failed run's error is listed at the end."""
+    from llm_island.sim.logging import run_end
+
+    if run.skip:
+        click.echo(f"skipped (completed): {run.run_dir}")
+        return
+    click.echo(str(run.run_dir))
+    end = run_end(run.run_dir) if error is None else None
+    if end is not None and end.get("reason") == "budget_exhausted":
+        c = run.condition.config
+        click.echo(f"note: {run.run_dir} stopped at its LLM call budget (max_llm_calls {c.budget.max_llm_calls}) "
+                   f"after {end.get('ticks_completed')} tick(s) of {c.days * c.ticks_per_day}", err=True)  # fmt: skip
+
+
+def _completed_a_tick(run_dir: Path, end: dict | None) -> bool:
+    """Whether the run in `run_dir`, whose last event is `end` (`sim.logging.run_end`), completed
+    a tick: by its run_end's `ticks_completed`, or, without one (a killed run), by a `tick` event
+    after the first in events.jsonl (a tick is logged as it starts, so the first may be cut short)."""
+    from llm_island.analysis.load import parse_record
+
+    ticks = None if end is None else end.get("ticks_completed")
+    if isinstance(ticks, int) and not isinstance(ticks, bool):
+        return ticks > 0
+    try:
+        with (run_dir / "events.jsonl").open("rb") as fh:
+            for raw in fh:
+                if b'"tick"' not in raw:
+                    continue
+                try:
+                    record = parse_record(raw)
+                except ValueError:
+                    continue  # a line cut short: never a completed tick
+                tick = record.get("tick")
+                if record.get("type") == "tick" and isinstance(tick, int) and not isinstance(tick, bool) and tick > 0:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 @click.group()
 def main() -> None:
     """LLM Island: LLM agents in a simulated town, for studying group dynamics."""
@@ -149,6 +197,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS
     from llm_island.sim.runner import (
         call_log_note,
+        check_persona_cache_path,
         estimate_calls,
         plan_runs,
         run_experiment,
@@ -160,6 +209,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
         for c in conds:
             validate_run_config(c.config)
+            check_persona_cache_path(c.config, out)
         _warn(cfg, conds)
         if dry_run:
             for line in shortened_lines(conds):
@@ -193,7 +243,8 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
             return
         with _sigterm_interrupts():
             dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
-                                  conditions=list(conditions) or None, skip_completed=skip_completed)
+                                  conditions=list(conditions) or None, skip_completed=skip_completed,
+                                  on_run_start=_run_started, on_run_end=_run_ended)  # fmt: skip
     except ConfigError as e:
         _fail(str(e))
     except CLIENT_SETUP_ERRORS as e:  # from the preflight, before any run directory is touched
@@ -201,8 +252,6 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
     except KeyboardInterrupt as e:  # Ctrl-C, or SIGTERM (Terminated): the run logged it
         _interrupted(e)
     skipped = set(dirs.skipped)
-    for d in dirs:
-        click.echo(f"skipped (completed): {d}" if d in skipped else str(d))
     if skipped:
         click.echo(f"skipped {len(skipped)} completed run(s)", err=True)
     if dirs.failed:
@@ -215,26 +264,66 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
 @main.command()
 @click.argument("config", type=click.Path(exists=True, dir_okay=False))
 @click.option("--out", default="runs", show_default=True, help="Output directory.")
-def personas(config: str, out: str) -> None:
-    """Generate (and cache) the personas of CONFIG without running a simulation."""
+@click.option("--condition", "conditions", multiple=True,
+              help="Only the populations of these conditions (repeatable), named as for run.")
+def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
+    """Generate (and cache) the personas of CONFIG's conditions without running a simulation."""
     from llm_island.agents.persona import load_or_generate_personas
     from llm_island.llm.base import CallLog
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
-    from llm_island.sim.runner import _PERSONA_STREAM, _stream, persona_generator
+    from llm_island.sim.runner import (
+        _PERSONA_STREAM,
+        _persona_key,
+        _stream,
+        check_persona_cache_path,
+        persona_cache_path,
+        persona_generator,
+        validate_run_config,
+    )
 
     cfg = _load(config)
-    exp_dir = Path(out) / cfg.name
-    cache = Path(cfg.population.persona_cache) if cfg.population.persona_cache else exp_dir / "personas.json"
     try:
-        client = build_client_checked(cfg, cfg.instrument_model, cfg.population.persona_seed,
-                                      CallLog(None, None))  # fmt: skip
-        exp_dir.mkdir(parents=True, exist_ok=True)  # only once the client is built
-        ps = load_or_generate_personas(
-            cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache,
-            generator_model=persona_generator(cfg))
+        conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
+        for c in conds:  # what run would refuse is refused before anything is generated
+            validate_run_config(c.config)
+            check_persona_cache_path(c.config, out)
+    except ConfigError as e:
+        _fail(str(e))
+    # One population per (cache file, cache key), as runs share them (`estimate_calls`); files
+    # compared by resolved path. Conditions in order; each population by its first condition.
+    first: dict[tuple[str, str], Condition] = {}
+    users: dict[str, list[tuple[Condition, str]]] = {}  # (condition, key) by file
+    for c in conds:
+        file, key = str(persona_cache_path(c.config, out).resolve()), _persona_key(c.config)
+        first.setdefault((file, key), c)
+        users.setdefault(file, []).append((c, key))
+    try:
+        # Every client first: a setup error writes nothing.
+        clients = [build_client_checked(c.config, c.config.instrument_model, c.config.population.persona_seed,
+                                        CallLog(None, None)) for c in first.values()]  # fmt: skip
+        for c, client in zip(first.values(), clients):
+            (Path(out) / c.config.name).mkdir(parents=True, exist_ok=True)
+            cache = persona_cache_path(c.config, out)
+            pop = c.config.population
+            ps = load_or_generate_personas(pop, client, _stream(pop.persona_seed, _PERSONA_STREAM), cache,
+                                           generator_model=persona_generator(c.config))  # fmt: skip
+            click.echo(f"{len(ps)} personas cached at {cache}")
     except CLIENT_SETUP_ERRORS as e:
         _fail(f"{e}")
-    click.echo(f"{len(ps)} personas cached at {cache}")
+    except OSError as e:  # an --out that is a file, an unwritable cache directory
+        _fail(f"{type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001 - a provider error that outlasted the retries, say; not Ctrl-C
+        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        sys.exit(EXIT_RUN_FAILED)
+    for file, used in users.items():
+        keys = [key for (f, key) in first if f == file]
+        if len(keys) > 1:
+            kept = [c.name for c, key in used if key == keys[-1]]  # every condition of the last population
+            which = f"condition {kept[0]!r}" if len(kept) == 1 else f"conditions {', '.join(map(repr, kept))}"
+            click.echo(f"note: conditions {', '.join(repr(c.name) for c, _ in used)} share the persona cache "
+                       f"{persona_cache_path(first[(file, keys[-1])].config, out)} with different populations: "
+                       f"only the last one generated, that of {which}, stays, and run regenerates the others "
+                       "as their runs need them", err=True)  # fmt: skip
 
 
 @main.command()
@@ -301,6 +390,7 @@ def analyze(path: str, force: bool) -> None:
               help="Audit a run that failed, was killed or is still going (refused otherwise).")
 def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete: bool) -> None:
     """Score a finished run with the LLM auditor."""
+    from llm_island.analysis.load import load_run
     from llm_island.audit.auditor import audit_run
     from llm_island.llm.base import CallLog
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
@@ -311,38 +401,71 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     if not resolved.exists():
         _fail(f"{rd} has no config.resolved.yaml; is it a run directory?")
     end = run_end(rd)
-    if end is not None and end.get("reason") == "budget_exhausted":
+    budget_stop = end is not None and end.get("reason") == "budget_exhausted"
+    why = None if budget_stop else _end_problem(end)
+    if why is not None and not allow_incomplete:
+        _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
+    if not _completed_a_tick(rd, end):  # nothing to score: refused before any LLM call
+        _fail(f"{rd} completed no tick; nothing to audit")
+    if budget_stop:
         # A clean stop (`run` exits 0 for it): scored, with a note that it is shorter than planned.
         click.echo(f"warning: {rd} stopped when its LLM call budget ran out, after "
                    f"{end.get('ticks_completed')} tick(s) (run_end reason 'budget_exhausted'); "
                    "auditing the days it ran", err=True)  # fmt: skip
-    elif (why := _end_problem(end)) is not None:
-        if not allow_incomplete:
-            _fail(f"{rd} {why}; its logs are partial. Rerun it, or pass --allow-incomplete to audit it anyway")
+    elif why is not None:
         click.echo(f"warning: {rd} {why}; auditing its partial logs (--allow-incomplete)", err=True)
     try:
-        cfg, note = models_config(yaml.safe_load(resolved.read_text()), resolved)  # may predate today's checks
+        raw = yaml.safe_load(resolved.read_text())
+    except (OSError, yaml.YAMLError) as e:  # as `load_config` reports a config it cannot read
+        _fail(f"cannot read {resolved}: {e}")
+    except ValueError as e:  # not UTF-8
+        _fail(str(e))
+    out = rd / "audit"
+    # Three stages, so each error says whose it is. The inputs (the saved config, the profile, the
+    # run's logs, the client): exit 2, and audit/ is left alone.
+    try:
+        cfg, note = models_config(raw, resolved)  # may predate today's checks
         if note:
             click.echo(note, err=True)
         profile = model or cfg.instrument_model
         if profile not in cfg.models:
             raise ConfigError(f"--model: unknown model profile {profile!r}; known: {sorted(cfg.models)}")
-        calls = rd / "audit" / "llm_calls.jsonl"
-        # A setup error leaves audit/ alone.
+        logs = load_run(rd)
+        calls = out / "llm_calls.jsonl"
         client = build_client_checked(cfg, profile, 0, CallLog(calls, None))
-        (rd / "audit").mkdir(exist_ok=True)
-        calls.unlink(missing_ok=True)
-        tokens = cfg.models[profile].structured_max_tokens
-        report = audit_run(rd, client, sample_agents=sample_agents,
-                           **({} if tokens is None else {"max_tokens": tokens}))
-    except ConfigError as e:
-        _fail(str(e))
-    except ValueError as e:
+    except (ConfigError, ValueError) as e:  # a config or a log line that cannot be used
         _fail(str(e))
     except CLIENT_SETUP_ERRORS as e:
         _fail(f"{e}")
-    click.echo(f"composite: {report['paper_composite']}  band: {report['band']}")
-    click.echo(f"report: {rd / 'audit' / 'report.md'}")
+    except OSError as e:  # a log that cannot be read
+        _fail(f"{type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001 - a log record of an odd shape: as analyze reports it
+        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        sys.exit(EXIT_RUN_FAILED)
+    # audit/ itself (a file of that name, a read-only directory): exit 2, as for the other inputs.
+    # The earlier audit's report goes with its calls, so a failed audit never leaves an old
+    # report beside a new calls log; the calls log starts empty.
+    try:
+        out.mkdir(exist_ok=True)
+        for name in ("llm_calls.jsonl", "report.md", "report.json"):
+            (out / name).unlink(missing_ok=True)  # never written through: a link keeps its content
+        calls.write_text("", encoding="utf-8")
+    except OSError as e:
+        _fail(f"{type(e).__name__}: {e}")
+    # Scoring: any error (a provider error that outlasted the retries, an odd reply) is exit 1.
+    tokens = cfg.models[profile].structured_max_tokens
+    try:
+        report = audit_run(rd, client, sample_agents=sample_agents, run=logs,
+                           **({} if tokens is None else {"max_tokens": tokens}))
+    except Exception as e:  # noqa: BLE001 - not Ctrl-C, which click reports
+        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        sys.exit(EXIT_RUN_FAILED)
+
+    def shown(value: object) -> str:  # as report.md shows a missing score
+        return "n/a" if value is None else str(value)
+
+    click.echo(f"composite: {shown(report['paper_composite'])}  band: {shown(report['band'])}")
+    click.echo(f"report: {out / 'report.md'}")
 
 
 @main.command()

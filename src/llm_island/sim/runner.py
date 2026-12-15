@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sys
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -110,14 +112,42 @@ def _dry_world(cfg: ExperimentConfig, ids: list[str]) -> World:
                  [], np.random.default_rng(0))  # fmt: skip
 
 
+def _check_persona_cache(cfg: ExperimentConfig) -> None:
+    """An explicit `population.persona_cache` must name a file: not an existing directory, and
+    not a path ending in a separator (which can only be a directory)."""
+    given = cfg.population.persona_cache
+    if not given:
+        return
+    if given.endswith(tuple(sep for sep in ("/", os.sep, os.altsep) if sep)):
+        raise ConfigError(f"population.persona_cache: {given!r} ends in a path separator; it must name a file, "
+                          "e.g. personas/<name>.json")
+    if os.path.isdir(given):  # False, not an error, for a path that cannot be stat'ed
+        raise ConfigError(f"population.persona_cache: {given!r} is a directory; it must name a file, "
+                          "e.g. personas/<name>.json")
+
+
+def check_persona_cache_path(cfg: ExperimentConfig, out_dir: str | Path) -> None:
+    """The persona cache a run of `cfg` under `out_dir` uses (`persona_cache_path`), the default
+    `<out_dir>/<name>/personas.json` included, must not be a directory: every run would fail on it.
+    An explicit one is also checked by `validate_run_config`, which knows no `out_dir`."""
+    _check_persona_cache(cfg)
+    cache = persona_cache_path(cfg, out_dir)
+    if os.path.isdir(cache):  # a path that cannot be stat'ed is left to the run, as before this check
+        which = "" if cfg.population.persona_cache else " (the default, as persona_cache is not set)"
+        raise ConfigError(f"population.persona_cache: the persona cache {cache}{which} is a directory; remove it, "
+                          "or set population.persona_cache to a file")
+
+
 def validate_run_config(cfg: ExperimentConfig) -> None:
     """Checks that need more than the schema, all without any LLM call.
 
-    Instrument names, group venues, explicit group members and leaders, resource scopes,
+    An explicit persona cache that is a directory (`_check_persona_cache`), instrument names,
+    group venues, explicit group members and leaders, resource scopes,
     top-level rumours, and every shock: each is dry-applied, in firing order, to a throwaway
     copy of the run's deterministic structure (from `persona_seed`) with stand-in agents.
     """
     load_instruments(cfg)
+    _check_persona_cache(cfg)
     _check_planted_ids(cfg)
     town = default_island_map()
     for i, spec in enumerate(cfg.structure.groups or DEFAULT_GROUPS):
@@ -541,13 +571,15 @@ class PlannedRun:
 
 def plan_runs(cfg: ExperimentConfig, out_dir: str | Path, *, seeds: list[int] | None = None,
               conditions: list[str] | None = None, skip_completed: bool = False) -> list[PlannedRun]:
-    """Every (condition, seed) run of `run_experiment`, in order, checked (`validate_run_config`);
+    """Every (condition, seed) run of `run_experiment`, in order, checked (`validate_run_config`,
+    and `check_persona_cache_path` under `out_dir`);
     with `skip_completed`, those that completed with the config they would run with now are
     marked `skip` (`completed_check`). Reads run directories only to check them; writes nothing."""
     check_seeds(seeds)
     conds = _select(cfg, conditions)
     for c in conds:
         validate_run_config(c.config)
+        check_persona_cache_path(c.config, out_dir)
     plan = []
     for c in conds:
         current = current_config_identity(c.config) if skip_completed else None
@@ -576,6 +608,8 @@ def run_experiment(
     seeds: list[int] | None = None,
     conditions: list[str] | None = None,
     skip_completed: bool = False,
+    on_run_start: Callable[[PlannedRun, int, int], None] | None = None,
+    on_run_end: Callable[[PlannedRun, str | None], None] | None = None,
 ) -> ExperimentRuns:
     """Every (condition, seed) run in order; `conditions` selects by name, `seeds` replaces the config's.
 
@@ -587,22 +621,37 @@ def run_experiment(
     With `skip_completed`, a run that completed with the config it would run with now is left
     untouched and listed in `skipped` (`plan_runs`); only the runs that execute need their
     clients. A completed run whose config changed runs again, after a note on stderr.
+
+    Runs go one after another, and the callbacks are called on the calling thread, for the CLI
+    to report as it goes: `on_run_start(run, i, n)` just before the `i`-th of the `n` runs that
+    execute (skipped ones not counted), and `on_run_end(run, error)` as soon as a run has ended,
+    with its error or None (completed, or out of budget), and for a skipped run at its place in
+    the order. An interrupted run raises instead (no `on_run_end`).
     """
     plan = plan_runs(cfg, out_dir, seeds=seeds, conditions=conditions, skip_completed=skip_completed)
     preflight_clients(run.condition.config for run in plan if not run.skip)
+    total = sum(not run.skip for run in plan)
+    started = 0
     runs = ExperimentRuns()
     for run in plan:
         runs.append(run.run_dir)
         if run.skip:
             runs.skipped.append(run.run_dir)
+            if on_run_end is not None:
+                on_run_end(run, None)
             continue
         if run.note:
             print(run.note, file=sys.stderr)
+        started += 1
+        if on_run_start is not None:
+            on_run_start(run, started, total)
         c = run.condition
         run_dir, error = run_single_checked(c.config, c.name, run.seed, out_dir,
                                             factor_values=c.factor_values)  # fmt: skip
         if error is not None:
             runs.failed.append((run_dir, error))
+        if on_run_end is not None:
+            on_run_end(run, error)
     return runs
 
 
