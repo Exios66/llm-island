@@ -1710,6 +1710,28 @@ def test_personas_file_system_error_is_an_error_line_exit_2(tmp_path):
 # --- review round 1 -----------------------------------------------------------------------------
 
 
+def test_run_interrupted_after_a_finished_run_lists_that_run_on_stdout(tmp_path, monkeypatch):
+    """Each run's directory is printed as it ends, so an interrupt in the second run leaves the
+    first one's directory on stdout (staging printed nothing)."""
+    from llm_island.sim import runner
+
+    real = runner.build_clients
+
+    def build(cfg, seed, log):
+        if seed == 2:
+            raise KeyboardInterrupt
+        return real(cfg, seed, log)
+
+    monkeypatch.setattr(runner, "build_clients", build)
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    one, two = _run_dirs(out)
+    assert r.exit_code == 130, r.output
+    assert r.stdout == f"{one}\n"
+    assert r.stderr == ("run 1/2: default seed 1\nrun 2/2: default seed 2\n"
+                        f"interrupted (SIGINT) during run {two}; no further run was started\n")
+
+
 def test_audit_file_system_error_on_its_directory_is_exit_2(tmp_path):
     run_dir = _mock_run(tmp_path)
     (run_dir / "audit").write_text("not a directory")
