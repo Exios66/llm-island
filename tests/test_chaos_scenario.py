@@ -322,6 +322,7 @@ def test_meeting_tick_mix():
     tick in 1..tpd-2 and about 15% an edge tick (the warning path: members told, never met).
     With ticks_per_day <= 2 there is no tick in 1..tpd-2: only the other two are drawn."""
     kinds = {"short": Counter(), "long": Counter()}
+    edges: dict[int, set] = {}  # ticks_per_day -> the edge ticks drawn with it
     for tier in TIERS:
         for s in range(400):
             cfg = _generated(s, tier).config
@@ -329,7 +330,12 @@ def test_meeting_tick_mix():
                 continue
             tpd = cfg["ticks_per_day"]
             for g in cfg["structure"]["groups"]:
-                kinds["short" if tpd <= 2 else "long"][_tick_kind(g, tpd)] += 1
+                kind = _tick_kind(g, tpd)
+                kinds["short" if tpd <= 2 else "long"][kind] += 1
+                if kind == "edge":
+                    edges.setdefault(tpd, set()).add(g["meeting_tick"])
+    # Both edges: tick 0 (home in the morning) and tpd - 1 (home at the end of the day).
+    assert edges == {tpd: {0, tpd - 1} for tpd in (2, 4, 8)}, edges
     long, short = kinds["long"], kinds["short"]
     total = sum(long.values())
     assert total > 300 and set(long) == {"left_out", "meets", "edge"}, long
@@ -383,3 +389,4 @@ def test_a_mutation_that_hits_a_meeting_tick_still_plants_it():
     assert [path for path, _ in _non_finite_leaves(sc.config)] == ["structure.groups[2].meeting_tick"]
     with pytest.raises(ConfigError, match=MUTATION_REASONS["non_finite_number"]):
         _gate(sc)
+
