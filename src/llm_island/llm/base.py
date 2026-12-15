@@ -43,6 +43,18 @@ class BudgetExhausted(RuntimeError):
     """Raised before a call when the run's LLM call budget is used up."""
 
 
+class ProviderError(RuntimeError):
+    """A provider client's call failed in the end (after its retries). Its message names the
+    model profile, backend and endpoint, then the provider's error as "<type>: <message>"; that
+    error is its cause (`raise ... from`)."""
+
+
+def error_text(exc: BaseException) -> str:
+    """An error as runs and commands report it: "<type>: <message>", or a ProviderError's message,
+    which already holds its cause's type."""
+    return str(exc) if isinstance(exc, ProviderError) else f"{type(exc).__name__}: {exc}"
+
+
 def _count(value: Any) -> int | None:
     """A token count as logged: an int, else None (a provider's usage figures are not checked
     for every server, and llm_calls.jsonl is strict JSON)."""
@@ -79,7 +91,7 @@ class _LoggedClient:
             )
         except Exception as exc:
             log.release()  # a failed call does not use up the budget
-            record = {**base, "error": f"{type(exc).__name__}: {exc}", "latency": time.perf_counter() - t0}
+            record = {**base, "error": error_text(exc), "latency": time.perf_counter() - t0}
             retried = getattr(exc, "retried_errors", ())
             if retried:  # transient errors retried before this one (see LLMResponse)
                 record["retried_errors"] = list(retried)

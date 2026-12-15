@@ -181,6 +181,23 @@ class ChaosSettings(_Strict):
         return self
 
 
+# The backends that send requests to a server: they use `model`, `base_url` and `api_key_env`.
+NETWORK_BACKENDS = ("anthropic", "openai_compatible")
+# An example `model` per network backend, for the error when a profile leaves it out.
+MODEL_EXAMPLES = {"anthropic": "claude-sonnet-5-5", "openai_compatible": "gemma-3-27b"}
+TEMPERATURE_RANGE = (0.0, 2.0)
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def api_key_env_problem(name: str, value: str | None) -> str | None:
+    """Why a profile's `api_key_env` is not the name of an environment variable, or None. The
+    message never holds the value: one that is not a name is most likely the key itself."""
+    if value is None or _ENV_NAME.fullmatch(value):
+        return None
+    return (f"models.{name}.api_key_env must name an environment variable (letters, digits and _, not starting "
+            "with a digit), not hold the key itself; the value given is not shown")
+
+
 class ModelProfile(_Strict):
     backend: Literal["anthropic", "openai_compatible", "mock", "chaos"]
     model: str = "mock"
@@ -199,6 +216,22 @@ class ModelProfile(_Strict):
         if value is not None and value < 1:
             raise ValueError(f"must be >= 1, got {value}")
         return value
+
+    def problem(self, name: str) -> str | None:
+        """What is wrong with this profile, named `name`, that its fields alone do not catch, or
+        None: a `base_url` of a network backend that is not http(s), an `api_key_env` that is not a
+        variable name (`api_key_env_problem`), a `temperature` outside TEMPERATURE_RANGE. A `model`
+        left out is checked per condition (`expand_conditions`), since a factor may give it."""
+        url = self.base_url
+        if self.backend in NETWORK_BACKENDS and url is not None and not url.lower().startswith(("http://", "https://")):
+            return f"models.{name}.base_url must start with http:// or https://, got {_display(url, 200)!r}"
+        problem = api_key_env_problem(name, self.api_key_env)
+        if problem:
+            return problem
+        lo, hi = TEMPERATURE_RANGE
+        if not lo <= self.temperature <= hi:
+            return f"models.{name}.temperature must be in [{lo:g}, {hi:g}], got {self.temperature:g}"
+        return None
 
 
 def _check_fraction(value: float | None) -> float | None:
@@ -584,6 +617,10 @@ class ExperimentConfig(_Strict):
         problem = seeds_problem(self.seeds)
         if problem:
             raise ValueError(f"seeds: {problem}")
+        for name, profile in self.models.items():
+            problem = profile.problem(name)
+            if problem:
+                raise ValueError(problem)
         if self.instrument_model not in self.models:
             raise ValueError(f"instrument_model: unknown model profile {self.instrument_model!r}")
         for i, s in enumerate(self.population.mix):
@@ -664,6 +701,9 @@ def models_config(raw: Any, path: str | Path) -> tuple[ExperimentConfig, str | N
             profiles[str(name)] = ModelProfile.model_validate(spec)
         except ValidationError as e:
             raise ConfigError("; ".join(f"models.{name}.{part}" for part in _format_errors(e).split("; "))) from e
+        problem = profiles[str(name)].problem(str(name))
+        if problem:
+            raise ConfigError(problem)
     instrument = raw.get("instrument_model")
     if instrument not in profiles:
         raise ConfigError(f"instrument_model: unknown model profile {instrument!r}")
@@ -1070,10 +1110,11 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     directory name are written as `str(value)`; values holding a set, and unsafe or long ones,
     are shortened
     (`_value_texts`). The full values are in `Condition.factor_values`, and `Condition.label` is the
-    name built from them.
+    name built from them. A network-backend profile that gives no `model` in some condition, as
+    loaded or by a factor, is a ConfigError (`_models_given`).
     """
     if not cfg.factors:
-        return [Condition("default", cfg, {})]
+        return _models_given(cfg, [Condition("default", cfg, {})])
     paths: dict[str, list] = {}
     given: dict[str, str] = {}
     parsed: dict[str, list[tuple[str, str | None]]] = {}
@@ -1109,6 +1150,19 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
         conditions.append(Condition(",".join(d for d, _ in named), ExperimentConfig.model_validate(data), values,
                                     label=",".join(r for _, r in named),
                                     shortened={d: r for d, r in named if d != r}))
+    return _models_given(cfg, conditions)
+
+
+def _models_given(cfg: ExperimentConfig, conditions: list[Condition]) -> list[Condition]:
+    """`conditions`, once each network-backend profile of each condition gives its `model`
+    (`_given_fields`): the default, "mock", is no model name a server knows. A ConfigError
+    otherwise, for the first such profile, in condition and `models` order."""
+    for c in conditions:
+        given = _given_fields(cfg, c, "model")
+        for name, p in c.config.models.items():
+            if p.backend in NETWORK_BACKENDS and name not in given:
+                raise ConfigError(f"models.{name}.model is required for backend {p.backend} (the model name the "
+                                  f"server expects, e.g. {MODEL_EXAMPLES[p.backend]})")
     return conditions
 
 
@@ -1392,7 +1446,7 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
     """`config_warnings` of one condition's config, without the condition: those about its
     clock, its structure, its shocks, its measurements, its budget and its model profiles. `given`
     names the structure lists the condition gives explicitly (`_given_structure`), `temperatures`
-    the profiles whose temperature it gives explicitly (`_given_temperatures`)."""
+    the profiles whose temperature it gives explicitly (`_given_fields`)."""
     clock = _clock_warning(cfg)
     m = cfg.measurement
     measures: list[str] = []
@@ -1432,42 +1486,47 @@ def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
 
 
 def _profile_warnings(cfg: ExperimentConfig, temperatures: set[str]) -> list[str]:
-    """Of each anthropic profile, in config order: a `temperature` it sets (it is one of
+    """Of each profile, in config order. Of an anthropic one: a `temperature` it sets (it is one of
     `temperatures`), which `AnthropicClient` does not send, as current Anthropic SDKs and Claude
     models take none; then a `base_url` ending in /v1 (or /v1/), to which the SDK adds
-    /v1/messages, so every call would go to .../v1/v1/messages."""
+    /v1/messages, so every call would go to .../v1/v1/messages. Of an openai_compatible one: no
+    `base_url`, so the SDK's default server. Of any but a chaos one: `chaos` settings (any but
+    null), which only the chaos backend reads."""
     out = []
     for name, p in cfg.models.items():
-        if p.backend != "anthropic":
-            continue
-        if name in temperatures:
+        if p.backend == "anthropic" and name in temperatures:
             out.append(f"models.{name}.temperature: {p.temperature} is not sent: current Anthropic SDKs and Claude "
                        "models accept no sampling settings, so anthropic profiles use the model's default sampling")
         url = (p.base_url or "").rstrip("/")
-        if url.lower().endswith("/v1"):
+        if p.backend == "anthropic" and url.lower().endswith("/v1"):
             out.append(f"models.{name}.base_url: {url} ends in /v1, but the Anthropic SDK adds /v1/messages itself, "
                        f"so requests would go to {url}/v1/messages; give the gateway's root URL, without /v1")
+        if p.backend == "openai_compatible" and p.base_url is None:
+            out.append(f"models.{name}.base_url is not set, so openai_compatible sends requests to OPENAI_BASE_URL "
+                       "or else https://api.openai.com/v1; set base_url for a local or other server")
+        if p.backend != "chaos" and p.chaos is not None:
+            out.append(f"models.{name}.chaos is ignored: only backend chaos uses it")
     return out
 
 
-def _given_temperatures(cfg: ExperimentConfig, condition: Condition) -> set[str]:
-    """The model profiles whose `temperature` the condition's config gives explicitly: those of
-    `cfg` as loaded (in the profile's fields set), unless the condition's factor values replace
-    `models` or the profile (then those whose value has it) or set the temperature itself. Like
-    `_given_structure`, since a condition's config is rebuilt from a full dump."""
-    given = {name for name, p in cfg.models.items() if "temperature" in p.model_fields_set}
+def _given_fields(cfg: ExperimentConfig, condition: Condition, key: str) -> set[str]:
+    """The model profiles whose field `key` (`temperature`, `model`) the condition's config gives
+    explicitly: those of `cfg` as loaded (in the profile's fields set), unless the condition's
+    factor values replace `models` or the profile (then those whose value has it) or set the
+    field itself. Like `_given_structure`, since a condition's config is rebuilt from a full dump."""
+    given = {name for name, p in cfg.models.items() if key in p.model_fields_set}
     for path, value in condition.factor_values.items():
         segs = _parse_path(path)
         if segs[0] != ("models", None) or any(index is not None for _, index in segs[1:]):
             continue
         if len(segs) == 1:
-            given = ({name for name, p in value.items() if isinstance(p, dict) and "temperature" in p}
+            given = ({name for name, p in value.items() if isinstance(p, dict) and key in p}
                      if isinstance(value, dict) else set())  # fmt: skip
         elif len(segs) == 2:
             given.discard(segs[1][0])
-            if isinstance(value, dict) and "temperature" in value:
+            if isinstance(value, dict) and key in value:
                 given.add(segs[1][0])
-        elif len(segs) == 3 and segs[2][0] == "temperature":
+        elif len(segs) == 3 and segs[2][0] == key:
             given.add(segs[1][0])
     return given
 
@@ -1507,16 +1566,17 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       settings that leave it nobody, or not the most familiar, to rate;
     - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick;
     - an anthropic model profile that sets `temperature`, which is not sent (an omitted one is not
-      the user's choice and does not warn), or whose `base_url` ends in /v1 (`_profile_warnings`);
+      the user's choice and does not warn), or whose `base_url` ends in /v1; an openai_compatible one
+      without `base_url`; and `chaos` settings on a profile of another backend (`_profile_warnings`);
     and, of `cfg` itself, each factor over `runtime` with more than one value (`_factor_warnings`).
     Clock warnings come first, then structure, shocks, those individual entries, the `pre_post`
     ones in config order (individual, group, probes), sociometric, the budget, the model profiles'
-    (in the order of `models`, each profile's temperature before its base_url), and the factors. A message
+    (in the order of `models`, each profile's in the order above), and the factors. A message
     shared by several conditions is given once; when `cfg` has factors it ends with the conditions it
     holds for, each name quoted (names hold commas), except a factor's, which is about the factor.
     """
     conds = expand_conditions(cfg) if conditions is None else conditions
-    found = [_run_warnings(c.config, _given_structure(cfg, c), _given_temperatures(cfg, c)) for c in conds]
+    found = [_run_warnings(c.config, _given_structure(cfg, c), _given_fields(cfg, c, "temperature")) for c in conds]
     where: dict[str, list[str]] = {}
     for kind in range(6):  # the clock's first, in every condition, then structure, shocks, measurements, budget,
         # model profiles

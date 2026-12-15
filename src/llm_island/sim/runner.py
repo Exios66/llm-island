@@ -45,7 +45,7 @@ from llm_island.config import (
     saved_config_identity,
     select_conditions,
 )
-from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient
+from llm_island.llm.base import BudgetExhausted, CallLog, LLMClient, error_text
 from llm_island.llm.registry import (
     build_client,
     build_client_checked,
@@ -507,7 +507,7 @@ def run_single_checked(
             reason, error, unwinding = "interrupted", interrupt_error(exc), exc
             raise
         except Exception as exc:  # noqa: BLE001 - any failure ends this run, not the experiment
-            error = f"{type(exc).__name__}: {exc}"
+            error = error_text(exc)
         except BaseException as exc:  # SystemExit, say: raised again, after the clean-up
             unwinding = exc
             raise

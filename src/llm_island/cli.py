@@ -457,7 +457,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
 def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
     """Generate (and cache) the personas of CONFIG's conditions without running a simulation."""
     from llm_island.agents.persona import PersonaFallbacks, load_or_generate_personas
-    from llm_island.llm.base import CallLog
+    from llm_island.llm.base import CallLog, error_text
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
     from llm_island.sim.runner import (
         _PERSONA_STREAM,
@@ -510,7 +510,7 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
     except OSError as e:  # an --out that is a file, an unwritable cache directory
         _fail(f"{type(e).__name__}: {e}")
     except Exception as e:  # noqa: BLE001 - a provider error that outlasted the retries, say; not Ctrl-C
-        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        click.echo(f"error: {error_text(e)}", err=True)
         sys.exit(EXIT_RUN_FAILED)
     for file, used in users.items():
         keys = [key for (f, key) in first if f == file]
@@ -598,7 +598,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     """Score a finished run with the LLM auditor."""
     from llm_island.analysis.load import load_run
     from llm_island.audit.auditor import audit_run
-    from llm_island.llm.base import CallLog
+    from llm_island.llm.base import CallLog, error_text
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
     from llm_island.sim.logging import run_end
 
@@ -664,7 +664,7 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         report = audit_run(rd, client, sample_agents=sample_agents, run=logs,
                            **({} if tokens is None else {"max_tokens": tokens}))
     except Exception as e:  # noqa: BLE001 - not Ctrl-C, which click reports
-        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        click.echo(f"error: {error_text(e)}", err=True)
         sys.exit(EXIT_RUN_FAILED)
 
     def shown(value: object) -> str:  # as report.md shows a missing score

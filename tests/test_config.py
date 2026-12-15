@@ -1638,3 +1638,182 @@ def test_target_count_is_the_rounding_select_targets_uses():
         picked = select_targets(world, {"fraction": frac}, np.random.default_rng(0))
         assert len(picked) == target_count(frac, 6)
     assert [target_count(0.5, n) for n in (1, 2, 3, 5)] == [0, 1, 2, 2]  # half to even, as round()
+
+
+# --- model profile checks: errors -------------------------------------------------------------
+
+MODEL_REQUIRED = ("models.{name}.model is required for backend {backend} (the model name the server expects, "
+                  "e.g. {example})")
+KEY_NOT_SHOWN = ("models.{name}.api_key_env must name an environment variable (letters, digits and _, not "
+                 "starting with a digit), not hold the key itself; the value given is not shown")
+NETWORK = [("anthropic", "claude-sonnet-5-5"), ("openai_compatible", "gemma-3-27b")]
+
+
+@pytest.mark.parametrize("backend, example", NETWORK)
+def test_a_network_profile_without_model_is_refused(smoke_dict, backend, example):
+    """The default model, "mock", is no name a server knows. A factor may give it, so each condition
+    is checked."""
+    smoke_dict["models"]["remote"] = {"backend": backend, "base_url": "http://localhost:1"}
+    cfg = build(smoke_dict)
+    with pytest.raises(ConfigError) as e:
+        expand_conditions(cfg)
+    assert str(e.value) == MODEL_REQUIRED.format(name="remote", backend=backend, example=example)
+    smoke_dict["models"]["remote"]["model"] = "m"
+    assert expand_conditions(build(smoke_dict))[0].config.models["remote"].model == "m"
+
+
+@pytest.mark.parametrize("backend", ["mock", "chaos"])
+def test_mock_and_chaos_keep_the_mock_model(smoke_dict, backend):
+    smoke_dict["models"]["m"] = {"backend": backend}
+    [c] = expand_conditions(build(smoke_dict))
+    assert c.config.models["m"].model == "mock"
+
+
+def test_a_model_given_or_left_out_by_a_factor(smoke_dict):
+    remote = {"backend": "openai_compatible", "base_url": "http://localhost:1/v1"}
+    left_out = MODEL_REQUIRED.format(name="remote", backend="openai_compatible", example="gemma-3-27b")
+    smoke_dict["models"]["remote"] = dict(remote)
+    smoke_dict["factors"] = {"models.remote.model": ["a", "b"]}
+    assert [c.config.models["remote"].model for c in expand_conditions(build(smoke_dict))] == ["a", "b"]
+    smoke_dict["factors"] = {"models.remote": [{**remote, "model": "a"}, {"backend": "mock"}]}
+    assert len(expand_conditions(build(smoke_dict))) == 2
+    smoke_dict["factors"] = {"models.remote": [{**remote, "model": "a"}, remote]}  # one value leaves it out
+    with pytest.raises(ConfigError, match=f"^{re.escape(left_out)}$"):
+        expand_conditions(build(smoke_dict))
+    smoke_dict["models"]["remote"] = {"backend": "mock"}  # a factor makes it a network profile
+    smoke_dict["factors"] = {"models.remote.backend": ["mock", "openai_compatible"],
+                             "models.remote.base_url": ["http://localhost:1/v1"]}
+    with pytest.raises(ConfigError, match=f"^{re.escape(left_out)}$"):
+        expand_conditions(build(smoke_dict))
+    smoke_dict["models"]["remote"]["model"] = "m"
+    assert len(expand_conditions(build(smoke_dict))) == 2
+
+
+def test_a_saved_resolved_config_validates_with_no_new_error(smoke_dict):
+    """config.resolved.yaml always holds `model` (the default too), so it validates as it did."""
+    import yaml
+
+    from llm_island.config import config_identity, resolved_config_yaml
+
+    smoke_dict["models"]["remote"] = {"backend": "openai_compatible", "model": "m", "api_key_env": "TEAM_KEY"}
+    smoke_dict["models"]["claude"] = {"backend": "anthropic", "model": "c", "base_url": "HTTPS://gw.local"}
+    smoke_dict["factors"] = {"models.remote.temperature": [0, 2]}
+    for c in expand_conditions(build(smoke_dict)):
+        saved = yaml.safe_load(resolved_config_yaml(c.config))
+        assert config_identity(saved).valid
+        assert [d.config for d in expand_conditions(build(saved))] == [c.config]
+
+
+@pytest.mark.parametrize("backend", ["anthropic", "openai_compatible"])
+@pytest.mark.parametrize("url", ["127.0.0.1:18001/v1", "localhost:8000", "ftp://host/v1", "", " http://x"])
+def test_a_base_url_must_be_http_or_https(smoke_dict, backend, url):
+    smoke_dict["models"]["remote"] = {"backend": backend, "model": "m", "base_url": url}
+    with pytest.raises(ConfigError) as e:
+        build(smoke_dict)
+    assert str(e.value) == f"models.remote.base_url must start with http:// or https://, got {url!r}"
+
+
+def test_a_base_url_is_checked_where_it_is_used_and_in_any_case(smoke_dict):
+    smoke_dict["models"]["a"] = {"backend": "anthropic", "model": "m", "base_url": "HTTP://gw.local"}
+    smoke_dict["models"]["o"] = {"backend": "openai_compatible", "model": "m", "base_url": "Https://x/v1"}
+    smoke_dict["models"]["m"] = {"backend": "mock", "base_url": "not used"}
+    build(smoke_dict)
+    smoke_dict["factors"] = {"models.o.base_url": ["http://x/v1", "x/v1"]}
+    with pytest.raises(ConfigError, match=re.escape("models.o.base_url must start with http:// or https://, "
+                                                    "got 'x/v1'")):
+        expand_conditions(build(smoke_dict))
+
+
+SECRET = "sk-abc123secretkey"
+
+
+@pytest.mark.parametrize("backend", ["mock", "anthropic", "openai_compatible"])
+@pytest.mark.parametrize("value", [SECRET, "9KEY", "TEAM KEY", "", "KEY\n", "KEY-B"])
+def test_api_key_env_must_name_a_variable_and_the_value_is_never_shown(smoke_dict, backend, value):
+    smoke_dict["models"]["p"] = {"backend": backend, "model": "m", "api_key_env": value}
+    with pytest.raises(ConfigError) as e:
+        build(smoke_dict)
+    assert str(e.value) == KEY_NOT_SHOWN.format(name="p")
+
+
+@pytest.mark.parametrize("value", ["TEAM_B_KEY", "_k", "a1", "ANTHROPIC_API_KEY"])
+def test_api_key_env_names_are_accepted(smoke_dict, value):
+    smoke_dict["models"]["mock"]["api_key_env"] = value
+    assert build(smoke_dict).models["mock"].api_key_env == value
+
+
+def test_api_key_env_from_a_factor_and_in_a_saved_config(smoke_dict):
+    from llm_island.config import models_config
+
+    smoke_dict["factors"] = {"models.mock.api_key_env": ["KEY_A", SECRET]}
+    with pytest.raises(ConfigError) as e:
+        expand_conditions(build(smoke_dict))
+    assert str(e.value) == KEY_NOT_SHOWN.format(name="mock")
+    del smoke_dict["factors"]
+    smoke_dict["models"]["mock"]["api_key_env"] = SECRET  # a saved config written before the check
+    with pytest.raises(ConfigError) as e:
+        models_config(smoke_dict, "config.resolved.yaml")
+    assert str(e.value) == KEY_NOT_SHOWN.format(name="mock")
+
+
+@pytest.mark.parametrize("t", [-0.1, 2.5, 7, 1e9])
+def test_temperature_outside_0_to_2_is_refused(smoke_dict, t):
+    smoke_dict["models"]["mock"]["temperature"] = t
+    with pytest.raises(ConfigError) as e:
+        build(smoke_dict)
+    assert str(e.value) == f"models.mock.temperature must be in [0, 2], got {t:g}"
+
+
+def test_temperature_bounds_are_accepted_and_a_factor_is_checked(smoke_dict):
+    for t in (0, 2, 0.8):
+        smoke_dict["models"]["mock"]["temperature"] = t
+        build(smoke_dict)
+    smoke_dict["factors"] = {"models.mock.temperature": [1, 3]}
+    with pytest.raises(ConfigError, match=re.escape("models.mock.temperature must be in [0, 2], got 3")):
+        expand_conditions(build(smoke_dict))
+
+
+# --- model profile checks: warnings -----------------------------------------------------------
+
+NO_BASE_URL = ("models.{name}.base_url is not set, so openai_compatible sends requests to OPENAI_BASE_URL or else "
+               "https://api.openai.com/v1; set base_url for a local or other server")
+CHAOS_IGNORED = "models.{name}.chaos is ignored: only backend chaos uses it"
+
+
+def test_config_warnings_openai_compatible_without_base_url(smoke_dict):
+    smoke_dict["models"]["local"] = {"backend": "openai_compatible", "model": "m"}
+    smoke_dict["models"]["claude"] = {"backend": "anthropic", "model": "m"}  # the SDK's default is right there
+    assert config_warnings(build(smoke_dict)) == [NO_BASE_URL.format(name="local")]
+
+
+def test_config_warnings_chaos_settings_on_another_backend(smoke_dict):
+    """`chaos` is None when left out or null; any mapping, {} included, is settings."""
+    smoke_dict["models"]["mock"]["chaos"] = {}
+    smoke_dict["models"]["c"] = {"backend": "chaos", "chaos": {"rate": 0.5}}
+    smoke_dict["models"]["n"] = {"backend": "mock", "chaos": None}
+    smoke_dict["models"]["a"] = {"backend": "anthropic", "model": "m", "chaos": {"rate": 0.1}}
+    assert config_warnings(build(smoke_dict)) == [CHAOS_IGNORED.format(name="mock"), CHAOS_IGNORED.format(name="a")]
+
+
+def test_config_warnings_of_profiles_in_models_order_each_after_its_anthropic_ones(smoke_dict):
+    smoke_dict["models"] = {
+        "local": {"backend": "openai_compatible", "model": "m", "chaos": {}},
+        "claude": {"backend": "anthropic", "model": "m", "temperature": 0.2, "base_url": "http://gw/v1",
+                   "chaos": {}},
+        "mock": {"backend": "mock"},
+    }
+    assert config_warnings(build(smoke_dict)) == [
+        NO_BASE_URL.format(name="local"), CHAOS_IGNORED.format(name="local"),
+        NOT_SENT.format(name="claude", t=0.2), V1.format(name="claude", url="http://gw/v1"),
+        CHAOS_IGNORED.format(name="claude"),
+    ]
+
+
+def test_config_warnings_of_profile_settings_from_a_factor_name_their_conditions(smoke_dict):
+    smoke_dict["models"]["local"] = {"backend": "openai_compatible", "model": "m"}
+    smoke_dict["factors"] = {"models.local.base_url": [None, "http://localhost:1/v1"]}
+    assert config_warnings(build(smoke_dict)) == [NO_BASE_URL.format(name="local") + " (condition 'base_url=None')"]
+    del smoke_dict["models"]["local"]
+    smoke_dict["models"]["mock"]["chaos"] = {"rate": 1.0}
+    smoke_dict["factors"] = {"models.mock.backend": ["mock", "chaos"]}
+    assert config_warnings(build(smoke_dict)) == [CHAOS_IGNORED.format(name="mock") + " (condition 'backend=mock')"]

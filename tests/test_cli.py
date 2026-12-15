@@ -415,6 +415,7 @@ def test_run_preflight_checks_only_the_selected_conditions(tmp_path, no_anthropi
     """A condition that needs a missing SDK blocks the command only when it is selected."""
     cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
     del cfg["models"]["local"]
+    cfg["models"]["agents"]["model"] = "m"  # required once the backend is anthropic
     cfg["factors"] = {"models.agents.backend": ["mock", "anthropic"]}
     path = tmp_path / "f.yaml"
     path.write_text(yaml.safe_dump(cfg))
@@ -2596,3 +2597,122 @@ def test_run_interrupted_again_anywhere_in_its_report_still_exits_130(tmp_path, 
     r = _run(path, "--out", out)
     assert r.exit_code == 130, r.output
     assert "Aborted!" not in r.output and "Traceback" not in r.output
+
+
+# --- model profile checks and provider errors --------------------------------------------------
+
+SECRET = "sk-abc123secretkey"
+KEY_NOT_SHOWN = ("models.{name}.api_key_env must name an environment variable (letters, digits and _, not "
+                 "starting with a digit), not hold the key itself; the value given is not shown")
+
+
+def test_a_key_pasted_into_api_key_env_is_refused_and_never_shown(tmp_path):
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    cfg["models"]["local"]["api_key_env"] = SECRET
+    path = tmp_path / "pasted.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "runs"
+    for args in (["validate", path], ["run", path, "--out", out], ["run", path, "--out", out, "--dry-run"],
+                 ["personas", path, "--out", out]):
+        r = _invoke(*args)
+        assert r.exit_code == 2, r.output
+        assert r.stdout == "" and r.stderr == f"error: {KEY_NOT_SHOWN.format(name='local')}\n"
+        assert SECRET not in r.stdout + r.stderr
+    assert not out.exists()  # so no config.resolved.yaml can hold it
+    run_dir = _mock_run(tmp_path)  # a saved config written before the check: audit refuses it too
+    _with_profile(run_dir, "pasted", {"backend": "mock", "api_key_env": SECRET})
+    r = _invoke("audit", run_dir, "--sample-agents", "2", "--model", "pasted")
+    assert r.exit_code == 2 and r.stderr == f"error: {KEY_NOT_SHOWN.format(name='pasted')}\n"
+    assert SECRET not in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("profile, error", [
+    ({"backend": "openai_compatible", "base_url": "http://localhost:1/v1"},
+     ("models.agents.model is required for backend openai_compatible (the model name the server expects, "
+      "e.g. gemma-3-27b)")),
+    ({"backend": "openai_compatible", "model": "m", "base_url": "127.0.0.1:18001/v1"},
+     "models.agents.base_url must start with http:// or https://, got '127.0.0.1:18001/v1'"),
+    ({"backend": "mock", "api_key_env": "9KEY"}, KEY_NOT_SHOWN.format(name="agents")),
+    ({"backend": "mock", "temperature": 7}, "models.agents.temperature must be in [0, 2], got 7"),
+])
+def test_validate_and_run_refuse_a_broken_profile_exit_2(tmp_path, profile, error):
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    cfg["models"]["agents"] = profile
+    path = tmp_path / "bad.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    for args in (["validate", path], ["run", path, "--out", tmp_path / "runs"]):
+        r = _invoke(*args)
+        assert r.exit_code == 2 and r.stderr == f"error: {error}\n", r.output
+    assert not (tmp_path / "runs").exists()
+
+
+def test_validate_accepts_a_saved_config_resolved_yaml(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    r = _invoke("validate", run_dir / "config.resolved.yaml")
+    assert r.exit_code == 0 and "error" not in r.stderr and ": OK, 1 condition(s)" in r.stdout, r.output
+
+
+def _closed_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _closed_port_config(tmp_path, backend: str, **top) -> tuple[Path, str]:
+    """A config whose agents use profile `ins` of `backend` at a closed local port (dummy key in
+    DUMMY_KEY), with retries of a few milliseconds; the instruments are mock. Returns it and the URL."""
+    url = f"http://127.0.0.1:{_closed_port()}" + ("/v1" if backend == "openai_compatible" else "")
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    cfg["models"] = {"ins": {"backend": backend, "model": "m", "base_url": url, "api_key_env": "DUMMY_KEY"},
+                     "instruments": {"backend": "mock"}}
+    cfg["population"]["mix"][0]["model"] = "ins"
+    cfg["runtime"] = {"retry": {"attempts": 2, "base_s": 0.01, "cap_s": 0.01, "retry_after_max_s": 0.01}}
+    cfg.update(top)
+    path = tmp_path / "closed.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path, url
+
+
+@pytest.mark.parametrize("sdk, backend", [("anthropic", "anthropic"), ("openai", "openai_compatible")])
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_run_against_a_closed_port_names_the_profile_and_endpoint(tmp_path, monkeypatch, sdk, backend, concurrency):
+    """A provider error that ends a run names the profile, backend and URL in run_end and on stderr;
+    the first retry of each run (one client per run and profile) is noted once on stderr, also
+    when two calls retry at once. The real SDK, skipped where it is not installed."""
+    pytest.importorskip(sdk)
+    monkeypatch.setenv("DUMMY_KEY", "dummy-key")
+    path, url = _closed_port_config(tmp_path, backend, seeds=[1, 2])
+    cfg = yaml.safe_load(path.read_text())
+    cfg["runtime"]["concurrency"] = concurrency
+    path.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "runs"
+    r = _invoke("run", path, "--out", out)
+    assert r.exit_code == 1, r.output
+    prefix = f"model profile 'ins' ({backend}, {url}): APIConnectionError: "
+    for seed in (1, 2):
+        run_dir = out / "t" / "default" / f"seed_{seed}"
+        end = json.loads((run_dir / "events.jsonl").read_text().splitlines()[-1])
+        assert end["reason"] == "error" and end["error"].startswith(prefix), end
+        assert f"  {run_dir}: {end['error']}\n" in r.stderr
+        logged = [json.loads(line) for line in (run_dir / "llm_calls.jsonl").read_text().splitlines()]
+        assert logged and all(rec["error"].startswith(prefix) for rec in logged)
+    lines = r.stderr.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith("run ")]
+    assert len(starts) == 2
+    for begin, stop in zip(starts, [starts[1], len(lines)]):  # exactly one note per run
+        notes = [line for line in lines[begin:stop] if line.startswith("note: ")]
+        assert len(notes) == 1, r.stderr
+        assert notes[0].startswith(f"note: model profile 'ins' ({url}): APIConnectionError: ")
+        assert notes[0].endswith("; retrying (attempt 2 of 2)")
+
+
+def test_personas_provider_error_names_the_profile_and_endpoint(tmp_path, monkeypatch):
+    pytest.importorskip("anthropic")
+    monkeypatch.setenv("DUMMY_KEY", "dummy-key")
+    path, url = _closed_port_config(tmp_path, "anthropic", instrument_model="ins")
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 1, r.output
+    last = r.stderr.splitlines()[-1]
+    assert last.startswith(f"error: model profile 'ins' (anthropic, {url}): APIConnectionError: "), r.stderr
