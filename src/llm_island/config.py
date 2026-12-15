@@ -732,14 +732,31 @@ def current_config_identity(cfg: ExperimentConfig) -> ConfigIdentity:
     return identity
 
 
+def _saved_config_data(run_dir: str | Path) -> Any:
+    """The run's config.resolved.yaml as parsed YAML; None if it is missing or not YAML."""
+    try:
+        return yaml.safe_load((Path(run_dir) / "config.resolved.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return None
+
+
 def saved_config_identity(run_dir: str | Path) -> ConfigIdentity | None:
     """`config_identity` of the run's config.resolved.yaml; None if it is missing or unreadable
     (not YAML, or not a mapping)."""
-    try:
-        data = yaml.safe_load((Path(run_dir) / "config.resolved.yaml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+    return config_identity(_saved_config_data(run_dir))
+
+
+def saved_config_seeds(run_dir: str | Path) -> list[int] | None:
+    """The `seeds` of the run's config.resolved.yaml, as the config loader reads them: a run
+    started with `--seed` records the config's full list, not the seeds it ran. None if the file
+    is missing, unreadable (not YAML, not a mapping) or no longer validates."""
+    data = _saved_config_data(run_dir)
+    if not isinstance(data, dict):
         return None
-    return config_identity(data)
+    try:
+        return list(ExperimentConfig.model_validate(data).seeds)
+    except (ConfigError, ValueError, TypeError, RecursionError):
+        return None
 
 
 # --- factorial expansion -----------------------------------------------------

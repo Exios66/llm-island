@@ -1424,3 +1424,99 @@ def test_run_start_falls_back_to_a_scan(tmp_path, first):
     else:
         assert got == start
     assert _run_start(tmp_path / "missing.jsonl") == {}
+
+
+# -- edge inputs: planned runs never started, unrated tone, no talk, int columns -----------------
+
+
+def _stopped_runs(monkeypatch):
+    """Make `run_experiment` stop each run at once (no simulation), after it has written its
+    run_start and config.resolved.yaml."""
+    from llm_island.sim import runner
+
+    def boom(*a, **k):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(runner, "build_clients", boom)
+
+
+def _valid(smoke_dict, seeds):
+    """A config that validates (the smoke config) with these `seeds`, as config.resolved.yaml."""
+    return {**smoke_dict, "seeds": list(seeds)}
+
+
+def test_a_planned_seed_without_a_run_warns(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    for seed in (1, 2):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
+    write_run(exp / "other" / "seed_1", condition="other", seed=1, end=_END, config=_valid(smoke_dict, [1]))
+    df = summarize_experiment(exp)
+    before = experiment_warnings(df)
+    assert experiment_warnings(df, exp) == [
+        *before, "warning: condition default: no run for seed(s) [3] of its config (seeds [1, 2, 3])"]
+    assert pd.read_csv(exp / "summary.csv")["run"].tolist() == ["default/seed_1", "default/seed_2", "other/seed_1"]
+
+
+def test_missing_seeds_are_taken_over_the_union_of_a_conditions_configs(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_2", seed=2, end=_END, config=_valid(smoke_dict, [1, 2]))
+    write_run(exp / "default" / "seed_5", seed=5, end=_END, config=_valid(smoke_dict, [4, 5, 10]))
+    for name in ("a", "b"):
+        write_run(exp / name / "seed_1", experiment="other", condition="default", seed=1, end=_END,
+                  config=_valid(smoke_dict, [1, 9]))
+    df = summarize_experiment(exp)
+    assert experiment_warnings(df, exp) == [
+        "warning: condition other/default: no run for seed(s) [9] of its config (seeds [1, 9])",
+        "warning: condition town/default: no run for seed(s) [1, 4, 10] of its config (seeds [1, 2, 4, 5, 10])"]
+
+
+def test_no_missing_seed_warning_for_a_complete_experiment(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    for seed in (1, 2, 3):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
+    df = summarize_experiment(exp)
+    assert experiment_warnings(df, exp) == []
+
+
+def test_unreadable_or_invalid_configs_are_skipped_for_missing_seeds(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_valid(smoke_dict, [1]))
+    write_run(exp / "default" / "seed_2", seed=2, end=_END)
+    (exp / "default" / "seed_2" / "config.resolved.yaml").write_text("[unclosed")
+    write_run(exp / "default" / "seed_3", seed=3, end=_END, config=_config(seeds=[1, 2, 3, 4, 5]))  # invalid
+    write_run(exp / "default" / "seed_4", seed=4, end=_END)  # no config at all
+    write_run(exp / "default" / "seed_5", seed=5, end=_END, config=_valid(smoke_dict, [5, 6]))
+    (exp / "default" / "seed_5" / "config.resolved.yaml").write_text("- not\n- a mapping\n")
+    df = summarize_experiment(exp)
+    assert not [w for w in experiment_warnings(df, exp) if "no run for seed" in w]
+
+
+def test_a_seed_rerun_records_every_seed_and_warns_only_when_others_are_missing(smoke_dict, tmp_path, monkeypatch):
+    """`--seed` (`seeds=`) runs the seeds given but config.resolved.yaml keeps the config's full
+    `seeds`: rerunning one seed of a complete experiment gives no warning; one seed run on its own
+    is reported as missing the others."""
+    _stopped_runs(monkeypatch)
+    smoke_dict["seeds"] = [1, 2, 3]
+    cfg = ExperimentConfig.model_validate(smoke_dict)
+    run_experiment(cfg, tmp_path / "full")
+    rerun = run_experiment(cfg, tmp_path / "full", seeds=[2])
+    assert yaml.safe_load((rerun[0] / "config.resolved.yaml").read_text())["seeds"] == [1, 2, 3]
+    exp = tmp_path / "full" / "smoke"
+    assert not [w for w in experiment_warnings(summarize_experiment(exp), exp) if "no run for seed" in w]
+    run_experiment(cfg, tmp_path / "one", seeds=[2])
+    exp = tmp_path / "one" / "smoke"
+    assert [w for w in experiment_warnings(summarize_experiment(exp), exp) if "no run for seed" in w] == [
+        "warning: condition default: no run for seed(s) [1, 3] of its config (seeds [1, 2, 3])"]
+
+
+def test_cli_analyze_warns_about_a_missing_seed_with_exit_code_unchanged(smoke_dict, tmp_path):
+    from click.testing import CliRunner
+
+    from llm_island.cli import main
+
+    exp = tmp_path / "town"
+    for seed in (1, 3):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
+    result = CliRunner().invoke(main, ["analyze", str(exp)])
+    assert result.exit_code == 0
+    assert result.stderr == "warning: condition default: no run for seed(s) [2] of its config (seeds [1, 2, 3])\n"

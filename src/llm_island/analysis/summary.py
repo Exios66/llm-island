@@ -16,7 +16,7 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 
-from llm_island.config import saved_config_identity
+from llm_island.config import saved_config_identity, saved_config_seeds
 from llm_island.sim.logging import run_end
 
 from . import dynamics as dyn
@@ -420,10 +420,33 @@ def _clipped(items: list[str]) -> str:
     return ", ".join(shown + ([f"+{len(items) - len(shown)} more"] if len(items) > len(shown) else []))
 
 
-def experiment_warnings(df: pd.DataFrame) -> list[str]:
+def _seed_of(v) -> int | None:
+    """A `seed` cell of the summary frame as an int (a column with a missing seed holds floats)."""
+    if v is None or pd.isna(v):
+        return None
+    f = float(v)
+    return int(f) if f.is_integer() else None
+
+
+def _missing_seeds(exp_dir: Path, runs: list[str], seeds) -> tuple[list[int], list[int]] | None:
+    """For one condition's runs (paths relative to `exp_dir`) and their seeds: the seeds of the
+    union of their configs' `seeds` with no run, and that union; None if none is missing.
+    Configs that are missing, unreadable or invalid are left out (`config.saved_config_seeds`)."""
+    planned: set[int] = set()
+    for run in runs:
+        planned.update(saved_config_seeds(exp_dir / run) or [])
+    missing = sorted(planned - {s for s in map(_seed_of, seeds) if s is not None})
+    return (missing, sorted(planned)) if missing else None
+
+
+def experiment_warnings(df: pd.DataFrame, exp_dir: str | Path | None = None) -> list[str]:
     """The `warning:` lines for a `summarize_experiment` frame: one per run that could not be
     summarised; one counting the runs whose `run_end_reason` is not `completed`, by reason (runs
-    listed, clipped); one per condition whose runs come from more than one config."""
+    listed, clipped); one per condition whose runs come from more than one config; and, given the
+    analysed `exp_dir`, one per condition with no run for some seed of its configs (the union of
+    the `seeds` in its runs' config.resolved.yaml, which `--seed` runs record in full).
+
+    A condition with no run at all cannot be noticed: factors are not in the resolved configs."""
     lines = [f"warning: run {r['run']} could not be summarised: {r['error']}"
              for r in df.to_dict("records") if r["error"]]  # fmt: skip
     unfinished = df[df["run_end_reason"] != "completed"]
@@ -432,10 +455,13 @@ def experiment_warnings(df: pd.DataFrame) -> list[str]:
         parts = [f"{len(runs)} {reason} ({_clipped(list(runs))})" for reason, runs in by_reason]
         lines.append(f"warning: {len(unfinished)} of {len(df)} runs did not complete: {', '.join(parts)}")
     several = df["experiment"].nunique() > 1
-    for (experiment, condition), shas in df.groupby(["experiment", "condition"], sort=True)["config_sha"]:
-        distinct = list(dict.fromkeys(x for x in shas if x))
+    for (experiment, condition), group in df.groupby(["experiment", "condition"], sort=True):
+        name = f"{experiment}/{condition}" if several else condition
+        distinct = list(dict.fromkeys(x for x in group["config_sha"] if x))
         if len(distinct) > 1:
-            name = f"{experiment}/{condition}" if several else condition
             lines.append(f"warning: condition {name} has runs from {len(distinct)} different configs "
                          f"(config_sha {', '.join(distinct)}); rerun or move the stale runs")
+        gap = _missing_seeds(Path(exp_dir), list(group["run"]), group["seed"]) if exp_dir is not None else None
+        if gap is not None:
+            lines.append(f"warning: condition {name}: no run for seed(s) {gap[0]} of its config (seeds {gap[1]})")
     return lines
