@@ -119,9 +119,23 @@ def _interrupted(exc: KeyboardInterrupt, instrument_model: str | None = None) ->
         where = f" before run {run_dir} started logging; no further run was started"
     click.echo(f"{interrupt_error(exc)}{where}", err=True)
     if run_dir is not None and started:
-        with contextlib.suppress(KeyboardInterrupt):
-            _echo_tally(Path(run_dir), instrument_model)
+        size = 0
+        for name in ("events.jsonl", "measures.jsonl"):
+            with contextlib.suppress(OSError):
+                size += (Path(run_dir) / name).stat().st_size
+        if size > _TALLY_ON_INTERRUPT_MAX_BYTES:  # reading them could hold up the exit for seconds
+            click.echo(f"note: {run_dir}: its logs are too large to count its unusable model replies while it "
+                       "stops; `llm-island analyze` counts them (parse_failures)", err=True)  # fmt: skip
+        else:
+            with contextlib.suppress(KeyboardInterrupt):
+                _echo_tally(Path(run_dir), instrument_model)
     sys.exit(EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT)
+
+
+# The most bytes of events.jsonl and measures.jsonl `_interrupted` reads for its tally. The tally
+# reads about 67 MiB/s (32 MiB took 0.5-0.75 s; 406 MiB dense with parse_failures, 6 s), so a stop
+# is held up for under a second; larger logs get a note instead.
+_TALLY_ON_INTERRUPT_MAX_BYTES = 32 * 2**20
 
 
 def _end_problem(end: dict | None) -> str | None:
@@ -194,28 +208,44 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
     """`note: <run dir>: <N> model replies could not be parsed and fell back to defaults (<purpose>
     <k> of <n> by '<profile>', ...)` from the run's parse_failure events, or None if it has none.
 
-    A questionnaire or tone reply that parsed but left answers missing or invalid (its event's
-    `partial` is true) is counted apart, as `<M> [more] parsed only in part, the rest falling back
-    to defaults (...)`. `<n>`, the replies asked for, comes from the logs: decisions and narrations
-    are logged one per reply, utterances are those of the logged conversations plus the one that
-    failed, tone replies one per conversation with an utterance, questionnaire replies one per
-    agent, tick and instrument or probe in measures.jsonl. It is left out where the logs give fewer
-    than failed (a log cut short), and so is a profile when an agent of the failures has no
-    assignment (or, for narration and tone, `instrument_model` is None). A `warning:` instead,
-    with a hint, when at least half of the decisions, or every questionnaire reply, could not be
-    parsed. Reads robustly: a missing file or a line cut short is skipped.
+    Each failed reply is counted under what happened to it, in up to three clauses, each after the
+    first saying `<M> more`:
+    - could not be parsed (complete_json gave up): intent, narration, utterance, and a
+      questionnaire reply with no JSON object;
+    - `gave nothing usable and fell back to defaults`: a questionnaire reply that parsed but has no
+      usable answer, and every failed tone reply (its event does not tell an unparsed reply from
+      one that rated no turn, and neither gave a usable rating);
+    - `parsed only in part, the rest falling back to defaults`: a questionnaire reply with a usable
+      answer and a missing or invalid one (by its records in measures.jsonl), and a tone reply that
+      rated some turns but not all.
+
+    `<n>`, the replies asked for, comes from the logs: decisions and narrations are logged one per
+    reply, utterances are those of the logged conversations plus the one that failed, tone
+    replies one per conversation with an utterance, questionnaire replies one per agent, tick and
+    instrument or probe in measures.jsonl. It is left out where the logs give fewer than failed
+    (a log cut short), and so is a profile when an agent of the failures has no assignment (or,
+    for narration and tone, `instrument_model` is None). A `warning:` instead, with a hint, when at
+    least half of the decisions could not be parsed, or no questionnaire reply gave a usable
+    answer. Reads robustly: a missing file or a line cut short is skipped.
     """
-    failed: Counter[str] = Counter()  # replies that gave nothing usable
-    partial: Counter[str] = Counter()  # replies that parsed with answers missing or invalid
+    failed: Counter[str] = Counter()  # could not be parsed
+    empty: Counter[str] = Counter()  # nothing usable
+    partial: Counter[str] = Counter()  # something usable, something missing or invalid
     asked: Counter[str] = Counter()
     agents: dict[str, set[str]] = {}
+    parsed_q: list[tuple[str, ...]] = []  # questionnaire replies that parsed: partial or empty, by measures.jsonl
     kinds = (b'"type": "parse_failure"', b'"type": "decision"', b'"type": "narration"', b'"type": "conversation"')
     for e in _records(run_dir / "events.jsonl", kinds):
         kind = e.get("type")
         if kind == "parse_failure":
             purpose = str(e.get("purpose"))
-            (partial if e.get("partial") is True else failed)[purpose] += 1
             agents.setdefault(purpose, set()).add(str(e.get("agent_id")))
+            if purpose == "questionnaire" and e.get("partial") is True:
+                parsed_q.append(tuple(str(e.get(k)) for k in ("agent_id", "tick", "instrument", "probe_id")))
+            elif e.get("partial") is True:
+                partial[purpose] += 1
+            else:
+                (empty if purpose == "tone" else failed)[purpose] += 1
         elif kind == "decision":
             asked["intent"] += 1
         elif kind == "narration":
@@ -225,13 +255,20 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
             said = len(said) if isinstance(said, list) else 0
             asked["utterance"] += said + (e.get("ended_by") == "parse_failure")
             asked["tone"] += said > 0
-    if not failed and not partial:
+    if not failed and not empty and not partial and not parsed_q:
         return None
-    if failed["questionnaire"] or partial["questionnaire"]:
-        asked["questionnaire"] = len({(str(m.get("type")), str(m.get("agent_id")), str(m.get("tick")),
-                                       str(m.get("instrument")), str(m.get("probe_id")))
-                                      for m in _records(run_dir / "measures.jsonl",
-                                                        (b'"type": "measure"', b'"type": "attitude"'))})  # fmt: skip
+    if failed["questionnaire"] or parsed_q:
+        replies, usable = set(), set()
+        for m in _records(run_dir / "measures.jsonl", (b'"type": "measure"', b'"type": "attitude"')):
+            unit = tuple(str(m.get(k)) for k in ("agent_id", "tick", "instrument", "probe_id"))
+            replies.add((str(m.get("type")), *unit))
+            answers = m.get("answers")  # a measure's; an attitude record has one `value`
+            answers = answers.values() if isinstance(answers, dict) else [m.get("value")]
+            if any(v is not None for v in answers):
+                usable.add(unit)
+        asked["questionnaire"] = len(replies)
+        for unit in parsed_q:
+            (partial if unit in usable else empty)["questionnaire"] += 1
     try:
         assignment = json.loads((run_dir / "assignment.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -253,21 +290,21 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
         parts = []
         for purpose in sorted(+counts, key=lambda p: (rank.get(p, len(rank)), p)):
             part = f"{purpose} {counts[purpose]}"
-            if asked[purpose] >= failed[purpose] + partial[purpose]:
+            if asked[purpose] >= failed[purpose] + empty[purpose] + partial[purpose]:
                 part += f" of {asked[purpose]}"
             by = profiles(purpose)
             parts.append(part + (" by " + "/".join(map(repr, by)) if by else ""))
         return ", ".join(parts)
 
+    useless_q = failed["questionnaire"] + empty["questionnaire"]
     bad = (asked["intent"] >= failed["intent"] > 0 and 2 * failed["intent"] >= asked["intent"]) or (
-        asked["questionnaire"] == failed["questionnaire"] > 0)
-    said = []
-    if failed:
-        said.append(f"{sum(failed.values())} model replies could not be parsed and fell back to defaults "
-                    f"({listed(failed)})")  # fmt: skip
-    if partial:
-        said.append(f"{sum(partial.values())} {'more' if failed else 'model replies'} parsed only in part, "
-                    f"the rest falling back to defaults ({listed(partial)})")  # fmt: skip
+        asked["questionnaire"] == useless_q > 0)
+    said: list[str] = []
+    for counts, what in ((failed, "could not be parsed and fell back to defaults"),
+                         (empty, "gave nothing usable and fell back to defaults"),
+                         (partial, "parsed only in part, the rest falling back to defaults")):  # fmt: skip
+        if +counts:
+            said.append(f"{sum(counts.values())} {'more' if said else 'model replies'} {what} ({listed(counts)})")
     line = f"{'warning' if bad else 'note'}: {run_dir}: " + "; ".join(said)
     return line + ("; check the model profile and its max_tokens" if bad else "")
 

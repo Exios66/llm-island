@@ -2077,9 +2077,13 @@ def test_run_of_usable_replies_adds_nothing_to_stderr(tmp_path):
     assert (out / "t" / "personas.json").exists()
 
 
+_UNPARSED = "could not be parsed and fell back to defaults"
+_NOTHING_USABLE = "gave nothing usable and fell back to defaults"
+
+
 @pytest.mark.parametrize("purposes, agents, level, failed, parts", [
     (["narration"], None, "note", 21, "narration 21 of 21 by 'instruments'"),
-    (["tone"], None, "note", 2, "tone 2 of 2 by 'instruments'"),
+    (["tone"], None, "note", 2, "tone 2 of 2 by 'instruments'"),  # a failed tone reply gave nothing usable
     (["questionnaire"], None, "warning", 6, "questionnaire 6 of 6 by 'agents'"),
     (["intent"], ["a00"], "note", 8, "intent 8 of 24 by 'agents'"),
     (["intent"], ["a00", "a01"], "warning", 16, "intent 16 of 24 by 'agents'"),
@@ -2093,7 +2097,8 @@ def test_run_tally_is_a_note_below_half_the_decisions_and_some_questionnaires(tm
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
     run_dir = _run_dirs(out)[0]
-    tally = f"{level}: {run_dir}: {failed} model replies could not be parsed and fell back to defaults ({parts})"
+    what = _NOTHING_USABLE if purposes == ["tone"] else _UNPARSED
+    tally = f"{level}: {run_dir}: {failed} model replies {what} ({parts})"
     assert r.stderr == f"run 1/1: default seed 1\n{tally}{_HINT if level == 'warning' else ''}\n"
     assert (out / "t" / "personas.json").exists()
 
@@ -2326,9 +2331,10 @@ def test_run_counts_a_tone_reply_only_for_a_conversation_with_an_utterance(tmp_p
     assert [len(c["utterances"]) for c in convs].count(0) == 1 and len(convs) > 1
     tone = _first_calls(run_dir, "tone")
     assert tone == len(convs) - 1
-    assert r.stderr.splitlines()[1] == (f"note: {run_dir}: {1 + tone} model replies could not be parsed and fell back "
-                                        f"to defaults (utterance 1 of {_first_calls(run_dir, 'utterance')} by "
-                                        f"'agents', tone {tone} of {tone} by 'instruments')")  # fmt: skip
+    utterances = _first_calls(run_dir, "utterance")
+    assert r.stderr.splitlines()[1] == (f"note: {run_dir}: 1 model replies {_UNPARSED} (utterance 1 of {utterances} "
+                                        f"by 'agents'); {tone} more {_NOTHING_USABLE} (tone {tone} of {tone} by "
+                                        "'instruments')")  # fmt: skip
 
 
 def test_run_warns_when_exactly_half_of_the_decisions_fail(tmp_path, monkeypatch):
@@ -2431,3 +2437,91 @@ def test_personas_shared_cache_note_names_only_a_population_that_was_cached(tmp_
     assert note == (f"note: conditions {names[0]!r}, {names[1]!r} share the persona cache {cache} with different "
                     "populations: " + says.format(a=names[0].split("=", 1)[1]))  # fmt: skip
     assert (_cached_size(cache) == 2) if 2 not in degraded else not cache.exists()
+
+
+# --- round 2: replies with nothing usable, a bounded tally on interrupt ---------------------------------
+
+
+def _questionnaire_replies(monkeypatch, reply):
+    """Each questionnaire reply that parses becomes `reply(agent_id, parsed)`."""
+    from llm_island.measures import instruments
+
+    real = instruments._ask
+
+    def ask(client, agent, prompt, max_tokens=None):
+        out = real(client, agent, prompt, max_tokens)
+        return None if out is None else reply(agent.id, out)
+
+    monkeypatch.setattr(instruments, "_ask", ask)
+
+
+def test_run_warns_when_every_questionnaire_reply_parsed_but_gave_nothing_usable(tmp_path, monkeypatch):
+    """`{}` parses, but answers nothing: not "parsed only in part", and every questionnaire
+    reply failing that way is the every-questionnaire warning."""
+    _questionnaire_replies(monkeypatch, lambda agent, out: {})
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 6 model replies {_NOTHING_USABLE} "
+                        f"(questionnaire 6 of 6 by 'agents'){_HINT}\n")  # fmt: skip
+
+
+def test_run_tells_a_reply_with_nothing_usable_from_one_parsed_in_part(tmp_path, monkeypatch):
+    """a00 answers nothing; a01 and a02 answer swls_1 off the scale (their probe answers are fine)."""
+    def reply(agent, out):
+        if agent == "a00":
+            return {}
+        return {**out, "swls_1": 8} if "swls_1" in out else out
+
+    _questionnaire_replies(monkeypatch, reply)
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    assert r.stderr == (f"run 1/1: default seed 1\nnote: {run_dir}: 2 model replies {_NOTHING_USABLE} (questionnaire "
+                        "2 of 6 by 'agents'); 2 more parsed only in part, the rest falling back to defaults "
+                        "(questionnaire 2 of 6 by 'agents')\n")  # fmt: skip
+
+
+def test_run_says_a_tone_reply_that_rated_no_turn_gave_nothing_usable(tmp_path, monkeypatch):
+    from llm_island.llm.base import LLMResponse
+    from llm_island.llm.mock import MockLLM
+
+    real = MockLLM.complete
+
+    def complete(self, prompt, *, purpose, **kw):
+        if purpose == "tone":  # parses, with a rating of a turn nobody spoke
+            text = json.dumps({"ratings": [{"turn": 99, "label": "warm", "valence": 1}]})
+            return LLMResponse(text=text, model="m", input_tokens=1, output_tokens=1, latency_s=0.0)
+        return real(self, prompt, purpose=purpose, **kw)
+
+    monkeypatch.setattr(MockLLM, "complete", complete)
+    path, out = _measured_config(tmp_path, measurement={}), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    tone = _first_calls(run_dir, "tone")
+    assert tone > 0
+    assert r.stderr == (f"run 1/1: default seed 1\nnote: {run_dir}: {tone} model replies {_NOTHING_USABLE} "
+                        f"(tone {tone} of {tone} by 'instruments')\n")  # fmt: skip
+
+
+def test_run_interrupted_with_logs_too_large_to_read_quickly_notes_it_instead(tmp_path, monkeypatch):
+    from llm_island import cli
+
+    def no_tally(*args):
+        raise AssertionError("the logs are over the bound: not read")
+
+    _unusable(monkeypatch, ["intent"])
+    _interrupt_at_end_of_day(monkeypatch)
+    monkeypatch.setattr(cli, "_reply_tally", no_tally)
+    monkeypatch.setattr(cli, "_TALLY_ON_INTERRUPT_MAX_BYTES", 1000)
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    run_dir = _run_dirs(out)[0]
+    assert r.exit_code == 130, r.output
+    assert r.stderr == ("run 1/1: default seed 1\n"
+                        f"interrupted (SIGINT) during run {run_dir}; no further run was started\n"
+                        f"note: {run_dir}: its logs are too large to count its unusable model replies while it "
+                        "stops; `llm-island analyze` counts them (parse_failures)\n")  # fmt: skip
