@@ -150,6 +150,10 @@ models:                          # named profiles
   instruments: {backend: anthropic, model: claude-haiku-5-5, temperature: 0.2}
   # backend: anthropic | openai_compatible | mock | chaos (see Testing);  api_key_env optional
   # (api_key_env: VAR names the key's variable; unset or empty VAR is an error, see Quickstart)
+  # base_url: the server's URL for openai_compatible; for anthropic, optional (a gateway or proxy;
+  # unset, the SDK's ANTHROPIC_BASE_URL or else api.anthropic.com)
+  # temperature (default 0.8): sent by openai_compatible only; anthropic sends no sampling settings,
+  # which current Anthropic SDKs and Claude models refuse
   # structured_max_tokens (optional): output limit for tone ratings, questionnaires and the audit;
   # default max(max_tokens, 1500) in a run and 4096 for the audit. Set it if your server's limit is lower.
 instrument_model: instruments    # profile for personas, tone rating, narration, questionnaires

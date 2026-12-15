@@ -302,12 +302,14 @@ def test_audit_builds_only_the_audit_profile(tmp_path, no_openai):
 
 @pytest.fixture
 def fake_anthropic(monkeypatch):
-    """A stand-in anthropic SDK whose client records how it was built (no network)."""
+    """A stand-in anthropic SDK whose client records how it was built (no network) and, like the
+    real one, takes only the real SDK's keyword names (`conftest.fake_anthropic`)."""
     import sys
-    from types import SimpleNamespace
+
+    from conftest import fake_anthropic as fake_sdk
 
     built = []
-    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **kw: built.append(kw)))
+    monkeypatch.setitem(sys.modules, "anthropic", fake_sdk(built))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "personal-key")
     monkeypatch.delenv("TEAM_B_KEY", raising=False)
     return built

@@ -1,7 +1,9 @@
+import inspect
 import json
 import sys
 
 import pytest
+from conftest import fake_anthropic
 
 from llm_island.config import ExperimentConfig
 from llm_island.llm.base import BudgetExhausted, CallLog, LLMResponse, complete_json
@@ -503,7 +505,7 @@ def _rate_limited_sdks(monkeypatch, failures: int):
         return SimpleNamespace(content=[SimpleNamespace(text="hi")], usage=usage,
                                choices=[SimpleNamespace(message=SimpleNamespace(content="hi"))])
 
-    anthropic = SimpleNamespace(Anthropic=lambda **kw: SimpleNamespace(messages=SimpleNamespace(create=create)))
+    anthropic = fake_anthropic(create=create)  # takes only the real SDK's keyword names
     openai = SimpleNamespace(OpenAI=lambda **kw: SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
     monkeypatch.setitem(sys.modules, "anthropic", anthropic)
@@ -555,30 +557,81 @@ def test_a_client_built_without_a_policy_uses_the_defaults(monkeypatch):
 
 
 def test_sdk_retries_disabled(monkeypatch):
-    from types import SimpleNamespace
 
     from llm_island.config import ModelProfile
     from llm_island.llm import providers
 
-    seen = {}
-    fake = SimpleNamespace(Anthropic=lambda **kw: seen.setdefault("anthropic", kw),
-                           OpenAI=lambda **kw: seen.setdefault("openai", kw))
-    monkeypatch.setitem(sys.modules, "anthropic", fake)
-    monkeypatch.setitem(sys.modules, "openai", fake)
+    seen = _fake_sdks(monkeypatch)
     providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m"))
     providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m"))
     assert seen["anthropic"]["max_retries"] == 0 and seen["openai"]["max_retries"] == 0
 
 
+def test_anthropic_sends_no_sampling_settings(monkeypatch):
+    """anthropic 1.x and later have no temperature, top_p or top_k on messages.create, and current
+    Claude models refuse them: a profile's temperature is never sent (config_warnings says so)."""
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    sent = []
+
+    def create(**kw):
+        sent.append(kw)
+        return fake_anthropic().Anthropic().messages.create(**kw)
+
+    monkeypatch.setitem(sys.modules, "anthropic", fake_anthropic(create=create))
+    client = providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m", temperature=0.2,
+                                                         max_tokens=50))  # fmt: skip
+    r = client.complete("hello", system="be brief", purpose="narration")
+    client.complete("again", purpose="narration", max_tokens=7)
+    assert r.text == "hi" and (r.input_tokens, r.output_tokens) == (1, 1)
+    assert sent == [{"model": "m", "max_tokens": 50, "messages": [{"role": "user", "content": "hello"}],
+                     "system": "be brief"},
+                    {"model": "m", "max_tokens": 7, "messages": [{"role": "user", "content": "again"}]}]
+
+
+def test_openai_compatible_still_sends_the_temperature(monkeypatch):
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    calls = _rate_limited_sdks(monkeypatch, failures=0)
+    providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m", temperature=0.2)
+                                     ).complete("hello", purpose="narration")
+    assert calls[0]["temperature"] == 0.2
+
+
+def test_anthropic_base_url_is_passed_to_the_sdk(monkeypatch):
+    """A profile's base_url (a gateway, a proxy) reaches anthropic.Anthropic; without one the
+    SDK's own default stays (ANTHROPIC_BASE_URL, else api.anthropic.com)."""
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    built = []
+    monkeypatch.setitem(sys.modules, "anthropic", fake_anthropic(built))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m", base_url="http://gw.local/anthropic"))
+    providers.AnthropicClient("b", ModelProfile(backend="anthropic", model="m"))
+    assert built == [{"api_key": "k", "max_retries": 0, "base_url": "http://gw.local/anthropic"},
+                     {"api_key": "k", "max_retries": 0}]
+
+
 def _fake_sdks(monkeypatch):
-    """Stand-in anthropic and openai modules that record the keyword arguments of each client."""
+    """Stand-in anthropic and openai modules that record the keyword arguments of each client;
+    the anthropic one takes only the real SDK's keyword names (`fake_anthropic`)."""
     from types import SimpleNamespace
 
     seen = {}
-    fake = SimpleNamespace(Anthropic=lambda **kw: seen.setdefault("anthropic", kw),
-                           OpenAI=lambda **kw: seen.setdefault("openai", kw))
-    monkeypatch.setitem(sys.modules, "anthropic", fake)
-    monkeypatch.setitem(sys.modules, "openai", fake)
+
+    def record(name, build=lambda **kw: SimpleNamespace()):
+        def recorded(**kw):
+            client = build(**kw)  # the anthropic one first refuses a name the real SDK lacks
+            seen.setdefault(name, kw)
+            return client
+        return recorded
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=record("anthropic",
+                                                                                   fake_anthropic().Anthropic)))
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=record("openai")))
     return seen
 
 
@@ -855,3 +908,78 @@ def test_a_successful_call_builds_no_backoff_delays(monkeypatch):
     fn, _ = _flaky([_Status(400)])
     with pytest.raises(_Status):  # a non-retryable failure needs no delays either
         providers._with_backoff(fn, "p", sleep=lambda s: pytest.fail("slept"))
+
+
+# --- against the installed anthropic SDK -----------------------------------------------------
+
+
+def _sdk_profile():
+    from llm_island.config import ModelProfile
+
+    return ModelProfile(backend="anthropic", model="claude-haiku-5-5", temperature=0.2, max_tokens=50,
+                        base_url="http://gateway.test/anthropic")
+
+
+@pytest.fixture
+def real_anthropic(monkeypatch):
+    """The installed anthropic SDK, not a stand-in (the test is skipped without it: `pip install
+    'llm-island[anthropic]'`), with a dummy key and no ANTHROPIC_BASE_URL. No request leaves the
+    machine: the tests stop before the network or give the SDK's HTTP client a mock transport."""
+    anthropic = pytest.importorskip("anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-key")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    return anthropic
+
+
+def test_the_kwargs_sent_fit_the_installed_sdks_messages_create(real_anthropic, monkeypatch):
+    from llm_island.llm.providers import AnthropicClient
+
+    client = AnthropicClient("a", _sdk_profile())
+    messages_type = type(client._client.messages)
+    signature = inspect.signature(messages_type.create)
+    sent = []
+
+    def create(self, **kw):
+        sent.append(kw)
+        raise RuntimeError("stop before the network")
+
+    monkeypatch.setattr(messages_type, "create", create)
+    for system in ("be brief", None):
+        with pytest.raises(RuntimeError, match="stop before the network"):
+            client.complete("hello", system=system, purpose="narration")
+    assert [set(kw) for kw in sent] == [{"model", "max_tokens", "messages", "system"},
+                                        {"model", "max_tokens", "messages"}]
+    for kw in sent:
+        signature.bind(None, **kw)  # a TypeError if the installed SDK lacks a name we pass
+
+
+def test_a_call_through_the_sdk_sends_no_temperature_to_the_profiles_base_url(real_anthropic, monkeypatch):
+    import functools
+
+    from llm_island.llm.providers import AnthropicClient
+
+    anthropic = real_anthropic
+    try:
+        import httpx2 as httpx  # anthropic 1.x and later
+    except ImportError:  # pragma: no cover - anthropic 0.x
+        import httpx
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "id": "msg_1", "type": "message", "role": "assistant", "model": _sdk_profile().model,
+            "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 3, "output_tokens": 1}})
+
+    http_client = anthropic.DefaultHttpxClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(anthropic, "Anthropic", functools.partial(anthropic.Anthropic, http_client=http_client))
+    r = AnthropicClient("a", _sdk_profile()).complete("hello", system="be brief", purpose="narration")
+    assert (r.text, r.input_tokens, r.output_tokens) == ("hi", 3, 1)
+    [request] = requests
+    assert str(request.url) == "http://gateway.test/anthropic/v1/messages"
+    sent_key = request.headers.get("x-api-key") or request.headers.get("authorization", "").removeprefix("Bearer ")
+    assert sent_key == "dummy-key"  # 2.x sends it as a bearer token
+    assert json.loads(request.content) == {"model": "claude-haiku-5-5", "max_tokens": 50, "system": "be brief",
+                                           "messages": [{"role": "user", "content": "hello"}]}
