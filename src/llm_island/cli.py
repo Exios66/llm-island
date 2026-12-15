@@ -20,6 +20,7 @@ from llm_island.chaos import (
     TIMEOUT_CAP_WHY,
 )
 from llm_island.config import (
+    Condition,
     ConfigError,
     ExperimentConfig,
     config_warnings,
@@ -63,7 +64,7 @@ def _unique_seeds(ctx: click.Context, param: click.Parameter, value: tuple[int, 
     return value
 
 
-def _warn(cfg: ExperimentConfig, conds) -> None:
+def _warn(cfg: ExperimentConfig, conds: list[Condition]) -> None:
     """`config_warnings` of `cfg`'s conditions `conds`, on stderr: they never stop a run."""
     for message in config_warnings(cfg, conds):
         click.echo(f"warning: {message}", err=True)
