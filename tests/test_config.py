@@ -869,6 +869,42 @@ def test_config_warnings_budget_comes_last_and_names_its_conditions(smoke_dict):
     ]
 
 
+RUNTIME_FACTOR = ("factors.{key}: sets {path}, which changes no run's output (only wall time and the line order "
+                  "of llm_calls.jsonl), so its conditions differ only in how fast they run")
+
+
+@pytest.mark.parametrize("key, values", [
+    ("runtime.concurrency", [1, 2]),
+    ("runtime", [{}, {"concurrency": 2}]),
+    ("runtime.retry", [{}, {"attempts": 2}]),
+])
+def test_config_warnings_a_factor_over_runtime(smoke_dict, key, values):
+    smoke_dict["factors"] = {key: values}
+    assert config_warnings(build(smoke_dict)) == [RUNTIME_FACTOR.format(key=key, path=key)]
+
+
+def test_config_warnings_one_per_runtime_factor_after_the_others(smoke_dict):
+    smoke_dict["budget"] = {"max_llm_calls": 0}
+    smoke_dict["factors"] = {"runtime.retry.attempts": [1, 2], "days": [2, 3], "runtime.concurrency": [1, 2]}
+    conds = expand_conditions(build(smoke_dict))
+    assert config_warnings(build(smoke_dict)) == [
+        NO_CALL.format(n=0) + f" (conditions {', '.join(repr(c.name) for c in conds)})",
+        RUNTIME_FACTOR.format(key="runtime.retry.attempts", path="runtime.retry.attempts"),
+        RUNTIME_FACTOR.format(key="runtime.concurrency", path="runtime.concurrency"),
+    ]
+    # About the factor, not a condition: also with one condition selected.
+    assert config_warnings(build(smoke_dict), conds[:1])[1:] == [
+        RUNTIME_FACTOR.format(key="runtime.retry.attempts", path="runtime.retry.attempts"),
+        RUNTIME_FACTOR.format(key="runtime.concurrency", path="runtime.concurrency"),
+    ]
+
+
+def test_config_warnings_no_runtime_warning_without_a_runtime_factor(smoke_dict):
+    smoke_dict["runtime"] = {"concurrency": 2}
+    smoke_dict["factors"] = {"days": [2, 3], "conversation.max_turns": [2, 3]}
+    assert config_warnings(build(smoke_dict)) == []
+
+
 def test_config_warnings_pre_post_with_the_first_shock_on_day_1(smoke_dict):
     smoke_dict["shocks"][0]["day"] = 1
     smoke_dict["measurement"]["individual"]["bfi2s"] = "pre_post"

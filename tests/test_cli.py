@@ -618,6 +618,16 @@ def test_validate_and_run_refuse_a_factor_over_name_seeds_or_factors(tmp_path, s
     assert not out.exists()
 
 
+def test_validate_warns_once_about_a_factor_over_runtime(tmp_path):
+    path = _two_seed_config(tmp_path, factors={"runtime.concurrency": [1, 2]})
+    r = _invoke("validate", path)
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"{path}: OK, 2 condition(s): concurrency=1, concurrency=2\n"
+    assert r.stderr == ("warning: factors.runtime.concurrency: sets runtime.concurrency, which changes no run's "
+                        "output (only wall time and the line order of llm_calls.jsonl), so its conditions differ "
+                        "only in how fast they run\n")
+
+
 def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_logged(tmp_path, smoke_dict):
     # A custom shock's text in a condition name gave a file name too long (OSError mid-run); a
     # mapping put ':' and quotes in it (invalid on Windows).

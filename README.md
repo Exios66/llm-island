@@ -335,10 +335,16 @@ Notes:
     ticks (persona generation is not budgeted); leave budget out for no limit`. Every tick starts with
     each agent's decision, which calls its model, and the budget is checked before each call, so such a
     run completes no tick. A small positive budget does not warn, however few ticks it covers.
+  - A factor over `runtime` or a part of it, once per such factor and without the conditions (it is
+    about the factor): `factors.<key>: sets runtime.<field>, which changes no run's output (only wall
+    time and the line order of llm_calls.jsonl), so its conditions differ only in how fast they run`
+    (`runtime.<field>` is the factor's path: `runtime`, `runtime.concurrency`, `runtime.retry.attempts`,
+    ...). Comparing wall times this way is fine; the conditions just hold the same results.
 
   Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
   in config order, the individual entries a group one replaces, the `pre_post` ones in config order
-  (individual, group, probes), the sociometric one, and the budget one.
+  (individual, group, probes), the sociometric one, the budget one, and the `runtime` factor ones in
+  config order.
 - <a id="factors"></a>**Factors** (this is the factors reference; condition names, shortened values and
   `--condition` follow below): each key of `factors` is a dotted path into the config (`days`,
   `conversation.max_turns`, `population.mix[0].logic`, with `[*]` for every element of a list) or a
@@ -353,6 +359,9 @@ Notes:
     comparison, and `run --seed 1` would write one run into the directory of every such condition.
   - `factors`: `factors: 'factors' sets factors: a factor cannot set the factors themselves; list each
     factor under factors`.
+
+  A factor over `runtime` or any part of it (`runtime.concurrency: [1, 4]`, to compare wall times) is
+  allowed, with a [config warning](#config-warnings), since its conditions run the same simulation.
 - **Condition names** are `key=value` joined by commas (`logic=esa`), `key` being the last field of the
   factor's path; with no `factors` the single condition is `default`. Each condition is one directory,
   so two conditions with the same name are a `ConfigError` that shows both conditions' factor values: a

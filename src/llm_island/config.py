@@ -1453,11 +1453,12 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       schedule the run uses: an instrument in both `individual` and `group` is measured on the
       group schedule only, and its individual entry gets a warning of its own; and sociometric
       settings that leave it nobody, or not the most familiar, to rate;
-    - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick.
+    - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick;
+    and, of `cfg` itself, each factor over `runtime` (`_factor_warnings`).
     Clock warnings come first, then structure, shocks, those individual entries, the `pre_post`
-    ones in config order (individual, group, probes), sociometric, and the budget. A message shared by several
-    conditions is given once; when `cfg` has factors it ends with the conditions it holds for,
-    each name quoted (names hold commas).
+    ones in config order (individual, group, probes), sociometric, the budget, and the factors. A message
+    shared by several conditions is given once; when `cfg` has factors it ends with the conditions it
+    holds for, each name quoted (names hold commas), except a factor's, which is about the factor.
     """
     conds = expand_conditions(cfg) if conditions is None else conditions
     found = [_run_warnings(c.config, _given_structure(cfg, c)) for c in conds]
@@ -1471,4 +1472,18 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
     if not cfg.factors:
         return list(where)
     return [f"{message} ({'condition' if len(names) == 1 else 'conditions'} {', '.join(map(repr, names))})"
-            for message, names in where.items()]
+            for message, names in where.items()] + _factor_warnings(cfg)
+
+
+def _factor_warnings(cfg: ExperimentConfig) -> list[str]:
+    """A factor over `runtime` or a part of it, one message each, in config order: `runtime`
+    changes only the wall time and the line order of llm_calls.jsonl (`IDENTITY_IGNORED_KEYS`),
+    so its conditions run the same simulation. Benchmarking concurrency is a fair use, so the
+    message says what the factor means, not that it is wrong."""
+    out = []
+    for key in cfg.factors:
+        path = FACTOR_SHORTHAND.get(key, key)
+        if _parse_path(path)[0][0] == "runtime":
+            out.append(f"factors.{key}: sets {path}, which changes no run's output (only wall time and the line "
+                       "order of llm_calls.jsonl), so its conditions differ only in how fast they run")
+    return out
