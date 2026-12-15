@@ -403,6 +403,9 @@ MEETING_DRAWS = {
     ("deep", 1): [(1, [1]), (None, [])],
     ("deep", 2): [(1, [0, 6]), (None, []), (None, [1, 5, 6])],
     ("deep", 3): [(3, [0, 2]), (1, [4])],
+    # A non_finite_number mutation put -inf in group 0's meeting_tick: the group keeps it, and
+    # still uses up its draws, so the groups after it get the draws they would without it.
+    ("fast", 410): [(float("-inf"), [3, 5]), (None, [1, 3]), (0, [1, 4])],
 }  # fmt: skip
 
 
@@ -413,14 +416,14 @@ def test_meeting_draws_are_pinned():
 
 
 def test_meeting_stream_is_not_a_stats_stream():
-    # numpy pads short seed entropy with zeros, so a trailing 0 would collapse the side stream
-    # into `stats._rng("meetings", seed)`; the tier enters as 1 or 2 so it cannot.
-    import zlib
-
+    # numpy pads short seed entropy with zeros, so a trailing 0 would collapse the generator's
+    # side stream into `stats._rng("meetings", seed)`; the tier enters as 1 or 2 so it cannot.
     import numpy as np
 
     from llm_island.chaos import stats
+    from llm_island.chaos.scenario import _meeting_rng
 
-    for seed in range(3):
-        side = np.random.default_rng([zlib.crc32(b"meetings"), seed, 1]).random(4)
-        assert not np.array_equal(side, stats._rng("meetings", seed).random(4))
+    for tier in TIERS:
+        for seed in range(3):
+            side = _meeting_rng(seed, tier).random(4)
+            assert not np.array_equal(side, stats._rng("meetings", seed).random(4)), (tier, seed)
