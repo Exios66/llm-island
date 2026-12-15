@@ -367,6 +367,12 @@ class ShockConfig(_Strict):
     params: dict = {}
 
 
+def target_count(fraction: float, pool: int) -> int:
+    """How many of `pool` agents a shock's `targets.fraction` picks: `round(fraction * pool)`,
+    halves to even, as `sim.shocks.select_targets` draws them."""
+    return round(fraction * pool)
+
+
 class AttitudeProbe(_Strict):
     id: str
     question: str
@@ -593,6 +599,15 @@ def first_shock_day(cfg: ExperimentConfig) -> int | None:
     """The day of the run's first shock, None if it has none. A `pre_post` instrument is
     measured at the end of the day before it, and at the end of the last day."""
     return min((s.day for s in cfg.shocks), default=None)
+
+
+def agent_ids(cfg: ExperimentConfig) -> list[str]:
+    """The population's agent ids, known without generating personas (sorted)."""
+    explicit = cfg.population.personas
+    return sorted(
+        (explicit[i].get("id") if i < len(explicit) else None) or f"a{i:02d}"
+        for i in range(cfg.population.size)
+    )
 
 
 def _non_finite(value: Any, path: str) -> tuple[str, float] | None:

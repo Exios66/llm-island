@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from llm_island.config import ConfigError, ShockConfig
+from llm_island.config import ConfigError, ShockConfig, target_count
 from llm_island.sim.world_state import World
 
 IMPORTANCE = {
@@ -109,7 +109,7 @@ def select_targets(world: World, targets: dict, rng: np.random.Generator,
         frac = float(targets["fraction"])
         if not 0.0 <= frac <= 1.0:
             raise ConfigError(f"targets.fraction: {frac} is outside 0..1")
-        k = round(frac * len(chosen))
+        k = target_count(frac, len(chosen))
         if k >= len(chosen):
             return sorted(chosen)
         if k <= 0:

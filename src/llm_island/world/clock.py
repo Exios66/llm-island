@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")  # by weekday()
+
 
 def weekday(day: int) -> int:
     """Weekday (0=Monday) of 1-based simulation day; day 1 is Monday."""

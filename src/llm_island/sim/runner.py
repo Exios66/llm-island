@@ -28,6 +28,7 @@ from llm_island.config import (
     ConfigIdentity,
     ExperimentConfig,
     PopulationSlice,
+    agent_ids,
     check_seeds,
     current_config_identity,
     expand_conditions,
@@ -73,15 +74,6 @@ def _stream(persona_seed: int, stream: int) -> np.random.Generator:
 
 
 RUMOUR_KEYS = ("id", "claim", "about")
-
-
-def agent_ids(cfg: ExperimentConfig) -> list[str]:
-    """The population's agent ids, known without generating personas (sorted)."""
-    explicit = cfg.population.personas
-    return sorted(
-        (explicit[i].get("id") if i < len(explicit) else None) or f"a{i:02d}"
-        for i in range(cfg.population.size)
-    )
 
 
 def _check_planted_ids(cfg: ExperimentConfig) -> None:
