@@ -1,0 +1,33 @@
+$ llm-island run oa_null.yaml --out out
+--- stdout
+out/oa_null/default/seed_1
+--- stderr
+run 1/1: default seed 1
+--- exit 0
+
+$ llm-island audit out/oa_null/default/seed_1
+--- stdout
+composite: n/a  band: n/a
+report: out/oa_null/default/seed_1/audit/report.md
+--- stderr
+--- exit 0
+
+requests so far: 522
+
+$ llm-island personas oa_null.yaml --out pout
+--- stdout
+3 personas cached at pout/oa_null/personas.json
+--- stderr
+--- exit 0
+
+requests so far: 540
+
+$ llm-island personas oa_null.yaml --out pout
+--- stdout
+3 personas cached at pout/oa_null/personas.json
+--- stderr
+--- exit 0
+
+requests so far: 540
+personas.json
+personas.json.lock

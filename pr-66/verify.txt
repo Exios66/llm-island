@@ -1,0 +1,17 @@
+PR 66 verification at head de0a5ce (on staging 11cc326)
+
+$ PYTHONPATH=src python -m pytest -q
+2163 passed, 2 skipped in 138.58s (0:02:18)
+$ ruff check .
+All checks passed!
+
+Identity and chaos were measured at 1a0b260 against staging 60634a0 (same src diff;
+later rounds change only CLI messages and the interrupt report):
+  run-log hashes of every example config, persona cache cleared per tree: byte-identical (cmp)
+  chaos fast 0..999, deep 0..499, gate 1500: byte-identical to staging (cmp)
+
+Fast tier (taskset -c 0,1 scripts/ci fast), alternating, at de0a5ce vs staging 11cc326:
+  head run 1: 39.5 s wall-clock
+  staging run 1: 39.1 s wall-clock
+  head run 2: 39.6 s wall-clock
+  staging run 2: 40.0 s wall-clock

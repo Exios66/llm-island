@@ -1,0 +1,35 @@
+$ llm-island run oa_null.yaml --out out
+--- stdout
+out/oa_null/default/seed_1
+--- stderr
+run 1/1: default seed 1
+warning: personas for out/oa_null/personas.json: 3 of 3 got the fallback worldview, 3 of 3 have fewer than 3 formative memories (model profile 'ins'); not cached, so the next run generates them again
+warning: out/oa_null/default/seed_1: 116 model replies could not be parsed and fell back to defaults (intent 48 of 48 by 'ag', questionnaire 36 of 36 by 'ag', narration 16 of 16 by 'ins', utterance 16 of 16 by 'ag'); check the model profile and its max_tokens
+--- exit 0
+
+$ llm-island audit out/oa_null/default/seed_1
+--- stdout
+composite: n/a  band: n/a
+report: out/oa_null/default/seed_1/audit/report.md
+--- stderr
+warning: no dimension could be scored (all 19 INCOMPLETE: parse_failure); check model profile 'ins'
+--- exit 1
+
+requests so far: 522
+
+$ llm-island personas oa_null.yaml --out pout
+--- stdout
+--- stderr
+warning: personas for pout/oa_null/personas.json: 3 of 3 got the fallback worldview, 3 of 3 have fewer than 3 formative memories (model profile 'ins'); not cached, so the next run generates them again
+--- exit 1
+
+requests so far: 540
+
+$ llm-island personas oa_null.yaml --out pout
+--- stdout
+--- stderr
+warning: personas for pout/oa_null/personas.json: 3 of 3 got the fallback worldview, 3 of 3 have fewer than 3 formative memories (model profile 'ins'); not cached, so the next run generates them again
+--- exit 1
+
+requests so far: 558
+personas.json.lock
