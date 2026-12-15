@@ -785,6 +785,15 @@ FACTOR_SHORTHAND = {
 
 _SEGMENT = re.compile(r"^([A-Za-z_]\w*)(?:\[(\*|\d+)\])?$")
 
+# Fields no factor may set, or any part of (`_overlap`), and why: each condition would mean nothing
+# a condition should (`expand_conditions`).
+FACTOR_REFUSED = {
+    "name": ("it names the experiment's directory under --out, so a factor over it splits one experiment into "
+             "several; use one config per name"),
+    "seeds": "every condition runs the config's seeds; set the top-level seeds list, or use run --seed",
+    "factors": "a factor cannot set the factors themselves; list each factor under factors",
+}
+
 
 @dataclass
 class Condition:
@@ -1047,8 +1056,9 @@ def _check_labels(named: list[tuple[str, str, dict[str, Any]]]) -> None:
 def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     """Full-factorial product of ``cfg.factors``; one default condition if none.
 
-    A condition is named `key=value` for each factor, joined by commas, where `key` is the last
-    field of the factor's path. Short values that hold no set and whose `key=value` is a portable
+    A factor over `name`, `seeds` or `factors`, or any part of them, is a ConfigError
+    (`FACTOR_REFUSED`). A condition is named `key=value` for each factor, joined by commas, where
+    `key` is the last field of the factor's path. Short values that hold no set and whose `key=value` is a portable
     directory name are written as `str(value)`; values holding a set, and unsafe or long ones,
     are shortened
     (`_value_texts`). The full values are in `Condition.factor_values`, and `Condition.label` is the
@@ -1062,6 +1072,9 @@ def expand_conditions(cfg: ExperimentConfig) -> list[Condition]:
     for key, vals in cfg.factors.items():
         path = FACTOR_SHORTHAND.get(key, key)
         segs = _parse_path(path)
+        for field_name, why in FACTOR_REFUSED.items():
+            if _overlap(segs, [(field_name, None)]):
+                raise ConfigError(f"factors: {key!r} sets {field_name}: {why}")
         for other, other_segs in parsed.items():
             if _overlap(segs, other_segs):
                 what = (f"both set {path!r}" if other == path

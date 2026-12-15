@@ -598,6 +598,26 @@ def test_validate_rejects_repeated_condition_names(tmp_path, smoke_dict):
     assert not (tmp_path / "runs").exists()
 
 
+@pytest.mark.parametrize("key, values, says", [
+    ("name", ["a", "b"], "use one config per name"),
+    ("seeds", [[1], [2]], "set the top-level seeds list, or use run --seed"),
+    ("seeds[0]", [1, 2], "set the top-level seeds list, or use run --seed"),
+    ("factors", [{"days": [1]}, {"days": [2]}], "list each factor under factors"),
+])
+def test_validate_and_run_refuse_a_factor_over_name_seeds_or_factors(tmp_path, smoke_dict, key, values, says):
+    smoke_dict["factors"] = {key: values}
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    out = tmp_path / "runs"
+    for args in (["validate", path], ["run", path, "--out", out, "--dry-run"], ["run", path, "--out", out],
+                 ["personas", path, "--out", out]):
+        r = _invoke(*args)
+        assert r.exit_code == 2, r.output
+        assert r.stdout == "" and r.stderr.startswith(f"error: factors: {key!r} sets ") and says in r.stderr
+        assert r.stderr.count("\n") == 1
+    assert not out.exists()
+
+
 def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_logged(tmp_path, smoke_dict):
     # A custom shock's text in a condition name gave a file name too long (OSError mid-run); a
     # mapping put ':' and quotes in it (invalid on Windows).

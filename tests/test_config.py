@@ -151,6 +151,38 @@ def test_overlapping_factor_paths_are_config_errors(smoke_dict, a, b):
         expand_conditions(build(smoke_dict))
 
 
+FACTOR_REFUSED = {
+    "name": ("sets name: it names the experiment's directory under --out, so a factor over it splits one "
+             "experiment into several; use one config per name"),
+    "seeds": ("sets seeds: every condition runs the config's seeds; set the top-level seeds list, or use "
+              "run --seed"),
+    "factors": "sets factors: a factor cannot set the factors themselves; list each factor under factors",
+}
+
+
+@pytest.mark.parametrize("key, values, field", [
+    ("name", ["a", "b"], "name"),
+    ("name[0]", ["a"], "name"),
+    ("seeds", [[1], [2]], "seeds"),
+    ("seeds", [[1, 2], [4, 4]], "seeds"),  # refused before the repeated seed is noticed
+    ("seeds[0]", [1, 2], "seeds"),
+    ("seeds[*]", [1, 2], "seeds"),
+    ("factors", [{"days": [1]}, {"days": [2]}], "factors"),  # got through: each condition had factors
+    ("factors", [{}, {}], "factors"),  # was a repeated condition name
+    ("factors.logic", [["esa"]], "factors"),
+])
+def test_factors_over_name_seeds_or_factors_are_config_errors(smoke_dict, key, values, field):
+    smoke_dict["factors"] = {"days": [2, 3], key: values}
+    with pytest.raises(ConfigError, match=f"^{re.escape(f'factors: {key!r} {FACTOR_REFUSED[field]}')}$"):
+        expand_conditions(build(smoke_dict))
+
+
+def test_no_factor_shorthand_names_a_refused_path():
+    from llm_island.config import FACTOR_SHORTHAND
+
+    assert not any(p.split(".")[0].split("[")[0] in FACTOR_REFUSED for p in FACTOR_SHORTHAND.values())
+
+
 def test_disjoint_factor_paths_on_one_list_are_allowed(smoke_dict):
     smoke_dict["factors"] = {"population.mix[0].logic": ["minimal", "rational"],
                              "population.mix[1].logic": ["esa"],
@@ -324,10 +356,6 @@ def test_duplicate_seeds_are_config_errors(smoke_dict, seeds, shown):
         build(smoke_dict)
 
 
-def test_duplicate_seeds_set_by_a_factor_are_config_errors(smoke_dict):
-    smoke_dict["factors"] = {"seeds": [[1, 2], [4, 4]]}
-    with pytest.raises(ConfigError, match=r"seeds: seed\(s\) \[4\] given more than once"):
-        expand_conditions(build(smoke_dict))
 
 
 @pytest.mark.parametrize("seed", [-1, 2**64])

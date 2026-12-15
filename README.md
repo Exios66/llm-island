@@ -126,7 +126,8 @@ model profile, and in shock `params`/`targets`, raise a `ConfigError`, as do unk
 explicit schedule day after `days`, `ticks_per_day` or `tick_minutes` below 1, `start_hour` outside
 `0..23`, `max_participants` below 2, an unknown shock type or instrument, an unknown factor path, an
 empty factor value list, two factors that set the same path (`logic` and `population.mix[*].logic`) or a
-`[*]` factor over an empty list, factors that give two conditions one name (see Condition names), a seed
+`[*]` factor over an empty list, a factor over `name`, `seeds` or `factors` (see [Factors](#factors)),
+factors that give two conditions one name (see Condition names), a seed
 given twice or outside `0..2**64-1` (also `persona_seed`), a resource name or attitude-probe `id` given
 twice, or a `name` that is not a portable directory name; the message names the field. (The free-form
 entries of `population.personas` are not checked for unknown keys; planted `id`s must be unique.) Before
@@ -224,6 +225,7 @@ factors:                         # full-factorial sweep: one condition per combi
   logic: [minimal, rational, esa]          # shorthand for population.mix[*].logic
   # model: [agents, local]                 # shorthand for population.mix[*].model
   # any dotted path works, e.g. days: [8, 12]  or  conversation.max_turns: [4, 6]
+                                           # but not name, seeds or factors (see Factors below)
 ```
 
 Notes:
@@ -337,6 +339,20 @@ Notes:
   Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
   in config order, the individual entries a group one replaces, the `pre_post` ones in config order
   (individual, group, probes), the sociometric one, and the budget one.
+- <a id="factors"></a>**Factors** (this is the factors reference; condition names, shortened values and
+  `--condition` follow below): each key of `factors` is a dotted path into the config (`days`,
+  `conversation.max_turns`, `population.mix[0].logic`, with `[*]` for every element of a list) or a
+  shorthand (`logic` for `population.mix[*].logic`, `model` for `population.mix[*].model`), with the
+  list of values it takes; every combination of the factors' values is one condition. A factor may set
+  any field except these, or any part of them (`seeds[0]`, `seeds[*]`, `factors.logic`), which are a
+  `ConfigError` naming the factor (exit code 2 for `validate`, `run`, `run --dry-run` and `personas`):
+  - `name`: `factors: 'name' sets name: it names the experiment's directory under --out, so a factor over
+    it splits one experiment into several; use one config per name`.
+  - `seeds`: `factors: 'seeds' sets seeds: every condition runs the config's seeds; set the top-level
+    seeds list, or use run --seed`. Seeds are left out of `config_sha` and the `--skip-completed`
+    comparison, and `run --seed 1` would write one run into the directory of every such condition.
+  - `factors`: `factors: 'factors' sets factors: a factor cannot set the factors themselves; list each
+    factor under factors`.
 - **Condition names** are `key=value` joined by commas (`logic=esa`), `key` being the last field of the
   factor's path; with no `factors` the single condition is `default`. Each condition is one directory,
   so two conditions with the same name are a `ConfigError` that shows both conditions' factor values: a
