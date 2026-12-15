@@ -106,7 +106,9 @@ def _sigterm_interrupts():
 def _interrupted(exc: KeyboardInterrupt, instrument_model: str | None = None) -> None:
     """Report an interrupted `run` on stderr and exit 130 (SIGINT) or 143 (SIGTERM). A run that had
     started logging then gets its reply tally (`_reply_tally`, with `instrument_model` the run's),
-    after the message: a further Ctrl-C while the log is read skips the tally, not the exit code."""
+    after the message: a further Ctrl-C while the log is read skips the tally, not the exit code.
+    When its logs are too large to read quickly, a note says so instead, followed by what its
+    run_end says of the replies cut off at max_tokens or refused, if any."""
     from llm_island.sim.runner import Terminated, interrupt_error
 
     run_dir = getattr(exc, "run_dir", None)
@@ -130,6 +132,9 @@ def _interrupted(exc: KeyboardInterrupt, instrument_model: str | None = None) ->
             if size > _TALLY_ON_INTERRUPT_MAX_BYTES:  # reading them could hold up the exit for seconds
                 click.echo(f"note: {run_dir}: its logs are too large to count its unusable model replies while it "
                            "stops; `llm-island analyze` counts them (parse_failures)", err=True)  # fmt: skip
+                cut = _tally(Path(run_dir), None, parse_failures=False)  # run_end's cut_off: the file's end only
+                if cut is not None:
+                    click.echo(cut, err=True)
             else:
                 _echo_tally(Path(run_dir), instrument_model)
     sys.exit(code)
@@ -160,7 +165,8 @@ def _run_started(run, i: int, n: int) -> None:
 def _run_ended(run, error: str | None) -> None:
     """A run's directory on stdout as soon as it has ended (`skipped (completed): <dir>` for one
     `--skip-completed` left alone; click.echo flushes), and on stderr a note when it stopped at
-    its LLM call budget, then its tally of model replies that did not parse (`_reply_tally`).
+    its LLM call budget, then its tally of model replies that did not parse or were cut off
+    (`_reply_tally`).
     A failed run's error is listed at the end."""
     from llm_island.sim.logging import run_end
 
@@ -212,7 +218,8 @@ _INSTRUMENT_PURPOSES = ("narration", "tone")  # asked of instrument_model; the o
 
 def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
     """`note: <run dir>: <N> model replies could not be parsed and fell back to defaults (<purpose>
-    <k> of <n> by '<profile>', ...)` from the run's parse_failure events, or None if it has none.
+    <k> of <n> by '<profile>', ...)` from the run's parse_failure events, and the replies its
+    run_end counts as cut off (`_cut_off_said`), or None if it has neither.
 
     Each failed reply is counted under what happened to it, in up to four clauses, each after the
     first saying `<M> more`:
@@ -236,7 +243,20 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
     for narration and tone, `instrument_model` is None). A `warning:` instead, with a hint, when at
     least half of the decisions could not be parsed, or no questionnaire reply gave a usable
     answer. Reads robustly: a missing file or a line cut short is skipped.
+
+    Replies that stopped at max_tokens make it a warning, ending with a hint to raise the
+    profile's max_tokens in place of the one above; so do cut-off replies (refusals too) that are
+    more than a quarter of the run's calls, reported even when every reply parsed.
     """
+    return _tally(run_dir, instrument_model)
+
+
+def _tally(run_dir: Path, instrument_model: str | None, parse_failures: bool = True) -> str | None:
+    """`_reply_tally`; without `parse_failures`, only what the run_end's `cut_off` says (no log is
+    read but the end of events.jsonl)."""
+    from llm_island.sim.logging import run_end
+
+    end = run_end(run_dir)
     failed: Counter[str] = Counter()  # could not be parsed
     empty: Counter[str] = Counter()  # nothing usable
     partial: Counter[str] = Counter()  # something usable, something missing or invalid
@@ -244,7 +264,7 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
     agents: dict[str, set[str]] = {}
     parsed_q: list[tuple[str, ...]] = []  # questionnaire replies that parsed: partial or empty, by measures.jsonl
     kinds = (b'"type": "parse_failure"', b'"type": "decision"', b'"type": "narration"', b'"type": "conversation"')
-    for e in _records(run_dir / "events.jsonl", kinds):
+    for e in _records(run_dir / "events.jsonl", kinds) if parse_failures else ():
         kind = e.get("type")
         if kind == "parse_failure":
             purpose = str(e.get("purpose"))
@@ -264,8 +284,12 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
             said = len(said) if isinstance(said, list) else 0
             asked["utterance"] += said + (e.get("ended_by") == "parse_failure")
             asked["tone"] += said > 0
-    if not failed and not empty and not partial and not parsed_q:
-        return None
+    if not failed and not empty and not partial and not parsed_q:  # every reply parsed: cut off, though?
+        cut = _cut_off_said(end, lead=True)
+        if cut is None:
+            return None
+        said_cut, stopped, many = cut
+        return f"{'warning' if many else 'note'}: {run_dir}: {said_cut}" + (_raise_hint(stopped) if many else "")
     unsure: Counter[str] = Counter()  # parsed, but measures.jsonl cannot say how much was usable
     if failed["questionnaire"] or parsed_q:
         replies, usable, incomplete = set(), set(), []
@@ -318,8 +342,61 @@ def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
                          (unsure, "fell back to defaults in whole or in part")):  # fmt: skip
         if +counts:
             said.append(f"{sum(counts.values())} {'more' if said else 'model replies'} {what} ({listed(counts)})")
+    stopped: list[str] = []
+    cut = _cut_off_said(end, lead=False)
+    if cut is not None:  # a reply that stopped at max_tokens may be why some did not parse: a warning
+        said.append(cut[0])
+        stopped, bad = cut[1], bad or bool(cut[1]) or cut[2]
     line = f"{'warning' if bad else 'note'}: {run_dir}: " + "; ".join(said)
+    if stopped:
+        return line + _raise_hint(stopped)
     return line + ("; check the model profile and its max_tokens" if bad else "")
+
+
+def _raise_hint(profiles: list[str]) -> str:
+    """The hint of a warning about replies that stopped at max_tokens, naming their `profiles`."""
+    if not profiles:
+        return ""
+    return (f"; raise max_tokens of model profile{'s' if len(profiles) > 1 else ''} {'/'.join(map(repr, profiles))} "
+            "(structured_max_tokens for questionnaire and tone replies); models that think count their thinking "
+            "toward it")  # fmt: skip
+
+
+def _cut_off_said(end: dict | None, lead: bool) -> tuple[str, list[str], bool] | None:
+    """From a run_end's `cut_off` (`CallLog.cut_off`), or None without one (or with one that is
+    malformed, `llm.base.valid_cut_off`): the clause `<k> replies stopped at max_tokens (<purpose>
+    <n> by '<profile>'[/'<profile>'...], ...), <r> were refusals (...)` (`<k> model replies ...`
+    when it `lead`s the line, `<r> replies were refusals` alone), the profiles of the replies that
+    stopped at max_tokens, and whether the cut-off replies are more than a quarter of the run's
+    calls."""
+    from llm_island.llm.base import valid_cut_off
+
+    value = None if end is None else end.get("cut_off")
+    if not valid_cut_off(value):
+        return None
+    rank = {p: i for i, p in enumerate(_TALLY_ORDER)}
+
+    def listed(purposes: dict) -> str:
+        return ", ".join(f"{p} {sum(purposes[p].values())} by " + "/".join(map(repr, sorted(purposes[p])))
+                         for p in sorted(purposes, key=lambda p: (rank.get(p, len(rank)), p)))  # fmt: skip
+
+    said, total = [], 0
+    for kind in ("max_tokens", "refusal"):
+        purposes = value.get(kind)
+        if not purposes:
+            continue
+        n = sum(sum(by.values()) for by in purposes.values())
+        total += n
+        replies = ("model " if lead and not said else "") + ("reply" if n == 1 else "replies")
+        if kind == "max_tokens":
+            what = f"{n} {replies} stopped at max_tokens"
+        elif said:
+            what = f"{n} {'was a refusal' if n == 1 else 'were refusals'}"
+        else:
+            what = f"{n} {replies} {'was a refusal' if n == 1 else 'were refusals'}"
+        said.append(f"{what} ({listed(purposes)})")
+    stopped = sorted({p for by in value.get("max_tokens", {}).values() for p in by})
+    return ", ".join(said), stopped, 4 * total > value["calls"]
 
 
 def _completed_a_tick(run_dir: Path, end: dict | None) -> bool:

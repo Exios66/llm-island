@@ -2929,3 +2929,193 @@ def test_the_failure_list_shows_each_error_on_one_line_and_run_end_keeps_it_whol
     assert end["error"] == full
     shown = " ".join(full.split())[:200] + "…"
     assert r.stderr.endswith(f"error: 1 run(s) failed:\n  {run_dir}: {shown}\n")
+
+
+# --- replies cut off at max_tokens or refused (run_end cut_off) -----------------------------------------
+
+
+def _cut_off_replies(monkeypatch, cut):
+    """Mock replies of `cut[purpose] = (stop_reason, empty)` carry that stop reason, and are empty
+    (a reply that stopped before its JSON) when `empty`; the others are the mock's own."""
+    import dataclasses
+
+    from llm_island.llm.mock import MockLLM
+
+    real = MockLLM.complete
+
+    def complete(self, prompt, *, purpose, agent_id=None, **kw):
+        resp = real(self, prompt, purpose=purpose, agent_id=agent_id, **kw)
+        if purpose not in cut:
+            return resp
+        reason, empty = cut[purpose]
+        return dataclasses.replace(resp, stop_reason=reason, text="" if empty else resp.text)
+
+    monkeypatch.setattr(MockLLM, "complete", complete)
+
+
+def _stopped(run_dir: Path, *reasons: str) -> dict[str, int]:
+    """Calls in llm_calls.jsonl whose stop_reason is one of `reasons`, by purpose: counted
+    independently of run_end's cut_off."""
+    calls = [json.loads(x) for x in (run_dir / "llm_calls.jsonl").read_text().splitlines()]
+    out: dict[str, int] = {}
+    for c in calls:
+        if c.get("stop_reason") in reasons:
+            out[c["purpose"]] = out.get(c["purpose"], 0) + 1
+    return out
+
+
+def _all_calls(run_dir: Path) -> int:
+    return len((run_dir / "llm_calls.jsonl").read_text().splitlines())
+
+
+_RAISE = ("; raise max_tokens of model profile {} (structured_max_tokens for questionnaire and tone replies); "
+          "models that think count their thinking toward it")
+
+
+def test_run_says_its_unparsed_replies_stopped_at_max_tokens_and_warns_to_raise_it(tmp_path, monkeypatch):
+    """Every questionnaire reply stopped at max_tokens before its JSON: the tally adds how many replies
+    stopped there (each retry is a reply), and its warning says to raise the profile's max_tokens in
+    place of the usual hint."""
+    _cut_off_replies(monkeypatch, {"questionnaire": ("max_tokens", True)})
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    stopped = _stopped(run_dir, "max_tokens")
+    assert stopped == {"questionnaire": 18}  # 6 replies asked for, each tried 3 times
+    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 6 model replies {_UNPARSED} "
+                        "(questionnaire 6 of 6 by 'agents'); 18 replies stopped at max_tokens (questionnaire 18 "
+                        f"by 'agents'){_RAISE.format(repr('agents'))}\n")  # fmt: skip
+
+
+def test_run_with_a_few_unparsed_replies_cut_off_at_max_tokens_warns_too(tmp_path, monkeypatch):
+    """Narration alone failing is a note; once its replies stopped at max_tokens, a warning."""
+    _cut_off_replies(monkeypatch, {"narration": ("length", True), "utterance": ("content_filter", False)})
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    n, u = _stopped(run_dir, "length")["narration"], _stopped(run_dir, "content_filter")["utterance"]
+    assert n == 3 * 21 and u > 0
+    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 21 model replies {_UNPARSED} "
+                        f"(narration 21 of 21 by 'instruments'); {n} replies stopped at max_tokens (narration {n} "
+                        f"by 'instruments'), {u} were refusals (utterance {u} by 'agents')"
+                        f"{_RAISE.format(repr('instruments'))}\n")  # fmt: skip
+
+
+def test_run_notes_replies_cut_off_that_still_parsed(tmp_path, monkeypatch):
+    """A refused or cut-off reply that still parsed is reported, as a note while they are at most
+    a quarter of the run's calls."""
+    _cut_off_replies(monkeypatch, {"utterance": ("refusal", False), "tone": ("max_tokens", False)})
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    t, u = _stopped(run_dir, "max_tokens").get("tone", 0), _stopped(run_dir, "refusal")["utterance"]
+    assert 4 * (t + u) <= _all_calls(run_dir)
+    if t:
+        said = (f"{t} model {'reply' if t == 1 else 'replies'} stopped at max_tokens (tone {t} by 'instruments'), "
+                f"{u} {'was a refusal' if u == 1 else 'were refusals'} (utterance {u} by 'agents')")
+    else:
+        said = f"{u} model {'reply was a refusal' if u == 1 else 'replies were refusals'} (utterance {u} by 'agents')"
+    assert r.stderr == f"run 1/1: default seed 1\nnote: {run_dir}: {said}\n"
+
+
+def test_run_warns_when_more_than_a_quarter_of_its_calls_were_cut_off_though_they_parsed(tmp_path, monkeypatch):
+    _cut_off_replies(monkeypatch, {"intent": ("max_tokens", False)})
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    assert 4 * 24 > _all_calls(run_dir)
+    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 24 model replies stopped at max_tokens "
+                        f"(intent 24 by 'agents'){_RAISE.format(repr('agents'))}\n")  # fmt: skip
+
+
+def test_run_refusals_alone_over_a_quarter_of_the_calls_warn_without_the_max_tokens_hint(tmp_path, monkeypatch):
+    _cut_off_replies(monkeypatch, {"intent": ("refusal", False)})
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    assert r.stderr == (f"run 1/1: default seed 1\nwarning: {run_dir}: 24 model replies were refusals "
+                        "(intent 24 by 'agents')\n")  # fmt: skip
+
+
+def test_run_interrupted_says_its_replies_cut_off(tmp_path, monkeypatch):
+    _cut_off_replies(monkeypatch, {"intent": ("max_tokens", True)})
+    _interrupt_at_end_of_day(monkeypatch)
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    run_dir = _run_dirs(out)[0]
+    assert r.exit_code == 130, r.output
+    assert r.stderr == ("run 1/1: default seed 1\n"
+                        f"interrupted (SIGINT) during run {run_dir}; no further run was started\n"
+                        f"warning: {run_dir}: 24 model replies {_UNPARSED} (intent 24 of 24 by 'agents'); "
+                        f"72 replies stopped at max_tokens (intent 72 by 'agents'){_RAISE.format(repr('agents'))}\n")
+
+
+def test_run_interrupted_with_logs_too_large_still_says_its_replies_cut_off(tmp_path, monkeypatch):
+    """The too-large note stands for the parse-failure tally; run_end's cut_off is read anyway (only
+    the end of events.jsonl is read)."""
+    from llm_island import cli
+
+    def no_tally(*args):
+        raise AssertionError("the logs are over the bound: not read")
+
+    _cut_off_replies(monkeypatch, {"intent": ("max_tokens", True)})
+    _interrupt_at_end_of_day(monkeypatch)
+    monkeypatch.setattr(cli, "_reply_tally", no_tally)
+    monkeypatch.setattr(cli, "_TALLY_ON_INTERRUPT_MAX_BYTES", 1000)
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    run_dir = _run_dirs(out)[0]
+    assert r.exit_code == 130, r.output
+    assert r.stderr.splitlines()[2:] == [
+        (f"note: {run_dir}: its logs are too large to count its unusable model replies while it stops; "
+         "`llm-island analyze` counts them (parse_failures)"),
+        f"warning: {run_dir}: 72 model replies stopped at max_tokens (intent 72 by 'agents')"
+        + _RAISE.format(repr("agents"))]
+
+
+def _with_cut_off(run_dir: Path, cut_off) -> None:
+    """Replace the run_end of `run_dir` by one with `cut_off`."""
+    events = run_dir / "events.jsonl"
+    lines = events.read_text().splitlines()
+    end = json.loads(lines[-1])
+    end["cut_off"] = cut_off
+    events.write_text("\n".join([*lines[:-1], json.dumps(end)]) + "\n")
+
+
+def test_tally_names_every_profile_and_purpose_of_a_cut_off_in_order(tmp_path):
+    from llm_island.cli import _reply_tally
+
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    run_dir = _run_dirs(out)[0]
+    assert _reply_tally(run_dir, "instruments") is None
+    _with_cut_off(run_dir, {"calls": 100, "max_tokens": {"zeta": {"b": 1}, "tone": {"i": 2},
+                                                        "intent": {"b": 3, "a": 1}}})
+    assert _reply_tally(run_dir, "instruments") == (
+        f"note: {run_dir}: 7 model replies stopped at max_tokens (intent 4 by 'a'/'b', tone 2 by 'i', zeta 1 by 'b')")
+    _with_cut_off(run_dir, {"calls": 4, "refusal": {"intent": {"a": 1}}})
+    assert _reply_tally(run_dir, "instruments") == f"note: {run_dir}: 1 model reply was a refusal (intent 1 by 'a')"
+    _with_cut_off(run_dir, {"calls": 3, "max_tokens": {"intent": {"a": 1}}})
+    assert _reply_tally(run_dir, "instruments") == (f"warning: {run_dir}: 1 model reply stopped at max_tokens "
+                                                    f"(intent 1 by 'a'){_RAISE.format(repr('a'))}")
+    _with_cut_off(run_dir, {"calls": 3, "max_tokens": {"intent": {"a": 1, "b": 1}}})
+    assert _reply_tally(run_dir, "instruments").endswith(
+        "; raise max_tokens of model profiles 'a'/'b' (structured_max_tokens for questionnaire and tone replies); "
+        "models that think count their thinking toward it")
+
+
+@pytest.mark.parametrize("cut_off", [{"calls": 3}, {"calls": 1, "max_tokens": {"intent": {"a": 2}}}, "x",
+                                     {"calls": 3, "max_tokens": {"intent": {"a": -1}}}])
+def test_tally_passes_over_a_malformed_cut_off(tmp_path, cut_off):
+    from llm_island.cli import _reply_tally
+
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    assert _run(path, "--out", out).exit_code == 0
+    run_dir = _run_dirs(out)[0]
+    _with_cut_off(run_dir, cut_off)
+    assert _reply_tally(run_dir, "instruments") is None
