@@ -2006,24 +2006,38 @@ def test_audit_replaces_a_linked_calls_log_without_writing_through_the_link(tmp_
 def _unusable(monkeypatch, purposes=None, agents=None):
     """Mock replies of `purposes` (all if None), for `agents` (all if None), are empty, as a reply
     with `content: null` (a reasoning model out of max_tokens) is."""
+    _unusable_if(monkeypatch, lambda purpose, agent_id, prompt: (purposes is None or purpose in purposes)
+                 and (agents is None or agent_id in agents))  # fmt: skip
+
+
+def _unusable_if(monkeypatch, empty):
+    """Mock replies are empty where `empty(purpose, agent_id, prompt)` is true."""
     from llm_island.llm.base import LLMResponse
     from llm_island.llm.mock import MockLLM
 
     real = MockLLM.complete
 
     def complete(self, prompt, *, purpose, agent_id=None, **kw):
-        if (purposes is None or purpose in purposes) and (agents is None or agent_id in agents):
+        if empty(purpose, agent_id, prompt):
             return LLMResponse(text="", model="m", input_tokens=1, output_tokens=1, latency_s=0.0)
         return real(self, prompt, purpose=purpose, agent_id=agent_id, **kw)
 
     monkeypatch.setattr(MockLLM, "complete", complete)
 
 
+def _first_calls(run_dir: Path, purpose: str) -> int:
+    """The replies asked for with `purpose`, counted independently of the tally: the calls in
+    llm_calls.jsonl that are not re-prompts after an unusable reply."""
+    calls = [json.loads(x) for x in (run_dir / "llm_calls.jsonl").read_text().splitlines()]
+    return sum(c["purpose"] == purpose and "Your previous reply was not valid JSON" not in c["prompt"] for c in calls)
+
+
 def _measured_config(tmp_path, **edits) -> Path:
-    """3 agents ('agents'), 1 day of 8 ticks, instruments 'instruments', with questionnaires."""
-    return _two_seed_config(tmp_path, seeds=[1], measurement={"individual": {"swls": "daily"},
-                                                               "attitude_probes": [
-        {"id": "trust", "question": "Trust?", "scale": [1, 7], "schedule": "daily"}]}, **edits)  # fmt: skip
+    """3 agents ('agents'), 1 day of 8 ticks, instruments 'instruments', with questionnaires
+    (unless `measurement` is given)."""
+    measurement = {"individual": {"swls": "daily"},
+                   "attitude_probes": [{"id": "trust", "question": "Trust?", "scale": [1, 7], "schedule": "daily"}]}
+    return _two_seed_config(tmp_path, **{"seeds": [1], "measurement": measurement, **edits})
 
 
 def _persona_warning(cache: Path, worldviews: int = 3, memories: int = 3) -> str:
@@ -2092,7 +2106,10 @@ def test_run_tally_follows_the_budget_note(tmp_path, monkeypatch):
     run_dir = _run_dirs(out)[0]
     lines = r.stderr.splitlines()
     assert lines[2].startswith(f"note: {run_dir} stopped at its LLM call budget (max_llm_calls 20) after ")
-    assert lines[3].startswith(f"warning: {run_dir}: ") and "(intent " in lines[3] and lines[3].endswith(_HINT)
+    # tick 0's three decisions and tick 1's first; the call the budget cut has no logged outcome, so
+    # it is in neither count
+    assert lines[3] == (f"warning: {run_dir}: 6 model replies could not be parsed and fell back to defaults (intent 4 "
+                        "of 4 by 'agents', narration 1 of 1 by 'instruments', utterance 1 of 1 by 'agents')" + _HINT)
     assert len(lines) == 4
 
 
@@ -2119,22 +2136,25 @@ def test_run_tally_reads_a_cut_short_or_missing_events_log_without_crashing(tmp_
     _unusable(monkeypatch, ["narration"])
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     assert _run(path, "--out", out).exit_code == 0
-    run_dir, cfg = _run_dirs(out)[0], load_config(path)
+    run_dir = _run_dirs(out)[0]
     events = run_dir / "events.jsonl"
     lines = events.read_text().splitlines()
     last = max(i for i, line in enumerate(lines) if '"narration"' in line)
     events.write_text("\n".join(lines[:last + 1])[:-10])  # the last narration event cut short
     # 21 failures, 20 narrations left in the log: the count asked for is left out, not guessed
-    assert _reply_tally(run_dir, cfg) == (f"note: {run_dir}: 21 model replies could not be parsed and fell back "
-                                          "to defaults (narration 21 by 'instruments')")  # fmt: skip
+    tally = _reply_tally(run_dir, "instruments")
+    assert tally == (f"note: {run_dir}: 21 model replies could not be parsed and fell back to defaults "
+                     "(narration 21 by 'instruments')")
     events.write_bytes(b'{"type": "parse_failure", "purpose": "intent"}\n\xff\xfe not json\n[1]\n')
-    assert _reply_tally(run_dir, cfg) == (f"note: {run_dir}: 1 model replies could not be parsed and fell back "
-                                          "to defaults (intent 1)")  # fmt: skip
+    tally = _reply_tally(run_dir, "instruments")
+    assert tally == f"note: {run_dir}: 1 model replies could not be parsed and fell back to defaults (intent 1)"
     events.unlink()
-    assert _reply_tally(run_dir, cfg) is None
+    assert _reply_tally(run_dir, "instruments") is None
     (run_dir / "assignment.json").unlink()
     events.write_text('{"type": "parse_failure", "purpose": "intent", "agent_id": "a00"}\n')
-    assert _reply_tally(run_dir, cfg).endswith("(intent 1)")  # no decisions, no assignment: no guess
+    assert _reply_tally(run_dir, "instruments").endswith("(intent 1)")  # no decisions, no assignment: no guess
+    events.write_text('{"type": "parse_failure", "purpose": "narration"}\n')
+    assert _reply_tally(run_dir, None).endswith("(narration 1)")  # instrument profile unknown: not named
 
 
 def test_audit_with_no_dimension_scored_warns_and_exits_1_after_writing_its_reports(tmp_path, monkeypatch):
@@ -2228,3 +2248,186 @@ def test_personas_exits_1_after_every_population_when_one_is_degraded(tmp_path, 
                         "formative memories (model profile 'instruments'); not cached, so the next run generates "
                         "them again\n")  # fmt: skip
     assert not a.exists() and _cached_size(b) == 3
+
+
+# --- round 1: partial replies, stale and interrupted runs, pinned counts ----------------------------
+
+
+def _off_scale(monkeypatch, item="swls_1"):
+    """Every questionnaire reply parses, but `item` is answered off the scale (8 on 1-7)."""
+    from llm_island.measures import instruments
+
+    real = instruments._ask
+
+    def ask(client, agent, prompt, max_tokens=None):
+        out = real(client, agent, prompt, max_tokens)
+        if out is not None and item in out:
+            out[item] = 8
+        return out
+
+    monkeypatch.setattr(instruments, "_ask", ask)
+
+
+def test_run_counts_a_reply_that_parsed_in_part_apart_and_never_warns_for_it(tmp_path, monkeypatch):
+    """A questionnaire reply with one answer off the scale parsed: it is not "could not be parsed"
+    and does not count toward the every-questionnaire-failed warning."""
+    _off_scale(monkeypatch)
+    path, out = _measured_config(tmp_path, measurement={"individual": {"swls": "daily"}}), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    assert r.stderr == (f"run 1/1: default seed 1\nnote: {run_dir}: 3 model replies parsed only in part, the rest "
+                        "falling back to defaults (questionnaire 3 of 3 by 'agents')\n")  # fmt: skip
+
+
+def test_run_lists_replies_that_parsed_in_part_after_those_that_did_not_parse(tmp_path, monkeypatch):
+    _off_scale(monkeypatch)
+    _unusable(monkeypatch, ["narration"])
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    assert r.stderr == (f"run 1/1: default seed 1\nnote: {run_dir}: 21 model replies could not be parsed and fell back "
+                        "to defaults (narration 21 of 21 by 'instruments'); 3 more parsed only in part, the rest "
+                        "falling back to defaults (questionnaire 3 of 6 by 'agents')\n")  # fmt: skip
+
+
+def test_run_counts_a_group_or_dyadic_questionnaire_once_per_reply_not_per_record(tmp_path, monkeypatch):
+    _unusable(monkeypatch, ["questionnaire"])
+    measurement = {"group": {"cohesion": "daily", "sociometric": "daily"}}
+    path, out = _measured_config(tmp_path, measurement=measurement), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    replies = _first_calls(run_dir, "questionnaire")
+    records = (run_dir / "measures.jsonl").read_text().count("\n")
+    assert replies == 6 and records > replies  # one reply covers each group, or each rated person
+    assert r.stderr.splitlines()[1] == (f"warning: {run_dir}: 6 model replies could not be parsed and fell back to "
+                                        f"defaults (questionnaire 6 of {replies} by 'agents'){_HINT}")  # fmt: skip
+
+
+def test_run_counts_a_tone_reply_only_for_a_conversation_with_an_utterance(tmp_path, monkeypatch):
+    """The first utterance of the run never parses, so its conversation has no utterance and asks for
+    no tone rating; every tone reply is unusable."""
+    utterances = []
+
+    def empty(purpose, agent_id, prompt):
+        if purpose == "utterance":
+            utterances.append(1)
+            return len(utterances) <= 3  # the first utterance and its 2 retries
+        return purpose == "tone"
+
+    _unusable_if(monkeypatch, empty)
+    path, out = _measured_config(tmp_path, measurement={}), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    convs = [e for e in _events(run_dir) if e["type"] == "conversation"]
+    assert [len(c["utterances"]) for c in convs].count(0) == 1 and len(convs) > 1
+    tone = _first_calls(run_dir, "tone")
+    assert tone == len(convs) - 1
+    assert r.stderr.splitlines()[1] == (f"note: {run_dir}: {1 + tone} model replies could not be parsed and fell back "
+                                        f"to defaults (utterance 1 of {_first_calls(run_dir, 'utterance')} by "
+                                        f"'agents', tone {tone} of {tone} by 'instruments')")  # fmt: skip
+
+
+def test_run_warns_when_exactly_half_of_the_decisions_fail(tmp_path, monkeypatch):
+    _unusable(monkeypatch, ["intent"], ["a00", "a01"])
+    path = _measured_config(tmp_path, population={"size": 4, "mix": [{"fraction": 1.0, "model": "agents",
+                                                                      "logic": "minimal"}]})  # fmt: skip
+    out = tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    assert r.stderr.splitlines()[1] == (f"warning: {run_dir}: 16 model replies could not be parsed and fell back to "
+                                        f"defaults (intent 16 of 32 by 'agents'){_HINT}")  # fmt: skip
+
+
+def test_run_does_not_tally_an_earlier_runs_events_when_its_logger_cannot_start(tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    with monkeypatch.context() as m:
+        _unusable(m, ["intent"])
+        assert "warning: " in _run(path, "--out", out).stderr  # the first run's decisions all failed
+
+    def no_logger(run_dir):
+        raise PermissionError(13, "Permission denied", str(run_dir / "events.jsonl"))
+
+    monkeypatch.setattr(runner, "RunLogger", no_logger)
+    r = _run(path, "--out", out)
+    run_dir = _run_dirs(out)[0]
+    assert r.exit_code == 1, r.output
+    denied = f"PermissionError: [Errno 13] Permission denied: '{run_dir / 'events.jsonl'}'"
+    assert r.stderr == f"run 1/1: default seed 1\nerror: 1 run(s) failed:\n  {run_dir}: {denied}\n"
+
+
+def _interrupt_at_end_of_day(monkeypatch):
+    from llm_island.sim.game_master import GameMaster
+
+    def interrupted(self, tick, day):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(GameMaster, "_end_of_day", interrupted)
+
+
+def test_run_interrupted_gets_its_tally_after_the_interrupt_message(tmp_path, monkeypatch):
+    _unusable(monkeypatch, ["intent"])
+    _interrupt_at_end_of_day(monkeypatch)
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    run_dir = _run_dirs(out)[0]
+    assert r.exit_code == 130, r.output
+    assert r.stdout == ""
+    assert r.stderr == ("run 1/1: default seed 1\n"
+                        f"interrupted (SIGINT) during run {run_dir}; no further run was started\n"
+                        f"warning: {run_dir}: 24 model replies could not be parsed and fell back to defaults "
+                        f"(intent 24 of 24 by 'agents'){_HINT}\n")  # fmt: skip
+
+
+def test_run_interrupted_again_while_tallying_still_exits_130(tmp_path, monkeypatch):
+    from llm_island import cli
+
+    def interrupted_again(*args):
+        raise KeyboardInterrupt
+
+    _interrupt_at_end_of_day(monkeypatch)
+    monkeypatch.setattr(cli, "_reply_tally", interrupted_again)
+    path, out = _measured_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 130, r.output
+    assert r.stderr.endswith(f"interrupted (SIGINT) during run {_run_dirs(out)[0]}; no further run was started\n")
+
+
+@pytest.mark.parametrize("degraded, says", [
+    ({3}, ("only the last one cached, that of condition 'population={a}', stays, and run regenerates the others "
+           "as their runs need them")),
+    ({2, 3}, "none of them was cached, and run generates them as their runs need them"),
+], ids=["last_degraded", "both_degraded"])
+def test_personas_shared_cache_note_names_only_a_population_that_was_cached(tmp_path, monkeypatch, degraded, says):
+    from llm_island.agents import persona
+    from llm_island.llm.base import LLMResponse
+
+    class Unusable:
+        name = "unusable"
+
+        def complete(self, prompt, **kw):
+            return LLMResponse(text="", model="u", input_tokens=1, output_tokens=1, latency_s=0.0)
+
+    real = persona.generate_personas
+
+    def generate(pop, client, rng, fallbacks=None):
+        return real(pop, Unusable() if pop.size in degraded else client, rng, fallbacks)
+
+    monkeypatch.setattr(persona, "generate_personas", generate)
+    mix = [{"fraction": 1.0, "model": "agents", "logic": "minimal"}]
+    path = _personas_config(tmp_path, factors={"population": [{"size": 2, "mix": mix}, {"size": 3, "mix": mix}]})
+    out = tmp_path / "runs"
+    r = _invoke("personas", path, "--out", out)
+    assert r.exit_code == 1, r.output
+    names = [c.name for c in expand_conditions(load_config(path))]
+    cache = out / "t" / "personas.json"
+    note = r.stderr.splitlines()[-1]
+    assert note == (f"note: conditions {names[0]!r}, {names[1]!r} share the persona cache {cache} with different "
+                    "populations: " + says.format(a=names[0].split("=", 1)[1]))  # fmt: skip
+    assert (_cached_size(cache) == 2) if 2 not in degraded else not cache.exists()

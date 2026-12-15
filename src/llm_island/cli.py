@@ -103,18 +103,24 @@ def _sigterm_interrupts():
         signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
 
 
-def _interrupted(exc: KeyboardInterrupt) -> None:
-    """Report an interrupted `run` on stderr and exit 130 (SIGINT) or 143 (SIGTERM)."""
+def _interrupted(exc: KeyboardInterrupt, instrument_model: str | None = None) -> None:
+    """Report an interrupted `run` on stderr and exit 130 (SIGINT) or 143 (SIGTERM). A run that had
+    started logging then gets its reply tally (`_reply_tally`, with `instrument_model` the run's),
+    after the message: a further Ctrl-C while the log is read skips the tally, not the exit code."""
     from llm_island.sim.runner import Terminated, interrupt_error
 
     run_dir = getattr(exc, "run_dir", None)
+    started = getattr(exc, "run_started", False)
     if run_dir is None:  # before any run (or between runs)
         where = ""
-    elif getattr(exc, "run_started", False):  # its logs were reset; it logged run_end interrupted
+    elif started:  # its logs were reset; it logged run_end interrupted
         where = f" during run {run_dir}; no further run was started"
     else:  # its directory still holds whatever an earlier run left there
         where = f" before run {run_dir} started logging; no further run was started"
     click.echo(f"{interrupt_error(exc)}{where}", err=True)
+    if run_dir is not None and started:
+        with contextlib.suppress(KeyboardInterrupt):
+            _echo_tally(Path(run_dir), instrument_model)
     sys.exit(EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT)
 
 
@@ -145,12 +151,19 @@ def _run_ended(run, error: str | None) -> None:
         click.echo(f"skipped (completed): {run.run_dir}")
         return
     click.echo(str(run.run_dir))
-    end = run_end(run.run_dir) if error is None else None
+    end = run_end(run.run_dir)
     c = run.condition.config
-    if end is not None and end.get("reason") == "budget_exhausted":
+    if error is None and end is not None and end.get("reason") == "budget_exhausted":
         click.echo(f"note: {run.run_dir} stopped at its LLM call budget (max_llm_calls {c.budget.max_llm_calls}) "
                    f"after {end.get('ticks_completed')} tick(s) of {c.days * c.ticks_per_day}", err=True)  # fmt: skip
-    tally = _reply_tally(run.run_dir, c)
+    # A failed run logs its error in its run_end (`run_single_checked`); without that run_end its
+    # logger never started, and events.jsonl is an earlier run's: not tallied.
+    if error is None or (end is not None and end.get("error") == error):
+        _echo_tally(run.run_dir, c.instrument_model)
+
+
+def _echo_tally(run_dir: Path, instrument_model: str | None) -> None:
+    tally = _reply_tally(run_dir, instrument_model)
     if tally is not None:
         click.echo(tally, err=True)
 
@@ -177,19 +190,23 @@ _TALLY_ORDER = ("intent", "questionnaire", "narration", "utterance", "tone")
 _INSTRUMENT_PURPOSES = ("narration", "tone")  # asked of instrument_model; the others of the agent's model
 
 
-def _reply_tally(run_dir: Path, cfg: ExperimentConfig) -> str | None:
+def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
     """`note: <run dir>: <N> model replies could not be parsed and fell back to defaults (<purpose>
     <k> of <n> by '<profile>', ...)` from the run's parse_failure events, or None if it has none.
 
-    `<n>`, the replies asked for, comes from the logs: decisions and narrations are logged one per
-    reply, utterances are those of the logged conversations plus the one that failed, tone
-    replies one per conversation with an utterance, questionnaire replies one per agent, tick and
-    instrument or probe in measures.jsonl. It is left out where the logs give fewer than failed
-    (a log cut short), and so is a profile when an agent of the failures has no assignment. A
-    `warning:` instead, with a hint, when at least half of the decisions failed or every
-    questionnaire reply did. Reads robustly: a missing file or a line cut short is skipped.
+    A questionnaire or tone reply that parsed but left answers missing or invalid (its event's
+    `partial` is true) is counted apart, as `<M> [more] parsed only in part, the rest falling back
+    to defaults (...)`. `<n>`, the replies asked for, comes from the logs: decisions and narrations
+    are logged one per reply, utterances are those of the logged conversations plus the one that
+    failed, tone replies one per conversation with an utterance, questionnaire replies one per
+    agent, tick and instrument or probe in measures.jsonl. It is left out where the logs give fewer
+    than failed (a log cut short), and so is a profile when an agent of the failures has no
+    assignment (or, for narration and tone, `instrument_model` is None). A `warning:` instead,
+    with a hint, when at least half of the decisions, or every questionnaire reply, could not be
+    parsed. Reads robustly: a missing file or a line cut short is skipped.
     """
-    failed: Counter[str] = Counter()
+    failed: Counter[str] = Counter()  # replies that gave nothing usable
+    partial: Counter[str] = Counter()  # replies that parsed with answers missing or invalid
     asked: Counter[str] = Counter()
     agents: dict[str, set[str]] = {}
     kinds = (b'"type": "parse_failure"', b'"type": "decision"', b'"type": "narration"', b'"type": "conversation"')
@@ -197,7 +214,7 @@ def _reply_tally(run_dir: Path, cfg: ExperimentConfig) -> str | None:
         kind = e.get("type")
         if kind == "parse_failure":
             purpose = str(e.get("purpose"))
-            failed[purpose] += 1
+            (partial if e.get("partial") is True else failed)[purpose] += 1
             agents.setdefault(purpose, set()).add(str(e.get("agent_id")))
         elif kind == "decision":
             asked["intent"] += 1
@@ -208,9 +225,9 @@ def _reply_tally(run_dir: Path, cfg: ExperimentConfig) -> str | None:
             said = len(said) if isinstance(said, list) else 0
             asked["utterance"] += said + (e.get("ended_by") == "parse_failure")
             asked["tone"] += said > 0
-    if not failed:
+    if not failed and not partial:
         return None
-    if failed["questionnaire"]:
+    if failed["questionnaire"] or partial["questionnaire"]:
         asked["questionnaire"] = len({(str(m.get("type")), str(m.get("agent_id")), str(m.get("tick")),
                                        str(m.get("instrument")), str(m.get("probe_id")))
                                       for m in _records(run_dir / "measures.jsonl",
@@ -225,23 +242,33 @@ def _reply_tally(run_dir: Path, cfg: ExperimentConfig) -> str | None:
 
     def profiles(purpose: str) -> list[str]:
         if purpose in _INSTRUMENT_PURPOSES:
-            return [cfg.instrument_model]
+            return [] if instrument_model is None else [instrument_model]
         if purpose not in _TALLY_ORDER or not all(isinstance(models.get(a), str) for a in agents[purpose]):
             return []
         return sorted({models[a] for a in agents[purpose]})
 
     rank = {p: i for i, p in enumerate(_TALLY_ORDER)}
-    parts = []
-    for purpose in sorted(failed, key=lambda p: (rank.get(p, len(rank)), p)):
-        part = f"{purpose} {failed[purpose]}"
-        if asked[purpose] >= failed[purpose]:
-            part += f" of {asked[purpose]}"
-        by = profiles(purpose)
-        parts.append(part + (" by " + "/".join(map(repr, by)) if by else ""))
+
+    def listed(counts: Counter[str]) -> str:
+        parts = []
+        for purpose in sorted(+counts, key=lambda p: (rank.get(p, len(rank)), p)):
+            part = f"{purpose} {counts[purpose]}"
+            if asked[purpose] >= failed[purpose] + partial[purpose]:
+                part += f" of {asked[purpose]}"
+            by = profiles(purpose)
+            parts.append(part + (" by " + "/".join(map(repr, by)) if by else ""))
+        return ", ".join(parts)
+
     bad = (asked["intent"] >= failed["intent"] > 0 and 2 * failed["intent"] >= asked["intent"]) or (
         asked["questionnaire"] == failed["questionnaire"] > 0)
-    line = (f"{'warning' if bad else 'note'}: {run_dir}: {sum(failed.values())} model replies could not be parsed "
-            f"and fell back to defaults ({', '.join(parts)})")  # fmt: skip
+    said = []
+    if failed:
+        said.append(f"{sum(failed.values())} model replies could not be parsed and fell back to defaults "
+                    f"({listed(failed)})")  # fmt: skip
+    if partial:
+        said.append(f"{sum(partial.values())} {'more' if failed else 'model replies'} parsed only in part, "
+                    f"the rest falling back to defaults ({listed(partial)})")  # fmt: skip
+    line = f"{'warning' if bad else 'note'}: {run_dir}: " + "; ".join(said)
     return line + ("; check the model profile and its max_tokens" if bad else "")
 
 
@@ -303,6 +330,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
     )
 
     cfg = _load(config)
+    conds: list[Condition] = []
     try:
         conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
         for c in conds:
@@ -357,7 +385,10 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
     except CLIENT_SETUP_ERRORS as e:  # from the preflight, before any run directory is touched
         _fail(f"{e}")
     except KeyboardInterrupt as e:  # Ctrl-C, or SIGTERM (Terminated): the run logged it
-        _interrupted(e)
+        run_dir = getattr(e, "run_dir", None)
+        cond = next((c for c in conds if run_dir is not None and Path(run_dir).parent == Path(out) / cfg.name / c.name),
+                    None)  # fmt: skip
+        _interrupted(e, None if cond is None else cond.config.instrument_model)
     skipped = set(dirs.skipped)
     if skipped:
         click.echo(f"skipped {len(skipped)} completed run(s)", err=True)
@@ -401,6 +432,7 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
     first: dict[tuple[str, str], Condition] = {}
     users: dict[str, list[tuple[Condition, str]]] = {}  # (condition, key) by file
     degraded = False  # a population fell back, so it was not cached: exit 1 after all of them
+    held: dict[str, str] = {}  # by file, the key of the last population cached there (read or written)
     for c in conds:
         file, key = str(persona_cache_path(c.config, out).resolve()), _persona_key(c.config)
         first.setdefault((file, key), c)
@@ -421,6 +453,7 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
                 click.echo(fallbacks.warning(cache, c.config.instrument_model), err=True)
                 degraded = True
             else:
+                held[str(cache.resolve())] = _persona_key(c.config)
                 click.echo(f"{len(ps)} personas cached at {cache}")
     except CLIENT_SETUP_ERRORS as e:
         _fail(f"{e}")
@@ -432,11 +465,18 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
     for file, used in users.items():
         keys = [key for (f, key) in first if f == file]
         if len(keys) > 1:
-            kept = [c.name for c, key in used if key == keys[-1]]  # every condition of the last population
+            stays = held.get(file)  # a degraded population was not cached, so it never stays
+            cache = persona_cache_path(first[(file, keys[-1])].config, out)
+            shared = (f"note: conditions {', '.join(repr(c.name) for c, _ in used)} share the persona cache "
+                      f"{cache} with different populations: ")  # fmt: skip
+            if stays is None:
+                click.echo(shared + "none of them was cached, and run generates them as their runs need them",
+                           err=True)  # fmt: skip
+                continue
+            kept = [c.name for c, key in used if key == stays]  # every condition of the population that stays
             which = f"condition {kept[0]!r}" if len(kept) == 1 else f"conditions {', '.join(map(repr, kept))}"
-            click.echo(f"note: conditions {', '.join(repr(c.name) for c, _ in used)} share the persona cache "
-                       f"{persona_cache_path(first[(file, keys[-1])].config, out)} with different populations: "
-                       f"only the last one generated, that of {which}, stays, and run regenerates the others "
+            last = "generated" if stays == keys[-1] else "cached"
+            click.echo(shared + f"only the last one {last}, that of {which}, stays, and run regenerates the others "
                        "as their runs need them", err=True)  # fmt: skip
     if degraded:
         sys.exit(EXIT_RUN_FAILED)
