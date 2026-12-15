@@ -1,3 +1,4 @@
+import contextlib
 import inspect
 import json
 import re
@@ -1004,7 +1005,7 @@ def test_a_call_through_the_sdk_sends_no_temperature_to_the_profiles_base_url(re
     http_client = anthropic.DefaultHttpxClient(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(anthropic, "Anthropic", functools.partial(anthropic.Anthropic, http_client=http_client))
     r = AnthropicClient("a", _sdk_profile()).complete("hello", system="be brief", purpose="narration")
-    assert (r.text, r.input_tokens, r.output_tokens) == ("hi", 3, 1)
+    assert (r.text, r.input_tokens, r.output_tokens, r.stop_reason) == ("hi", 3, 1, "end_turn")
     [request] = requests
     assert str(request.url) == "http://gateway.test/anthropic/v1/messages"
     sent_key = request.headers.get("x-api-key") or request.headers.get("authorization", "").removeprefix("Bearer ")
@@ -1297,3 +1298,120 @@ def test_the_installed_sdk_resolves_a_base_url_with_credentials_shown_without(mo
     client = cls("p", ModelProfile(backend=backend, model="m", api_key_env="DUMMY_KEY"))
     assert "s3cret" in str(client._client.base_url)  # the SDK did read it
     assert client.endpoint.startswith("http://127.0.0.1:9/v1")
+
+
+# --- the stop reason: a reply cut off at max_tokens, or refused -----------------------------------
+
+
+@pytest.mark.parametrize("reason, kind", [
+    ("max_tokens", "max_tokens"), ("length", "max_tokens"),  # anthropic, openai
+    ("refusal", "refusal"), ("content_filter", "refusal"),
+    ("end_turn", None), ("stop", None), ("stop_sequence", None), ("tool_use", None), ("pause_turn", None),
+    (None, None), ("", None), ("MAX_TOKENS", None),
+])
+def test_cut_off_classifies_the_providers_stop_reasons(reason, kind):
+    from llm_island.llm.base import cut_off
+
+    assert cut_off(reason) == kind
+
+
+@pytest.mark.parametrize("given, kept", [("max_tokens", "max_tokens"), ("end_turn", "end_turn"),
+                                         ("something_new", "something_new"), (None, None), (3, None)])
+def test_the_anthropic_client_keeps_the_messages_stop_reason(monkeypatch, given, kept):
+    from conftest import anthropic_reply
+
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    monkeypatch.setitem(sys.modules, "anthropic", fake_anthropic(create=lambda **kw: anthropic_reply("{", given)))
+    r = providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m")).complete("hi", purpose="intent")
+    assert (r.text, r.stop_reason) == ("{", kept)
+
+
+def test_the_anthropic_client_without_a_stop_reason_attribute_keeps_none(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    bare = SimpleNamespace(content=[SimpleNamespace(text="hi")], usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+    monkeypatch.setitem(sys.modules, "anthropic", fake_anthropic(create=lambda **kw: bare))
+    r = providers.AnthropicClient("a", ModelProfile(backend="anthropic", model="m")).complete("hi", purpose="intent")
+    assert r.stop_reason is None
+
+
+@pytest.mark.parametrize("given, kept", [("length", "length"), ("stop", "stop"), ("content_filter", "content_filter"),
+                                         (None, None), (1, None)])
+def test_the_openai_compatible_client_keeps_the_choices_finish_reason(monkeypatch, given, kept):
+    from conftest import fake_openai, openai_reply
+
+    from llm_island.config import ModelProfile
+    from llm_island.llm import providers
+
+    monkeypatch.setitem(sys.modules, "openai", fake_openai(lambda **kw: openai_reply(None, given)))
+    r = providers.OpenAICompatibleClient("o", ModelProfile(backend="openai_compatible", model="m",
+                                                           base_url="http://localhost:1/v1")).complete(
+        "hi", purpose="intent")
+    assert (r.text, r.stop_reason) == ("", kept)
+
+
+def test_the_openai_compatible_finish_reason_is_read_safely():
+    from types import SimpleNamespace
+
+    from llm_island.llm.providers import _finish_reason
+
+    assert _finish_reason(SimpleNamespace(choices=[])) is None
+    assert _finish_reason(SimpleNamespace(choices=None)) is None
+    assert _finish_reason(SimpleNamespace()) is None
+    assert _finish_reason(SimpleNamespace(choices=[SimpleNamespace(message=None)])) is None
+    assert _finish_reason(SimpleNamespace(choices=[SimpleNamespace(finish_reason="length")])) == "length"
+
+
+def test_mock_and_chaos_replies_have_no_stop_reason():
+    from llm_island.chaos.model import ChaosLLM
+    from llm_island.config import ChaosSettings
+
+    assert MockLLM("m", 1).complete("hello", purpose="intent").stop_reason is None
+    chaos, answered = ChaosLLM("c", 1, ChaosSettings()), []
+    for i in range(20):
+        with contextlib.suppress(Exception):  # a chaos error now and then
+            answered.append(chaos.complete(f"hello {i}", purpose="intent"))
+    assert answered and all(r.stop_reason is None for r in answered)
+
+
+class _Stopping:
+    """Replies "{}" with the stop reason `reasons[purpose]` (None if not listed)."""
+
+    def __init__(self, name="p", **reasons):
+        self.name = name
+        self.reasons = reasons
+
+    def complete(self, prompt, *, system=None, purpose, agent_id=None, max_tokens=None):
+        return LLMResponse(text="{}", model="m", input_tokens=1, output_tokens=1, latency_s=0.0,
+                           stop_reason=self.reasons.get(purpose))
+
+
+def test_the_call_log_records_a_stop_reason_only_when_there_is_one(tmp_path):
+    log = CallLog(tmp_path / "calls.jsonl", None)
+    client = log.wrap(_Stopping(intent="max_tokens", narration="end_turn"))
+    for purpose in ("intent", "narration", "tone"):
+        client.complete("x", purpose=purpose)
+    recs = [json.loads(x) for x in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    assert [r.get("stop_reason", "absent") for r in recs] == ["max_tokens", "end_turn", "absent"]
+    assert "stop_reason" not in recs[2]  # a mock or chaos record stays as before
+
+
+def test_the_call_log_counts_cut_off_replies_by_kind_purpose_and_profile(tmp_path):
+    log = CallLog(None, None)
+    assert log.cut_off() is None
+    a = log.wrap(_Stopping("a", intent="max_tokens", tone="length", utterance="refusal", narration="end_turn"))
+    b = log.wrap(_Stopping("b", intent="max_tokens", questionnaire="content_filter"))
+    for client in (a, b):
+        for purpose in ("intent", "intent", "tone", "utterance", "narration", "questionnaire"):
+            client.complete("x", purpose=purpose)
+    assert log.cut_off() == {"calls": 12,
+                             "max_tokens": {"intent": {"a": 2, "b": 2}, "tone": {"a": 1}},
+                             "refusal": {"questionnaire": {"b": 1}, "utterance": {"a": 1}}}
+    only = CallLog(None, None)
+    only.wrap(_Stopping(intent="refusal")).complete("x", purpose="intent")
+    assert only.cut_off() == {"calls": 1, "refusal": {"intent": {"p": 1}}}  # no empty kind

@@ -115,6 +115,33 @@ def _strict_kwargs(what: str, kw: dict, allowed: frozenset, required: frozenset 
         raise TypeError(f"{what}() missing required keyword-only argument: {missing[0]!r}")
 
 
+def anthropic_reply(text: str, stop_reason="end_turn"):
+    """A Messages reply as the anthropic SDK returns it: text blocks, usage and `stop_reason`
+    ("end_turn", "max_tokens", "refusal", ...)."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(content=[SimpleNamespace(text=text)], stop_reason=stop_reason,
+                           usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+
+
+def openai_reply(text: str | None, finish_reason="stop"):
+    """A chat completion as the openai SDK returns it: one choice with its message and
+    `finish_reason` ("stop", "length", "content_filter", ...), and usage."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text), finish_reason=finish_reason)],
+                           usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1))
+
+
+def fake_openai(create):
+    """A stand-in `openai` module (no network) whose `OpenAI(...).chat.completions.create(**kw)`
+    is `create(**kw)` (`openai_reply` builds an answer)."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(OpenAI=lambda **kw: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+
+
 def fake_anthropic(built: list | None = None, create=None):
     """A stand-in `anthropic` module (no network) whose `Anthropic(...)` and `messages.create(...)`
     take only the real SDK's keyword names (`ANTHROPIC_CLIENT_KWARGS`, `ANTHROPIC_CREATE_KWARGS`):
@@ -122,13 +149,13 @@ def fake_anthropic(built: list | None = None, create=None):
     tests/test_llm.py also checks the client against the installed SDK itself.
 
     `built` (if given) collects each client's keyword arguments, as passed. `create(**kwargs)`
-    answers each call; by default a reply "hi" of 1 input and 1 output token.
+    answers each call; by default a reply "hi" of 1 input and 1 output token that stopped at
+    `end_turn` (`anthropic_reply`).
     """
     from types import SimpleNamespace
 
     def reply(**kw):
-        return SimpleNamespace(content=[SimpleNamespace(text="hi")],
-                               usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+        return anthropic_reply("hi")
 
     answer = reply if create is None else create
 
