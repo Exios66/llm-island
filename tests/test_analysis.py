@@ -1758,3 +1758,28 @@ def test_modularity_of_no_positive_tie_is_null():
     assert one["modularity"] is None and one["n_communities"] == 1
     assert network_metrics(_graph([("a", "b", -0.5)], nodes="ab"), {})["modularity"] is None
     assert network_metrics(_graph([("a", "b", 0.5)], nodes="ab"), {})["modularity"] == pytest.approx(0.0)
+
+
+def test_frames_derived_from_the_summary_share_the_planned_seeds_without_copying(smoke_dict, tmp_path):
+    """pandas deep-copies `attrs` into every derived frame and column: the planned seeds are held
+    so that copy is the same object, not a copy of every run's seed list."""
+    import copy
+
+    from llm_island.analysis.summary import PLANNED_SEEDS
+
+    exp = tmp_path / "town"
+    for seed in (1, 2):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
+    df = summarize_experiment(exp)
+    held = df.attrs[PLANNED_SEEDS]
+    for derived in (df["seed"], df[df["seed"] > 1], df.copy(), next(iter(df.groupby("condition")))[1]):
+        assert derived.attrs[PLANNED_SEEDS] is held
+    assert copy.deepcopy(held) is held and copy.copy(held) is held
+    assert dict(held) == {"default/seed_1": (1, 2, 3), "default/seed_2": (1, 2, 3)}
+    with pytest.raises(TypeError):
+        held["default/seed_1"] = []  # read-only: shared by every derived frame
+    import pickle
+
+    assert dict(pickle.loads(pickle.dumps(df)).attrs[PLANNED_SEEDS]) == dict(held)  # a frame still pickles
+    assert experiment_warnings(df) == [
+        "warning: condition default: no run for seed(s) [3] named in its runs' saved configs (seeds [1, 2, 3])"]

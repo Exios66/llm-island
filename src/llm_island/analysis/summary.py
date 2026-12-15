@@ -10,6 +10,7 @@ import re
 import sys
 import time
 import uuid
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import networkx as nx
@@ -37,6 +38,34 @@ RUN_COLUMNS = ("run_end_reason", "ticks_completed", "config_sha", "error")
 LISTED_RUNS = 3  # runs named per reason in the "did not complete" warning
 # `summarize_experiment` frame's `attrs` key for each run's saved `seeds` (`experiment_warnings`).
 PLANNED_SEEDS = "planned_seeds"
+
+
+class _PlannedSeeds(Mapping):
+    """Each run's saved `seeds` (a tuple, or None), by `run`: read-only, and its copies are itself.
+
+    pandas deep-copies a frame's `attrs` into every frame and column derived from it (each
+    `groupby` group, each column read), so a plain dict of every run's seeds there made each of
+    those copy them all: `experiment_warnings` went quadratic in runs x conditions."""
+
+    __slots__ = ("_seeds",)
+
+    def __init__(self, seeds: dict[str, list[int] | None]) -> None:
+        self._seeds = {run: None if s is None else tuple(s) for run, s in seeds.items()}
+
+    def __getitem__(self, run: str) -> tuple[int, ...] | None:
+        return self._seeds[run]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._seeds)
+
+    def __len__(self) -> int:
+        return len(self._seeds)
+
+    def __copy__(self) -> _PlannedSeeds:
+        return self
+
+    def __deepcopy__(self, memo: dict) -> _PlannedSeeds:
+        return self
 # The tables `summarize_run` writes to metrics/<name>.csv, in the order it writes them.
 METRIC_TABLES = ("network", "blame", "ostracism", "contagion", "conflict_support", "rumour_reach",
                  "belief_convergence", "resource_behaviour", "trajectories")
@@ -435,7 +464,7 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     df.to_csv(exp_dir / "summary.csv", index=False)
     # Not a column: the `seeds` each run's config.resolved.yaml names (None when it is missing,
     # unreadable or invalid), by `run`, for `experiment_warnings`.
-    df.attrs[PLANNED_SEEDS] = planned
+    df.attrs[PLANNED_SEEDS] = _PlannedSeeds(planned)
     return df
 
 
@@ -480,8 +509,9 @@ def experiment_warnings(df: pd.DataFrame, exp_dir: str | Path | None = None) -> 
     the frame's `run` paths are relative to), and the check is skipped if it is not.
 
     A condition with no run at all cannot be noticed: factors are not in the resolved configs.
-    Nor can seeds cut from a config after its runs completed: `run --skip-completed` leaves those
-    runs' config.resolved.yaml as written, naming the old seeds."""
+    Seeds cut from a config after some of its runs completed are still reported as missing:
+    `run --skip-completed` leaves those runs' config.resolved.yaml as written, naming the old
+    seeds, so the warning fires even when the experiment is complete for the config as it is now."""
     lines = [f"warning: run {r['run']} could not be summarised: {r['error']}"
              for r in df.to_dict("records") if r["error"]]  # fmt: skip
     unfinished = df[df["run_end_reason"] != "completed"]
