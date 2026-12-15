@@ -27,7 +27,7 @@ from pydantic import (
 )
 
 from llm_island.chaos import MODES
-from llm_island.world.clock import Clock
+from llm_island.world.clock import DAY_NAMES, Clock
 
 
 class ConfigError(ValueError):
@@ -367,6 +367,12 @@ class ShockConfig(_Strict):
     params: dict = {}
 
 
+def target_count(fraction: float, pool: int) -> int:
+    """How many of `pool` agents a shock's `targets.fraction` picks: `round(fraction * pool)`,
+    halves to even, as `sim.shocks.select_targets` draws them."""
+    return round(fraction * pool)
+
+
 class AttitudeProbe(_Strict):
     id: str
     question: str
@@ -593,6 +599,15 @@ def first_shock_day(cfg: ExperimentConfig) -> int | None:
     """The day of the run's first shock, None if it has none. A `pre_post` instrument is
     measured at the end of the day before it, and at the end of the last day."""
     return min((s.day for s in cfg.shocks), default=None)
+
+
+def agent_ids(cfg: ExperimentConfig) -> list[str]:
+    """The population's agent ids, known without generating personas (sorted)."""
+    explicit = cfg.population.personas
+    return sorted(
+        (explicit[i].get("id") if i < len(explicit) else None) or f"a{i:02d}"
+        for i in range(cfg.population.size)
+    )
 
 
 def _non_finite(value: Any, path: str) -> tuple[str, float] | None:
@@ -1121,9 +1136,206 @@ def _clock_warning(cfg: ExperimentConfig) -> str | None:
     return None
 
 
-def _run_warnings(cfg: ExperimentConfig) -> tuple[list[str], list[str]]:
+def _tick_time(cfg: ExperimentConfig, tick: int) -> str:
+    """The time of day the run shows for tick of day `tick` (`GameMaster._hhmm`), any int."""
+    return Clock(cfg.ticks_per_day, cfg.start_hour, cfg.tick_minutes).time_str(tick).split(", ", 1)[1]
+
+
+def _and(names: list[str]) -> str:
+    quoted = [f'"{n}"' for n in names]
+    return quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+
+
+def _off_week(days: list[int]) -> list[int]:
+    """The entries of `days` no `weekday()` (0 Monday .. 6 Sunday) ever equals."""
+    return [d for d in days if not 0 <= d <= 6]
+
+
+OFF_WEEK = "entries {bad} are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so "
+# `GameMaster._scheduled` sends everyone home at the first and last tick of the day, before work
+# or meetings; only a move an agent chose at the tick before (`_move`) takes it elsewhere.
+HOME_TICK = "when the schedule sends agents home"
+
+
+def _meeting_warnings(cfg: ExperimentConfig, spec: GroupSpec, where: str, built_in: bool) -> list[str]:
+    """A group's meetings that never happen (`GameMaster._scheduled`): on a meeting day a member
+    is sent to the venue at `meeting_tick`, unless it is the first or last tick of the day, when
+    the schedule sends everyone home. Members are told of the meetings (`GameMaster._groups_desc`) whenever
+    the group has meeting days."""
+    if not spec.meeting_days:
+        return []
+    out = []
+    bad = _off_week(spec.meeting_days)
+    if bad:
+        told = ", ".join(DAY_NAMES[d % 7] for d in bad)
+        out.append(f"{where}.meeting_days: {OFF_WEEK.format(bad=bad)}the meeting never happens on them, though "
+                   f"its members are told it meets on {told}")
+    tpd, t = cfg.ticks_per_day, spec.meeting_tick
+    if not 0 < t < tpd - 1:
+        if 0 <= t < tpd:
+            which = "only" if tpd == 1 else "first" if t == 0 else "last"
+            why = f"{t} is the {which} tick of the day, {HOME_TICK}"
+        else:
+            why = f"{t} is outside the day's ticks 0..{tpd - 1}"
+        days = ", ".join(DAY_NAMES[d % 7] for d in spec.meeting_days)
+        if tpd > 2:
+            room = "a meeting needs " + ("tick 1" if tpd == 3 else f"a tick in 1..{tpd - 2}")
+            fix = f"{room}; give structure.groups to set it" if built_in else f"meeting_tick defaults to 0, and {room}"
+        else:  # no meeting_tick can help, built-in groups or not
+            room = (f"with ticks_per_day {tpd} no tick can hold a meeting (the schedule sends agents home at the first "
+                    "and last tick of each day): a meeting needs ticks_per_day of at least 3")
+            fix = room if built_in else f"meeting_tick defaults to 0, and {room}"
+        out.append(f"{where}.meeting_tick: {why}, so the meeting never happens, though its members are told it "
+                   f"meets on {days} at {_tick_time(cfg, t)}; {fix}")
+    return out
+
+
+def _work_warnings(cfg: ExperimentConfig, spec: WorkplaceSpec, where: str) -> list[str]:
+    """A workplace's workdays that never take effect (`GameMaster._scheduled`): on a workday a
+    member is sent to work at the WORK_TICKS that are neither the first nor the last tick of the
+    day, when the schedule sends everyone home."""
+    from llm_island.world.structure import DEFAULT_WORKDAYS, WORK_TICKS
+
+    workdays = DEFAULT_WORKDAYS if spec.workdays is None else spec.workdays
+    bad = _off_week(workdays)
+    out = ([f"{where}.workdays: {OFF_WEEK.format(bad=bad)}the schedule never sends members to work on them"]
+           if bad else [])
+    tpd = cfg.ticks_per_day
+    if len(bad) < len(workdays) and not any(0 < t < tpd - 1 for t in WORK_TICKS):
+        out.append(f"{where}: with ticks_per_day {tpd} each tick is the first or the last of the day, {HOME_TICK}, so "
+                   f"it never sends members to work (work is at ticks {WORK_TICKS.start}..{WORK_TICKS.stop - 1} of a "
+                   "workday)")
+    return out
+
+
+def _structure_warnings(cfg: ExperimentConfig, given: set[str]) -> list[str]:
+    """Workplaces and groups whose settings never take effect, the built-in defaults included
+    (`build_structure` uses them for an empty list); `given` names the lists the config gives,
+    so an explicit `[]`, which means the defaults too, is said to."""
+    from llm_island.world.structure import DEFAULT_GROUPS, DEFAULT_WORKPLACES
+
+    s = cfg.structure
+    out = []
+    for key, defaults in (("workplaces", DEFAULT_WORKPLACES), ("groups", DEFAULT_GROUPS)):
+        if key in given and not getattr(s, key):
+            out.append(f"structure.{key}: an empty list means the built-in defaults, not none: the run has the {key} "
+                       f"{_and([d.name for d in defaults])}")
+
+    def place(key: str, name: str, built_in: bool) -> str:
+        return f'structure.{key} (built-in default "{name}")' if built_in else f"structure.{key}[{_display(name)}]"
+
+    for w in s.workplaces or DEFAULT_WORKPLACES:
+        out += _work_warnings(cfg, w, place("workplaces", w.name, not s.workplaces))
+    for g in s.groups or DEFAULT_GROUPS:
+        out += _meeting_warnings(cfg, g, place("groups", g.name, not s.groups), not s.groups)
+    return out
+
+
+# What a shock whose targets select nobody still does, by type (`sim.shocks`).
+NOBODY_TARGETED = {
+    "job_loss": "nobody is laid off",
+    "mugging": "nobody is mugged",
+    "resource_scarcity": "the resource still changes, but nobody is told",  # "nothing changes" if it sets nothing
+    "rumour": "nobody hears the rumour",
+    "exclusion": "the agent is still excluded, but no other member is told",
+    "leader_change": "the leader still changes, but nobody is told",
+    "betrayal": "the resource is still taken, but nobody finds out",
+    "custom": "nobody is told",
+}
+# Shocks that draw their targets from every agent (`select_targets` with no pool); the others
+# draw from a pool the run decides (the employed, a scope's or a resource's members).
+EVERYONE_POOL = ("mugging", "rumour", "custom")
+
+
+def _nobody_why(targets: dict, shock_type: str, ids: list[str]) -> str | None:
+    """Why `select_targets` picks nobody whatever the run does, or None if that is not certain.
+
+    The agents it can pick from are at most `agents` (if given; else everyone) less `exclude`:
+    a pool the run decides is a subset of everyone, and `target_count` never grows as its pool
+    shrinks, so a fraction that rounds to 0 for the whole population does for any pool."""
+    if not isinstance(targets, dict):
+        return None
+    listed, exclude, fraction = targets.get("agents"), targets.get("exclude") or [], targets.get("fraction")
+    # `agents` present at all, null included, must be a list of ids, as `_check_targets` requires.
+    given = [exclude, *([listed] if "agents" in targets else [])]
+    if not all(isinstance(seq, list) and all(isinstance(a, str) for a in seq) for seq in given):
+        return None  # a ConfigError at validation (`sim.shocks._check_targets`)
+    if listed is not None and not listed:
+        return "agents is []"
+    pool = set(ids) if listed is None else set(listed) & set(ids)
+    left = pool - set(exclude)
+    if pool and not left:
+        return "exclude lists every agent" + (" in agents" if listed is not None else "")
+    try:  # read as `select_targets` does
+        fraction = None if fraction is None or isinstance(fraction, bool) else float(fraction)
+    except (TypeError, ValueError, OverflowError):
+        return None  # a ConfigError at validation
+    if fraction is not None and left and target_count(fraction, len(left)) <= 0:
+        # `agents` replaces the pool, except that job_loss keeps only the employed of them.
+        exact = (listed is not None and shock_type != "job_loss") or (
+            listed is None and shock_type in EVERYONE_POOL and "scope" not in targets)
+        n = len(left)
+        return f"fraction {fraction:g} of {'' if exact else 'at most '}{n} agent{'' if n == 1 else 's'} rounds to 0"
+    return None
+
+
+def _shock_warnings(cfg: ExperimentConfig) -> list[str]:
+    """Shocks whose targets select nobody in every run (`_nobody_why`), in config order."""
+    ids = agent_ids(cfg)
+    out = []
+    for i, sh in enumerate(cfg.shocks):
+        why = _nobody_why(sh.targets, sh.type, ids)
+        if why is None or sh.type not in NOBODY_TARGETED:
+            continue
+        what = NOBODY_TARGETED[sh.type]
+        if sh.type == "custom" and sh.params.get("effects"):
+            what += ", though its effects still apply"
+        if sh.type == "resource_scarcity" and all(sh.params.get(k) is None for k in ("quantity", "regen_per_day")):
+            what = "nothing changes, and nobody is told"  # `_resource_scarcity` sets only what is given
+        out.append(f"shocks[{i}].targets: {why}, so the {sh.type} shock on day {sh.day} targets nobody: {what}")
+    return out
+
+
+def _sociometric_warnings(cfg: ExperimentConfig) -> list[str]:
+    """Sociometric settings that leave the dyadic instruments nothing, or not what was meant, to
+    rate. The run asks every instrument whose level is dyadic (only `sociometric` today) about
+    `measures.instruments.sociometric_targets`: each agent's `sociometric_k` most familiar others
+    (`familiar_to` takes `[:k]`), then its fellow members, at most `sociometric_max_targets`."""
+    from llm_island.measures.instruments import Instrument
+
+    m = cfg.measurement
+    dyadic = []  # (name, schedule path, schedule) in `GameMaster.schedules` order
+    for name in {**m.individual, **m.group}:
+        try:
+            level = Instrument.load(name).level
+        except (KeyError, OSError, ValueError):  # an unknown instrument: a ConfigError at validation
+            continue
+        if level == "dyadic":
+            section = "group" if name in m.group else "individual"
+            dyadic.append(f"{name} (measurement.{section}.{name}, {getattr(m, section)[name]})")
+    if not dyadic:
+        return []
+    one = len(dyadic) == 1
+    measured = " and ".join(dyadic) if len(dyadic) < 3 else f"{', '.join(dyadic[:-1])} and {dyadic[-1]}"
+    k, cap = m.sociometric_k, m.sociometric_max_targets
+    fellows = "fellow members of its household, workplace and groups"
+    if cap <= 0:
+        return [(f"measurement.sociometric_max_targets: {cap}, so no agent has anyone to rate: {measured} "
+                 f"{'records' if one else 'record'} nothing")]
+    if k == 0:
+        return [(f"measurement.sociometric_k: 0, so {measured} {'rates' if one else 'rate'} no one for being "
+                 f"familiar: each agent rates only {fellows}, at most {cap}")]
+    if k < 0:
+        return [(f"measurement.sociometric_k: {k} is negative, so {measured} {'does' if one else 'do'} not rate "
+                 f"the most familiar agents: each agent rates everyone it is familiar with but the {-k} least "
+                 f"familiar, then {fellows}, at most {cap} in all")]
+    return []
+
+
+def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset()) -> tuple[list[str], ...]:
     """`config_warnings` of one condition's config, without the condition: those about its
-    clock, and those about its measurements."""
+    clock, its structure, its shocks and its measurements. `given` names the structure lists
+    the condition gives explicitly (`_given_structure`)."""
     clock = _clock_warning(cfg)
     m = cfg.measurement
     measures: list[str] = []
@@ -1145,30 +1357,56 @@ def _run_warnings(cfg: ExperimentConfig) -> tuple[list[str], list[str]]:
         measures += [f"{path}: pre_post, but {why}, so there is no pre measurement: it is measured once, at "
                      f"the end of the last day (day {cfg.days})"
                      for path, schedule in effective if schedule == "pre_post"]
-    return ([clock] if clock else []), measures
+    measures += _sociometric_warnings(cfg)
+    return ([clock] if clock else []), _structure_warnings(cfg, given), _shock_warnings(cfg), measures
+
+
+def _given_structure(cfg: ExperimentConfig, condition: Condition) -> set[str]:
+    """The `structure` lists (`workplaces`, `groups`) the condition's config gives explicitly:
+    those of `cfg` as loaded (its fields set), unless the condition's factor values replace
+    `structure` (then those in the value) or set the list itself. A condition's config is
+    rebuilt from a full dump, so it cannot tell an explicit `[]` from an omitted list."""
+    given = set(cfg.structure.model_fields_set) if "structure" in cfg.model_fields_set else set()
+    for path, value in condition.factor_values.items():
+        segs = _parse_path(path)
+        if segs == [("structure", None)]:
+            given = set(value) if isinstance(value, dict) else set()
+        elif len(segs) == 2 and segs[0] == ("structure", None) and segs[1][1] is None:
+            given.add(segs[1][0])
+    return given
 
 
 def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = None) -> list[str]:
     """What in `cfg` runs but likely not as meant, as readable messages; never an error.
 
-    Per condition (`conditions`, default all of `cfg`'s): a clock whose day is longer than
-    24 hours, or whose last tick passes midnight (`time_str` keeps the day's number after
-    midnight); and each `pre_post` instrument or attitude probe without a
-    pre measurement, because the first shock (`first_shock_day`, as the run uses it) is on
-    day 1 or there is none, judged on the schedule the run uses: an instrument in both
-    `individual` and `group` is measured on the group schedule only, and its individual entry
-    gets a warning of its own. Clock warnings come first, then those individual entries, then
-    the `pre_post` ones in config order (individual, group, probes). A message shared by several conditions is
-    given once; when `cfg` has factors it ends with the conditions it holds for, each name
-    quoted (names hold commas).
+    Per condition (`conditions`, default all of `cfg`'s), with its factor values applied:
+    - a clock whose day is longer than 24 hours, or whose last tick passes midnight (`time_str`
+      keeps the day's number after midnight);
+    - structure that never takes effect, of the configured workplaces and groups or of the
+      built-in defaults an empty list gives: `structure.workplaces` or `groups` given as `[]`
+      (it means the defaults); workdays outside 0..6; a day of at most 2 ticks, which leaves
+      no work tick; meeting days outside 0..6; a `meeting_tick` that is the first or last tick
+      of the day (home) or outside the day, the default 0 included (`_structure_warnings`);
+    - a shock whose targets select nobody in every run (`_nobody_why`);
+    - each `pre_post` instrument or attitude probe without a pre measurement, because the first
+      shock (`first_shock_day`, as the run uses it) is on day 1 or there is none, judged on the
+      schedule the run uses: an instrument in both `individual` and `group` is measured on the
+      group schedule only, and its individual entry gets a warning of its own; and sociometric
+      settings that leave it nobody, or not the most familiar, to rate.
+    Clock warnings come first, then structure, shocks, those individual entries, the `pre_post`
+    ones in config order (individual, group, probes), and sociometric. A message shared by several
+    conditions is given once; when `cfg` has factors it ends with the conditions it holds for,
+    each name quoted (names hold commas).
     """
     conds = expand_conditions(cfg) if conditions is None else conditions
-    found = [_run_warnings(c.config) for c in conds]
+    found = [_run_warnings(c.config, _given_structure(cfg, c)) for c in conds]
     where: dict[str, list[str]] = {}
-    for kind in range(2):  # the clock's first, in every condition
+    for kind in range(4):  # the clock's first, in every condition, then structure, shocks, measurements
         for c, messages in zip(conds, found):
             for message in messages[kind]:
-                where.setdefault(message, []).append(c.name)
+                names = where.setdefault(message, [])
+                if c.name not in names:  # one condition may give a message twice (groups share names)
+                    names.append(c.name)
     if not cfg.factors:
         return list(where)
     return [f"{message} ({'condition' if len(names) == 1 else 'conditions'} {', '.join(map(repr, names))})"

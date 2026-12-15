@@ -188,6 +188,29 @@ def test_no_wall_clock_in_logged_files(smoke_dict, tmp_path):
         assert not re.search(r"20\d\d-\d\d-\d\d", text)
 
 
+@pytest.mark.parametrize("meeting_tick, meets", [(None, False), (3, True)])
+def test_a_group_meeting_at_the_default_tick_never_gathers_its_members(smoke_dict, tmp_path, meeting_tick, meets):
+    # What config_warnings says of the default meeting_tick (0) is what the run does: members are
+    # sent home at the first and last tick, so the schedule never gathers them at the venue.
+    from llm_island.config import config_warnings
+
+    smoke_dict.update(days=1, measurement={}, shocks=[])
+    smoke_dict["population"].update(size=4, mix=[{"fraction": 1.0, "model": "mock", "logic": "minimal"}])
+    group = {"name": "Club", "size": 4, "venue": "park", "meeting_days": [0]}  # day 1 is a Monday
+    if meeting_tick is not None:
+        group["meeting_tick"] = meeting_tick
+    smoke_dict["structure"]["groups"] = [group]
+    cfg = cfg_of(smoke_dict)
+    assert any(w.startswith("structure.groups[Club].meeting_tick: 0 ") for w in config_warnings(cfg)) != meets
+    run_dir = run_single(cfg, "default", 1, tmp_path)
+    at_park = [sum(loc == "park" for loc in e["locations"].values()) for e in events_of(run_dir, "tick")]
+    assert len(at_park) == 8
+    if meets:
+        assert at_park[3] >= 2  # members gather at the meeting tick (a move chosen earlier wins over it)
+    else:
+        assert max(at_park) <= 1  # never two members together there
+
+
 # --- robustness -----------------------------------------------------------------------------
 
 

@@ -9,6 +9,7 @@ from llm_island.config import ConfigError, GroupSpec, StructureConfig, Workplace
 from llm_island.world.map import Location, TownMap
 
 DEFAULT_WORKDAYS = [0, 1, 2, 3, 4]
+WORK_TICKS = range(1, 5)  # ticks of day spent at the workplace on workdays
 DEFAULT_WORKPLACES = [
     WorkplaceSpec(name="Harbour Logistics", fraction=0.30),
     WorkplaceSpec(name="Island Clinic", fraction=0.25),

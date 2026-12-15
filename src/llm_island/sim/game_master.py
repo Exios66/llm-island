@@ -38,12 +38,11 @@ from llm_island.sim.logging import RunLogger
 from llm_island.sim.shocks import apply_shock
 from llm_island.sim.tone import rate_conversation
 from llm_island.sim.world_state import World
-from llm_island.world.clock import weekday
+from llm_island.world.clock import DAY_NAMES, weekday
 from llm_island.world.map import Location
 from llm_island.world.resources import Rule
-from llm_island.world.structure import Workplace
+from llm_island.world.structure import WORK_TICKS, Workplace
 
-WORK_TICKS = range(1, 5)  # ticks of day spent at the workplace on workdays
 TAKE_AMOUNTS = (1, 3)
 CONTRIBUTE_AMOUNTS = (1, 3)
 PROPOSED_CAP = 2
@@ -53,7 +52,6 @@ RULE_IMPORTANCE = 0.6
 STRUCTURED_MIN_TOKENS = 1500  # output room for tone ratings and questionnaires
 log = logging.getLogger(__name__)
 T = TypeVar("T")
-DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
 def load_instruments(cfg: ExperimentConfig) -> dict[str, Instrument]:

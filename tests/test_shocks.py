@@ -421,6 +421,8 @@ def test_huge_integer_param_is_config_error(smoke_dict):
 @pytest.mark.parametrize("type, params, targets, field", [
     ("mugging", {}, {"agents": [["a0"]]}, "targets.agents"),
     ("mugging", {}, {"exclude": [{"a": 1}]}, "targets.exclude"),
+    ("mugging", {}, {"agents": None}, "targets.agents"),  # was a TypeError in select_targets
+    ("job_loss", {}, {"agents": None}, "targets.agents"),
     ("rumour", {"claim": "x", "about": ["a0"]}, {}, "params.about"),
     ("exclusion", {"agent": {"id": "a0"}, "scope": {"kind": "group", "id": "g00"}}, {}, "params.agent"),
     ("custom", {"text": "x", "effects": [{"op": "set_leader", "scope": {"kind": "group", "id": "g00"},
