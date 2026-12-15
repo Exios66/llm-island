@@ -8,6 +8,8 @@ import math
 import signal
 import sys
 import threading
+from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 
 import click
@@ -101,19 +103,42 @@ def _sigterm_interrupts():
         signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
 
 
-def _interrupted(exc: KeyboardInterrupt) -> None:
-    """Report an interrupted `run` on stderr and exit 130 (SIGINT) or 143 (SIGTERM)."""
+def _interrupted(exc: KeyboardInterrupt, instrument_model: str | None = None) -> None:
+    """Report an interrupted `run` on stderr and exit 130 (SIGINT) or 143 (SIGTERM). A run that had
+    started logging then gets its reply tally (`_reply_tally`, with `instrument_model` the run's),
+    after the message: a further Ctrl-C while the log is read skips the tally, not the exit code."""
     from llm_island.sim.runner import Terminated, interrupt_error
 
     run_dir = getattr(exc, "run_dir", None)
+    started = getattr(exc, "run_started", False)
     if run_dir is None:  # before any run (or between runs)
         where = ""
-    elif getattr(exc, "run_started", False):  # its logs were reset; it logged run_end interrupted
+    elif started:  # its logs were reset; it logged run_end interrupted
         where = f" during run {run_dir}; no further run was started"
     else:  # its directory still holds whatever an earlier run left there
         where = f" before run {run_dir} started logging; no further run was started"
-    click.echo(f"{interrupt_error(exc)}{where}", err=True)
-    sys.exit(EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT)
+    code = EXIT_SIGTERM if isinstance(exc, Terminated) else EXIT_SIGINT
+    # A further Ctrl-C from here on cuts the report short, never the exit code.
+    with contextlib.suppress(KeyboardInterrupt):
+        click.echo(f"{interrupt_error(exc)}{where}", err=True)
+    if run_dir is not None and started:
+        with contextlib.suppress(KeyboardInterrupt):
+            size = 0
+            for name in ("events.jsonl", "measures.jsonl"):
+                with contextlib.suppress(OSError):
+                    size += (Path(run_dir) / name).stat().st_size
+            if size > _TALLY_ON_INTERRUPT_MAX_BYTES:  # reading them could hold up the exit for seconds
+                click.echo(f"note: {run_dir}: its logs are too large to count its unusable model replies while it "
+                           "stops; `llm-island analyze` counts them (parse_failures)", err=True)  # fmt: skip
+            else:
+                _echo_tally(Path(run_dir), instrument_model)
+    sys.exit(code)
+
+
+# The most bytes of events.jsonl and measures.jsonl `_interrupted` reads for its tally. The tally
+# reads about 67 MiB/s (32 MiB took 0.5-0.75 s; 406 MiB dense with parse_failures, 6 s), so a stop
+# is held up for under a second; larger logs get a note instead.
+_TALLY_ON_INTERRUPT_MAX_BYTES = 32 * 2**20
 
 
 def _end_problem(end: dict | None) -> str | None:
@@ -134,19 +159,167 @@ def _run_started(run, i: int, n: int) -> None:
 
 def _run_ended(run, error: str | None) -> None:
     """A run's directory on stdout as soon as it has ended (`skipped (completed): <dir>` for one
-    `--skip-completed` left alone; click.echo flushes), and a note on stderr when it stopped at
-    its LLM call budget. A failed run's error is listed at the end."""
+    `--skip-completed` left alone; click.echo flushes), and on stderr a note when it stopped at
+    its LLM call budget, then its tally of model replies that did not parse (`_reply_tally`).
+    A failed run's error is listed at the end."""
     from llm_island.sim.logging import run_end
 
     if run.skip:
         click.echo(f"skipped (completed): {run.run_dir}")
         return
     click.echo(str(run.run_dir))
-    end = run_end(run.run_dir) if error is None else None
-    if end is not None and end.get("reason") == "budget_exhausted":
-        c = run.condition.config
+    end = run_end(run.run_dir)
+    c = run.condition.config
+    if error is None and end is not None and end.get("reason") == "budget_exhausted":
         click.echo(f"note: {run.run_dir} stopped at its LLM call budget (max_llm_calls {c.budget.max_llm_calls}) "
                    f"after {end.get('ticks_completed')} tick(s) of {c.days * c.ticks_per_day}", err=True)  # fmt: skip
+    # A failed run logs its error in its run_end (`run_single_checked`); without that run_end its
+    # logger never started, and events.jsonl is an earlier run's: not tallied.
+    if error is None or (end is not None and end.get("error") == error):
+        _echo_tally(run.run_dir, c.instrument_model)
+
+
+def _echo_tally(run_dir: Path, instrument_model: str | None) -> None:
+    tally = _reply_tally(run_dir, instrument_model)
+    if tally is not None:
+        click.echo(tally, err=True)
+
+
+def _records(path: Path, wanted: tuple[bytes, ...], incomplete: list[str] | None = None) -> Iterator[dict]:
+    """The records of the JSONL file `path` on a line holding one of `wanted`; a line that does not
+    parse (one cut short) is skipped, and a file that cannot be read gives no more records. Either
+    is noted in `incomplete`, if given."""
+    from llm_island.analysis.load import parse_record
+
+    try:
+        with path.open("rb") as fh:
+            for raw in fh:
+                if any(w in raw for w in wanted):
+                    try:
+                        yield parse_record(raw)
+                    except ValueError as e:
+                        if incomplete is not None:
+                            incomplete.append(f"{path}: {e}")
+    except OSError as e:
+        if incomplete is not None:
+            incomplete.append(f"{path}: {e}")
+
+
+# The purposes of parse_failure events in the order `_reply_tally` names them; any other after them.
+_TALLY_ORDER = ("intent", "questionnaire", "narration", "utterance", "tone")
+_INSTRUMENT_PURPOSES = ("narration", "tone")  # asked of instrument_model; the others of the agent's model
+
+
+def _reply_tally(run_dir: Path, instrument_model: str | None) -> str | None:
+    """`note: <run dir>: <N> model replies could not be parsed and fell back to defaults (<purpose>
+    <k> of <n> by '<profile>', ...)` from the run's parse_failure events, or None if it has none.
+
+    Each failed reply is counted under what happened to it, in up to four clauses, each after the
+    first saying `<M> more`:
+    - could not be parsed (complete_json gave up): intent, narration, utterance, and a
+      questionnaire reply with no JSON object;
+    - `gave nothing usable and fell back to defaults`: a questionnaire reply that parsed but has no
+      usable answer, and every failed tone reply (its event does not tell an unparsed reply from
+      one that rated no turn, and neither gave a usable rating);
+    - `parsed only in part, the rest falling back to defaults`: a questionnaire reply with a usable
+      answer and a missing or invalid one (by its records in measures.jsonl), and a tone reply that
+      rated some turns but not all;
+    - `fell back to defaults in whole or in part`: a questionnaire reply that parsed, when
+      measures.jsonl is missing, unreadable or cut short, so neither of the above can be told (the
+      questionnaire's `of <n>` is then left out, and so is its warning).
+
+    `<n>`, the replies asked for, comes from the logs: decisions and narrations are logged one per
+    reply, utterances are those of the logged conversations plus the one that failed, tone
+    replies one per conversation with an utterance, questionnaire replies one per agent, tick and
+    instrument or probe in measures.jsonl. It is left out where the logs give fewer than failed
+    (a log cut short), and so is a profile when an agent of the failures has no assignment (or,
+    for narration and tone, `instrument_model` is None). A `warning:` instead, with a hint, when at
+    least half of the decisions could not be parsed, or no questionnaire reply gave a usable
+    answer. Reads robustly: a missing file or a line cut short is skipped.
+    """
+    failed: Counter[str] = Counter()  # could not be parsed
+    empty: Counter[str] = Counter()  # nothing usable
+    partial: Counter[str] = Counter()  # something usable, something missing or invalid
+    asked: Counter[str] = Counter()
+    agents: dict[str, set[str]] = {}
+    parsed_q: list[tuple[str, ...]] = []  # questionnaire replies that parsed: partial or empty, by measures.jsonl
+    kinds = (b'"type": "parse_failure"', b'"type": "decision"', b'"type": "narration"', b'"type": "conversation"')
+    for e in _records(run_dir / "events.jsonl", kinds):
+        kind = e.get("type")
+        if kind == "parse_failure":
+            purpose = str(e.get("purpose"))
+            agents.setdefault(purpose, set()).add(str(e.get("agent_id")))
+            if purpose == "questionnaire" and e.get("partial") is True:
+                parsed_q.append(tuple(str(e.get(k)) for k in ("agent_id", "tick", "instrument", "probe_id")))
+            elif e.get("partial") is True:
+                partial[purpose] += 1
+            else:
+                (empty if purpose == "tone" else failed)[purpose] += 1
+        elif kind == "decision":
+            asked["intent"] += 1
+        elif kind == "narration":
+            asked["narration"] += 1
+        elif kind == "conversation":
+            said = e.get("utterances")
+            said = len(said) if isinstance(said, list) else 0
+            asked["utterance"] += said + (e.get("ended_by") == "parse_failure")
+            asked["tone"] += said > 0
+    if not failed and not empty and not partial and not parsed_q:
+        return None
+    unsure: Counter[str] = Counter()  # parsed, but measures.jsonl cannot say how much was usable
+    if failed["questionnaire"] or parsed_q:
+        replies, usable, incomplete = set(), set(), []
+        for m in _records(run_dir / "measures.jsonl", (b'"type": "measure"', b'"type": "attitude"'), incomplete):
+            unit = tuple(str(m.get(k)) for k in ("agent_id", "tick", "instrument", "probe_id"))
+            replies.add((str(m.get("type")), *unit))
+            answers = m.get("answers")  # a measure's; an attitude record has one `value`
+            answers = answers.values() if isinstance(answers, dict) else [m.get("value")]
+            if any(v is not None for v in answers):
+                usable.add(unit)
+        # measures.jsonl missing, unreadable or cut short: no count of replies asked for, and a
+        # parsed reply is neither called empty nor partial
+        asked["questionnaire"] = 0 if incomplete else len(replies)
+        for unit in parsed_q:
+            (unsure if incomplete else partial if unit in usable else empty)["questionnaire"] += 1
+    try:
+        assignment = json.loads((run_dir / "assignment.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        assignment = {}
+    models = {}
+    if isinstance(assignment, dict):
+        models = {a: s.get("model") for a, s in assignment.items() if isinstance(s, dict)}
+
+    def profiles(purpose: str) -> list[str]:
+        if purpose in _INSTRUMENT_PURPOSES:
+            return [] if instrument_model is None else [instrument_model]
+        if purpose not in _TALLY_ORDER or not all(isinstance(models.get(a), str) for a in agents[purpose]):
+            return []
+        return sorted({models[a] for a in agents[purpose]})
+
+    rank = {p: i for i, p in enumerate(_TALLY_ORDER)}
+
+    def listed(counts: Counter[str]) -> str:
+        parts = []
+        for purpose in sorted(+counts, key=lambda p: (rank.get(p, len(rank)), p)):
+            part = f"{purpose} {counts[purpose]}"
+            if asked[purpose] >= failed[purpose] + empty[purpose] + partial[purpose] + unsure[purpose]:
+                part += f" of {asked[purpose]}"
+            by = profiles(purpose)
+            parts.append(part + (" by " + "/".join(map(repr, by)) if by else ""))
+        return ", ".join(parts)
+
+    useless_q = failed["questionnaire"] + empty["questionnaire"]
+    bad = (asked["intent"] >= failed["intent"] > 0 and 2 * failed["intent"] >= asked["intent"]) or (
+        asked["questionnaire"] == useless_q > 0)
+    said: list[str] = []
+    for counts, what in ((failed, "could not be parsed and fell back to defaults"),
+                         (empty, "gave nothing usable and fell back to defaults"),
+                         (partial, "parsed only in part, the rest falling back to defaults"),
+                         (unsure, "fell back to defaults in whole or in part")):  # fmt: skip
+        if +counts:
+            said.append(f"{sum(counts.values())} {'more' if said else 'model replies'} {what} ({listed(counts)})")
+    line = f"{'warning' if bad else 'note'}: {run_dir}: " + "; ".join(said)
+    return line + ("; check the model profile and its max_tokens" if bad else "")
 
 
 def _completed_a_tick(run_dir: Path, end: dict | None) -> bool:
@@ -200,12 +373,14 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
         call_log_note,
         check_persona_cache_path,
         estimate_calls,
+        persona_cache_path,
         plan_runs,
         run_experiment,
         validate_run_config,
     )
 
     cfg = _load(config)
+    conds: list[Condition] = []
     try:
         conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
         for c in conds:
@@ -245,16 +420,25 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
             click.echo(call_log_note(estimates, bool(cfg.factors), caps), err=True)
             click.echo(json.dumps(estimates, indent=2, sort_keys=True))
             return
+
+        def personas_fell_back(run, fallbacks) -> None:  # one warning per generation; the run goes on
+            c = run.condition.config
+            click.echo(fallbacks.warning(persona_cache_path(c, out), c.instrument_model), err=True)
+
         with _sigterm_interrupts():
             dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
                                   conditions=list(conditions) or None, skip_completed=skip_completed,
-                                  on_run_start=_run_started, on_run_end=_run_ended)  # fmt: skip
+                                  on_run_start=_run_started, on_run_end=_run_ended,
+                                  on_personas=personas_fell_back)  # fmt: skip
     except ConfigError as e:
         _fail(str(e))
     except CLIENT_SETUP_ERRORS as e:  # from the preflight, before any run directory is touched
         _fail(f"{e}")
     except KeyboardInterrupt as e:  # Ctrl-C, or SIGTERM (Terminated): the run logged it
-        _interrupted(e)
+        run_dir = getattr(e, "run_dir", None)
+        cond = next((c for c in conds if run_dir is not None and Path(run_dir).parent == Path(out) / cfg.name / c.name),
+                    None)  # fmt: skip
+        _interrupted(e, None if cond is None else cond.config.instrument_model)
     skipped = set(dirs.skipped)
     if skipped:
         click.echo(f"skipped {len(skipped)} completed run(s)", err=True)
@@ -272,7 +456,7 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
               help="Only the populations of these conditions (repeatable), named as for run.")
 def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
     """Generate (and cache) the personas of CONFIG's conditions without running a simulation."""
-    from llm_island.agents.persona import load_or_generate_personas
+    from llm_island.agents.persona import PersonaFallbacks, load_or_generate_personas
     from llm_island.llm.base import CallLog
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
     from llm_island.sim.runner import (
@@ -297,6 +481,8 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
     # compared by resolved path. Conditions in order; each population by its first condition.
     first: dict[tuple[str, str], Condition] = {}
     users: dict[str, list[tuple[Condition, str]]] = {}  # (condition, key) by file
+    degraded = False  # a population fell back, so it was not cached: exit 1 after all of them
+    held: dict[str, str] = {}  # by file, the key of the last population cached there (read or written)
     for c in conds:
         file, key = str(persona_cache_path(c.config, out).resolve()), _persona_key(c.config)
         first.setdefault((file, key), c)
@@ -309,9 +495,16 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
             (Path(out) / c.config.name).mkdir(parents=True, exist_ok=True)
             cache = persona_cache_path(c.config, out)
             pop = c.config.population
+            fallbacks = PersonaFallbacks()
             ps = load_or_generate_personas(pop, client, _stream(pop.persona_seed, _PERSONA_STREAM), cache,
-                                           generator_model=persona_generator(c.config))  # fmt: skip
-            click.echo(f"{len(ps)} personas cached at {cache}")
+                                           generator_model=persona_generator(c.config),
+                                           fallbacks=fallbacks)  # fmt: skip
+            if fallbacks.degraded:
+                click.echo(fallbacks.warning(cache, c.config.instrument_model), err=True)
+                degraded = True
+            else:
+                held[str(cache.resolve())] = _persona_key(c.config)
+                click.echo(f"{len(ps)} personas cached at {cache}")
     except CLIENT_SETUP_ERRORS as e:
         _fail(f"{e}")
     except OSError as e:  # an --out that is a file, an unwritable cache directory
@@ -322,12 +515,21 @@ def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
     for file, used in users.items():
         keys = [key for (f, key) in first if f == file]
         if len(keys) > 1:
-            kept = [c.name for c, key in used if key == keys[-1]]  # every condition of the last population
+            stays = held.get(file)  # a degraded population was not cached, so it never stays
+            cache = persona_cache_path(first[(file, keys[-1])].config, out)
+            shared = (f"note: conditions {', '.join(repr(c.name) for c, _ in used)} share the persona cache "
+                      f"{cache} with different populations: ")  # fmt: skip
+            if stays is None:
+                click.echo(shared + "none of them was cached, and run generates them as their runs need them",
+                           err=True)  # fmt: skip
+                continue
+            kept = [c.name for c, key in used if key == stays]  # every condition of the population that stays
             which = f"condition {kept[0]!r}" if len(kept) == 1 else f"conditions {', '.join(map(repr, kept))}"
-            click.echo(f"note: conditions {', '.join(repr(c.name) for c, _ in used)} share the persona cache "
-                       f"{persona_cache_path(first[(file, keys[-1])].config, out)} with different populations: "
-                       f"only the last one generated, that of {which}, stays, and run regenerates the others "
+            last = "generated" if stays == keys[-1] else "cached"
+            click.echo(shared + f"only the last one {last}, that of {which}, stays, and run regenerates the others "
                        "as their runs need them", err=True)  # fmt: skip
+    if degraded:
+        sys.exit(EXIT_RUN_FAILED)
 
 
 @main.command()
@@ -470,6 +672,18 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
 
     click.echo(f"composite: {shown(report['paper_composite'])}  band: {shown(report['band'])}")
     click.echo(f"report: {out / 'report.md'}")
+    # Dimensions that could not be scored: a note, or, when none could, a warning and exit 1.
+    dims = report.get("dimensions") or {}
+    reasons = Counter(str(r.get("reason")) for r in dims.values() if r.get("status") != "OK")
+    if reasons:
+        n, k = len(dims), sum(reasons.values())
+        why = ", ".join(reason if len(reasons) == 1 else f"{reason} {count}"
+                        for reason, count in sorted(reasons.items(), key=lambda rc: (-rc[1], rc[0])))  # fmt: skip
+        if k == n:
+            click.echo(f"warning: no dimension could be scored (all {n} INCOMPLETE: {why}); "
+                       f"check model profile {profile!r}", err=True)  # fmt: skip
+            sys.exit(EXIT_RUN_FAILED)
+        click.echo(f"note: {k} of {n} dimensions INCOMPLETE ({why})", err=True)
 
 
 @main.command()

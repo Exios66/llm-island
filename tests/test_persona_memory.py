@@ -14,6 +14,7 @@ from llm_island.agents.memory import AssociativeMemory
 from llm_island.agents.persona import (
     TRAIT_AXES,
     Persona,
+    PersonaFallbacks,
     generate_personas,
     load_or_generate_personas,
     sample_traits,
@@ -576,3 +577,86 @@ def test_memory_add_stores_non_text_as_text():
     m = AssociativeMemory()
     e = m.add(1, 2.5)
     assert e.text == "2.5" and m.retrieve("2.5", k=1, now_tick=1)[0].text == "2.5"
+
+
+# --- fallbacks are counted and never cached ---------------------------------------------------
+
+
+class MemoriesFail:
+    """Worldviews from the mock; every memories reply unusable."""
+
+    name = "nomem"
+
+    def __init__(self):
+        self.inner = MockLLM("m", 1)
+
+    def complete(self, prompt, *, purpose, **kw):
+        if purpose == "persona_memories":
+            return LLMResponse(text="", model="n", input_tokens=1, output_tokens=1, latency_s=0.0)
+        return self.inner.complete(prompt, purpose=purpose, **kw)
+
+
+def test_generate_counts_fallback_worldviews_and_short_memory_lists():
+    got = PersonaFallbacks()
+    generate_personas(pop(3), GarbageClient(), np.random.default_rng(0), got)
+    assert (got.size, got.worldviews, got.memories, got.degraded) == (3, 3, 3, True)
+    got = PersonaFallbacks()
+    generate_personas(pop(3), MemoriesFail(), np.random.default_rng(0), got)
+    assert (got.size, got.worldviews, got.memories, got.degraded) == (3, 0, 3, True)
+    got = PersonaFallbacks()
+    generate_personas(pop(3), ScriptedMemories([1, 2, 0]), np.random.default_rng(0), got)
+    assert (got.worldviews, got.memories) == (0, 3)  # the longest reply is kept, still short
+
+
+def test_planted_worldview_and_memories_are_not_counted():
+    """Only generated fields count: a planted worldview or memory list (even a short one) never does."""
+    p = pop(3, personas=[{"worldview": "w", "formative_memories": ["m1"]}, {"worldview": "w2"}])
+    got = PersonaFallbacks()
+    ps = generate_personas(p, GarbageClient(), np.random.default_rng(0), got)
+    assert ps[0].worldview == "w" and ps[0].formative_memories == ["m1"] and ps[1].worldview == "w2"
+    assert (got.size, got.worldviews, got.memories) == (3, 1, 2)
+
+
+def test_clean_generation_counts_nothing_and_is_cached_as_before(tmp_path):
+    from llm_island.agents.persona import cache_key
+
+    path = tmp_path / "personas.json"
+    got = PersonaFallbacks()
+    ps = load_or_generate_personas(pop(3), MockLLM("m", 1), np.random.default_rng(0), path,
+                                   generator_model="ins/x", fallbacks=got)  # fmt: skip
+    assert (got.size, got.worldviews, got.memories, got.degraded) == (3, 0, 0, False)
+    blob = {**cache_key(pop(3), "ins/x"), "personas": [p.to_dict() for p in ps]}
+    assert path.read_text() == json.dumps(blob, indent=2, sort_keys=True)
+    warm = PersonaFallbacks()  # a cache hit generates nothing
+    assert load_or_generate_personas(pop(3), NoCalls(), np.random.default_rng(0), path,
+                                     generator_model="ins/x", fallbacks=warm) == ps  # fmt: skip
+    assert (warm.size, warm.degraded) == (0, False)
+
+
+@pytest.mark.parametrize("client", [GarbageClient, MemoriesFail], ids=["all", "memories"])
+def test_degraded_generation_is_returned_but_not_cached(tmp_path, client):
+    path = tmp_path / "personas.json"
+    got = PersonaFallbacks()
+    ps = load_or_generate_personas(pop(2), client(), np.random.default_rng(0), path, fallbacks=got)
+    assert len(ps) == 2 and got.degraded
+    assert not path.exists()
+    # without an out-parameter it is not cached either, and the next call generates again
+    counting = CountingClient(client())
+    assert load_or_generate_personas(pop(2), counting, np.random.default_rng(0), path) == ps
+    assert counting.calls > 0 and not path.exists()
+
+
+def test_degraded_generation_leaves_a_cache_with_another_key_untouched(tmp_path):
+    path = tmp_path / "personas.json"
+    load_or_generate_personas(pop(2, persona_seed=1), MockLLM("m", 1), np.random.default_rng(0), path)
+    before = path.read_bytes()
+    got = PersonaFallbacks()
+    load_or_generate_personas(pop(2, persona_seed=2), GarbageClient(), np.random.default_rng(0), path, fallbacks=got)
+    assert got.degraded and path.read_bytes() == before
+
+
+def test_fallback_warning_text():
+    got = PersonaFallbacks(size=3, worldviews=3, memories=2)
+    assert got.warning("runs/x/personas.json", "ins") == (
+        "warning: personas for runs/x/personas.json: 3 of 3 got the fallback worldview, 2 of 3 have fewer "
+        "than 3 formative memories (model profile 'ins'); not cached, so the next run generates them again")
