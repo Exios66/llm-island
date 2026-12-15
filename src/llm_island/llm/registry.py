@@ -5,7 +5,7 @@ from __future__ import annotations
 import zlib
 
 from llm_island.chaos.model import ChaosLLM
-from llm_island.config import ChaosSettings, ExperimentConfig
+from llm_island.config import ChaosSettings, ExperimentConfig, run_profiles
 from llm_island.llm.base import CallLog, LLMClient
 from llm_island.llm.mock import MockLLM
 from llm_island.llm.providers import (
@@ -56,14 +56,6 @@ def build_client_checked(cfg: ExperimentConfig, name: str, seed: int, call_log: 
     except Exception as exc:
         raise ClientSetupError(f"model profile {name!r}: its client could not be built: "
                                f"{type(exc).__name__}: {exc}") from exc  # fmt: skip
-
-
-def run_profiles(cfg: ExperimentConfig) -> list[str]:
-    """The profiles a run uses, in `cfg.models` order: those of `population.mix` (the agents) and
-    `instrument_model` (personas, narration, tone, questionnaires). Other profiles, such as one
-    kept for `audit --model`, are never built by a run."""
-    used = {s.model for s in cfg.population.mix} | {cfg.instrument_model}
-    return [name for name in cfg.models if name in used]
 
 
 def build_clients(cfg: ExperimentConfig, seed: int, call_log: CallLog) -> dict[str, LLMClient]:

@@ -1888,3 +1888,134 @@ def test_audit_reads_an_anthropic_temperature_it_never_sends(smoke_dict):
                                    "temperature": 2.5}
     with pytest.raises(ConfigError, match=re.escape("models.aud.temperature must be in [0, 2], got 2.5")):
         models_config(smoke_dict, "config.resolved.yaml", "aud")
+
+
+# --- the same config: only what can change a run ---------------------------------------------
+
+
+def _used_and_unused(smoke_dict):
+    """Agents on `agents`, the instrument on `inst`, and `audit`, which no run uses."""
+    smoke_dict["models"] = {
+        "agents": {"backend": "openai_compatible", "model": "a", "base_url": "http://a.local/v1", "api_key_env": "A_KEY"},
+        "inst": {"backend": "anthropic", "model": "i", "api_key_env": "I_KEY"},
+        "audit": {"backend": "openai_compatible", "model": "x", "base_url": "http://x.local/v1"},
+    }
+    smoke_dict["instrument_model"] = "inst"
+    for s in smoke_dict["population"]["mix"]:
+        s["model"] = "agents"
+    return smoke_dict
+
+
+def _digest(data):
+    from llm_island.config import config_identity
+
+    identity = config_identity(data)
+    assert identity.valid
+    return identity.digest
+
+
+SAME_RUN = {
+    "unused profile added": lambda d: d["models"].update(extra={"backend": "mock", "temperature": 0.0}),
+    "unused profile removed": lambda d: d["models"].pop("audit"),
+    "unused profile edited": lambda d: d["models"]["audit"].update(model="y", base_url="http://y/v1", max_tokens=9),
+    "used api_key_env renamed": lambda d: d["models"]["agents"].update(api_key_env="TEAM_KEY"),
+    "instrument api_key_env renamed": lambda d: d["models"]["inst"].update(api_key_env="OTHER_KEY"),
+    "used api_key_env left out": lambda d: d["models"]["inst"].pop("api_key_env"),
+    "unused api_key_env given": lambda d: d["models"]["audit"].update(api_key_env="AUDIT_KEY"),
+}
+OTHER_RUN = {
+    "agent model": lambda d: d["models"]["agents"].update(model="b"),
+    "agent base_url": lambda d: d["models"]["agents"].update(base_url="http://b.local/v1"),
+    "agent temperature": lambda d: d["models"]["agents"].update(temperature=0.2),
+    "agent max_tokens": lambda d: d["models"]["agents"].update(max_tokens=900),
+    "agent structured_max_tokens": lambda d: d["models"]["agents"].update(structured_max_tokens=2000),
+    "agent backend": lambda d: d["models"]["agents"].update(backend="anthropic"),
+    "instrument model": lambda d: d["models"]["inst"].update(model="j"),
+    "instrument base_url": lambda d: d["models"]["inst"].update(base_url="https://gw.local"),
+    "instrument_model elsewhere": lambda d: d.update(instrument_model="audit"),
+    "instrument_model to the agents'": lambda d: d.update(instrument_model="agents"),
+    "a mix slice's model": lambda d: d["population"]["mix"][1].update(model="audit"),
+}
+
+
+@pytest.mark.parametrize("edit", SAME_RUN.values(), ids=SAME_RUN.keys())
+def test_config_identity_leaves_out_unused_profiles_and_api_key_env(smoke_dict, edit):
+    """Neither can change what a run writes (`run_profiles` are the only profiles it builds, and
+    a key's variable name is not sent), so `--skip-completed` does not re-pay for them."""
+    base = _digest(_used_and_unused(smoke_dict))
+    edit(smoke_dict)
+    assert _digest(smoke_dict) == base
+
+
+@pytest.mark.parametrize("edit", OTHER_RUN.values(), ids=OTHER_RUN.keys())
+def test_config_identity_keeps_what_the_used_profiles_send(smoke_dict, edit):
+    base = _digest(_used_and_unused(smoke_dict))
+    edit(smoke_dict)
+    assert _digest(smoke_dict) != base
+
+
+def test_config_identity_of_a_chaos_profile_keeps_its_settings(smoke_dict):
+    smoke_dict["models"]["mock"] = {"backend": "chaos", "chaos": {"rate": 0.3}}
+    base = _digest(smoke_dict)
+    smoke_dict["models"]["mock"]["chaos"]["rate"] = 0.5
+    assert _digest(smoke_dict) != base
+
+
+def test_config_identity_covers_the_profiles_of_each_condition(smoke_dict):
+    """A factor that switches the agents' profile: each condition's identity covers its own
+    profiles, so editing one condition's profile changes only that condition's identity."""
+    from llm_island.config import current_config_identity
+
+    _used_and_unused(smoke_dict)
+    smoke_dict["factors"] = {"model": ["agents", "audit"]}
+
+    def identities(d):
+        return {c.name: current_config_identity(c.config).digest for c in expand_conditions(build(d))}
+
+    base = identities(smoke_dict)
+    assert list(base) == ["model=agents", "model=audit"]
+    smoke_dict["models"]["audit"]["model"] = "y"
+    edited = identities(smoke_dict)
+    assert edited["model=agents"] == base["model=agents"] and edited["model=audit"] != base["model=audit"]
+    smoke_dict["models"]["agents"]["model"] = "b"
+    again = identities(smoke_dict)
+    assert again["model=agents"] != base["model=agents"] and again["model=audit"] == edited["model=audit"]
+
+
+def test_config_identity_of_a_config_that_no_longer_validates_keeps_every_profile(smoke_dict):
+    """The fallback cannot know which profiles a run used: the mapping as written, without
+    `seeds` only (WRITTEN_IGNORED_KEYS), as before."""
+    import hashlib
+    import json
+
+    from llm_island.config import config_identity
+
+    invalid = {**_used_and_unused(smoke_dict), "days": 0}
+    for edit in SAME_RUN.values():
+        edited = json.loads(json.dumps(invalid))
+        edit(edited)
+        identity = config_identity(edited)
+        written = json.dumps({k: v for k, v in edited.items() if k != "seeds"}, sort_keys=True, separators=(",", ":"))
+        assert identity.valid is False and identity.digest == hashlib.sha256(written.encode()).hexdigest()
+        assert identity != config_identity(invalid)
+
+
+def test_ignored_profile_changes_names_each_profile_that_differs(smoke_dict):
+    """What `run --skip-completed` notes for a run it leaves alone: how the current profiles
+    differ from the saved config's, which `audit` reads."""
+    import copy
+
+    from llm_island.config import ignored_profile_changes
+
+    saved = build(_used_and_unused(smoke_dict))
+    assert ignored_profile_changes(saved, saved) == []
+    for edits, changes in [
+        (["unused profile added", "used api_key_env renamed", "unused profile removed"],
+         ["api_key_env of 'agents' changed", "profile 'extra' added", "profile 'audit' removed"]),
+        (["unused profile edited", "unused api_key_env given"], ["profile 'audit' edited"]),
+        (["unused api_key_env given"], ["api_key_env of 'audit' changed"]),
+    ]:
+        now = copy.deepcopy(smoke_dict)
+        for edit in edits:
+            SAME_RUN[edit](now)
+        assert ignored_profile_changes(saved, build(now)) == changes

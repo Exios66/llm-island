@@ -284,10 +284,11 @@ def summarize_run(run_dir: str | Path) -> dict:
 def config_sha(run_dir: str | Path) -> str:
     """The first 12 hex digits of the run's config digest (`config.saved_config_identity`, the
     notion `run --skip-completed` uses): its config.resolved.yaml read with today's defaults,
-    without `seeds` and `runtime`, so equal for every run of one condition of one config even
-    across `runtime` settings and updates that add config fields, and different once the config
-    is edited. A saved config that no longer validates is digested as written, without `seeds`.
-    Empty if the file is missing or not YAML (or not a mapping)."""
+    without `seeds`, `runtime`, the model profiles a run does not use and `api_key_env`, so equal
+    for every run of one condition of one config even across those and updates that add config
+    fields, and different once anything else in the config is edited. A saved config that no
+    longer validates is digested as written, without `seeds`. Empty if the file is missing or not
+    YAML (or not a mapping)."""
     return _sha_of(saved_config_identity(run_dir))
 
 
