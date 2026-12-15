@@ -6,6 +6,7 @@ import ast
 import importlib.machinery
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -418,24 +419,56 @@ def test_partition_counts_a_shared_cost_once_per_process(monkeypatch):
     assert ci._partition(sorted(seconds), 2) == [["tests/test_a.py", "tests/test_b.py"],
                                                  ["tests/test_s1.py", "tests/test_s2.py"]]  # fmt: skip
     # sharing 3 s: s2 weighs 2 beside s1 (10 | 8), and b goes to the second too (10 | 12)
-    monkeypatch.setattr(ci, "SHARED_SECONDS", ((3.0, frozenset({"tests/test_s1.py", "tests/test_s2.py"})),))
-    assert ci._partition(sorted(seconds), 2) == [["tests/test_a.py"],
-                                                 ["tests/test_b.py", "tests/test_s1.py", "tests/test_s2.py"]]  # fmt: skip
+    shared = ((3.0, frozenset({"tests/test_s1.py", "tests/test_s2.py"})),)
+    monkeypatch.setattr(ci, "SHARED_SECONDS", shared)
+    assert ci._partition(sorted(seconds), 2) == [
+        ["tests/test_a.py"], ["tests/test_b.py", "tests/test_s1.py", "tests/test_s2.py"]]  # fmt: skip
     assert ci.FILE_SECONDS == seconds  # the table is not changed
+    # The choice of process counts the discount, not only the load it adds: s1 11 | a 10, then s2
+    # weighs 2 beside s1 (13) against 5 beside a (15), so it joins s1. Choosing by load alone would
+    # put it beside a (11 | 15).
+    three = {"tests/test_a.py": 10.0, "tests/test_s1.py": 11.0, "tests/test_s2.py": 5.0}
+    monkeypatch.setattr(ci, "FILE_SECONDS", three)
+    assert ci._partition(sorted(three), 2) == [["tests/test_s1.py", "tests/test_s2.py"], ["tests/test_a.py"]]
 
 
-def test_shared_seconds_name_files_that_pay_the_cost():
-    """Each SHARED_SECONDS group names existing test files, two or more, with a positive cost; the
-    viz group's files use the town-run session fixture, the other group's import the anthropic SDK."""
-    files = set(ci._test_files())
-    assert ci.SHARED_SECONDS
-    for cost, group in ci.SHARED_SECONDS:
-        assert cost > 0 and len(group) >= 2 and group <= files, (cost, group)
-    viz, sdk = (group for _, group in ci.SHARED_SECONDS)
-    for f in viz:
-        assert "viz_town_run" in (ci.ROOT / f).read_text(), f
-    for f in sdk:
-        assert 'importorskip("anthropic")' in (ci.ROOT / f).read_text(), f
+def _paying(pattern: re.Pattern) -> set[str]:
+    """The test files whose source matches `pattern`, this file left out (it names them)."""
+    return {f for f in ci._test_files()
+            if f != "tests/test_ci_script.py" and pattern.search((ci.ROOT / f).read_text())}
+
+
+# How a file is found to pay each shared cost: a search of its source (no collection, which would start
+# a pytest). The town run: the session fixture's name, `viz_town_run`, which a test can only reach by
+# naming it. The anthropic SDK: a real import of the package, as `import anthropic`, `from anthropic ...`
+# or `importorskip("anthropic")` (the real-SDK fixture in test_llm.py, the closed-port tests in
+# test_cli.py). conftest.fake_anthropic puts a fake module in its place and costs nothing, so a file using
+# only it does not pay. Not found: an import only through a variable (`importorskip(sdk)` with "anthropic"
+# as a parameter); test_cli.py and test_llm.py have those beside a direct one.
+_TOWN_RUN = re.compile(r"\bviz_town_run\b")
+_ANTHROPIC = re.compile(r"^\s*(import anthropic|from anthropic)\b"
+                        r"|importorskip\(\s*[\"']anthropic[\"']\s*\)", re.MULTILINE)
+
+
+def test_shared_seconds_name_exactly_the_files_that_pay_the_cost():
+    """Each SHARED_SECONDS group has a positive cost and names exactly the test files that pay it,
+    both ways: a listed file that stopped paying it fails, and so does a new file that pays it
+    unlisted (the split would overweight its process by the cost)."""
+    assert len(ci.SHARED_SECONDS) == 2 and all(cost > 0 for cost, _ in ci.SHARED_SECONDS)
+    (_, viz), (_, sdk) = ci.SHARED_SECONDS
+    assert viz == _paying(_TOWN_RUN) and len(viz) >= 2
+    assert sdk == _paying(_ANTHROPIC) and len(sdk) >= 2
+
+
+def test_shared_cost_search_finds_each_way_of_paying():
+    """The source search behind the test above, on stand-in sources."""
+    town, sdk = _TOWN_RUN, _ANTHROPIC
+    assert town.search("def test_x(viz_town_run, tmp_path):") and not town.search("viz_town_runs = 1")
+    for text in ("import anthropic\n", "    from anthropic import Anthropic\n", 'pytest.importorskip("anthropic")',
+                 "anthropic = pytest.importorskip('anthropic')"):
+        assert sdk.search(text), text
+    for text in ("def test(fake_anthropic):", 'backend: "anthropic"', "import anthropic_tools\n", "# anthropic\n"):
+        assert not sdk.search(text), text
 
 
 def test_partition_spreads_files_that_run_their_own_worker_processes(monkeypatch):
