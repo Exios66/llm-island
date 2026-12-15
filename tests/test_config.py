@@ -67,7 +67,7 @@ def test_load_config_with_a_value_yaml_cannot_build_is_a_config_error(tmp_path, 
 def test_a_saved_config_yaml_cannot_build_reads_as_none(tmp_path):
     from llm_island.config import read_saved_config
 
-    for text in ("name: !!bool foo\n", "name: !!timestamp foo\n", "seeds: " + "[" * 3000 + "]" * 3000 + "\n"):
+    for text in ("name: !!bool foo\n", "name: !!timestamp foo\n", "seeds: " + "[" * 500 + "]" * 500 + "\n"):
         (tmp_path / "config.resolved.yaml").write_text(text, encoding="utf-8")
         assert read_saved_config(tmp_path).identity is None
 

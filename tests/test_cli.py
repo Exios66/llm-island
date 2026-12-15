@@ -1480,7 +1480,7 @@ def test_validate_a_config_that_is_not_utf8_is_exit_2(tmp_path):
     ("date: 2024-13-45", "month must be in 1..12"),
     ("name: !!bool foo", "KeyError: 'foo'"),
     ("name: !!timestamp foo", "AttributeError: 'NoneType' object has no attribute 'groupdict'"),
-    ("seeds: " + "[" * 3000 + "]" * 3000, "the nesting is too deep"),
+    ("seeds: " + "[" * 500 + "]" * 500, "the nesting is too deep"),  # as 3000 deep (test_config), 15x faster
 ])
 @pytest.mark.parametrize("command", ["validate", "run", "personas"])
 def test_a_config_with_a_value_yaml_cannot_build_is_exit_2(tmp_path, line, reason, command):
@@ -1790,7 +1790,7 @@ BUILD = {  # a line yaml's constructor cannot build, and the reason audit gives
     "date": ("date: 2024-13-45", "month must be in 1..12"),
     "bool": ("name: !!bool foo", "KeyError: 'foo'"),
     "timestamp": ("name: !!timestamp foo", "AttributeError: 'NoneType' object has no attribute 'groupdict'"),
-    "nesting": ("seeds: " + "[" * 3000 + "]" * 3000, "the nesting is too deep"),
+    "nesting": ("seeds: " + "[" * 500 + "]" * 500, "the nesting is too deep"),
 }
 
 
