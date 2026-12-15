@@ -1387,10 +1387,12 @@ def _sociometric_warnings(cfg: ExperimentConfig) -> list[str]:
     return []
 
 
-def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset()) -> tuple[list[str], ...]:
+def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
+                  temperatures: set[str] = frozenset()) -> tuple[list[str], ...]:  # fmt: skip
     """`config_warnings` of one condition's config, without the condition: those about its
-    clock, its structure, its shocks, its measurements and its budget. `given` names the structure lists
-    the condition gives explicitly (`_given_structure`)."""
+    clock, its structure, its shocks, its measurements, its budget and its model profiles. `given`
+    names the structure lists the condition gives explicitly (`_given_structure`), `temperatures`
+    the profiles whose temperature it gives explicitly (`_given_temperatures`)."""
     clock = _clock_warning(cfg)
     m = cfg.measurement
     measures: list[str] = []
@@ -1414,7 +1416,7 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset()) -> tuple
                      for path, schedule in effective if schedule == "pre_post"]
     measures += _sociometric_warnings(cfg)
     return (([clock] if clock else []), _structure_warnings(cfg, given), _shock_warnings(cfg), measures,
-            _budget_warnings(cfg))
+            _budget_warnings(cfg), _temperature_warnings(cfg, temperatures))
 
 
 def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
@@ -1427,6 +1429,36 @@ def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
     return [(f"budget.max_llm_calls: {n} allows no LLM call, so every run stops at its first decision, with "
              "run_end reason budget_exhausted after 0 ticks (persona generation is not budgeted); leave budget "
              "out for no limit")]
+
+
+def _temperature_warnings(cfg: ExperimentConfig, temperatures: set[str]) -> list[str]:
+    """An anthropic profile that sets `temperature` (one of `temperatures`), in config order:
+    `AnthropicClient` sends none, as current Anthropic SDKs and Claude models take none."""
+    return [(f"models.{name}.temperature: {p.temperature} is not sent: current Anthropic SDKs and Claude "
+             "models accept no sampling settings, so anthropic profiles use the model's default sampling")
+            for name, p in cfg.models.items() if p.backend == "anthropic" and name in temperatures]
+
+
+def _given_temperatures(cfg: ExperimentConfig, condition: Condition) -> set[str]:
+    """The model profiles whose `temperature` the condition's config gives explicitly: those of
+    `cfg` as loaded (in the profile's fields set), unless the condition's factor values replace
+    `models` or the profile (then those whose value has it) or set the temperature itself. Like
+    `_given_structure`, since a condition's config is rebuilt from a full dump."""
+    given = {name for name, p in cfg.models.items() if "temperature" in p.model_fields_set}
+    for path, value in condition.factor_values.items():
+        segs = _parse_path(path)
+        if segs[0] != ("models", None) or any(index is not None for _, index in segs[1:]):
+            continue
+        if len(segs) == 1:
+            given = ({name for name, p in value.items() if isinstance(p, dict) and "temperature" in p}
+                     if isinstance(value, dict) else set())  # fmt: skip
+        elif len(segs) == 2:
+            given.discard(segs[1][0])
+            if isinstance(value, dict) and "temperature" in value:
+                given.add(segs[1][0])
+        elif len(segs) == 3 and segs[2][0] == "temperature":
+            given.add(segs[1][0])
+    return given
 
 
 def _given_structure(cfg: ExperimentConfig, condition: Condition) -> set[str]:
@@ -1463,16 +1495,20 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       group schedule only, and its individual entry gets a warning of its own; and sociometric
       settings that leave it nobody, or not the most familiar, to rate;
     - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick;
+    - an anthropic model profile that sets `temperature`, which is not sent (`_temperature_warnings`;
+      an omitted one is not the user's choice and does not warn);
     and, of `cfg` itself, each factor over `runtime` with more than one value (`_factor_warnings`).
     Clock warnings come first, then structure, shocks, those individual entries, the `pre_post`
-    ones in config order (individual, group, probes), sociometric, the budget, and the factors. A message
+    ones in config order (individual, group, probes), sociometric, the budget, the temperatures in
+    the order of `models`, and the factors. A message
     shared by several conditions is given once; when `cfg` has factors it ends with the conditions it
     holds for, each name quoted (names hold commas), except a factor's, which is about the factor.
     """
     conds = expand_conditions(cfg) if conditions is None else conditions
-    found = [_run_warnings(c.config, _given_structure(cfg, c)) for c in conds]
+    found = [_run_warnings(c.config, _given_structure(cfg, c), _given_temperatures(cfg, c)) for c in conds]
     where: dict[str, list[str]] = {}
-    for kind in range(5):  # the clock's first, in every condition, then structure, shocks, measurements, budget
+    for kind in range(6):  # the clock's first, in every condition, then structure, shocks, measurements, budget,
+        # temperatures
         for c, messages in zip(conds, found):
             for message in messages[kind]:
                 names = where.setdefault(message, [])

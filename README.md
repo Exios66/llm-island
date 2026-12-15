@@ -154,7 +154,7 @@ models:                          # named profiles
   # base_url: the server's URL for openai_compatible; for anthropic, optional (a gateway or proxy;
   # unset, the SDK's ANTHROPIC_BASE_URL or else api.anthropic.com)
   # temperature (default 0.8): sent by openai_compatible only; anthropic sends no sampling settings,
-  # which current Anthropic SDKs and Claude models refuse
+  # which current Anthropic SDKs and Claude models refuse, and warns if you set one (Config warnings)
   # structured_max_tokens (optional): output limit for tone ratings, questionnaires and the audit;
   # default max(max_tokens, 1500) in a run and 4096 for the audit. Set it if your server's limit is lower.
 instrument_model: instruments    # profile for personas, tone rating, narration, questionnaires
@@ -351,6 +351,10 @@ Notes:
     ticks (persona generation is not budgeted); leave budget out for no limit`. Every tick starts with
     each agent's decision, which calls its model, and the budget is checked before each call, so such a
     run completes no tick. A small positive budget does not warn, however few ticks it covers.
+  - An `anthropic` model profile that sets `temperature`: `models.<name>.temperature: <t> is not sent:
+    current Anthropic SDKs and Claude models accept no sampling settings, so anthropic profiles use the
+    model's default sampling`. A profile that leaves `temperature` out does not warn, nor does any other
+    backend; a run's `config.resolved.yaml`, which writes the default `temperature: 0.8` out, does.
   - A factor over `runtime` or a part of it with more than one value, once per such factor and
     without the conditions (it is about the factor). A factor of one value sets `runtime` for every
     condition, which contrasts nothing, and does not warn. `<path>` is the factor's path (`runtime`,
@@ -375,8 +379,8 @@ Notes:
 
   Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
   in config order, the individual entries a group one replaces, the `pre_post` ones in config order
-  (individual, group, probes), the sociometric one, the budget one, and the `runtime` factor ones in
-  config order.
+  (individual, group, probes), the sociometric one, the budget one, the `temperature` ones in the order
+  of `models`, and the `runtime` factor ones in config order.
 - <a id="factors"></a>**Factors** (this is the factors reference; condition names, shortened values and
   `--condition` follow below): each key of `factors` is a dotted path into the config (`days`,
   `conversation.max_turns`, `population.mix[0].logic`, with `[*]` for every element of a list) or a
