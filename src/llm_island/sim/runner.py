@@ -98,8 +98,8 @@ def _check_planted_ids(cfg: ExperimentConfig) -> None:
 def _dry_world(cfg: ExperimentConfig, ids: list[str]) -> World:
     """The run's deterministic structure and resources with stand-in agents (no LLM calls)."""
     town = default_island_map()
-    structure = build_structure(cfg.structure, ids, town,
-                                _stream(cfg.population.persona_seed, _STRUCTURE_STREAM))  # fmt: skip
+    structure = build_structure(cfg.structure, ids, town, _stream(cfg.population.persona_seed, _STRUCTURE_STREAM),
+                                ticks_per_day=cfg.ticks_per_day)  # fmt: skip
     resources = ResourceSystem(cfg.resources, structure, ids)
     agents = {}
     for aid in ids:
@@ -245,7 +245,8 @@ def build_world(
     ids = [p.id for p in personas]
 
     town = default_island_map()
-    structure = build_structure(cfg.structure, ids, town, _stream(ps, _STRUCTURE_STREAM))
+    structure = build_structure(cfg.structure, ids, town, _stream(ps, _STRUCTURE_STREAM),
+                                ticks_per_day=cfg.ticks_per_day)
     graph = RelationshipGraph(ids)
     graph.init_from_structure(structure, {p.id: p.traits for p in personas},
                               _stream(ps, _GRAPH_STREAM))  # fmt: skip

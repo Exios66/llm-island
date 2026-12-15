@@ -12,7 +12,7 @@ AGENTS = [f"a{i}" for i in range(6)]
 def make(**over):
     s = build_structure(StructureConfig(groups=[
         {"name": "G", "members": ["a0", "a1", "a2"]}]), AGENTS, default_island_map(),
-        np.random.default_rng(0))
+        np.random.default_rng(0), ticks_per_day=8)
     cfgs = [
         ResourceConfig(name="well", scope="group", scope_id="g00", quantity=10,
                        regen_per_day=4, capacity=12),
@@ -273,7 +273,7 @@ def test_contribution_that_would_overflow_the_stock_is_refused():
 
 
 def test_regrowth_that_would_overflow_the_stock_is_skipped():
-    s = build_structure(StructureConfig(), AGENTS, default_island_map(), np.random.default_rng(0))
+    s = build_structure(StructureConfig(), AGENTS, default_island_map(), np.random.default_rng(0), ticks_per_day=8)
     huge = ResourceConfig(name="f", scope="town", quantity=1.5e308, regen_per_day=1e308)
     r = ResourceSystem([huge], s, AGENTS)
     r.regenerate()
@@ -282,7 +282,7 @@ def test_regrowth_that_would_overflow_the_stock_is_skipped():
 
 def test_regrowth_past_the_float_limit_still_fills_a_capped_stock():
     # Only an uncapped stock skips overflowing regrowth; a capped one is clamped to capacity.
-    s = build_structure(StructureConfig(), AGENTS, default_island_map(), np.random.default_rng(0))
+    s = build_structure(StructureConfig(), AGENTS, default_island_map(), np.random.default_rng(0), ticks_per_day=8)
     huge = ResourceConfig(name="f", scope="town", quantity=1.5e308, regen_per_day=1e308,
                           capacity=1.7e308)
     r = ResourceSystem([huge], s, AGENTS)

@@ -41,7 +41,7 @@ def make_world():
             workplaces=[{"name": "Harbour Logistics", "size": 4},
                         {"name": "Island Clinic", "size": 3}],
             groups=[{"name": "Garden Club", "members": ["a0", "a1", "a2", "a3"]}]),
-        IDS, town, np.random.default_rng(0))
+        IDS, town, np.random.default_rng(0), ticks_per_day=8)
     res = ResourceSystem(
         [ResourceConfig(name="well", scope="group", scope_id="g00", quantity=10, regen_per_day=2),
          ResourceConfig(name="fish", scope="town", quantity=20)], s, IDS)
