@@ -1616,8 +1616,9 @@ def _twice_daily_warnings(cfg: ExperimentConfig, effective: list[tuple[str, str 
     if tpd >= 4:
         return []
     ticks = [t for t in range(tpd) if due_instruments({"x": "twice_daily"}, 1, t, tpd, None, cfg.days)]
-    at = f"once a day, at tick {ticks[0]}" if len(ticks) == 1 else f"at ticks {ticks[0]} and {ticks[1]}"
-    return [f"{path}: twice_daily with ticks_per_day {tpd} measures {at}, not mid-day and the last tick"
+    at = (f"once a day, at tick {ticks[0]} (the last tick), not also at mid-day" if len(ticks) == 1
+          else f"at ticks {ticks[0]} and {ticks[1]}: the first is tick {ticks[0]}, not mid-day")
+    return [f"{path}: twice_daily with ticks_per_day {tpd} measures {at}"
             for path, schedule in effective if schedule == "twice_daily"]
 
 

@@ -1753,13 +1753,13 @@ def test_config_warnings_top_level_rumours_from_a_factor_name_their_condition(sm
     assert config_warnings(build(smoke_dict)) == [UNTOLD + f" (condition {conds[1].name!r})"]
 
 
-TWICE = "{path}: twice_daily with ticks_per_day {tpd} measures {at}, not mid-day and the last tick"
+TWICE = "{path}: twice_daily with ticks_per_day {tpd} measures {at}"
 
 
 @pytest.mark.parametrize("tpd, at", [
-    (1, "once a day, at tick 0"),
-    (2, "at ticks 0 and 1"),
-    (3, "at ticks 0 and 2"),
+    (1, "once a day, at tick 0 (the last tick), not also at mid-day"),
+    (2, "at ticks 0 and 1: the first is tick 0, not mid-day"),
+    (3, "at ticks 0 and 2: the first is tick 0, not mid-day"),
 ])
 def test_config_warnings_twice_daily_in_a_short_day(smoke_dict, tpd, at):
     # `due_instruments` measures twice_daily at ticks ticks_per_day // 2 - 1 and the last.
@@ -1795,7 +1795,7 @@ def test_config_warnings_twice_daily_from_a_factor_names_its_condition(smoke_dic
     smoke_dict["structure"]["groups"][0]["meeting_tick"] = 1
     smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 3, "workdays": []}]
     assert config_warnings(build(smoke_dict)) == [
-        TWICE.format(path="measurement.individual.esm_affect", tpd=3, at="at ticks 0 and 2")
+        TWICE.format(path="measurement.individual.esm_affect", tpd=3, at="at ticks 0 and 2: the first is tick 0, not mid-day")
         + " (condition 'ticks_per_day=3')"]
 
 

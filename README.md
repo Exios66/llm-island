@@ -314,9 +314,9 @@ Notes:
     measured once, at the end of the last day (day 10)`.
   - A `twice_daily` schedule the run uses, of an instrument or of an attitude probe, with `ticks_per_day`
     below 4, where the run's mid-day tick (`ticks_per_day // 2 - 1`) is tick 0 or none:
-    `<path>: twice_daily with ticks_per_day <n> measures at ticks <a> and <b>, not mid-day and the last
-    tick` (`at ticks 0 and 1` for 2 ticks, `at ticks 0 and 2` for 3), or `measures once a day, at tick 0,
-    ...` for 1 tick. In config order, as the `pre_post` ones.
+    `<path>: twice_daily with ticks_per_day <n> measures at ticks 0 and <last>: the first is tick 0, not
+    mid-day` (`at ticks 0 and 1` for 2 ticks, `at ticks 0 and 2` for 3), or `<path>: twice_daily with
+    ticks_per_day 1 measures once a day, at tick 0 (the last tick), not also at mid-day`. In config order, as the `pre_post` ones.
 
   - Structure that never takes effect, judged with the run's rules (`GameMaster._scheduled`): the
     schedule sends agents home at the first and last tick of each day, sends a group's members to its
