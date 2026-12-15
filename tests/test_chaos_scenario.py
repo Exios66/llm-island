@@ -1,8 +1,10 @@
 import copy
 import dataclasses
 import functools
+import hashlib
 import json
 import math
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -298,3 +300,86 @@ def test_non_text_param_mutation_plants_a_non_string_in_a_text_param():
     assert planted_types >= {"int", "list", "dict", "bool"}, planted_types
     # Every (shock type, text param) the product checks is planted somewhere in seeds 0..399.
     assert pairs == {(t, k) for t, keys in TEXT_PARAMS.items() for k in keys}, pairs
+
+
+# --- group meetings ------------------------------------------------------------------------
+
+FROZEN = Path(__file__).parent / "fixtures" / "chaos_scenarios_pre_meetings.json"
+
+
+def _tick_kind(spec: dict, tpd: int) -> str:
+    """How a generated group's meeting_tick was drawn: left out, a tick in 1..tpd-2 (one at which
+    the schedule can send members to the venue) or an edge tick, 0 or tpd-1 (home time)."""
+    if "meeting_tick" not in spec:
+        return "left_out"
+    t = spec["meeting_tick"]
+    assert t in (0, tpd - 1) or 1 <= t <= tpd - 2, (t, tpd)
+    return "meets" if 1 <= t <= tpd - 2 else "edge"
+
+
+def test_meeting_tick_mix():
+    """Per group, about 25% leave meeting_tick out (the #63 default, tpd - 2), about 60% draw a
+    tick in 1..tpd-2 and about 15% an edge tick (the warning path: members told, never met).
+    With ticks_per_day <= 2 there is no tick in 1..tpd-2: only the other two are drawn."""
+    kinds = {"short": Counter(), "long": Counter()}
+    for tier in TIERS:
+        for s in range(400):
+            cfg = _generated(s, tier).config
+            if _made(s, tier).expect != "runs":  # a mutation may break ticks_per_day
+                continue
+            tpd = cfg["ticks_per_day"]
+            for g in cfg["structure"]["groups"]:
+                kinds["short" if tpd <= 2 else "long"][_tick_kind(g, tpd)] += 1
+    long, short = kinds["long"], kinds["short"]
+    total = sum(long.values())
+    assert total > 300 and set(long) == {"left_out", "meets", "edge"}, long
+    assert long["meets"] / total > 0.5, long  # dominates: more than the other two together
+    assert 0.15 < long["left_out"] / total < 0.35 and 0.07 < long["edge"] / total < 0.25, long
+    assert set(short) == {"left_out", "edge"} and min(short.values()) > 50, short
+
+
+def _fingerprint(sc: Scenario) -> tuple[str, list]:
+    """sha256 of a scenario's JSON without its groups' meeting_tick and meeting_days, and the
+    meeting_days, as `tests/fixtures/chaos_scenarios_pre_meetings.json` records them."""
+    data = json.loads(sc.to_json())
+    days = []
+    for g in data["config"]["structure"]["groups"]:
+        days.append(g.pop("meeting_days"))
+        g.pop("meeting_tick", None)
+    blob = json.dumps(data, sort_keys=True, indent=1, ensure_ascii=True)
+    return hashlib.sha256(blob.encode()).hexdigest(), days
+
+
+def test_meetings_change_nothing_else_against_the_frozen_old_draw():
+    """The meeting draws use a side stream, so every other field of every scenario is as the
+    generator made it before them (the fixture was written by the generator of e5d48fc, fast
+    and deep seeds 0..24 and fast seed 84). meeting_days only changes from empty to one day of
+    the run's own weekdays (day 1 is Monday)."""
+    frozen = json.loads(FROZEN.read_text(encoding="utf-8"))
+    assert len(frozen) == 51
+    added = kept_empty = 0
+    for key, want in frozen.items():
+        tier, seed = key.split(":")
+        sc = _generated(int(seed), tier)
+        sha, days = _fingerprint(sc)
+        assert sha == want["sha256"], key
+        assert len(days) == len(want["meeting_days"]), key
+        run_weekdays = list(range(min(sc.config["days"], 7))) if sc.expect == "runs" else None
+        for new, old in zip(days, want["meeting_days"], strict=True):
+            if new == old:
+                kept_empty += old == []
+                continue
+            assert old == [] and len(new) == 1, (key, old, new)
+            assert run_weekdays is None or new[0] in run_weekdays, (key, new, run_weekdays)
+            added += 1
+    assert added >= 5 and kept_empty >= 5, (added, kept_empty)
+
+
+def test_a_mutation_that_hits_a_meeting_tick_still_plants_it():
+    # Fast seed 84's non_finite_number mutation puts NaN in group 2's meeting_tick; the meeting
+    # draw comes after the mutation and must not overwrite it, or nothing would be rejected.
+    sc = _generated(84, "fast")
+    assert mutation_kind(sc) == "non_finite_number"
+    assert [path for path, _ in _non_finite_leaves(sc.config)] == ["structure.groups[2].meeting_tick"]
+    with pytest.raises(ConfigError, match=MUTATION_REASONS["non_finite_number"]):
+        _gate(sc)
