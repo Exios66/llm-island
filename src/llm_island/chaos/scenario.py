@@ -397,18 +397,19 @@ def _shocks(rng: np.random.Generator, n: int, days: int, tpd: int, n_groups: int
 
 
 def _unique_rumour_ids(shocks: list[dict]) -> None:
-    """A run keys rumours by id, and validation refuses a repeated one: a rumour shock whose drawn
-    id repeats an earlier one gets the lowest rum<k> no rumour shock has. No random draw is used,
-    so every other scenario, and every other field, is as before."""
-    ids = [sh["params"]["id"] for sh in shocks if sh["type"] == "rumour"]
-    seen: set[str] = set()
+    """A run keys rumours by id, and validation refuses one id given to two different claims (the
+    same claim again seeds the rumour again): a rumour shock whose drawn id an earlier one gave to
+    another claim gets the lowest rum<k> no rumour shock drew. No random draw is used, so every
+    other scenario, and every other field, is as before."""
+    drawn = [sh["params"]["id"] for sh in shocks if sh["type"] == "rumour"]
+    claims: dict[str, str] = {}  # id -> its claim
     for sh in shocks:
         if sh["type"] != "rumour":
             continue
-        if sh["params"]["id"] in seen:
-            sh["params"]["id"] = next(f"rum{k}" for k in itertools.count() if f"rum{k}" not in ids)
-            ids.append(sh["params"]["id"])
-        seen.add(sh["params"]["id"])
+        p = sh["params"]
+        if claims.get(p["id"], p["claim"]) != p["claim"]:
+            p["id"] = next(f"rum{k}" for k in itertools.count() if f"rum{k}" not in drawn and f"rum{k}" not in claims)
+        claims.setdefault(p["id"], p["claim"])
 
 
 def _valid_exclusions(cfg: dict) -> None:

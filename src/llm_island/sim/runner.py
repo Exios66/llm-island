@@ -172,10 +172,19 @@ def validate_run_config(cfg: ExperimentConfig) -> None:
                 world.structure.members(r.scope, r.scope_id or "")
             except KeyError as e:
                 raise ConfigError(f"resources[{i}].scope_id: {e.args[0]}") from None
-    # A run keys rumours by id (reach, tone ratings), so a repeated id would merge two rumours. The
-    # run registers the top-level ones first, then each rumour shock as it fires; an id-less one
-    # gets rum<n>, n counting the rumours before it (`sim.shocks._rumour`).
-    first: dict[str, str] = {}  # rumour id -> where it was first given
+    # A run keys rumours by id (reach, tone ratings): one id given again with the same claim seeds
+    # that rumour again (reach counts every seed), but with another claim it would merge two
+    # rumours. The run registers the top-level ones first, then each rumour shock as it fires; an
+    # id-less one gets rum<n>, n counting the rumours before it (`sim.shocks._rumour`).
+    first: dict[str, tuple[str, str]] = {}  # rumour id -> (where it was first given, its claim)
+
+    def different_claim(rid: str, claim: str, where: str) -> str | None:
+        """Why `rid` cannot be given to `claim` at `where`, or None if it can."""
+        if rid not in first or first[rid][1] == claim:
+            first.setdefault(rid, (where, claim))
+            return None
+        return (f"rumour id {rid!r} is given to a different claim at {first[rid][0]}; one id names one "
+                "rumour, and may repeat only with the same claim (to seed it again)")
     for i, rumour in enumerate(cfg.rumours):
         where = f"rumours[{i}]"
         if not isinstance(rumour, dict):
@@ -188,10 +197,9 @@ def validate_run_config(cfg: ExperimentConfig) -> None:
                 raise ConfigError(f"{where}.{key}: required text")
         if rumour.get("about") is not None and rumour["about"] not in world.agents:
             raise ConfigError(f"{where}.about: unknown agent id {rumour['about']!r}")
-        if rumour["id"] in first:
-            raise ConfigError(f"{where}.id: rumour id {rumour['id']!r} given more than once "
-                              f"(also {first[rumour['id']]})")
-        first[rumour["id"]] = where
+        why = different_claim(rumour["id"], rumour["claim"], where)
+        if why:
+            raise ConfigError(f"{where}.id: {why}")
     world.rumours.extend(dict(r) for r in cfg.rumours)
     order = sorted(range(len(cfg.shocks)), key=lambda i: (cfg.shocks[i].day, cfg.shocks[i].tick))
     for i in order:
@@ -203,14 +211,14 @@ def validate_run_config(cfg: ExperimentConfig) -> None:
             raise ConfigError(f"shocks[{i}]: {e}") from e
         if event["shock_type"] == "rumour":
             rid, auto = event["details"]["id"], not shock.params.get("id")
-            if rid in first:
-                if auto:
-                    raise ConfigError(f"shocks[{i}]: rumour id {rid!r} given more than once (also {first[rid]}); "
-                                      f"shocks[{i}] has no params.id and gets {rid!r} automatically (rum<n>, n "
-                                      "counting the rumours before it): give it an id of its own")
-                raise ConfigError(f"shocks[{i}].params.id: rumour id {rid!r} given more than once (also {first[rid]})")
-            first[rid] = (f"shocks[{i}], which has no params.id and gets {rid!r} automatically" if auto
-                          else f"shocks[{i}].params.id")  # fmt: skip
+            got = f"has no (or an empty) params.id and gets {rid!r} automatically"
+            why = different_claim(rid, event["details"]["claim"],
+                                  f"shocks[{i}], which {got}" if auto else f"shocks[{i}].params.id")
+            if why and auto:
+                raise ConfigError(f"shocks[{i}]: {why}; shocks[{i}] {got} (rum<n>, n counting the rumours "
+                                  "before it): give it an id of its own")
+            if why:
+                raise ConfigError(f"shocks[{i}].params.id: {why}")
 
 
 # --- building a world ---------------------------------------------------------------------

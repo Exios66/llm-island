@@ -15,6 +15,7 @@ from llm_island.chaos.scenario import (
     MUTATION_REASONS,
     Scenario,
     ScenarioVersionError,
+    _unique_rumour_ids,
     describe,
     generate,
     mutation_kind,
@@ -439,43 +440,53 @@ def _rumour_ids(config: dict) -> list:
             if isinstance(sh, dict) and sh.get("type") == "rumour" and isinstance(sh.get("params"), dict)]
 
 
-def test_rumour_ids_never_repeat():
-    """A run keys rumours by id, and validation refuses a repeated one, so the generator never
-    gives two rumour shocks of a scenario one id (an id-less one, from a mutation, gets its own)."""
-    for tier, n in (("fast", 1000), ("deep", 500)):
-        for s in range(n):
-            ids = [i for i in _rumour_ids(_made(s, tier).config) if i is not None]
-            assert len(set(map(repr, ids))) == len(ids), (tier, s, ids)
+def test_a_rumour_id_names_one_claim():
+    """A run keys rumours by id, and validation refuses one id given to two different claims, so
+    the generator renames a drawn id an earlier rumour shock gave to another claim (to the lowest
+    rum<k> none drew); the same claim again is a re-seed, and keeps its id."""
+    def rumour(rid, claim):
+        return {"type": "rumour", "params": {"id": rid, "claim": claim}}
+
+    shocks = [rumour("rum1", "a"), {"type": "custom", "params": {}}, rumour("rum1", "a"), rumour("rum1", "b"),
+              rumour("rum0", "c"), rumour("rum1", "d"), rumour("rum0", "c"), rumour("rum1", "b")]
+    _unique_rumour_ids(shocks)
+    assert [(sh["params"]["id"], sh["params"]["claim"]) for sh in shocks if sh["type"] == "rumour"] == [
+        ("rum1", "a"), ("rum1", "a"), ("rum2", "b"), ("rum0", "c"), ("rum3", "d"), ("rum0", "c"), ("rum4", "b")]
 
 
-def _rumour_fingerprint(sc: Scenario) -> tuple[str, list]:
-    """sha256 of a scenario's JSON without its rumour shocks' params.id, and those ids, as
-    `tests/fixtures/chaos_scenarios_pre_unique_rumours.json` records them."""
+def _rumour_fingerprint(sc: Scenario) -> tuple[str, list, list]:
+    """sha256 of a scenario's JSON without its rumour shocks' params.id, those ids, as
+    `tests/fixtures/chaos_scenarios_pre_unique_rumours.json` records them, and their claims."""
     data = json.loads(sc.to_json())
-    ids = [sh["params"].pop("id", None) for sh in data["config"]["shocks"] if sh["type"] == "rumour"]
+    rumours = [sh["params"] for sh in data["config"]["shocks"] if sh["type"] == "rumour"]
+    ids = [p.pop("id", None) for p in rumours]
     blob = json.dumps(data, sort_keys=True, indent=1, ensure_ascii=True)
-    return hashlib.sha256(blob.encode()).hexdigest(), ids
+    return hashlib.sha256(blob.encode()).hexdigest(), ids, [p.get("claim") for p in rumours]
 
 
 def test_unique_rumour_ids_change_nothing_else_against_the_frozen_old_draw():
-    """Making rumour ids unique draws nothing, so every scenario is as the generator of 3310632
-    made it (the fixture: fast and deep seeds 0..4, some with several rumour ids that did not
-    repeat, and the 10 of fast 0..1499 and deep 0..1499 whose ids did: 8 that run, and deep 612
-    and 1391, which a mutation breaks), except that a repeated id becomes the lowest rum<k> no
-    rumour shock of the scenario has."""
+    """Renaming rumour ids draws nothing, so every scenario is as the generator of 3310632 made it
+    (the fixture: fast and deep seeds 0..4, some with several rumour ids that did not repeat, and
+    the 10 of fast 0..1499 and deep 0..1499 whose ids did: 8 that run, and deep 612 and 1391,
+    which a mutation breaks), except that an id an earlier rumour shock gave to another claim
+    becomes the lowest rum<k> no rumour shock drew: 8 of the 10 (fast 214 and 1338 repeat an id
+    with its claim, a re-seed, and keep it). Every scenario the generator makes is checked
+    so by `chaos_gate.py` and the chaos tiers, which a refused id would fail."""
     frozen = json.loads(FROZEN_RUMOURS.read_text(encoding="utf-8"))
     assert len(frozen) == 26
     renamed = 0
     for key, want in frozen.items():
         tier, seed = key.split(":")
-        sha, ids = _rumour_fingerprint(_generated(int(seed), tier))
+        sha, ids, claims = _rumour_fingerprint(_generated(int(seed), tier))
         assert sha == want["sha256"], key
         old = want["rumour_ids"]
-        expected = []
-        for i in old:
-            if i in expected:
+        expected: list = []
+        for i, claim in zip(old, claims):
+            given = [c for e, c in zip(expected, claims) if e == i]
+            if given and given[0] != claim:
                 i = next(f"rum{k}" for k in range(len(old) + 3) if f"rum{k}" not in old + expected)
                 renamed += 1
             expected.append(i)
-        assert ids == expected, (key, old, ids)
-    assert renamed == 10
+        assert ids == expected, (key, old, claims, ids)
+        assert all(len({c for e, c in zip(ids, claims) if e == i}) == 1 for i in ids), key  # one id, one claim
+    assert renamed == 8
