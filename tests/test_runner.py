@@ -191,7 +191,7 @@ def test_no_wall_clock_in_logged_files(smoke_dict, tmp_path):
 @pytest.mark.parametrize("meeting_tick, meets", [(None, False), (3, True)])
 def test_a_group_meeting_at_the_default_tick_never_gathers_its_members(smoke_dict, tmp_path, meeting_tick, meets):
     # What config_warnings says of the default meeting_tick (0) is what the run does: members are
-    # at home at the first and last tick, so they never gather at the venue on a meeting day.
+    # sent home at the first and last tick, so the schedule never gathers them at the venue.
     from llm_island.config import config_warnings
 
     smoke_dict.update(days=1, measurement={}, shocks=[])

@@ -1152,12 +1152,15 @@ def _off_week(days: list[int]) -> list[int]:
 
 
 OFF_WEEK = "entries {bad} are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so "
+# `GameMaster._scheduled` sends everyone home at the first and last tick of the day, before work
+# or meetings; only a move an agent chose at the tick before (`_move`) takes it elsewhere.
+HOME_TICK = "when the schedule sends agents home"
 
 
 def _meeting_warnings(cfg: ExperimentConfig, spec: GroupSpec, where: str, built_in: bool) -> list[str]:
     """A group's meetings that never happen (`GameMaster._scheduled`): on a meeting day a member
-    goes to the venue at `meeting_tick`, unless it is the first or last tick of the day, when
-    everyone is at home. Members are told of the meetings (`GameMaster._groups_desc`) whenever
+    is sent to the venue at `meeting_tick`, unless it is the first or last tick of the day, when
+    the schedule sends everyone home. Members are told of the meetings (`GameMaster._groups_desc`) whenever
     the group has meeting days."""
     if not spec.meeting_days:
         return []
@@ -1165,38 +1168,43 @@ def _meeting_warnings(cfg: ExperimentConfig, spec: GroupSpec, where: str, built_
     bad = _off_week(spec.meeting_days)
     if bad:
         told = ", ".join(DAY_NAMES[d % 7] for d in bad)
-        out.append(f"{where}.meeting_days: {OFF_WEEK.format(bad=bad)}the group never meets on them, though its "
-                   f"members are told it meets on {told}")
+        out.append(f"{where}.meeting_days: {OFF_WEEK.format(bad=bad)}the meeting never happens on them, though "
+                   f"its members are told it meets on {told}")
     tpd, t = cfg.ticks_per_day, spec.meeting_tick
     if not 0 < t < tpd - 1:
         if 0 <= t < tpd:
             which = "only" if tpd == 1 else "first" if t == 0 else "last"
-            why = f"{t} is the {which} tick of the day, when agents are at home"
+            why = f"{t} is the {which} tick of the day, {HOME_TICK}"
         else:
             why = f"{t} is outside the day's ticks 0..{tpd - 1}"
         days = ", ".join(DAY_NAMES[d % 7] for d in spec.meeting_days)
-        room = (f"a meeting needs a tick in 1..{tpd - 2}" if tpd > 2 else f"with ticks_per_day {tpd} no tick can "
-                "hold a meeting (agents are at home at the first and last tick of each day)")
-        fix = f"{room}; give structure.groups to set it" if built_in else f"meeting_tick defaults to 0, and {room}"
-        out.append(f"{where}.meeting_tick: {why}, so the group never meets, though its members are told it "
+        if tpd > 2:
+            room = "a meeting needs " + ("tick 1" if tpd == 3 else f"a tick in 1..{tpd - 2}")
+            fix = f"{room}; give structure.groups to set it" if built_in else f"meeting_tick defaults to 0, and {room}"
+        else:  # no meeting_tick can help, built-in groups or not
+            room = (f"with ticks_per_day {tpd} no tick can hold a meeting (the schedule sends agents home at the first "
+                    "and last tick of each day): a meeting needs ticks_per_day of at least 3")
+            fix = room if built_in else f"meeting_tick defaults to 0, and {room}"
+        out.append(f"{where}.meeting_tick: {why}, so the meeting never happens, though its members are told it "
                    f"meets on {days} at {_tick_time(cfg, t)}; {fix}")
     return out
 
 
 def _work_warnings(cfg: ExperimentConfig, spec: WorkplaceSpec, where: str) -> list[str]:
     """A workplace's workdays that never take effect (`GameMaster._scheduled`): on a workday a
-    member goes to work at the WORK_TICKS that are neither the first nor the last tick of the
-    day, when everyone is at home."""
+    member is sent to work at the WORK_TICKS that are neither the first nor the last tick of the
+    day, when the schedule sends everyone home."""
     from llm_island.world.structure import DEFAULT_WORKDAYS, WORK_TICKS
 
     workdays = DEFAULT_WORKDAYS if spec.workdays is None else spec.workdays
     bad = _off_week(workdays)
-    out = [f"{where}.workdays: {OFF_WEEK.format(bad=bad)}members never go to work on them"] if bad else []
+    out = ([f"{where}.workdays: {OFF_WEEK.format(bad=bad)}the schedule never sends members to work on them"]
+           if bad else [])
     tpd = cfg.ticks_per_day
     if len(bad) < len(workdays) and not any(0 < t < tpd - 1 for t in WORK_TICKS):
-        out.append(f"{where}: with ticks_per_day {tpd} each tick is the first or the last of the day, when agents "
-                   f"are at home, so members never go to work (work is at ticks {WORK_TICKS.start}.."
-                   f"{WORK_TICKS.stop - 1} of a workday)")
+        out.append(f"{where}: with ticks_per_day {tpd} each tick is the first or the last of the day, {HOME_TICK}, so "
+                   f"it never sends members to work (work is at ticks {WORK_TICKS.start}..{WORK_TICKS.stop - 1} of a "
+                   "workday)")
     return out
 
 
@@ -1210,7 +1218,7 @@ def _structure_warnings(cfg: ExperimentConfig, given: set[str]) -> list[str]:
     out = []
     for key, defaults in (("workplaces", DEFAULT_WORKPLACES), ("groups", DEFAULT_GROUPS)):
         if key in given and not getattr(s, key):
-            out.append(f"structure.{key}: [] means the built-in defaults, not none: the run has the {key} "
+            out.append(f"structure.{key}: an empty list means the built-in defaults, not none: the run has the {key} "
                        f"{_and([d.name for d in defaults])}")
 
     def place(key: str, name: str, built_in: bool) -> str:

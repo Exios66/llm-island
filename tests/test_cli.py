@@ -1358,14 +1358,14 @@ def test_validate_prints_warnings_about_settings_that_never_take_effect(tmp_path
     assert r.exit_code == 0, r.output
     assert r.stdout == f"{path}: OK, 1 condition(s): default\n"
     assert r.stderr == (
-        'warning: structure.workplaces: [] means the built-in defaults, not none: the run has the workplaces '
-        '"Harbour Logistics", "Island Clinic" and "Island Market Co-op"\n'
+        "warning: structure.workplaces: an empty list means the built-in defaults, not none: the run has the "
+        'workplaces "Harbour Logistics", "Island Clinic" and "Island Market Co-op"\n'
         "warning: structure.groups[Club].meeting_days: entries [9] are outside 0..6 (0 is Monday, 6 is Sunday) "
-        "and never match a day, so the group never meets on them, though its members are told it meets on "
+        "and never match a day, so the meeting never happens on them, though its members are told it meets on "
         "Wednesday\n"
-        "warning: structure.groups[Club].meeting_tick: 0 is the first tick of the day, when agents are at home, "
-        "so the group never meets, though its members are told it meets on Monday, Wednesday at 07:00; "
-        "meeting_tick defaults to 0, and a meeting needs a tick in 1..6\n"
+        "warning: structure.groups[Club].meeting_tick: 0 is the first tick of the day, when the schedule sends "
+        "agents home, so the meeting never happens, though its members are told it meets on Monday, Wednesday at "
+        "07:00; meeting_tick defaults to 0, and a meeting needs a tick in 1..6\n"
         "warning: shocks[0].targets: fraction 0.1 of 3 agents rounds to 0, so the mugging shock on day 1 targets "
         "nobody: nobody is mugged\n"
         "warning: measurement.sociometric_max_targets: 0, so no agent has anyone to rate: sociometric "

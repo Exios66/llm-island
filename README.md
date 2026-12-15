@@ -182,13 +182,16 @@ structure:
   # another workplace; naming one agent as the leader of two workplaces is a ConfigError.
   # Omit workplaces/groups to get the built-in defaults; an explicit empty list (`groups: []`, in the
   # config, a factor level or a `structure` factor value) means the built-in defaults too, not none
-  # (a config warning says so). venue: town_square, community_centre, clinic, place_of_worship, park,
-  # cafe, market. meeting_days and workdays (default [0, 1, 2, 3, 4]) are weekdays 0..6, 0 = Monday
-  # ... 6 = Sunday (day 1 is a Monday); other entries never match a day. Agents are at home at the
-  # first and last tick of each day (0 and ticks_per_day - 1), whatever their schedule, so work
-  # happens at ticks 1..4 that are neither, and meeting_tick (default 0, which is a home tick: set it)
-  # takes effect only in 1..ticks_per_day - 2 (1..6 in the default 8-tick day); members are told of
-  # the meetings either way. The built-in groups meet at ticks 3 and 6, so they need ticks_per_day >= 8.
+  # (a config warning says so). A run's config.resolved.yaml writes `[]` for an omitted list, so
+  # validating or running that file gives the same warning; the run is the same as the original's.
+  # venue: town_square, community_centre, clinic, place_of_worship, park, cafe, market. meeting_days
+  # and workdays (default [0, 1, 2, 3, 4]) are weekdays 0..6, 0 = Monday ... 6 = Sunday (day 1 is a
+  # Monday); other entries never match a day. The schedule sends agents home at the first and last
+  # tick of each day (0 and ticks_per_day - 1), over work and meetings (only a move an agent chose
+  # at the tick before takes it elsewhere), so work happens at ticks 1..4 that are neither, and
+  # meeting_tick (default 0, which is a home tick: set it) takes effect only in 1..ticks_per_day - 2
+  # (1..6 in the default 8-tick day; none with ticks_per_day below 3); members are told of the
+  # meetings either way. The built-in groups meet at ticks 3 and 6, so they need ticks_per_day >= 8.
 
 resources:
   - {name: garden, scope: town, quantity: 120, regen_per_day: 20, capacity: 150}
@@ -267,32 +270,40 @@ Notes:
     measurement.individual.bfi2s: pre_post, but there is no shock, so there is no pre measurement: it is
     measured once, at the end of the last day (day 10)`.
 
-  - Structure that never takes effect, judged with the run's rules (`GameMaster._scheduled`): agents
-    are at home at the first and last tick of each day, a group meets at `meeting_tick` on its
-    `meeting_days`, and a workplace works at ticks 1..4 on its `workdays`. Each names a configured
-    entry as `structure.groups[<name>]` (`structure.workplaces[<name>]`) and a built-in default, used
-    when the list is empty, as `structure.groups (built-in default "<name>")`:
-    - `structure.workplaces` or `structure.groups` given as `[]`: `structure.groups: [] means the
-      built-in defaults, not none: the run has the groups "Community Garden Club" and "Neighbourhood
-      Association"` (for workplaces: `"Harbour Logistics", "Island Clinic" and "Island Market Co-op"`).
-      An omitted list, which asks for the defaults, does not warn.
+  - Structure that never takes effect, judged with the run's rules (`GameMaster._scheduled`): the
+    schedule sends agents home at the first and last tick of each day, sends a group's members to its
+    venue at `meeting_tick` on its `meeting_days`, and a workplace's members to work at ticks 1..4 on
+    its `workdays` (a move an agent chose at the tick before still wins over the schedule, so one may
+    happen to be at the venue). Each names a configured entry as `structure.groups[<name>]`
+    (`structure.workplaces[<name>]`) and a built-in default, used when the list is empty, as
+    `structure.groups (built-in default "<name>")`:
+    - `structure.workplaces` or `structure.groups` given as an empty list: `structure.groups: an empty
+      list means the built-in defaults, not none: the run has the groups "Community Garden Club" and
+      "Neighbourhood Association"` (for workplaces: `"Harbour Logistics", "Island Clinic" and "Island
+      Market Co-op"`). An omitted list, which asks for the defaults, does not warn; a run's
+      `config.resolved.yaml`, which writes omitted lists as `[]`, does.
     - `<group>.meeting_days: entries <list> are outside 0..6 (0 is Monday, 6 is Sunday) and never match
-      a day, so the group never meets on them, though its members are told it meets on <day names>`
-      (the prompt names day `d % 7`).
-    - `<group>.meeting_tick: <t> is the first tick of the day, when agents are at home, so the group
-      never meets, though its members are told it meets on <days> at <time>; meeting_tick defaults to
-      0, and a meeting needs a tick in 1..<ticks_per_day - 2>`, with `last` (or `only`) for the other
-      home tick, or `<t> is outside the day's ticks 0..<ticks_per_day - 1>` for one the day never
-      reaches. With 2 ticks or fewer the end reads `with ticks_per_day <n> no tick can hold a meeting
-      (agents are at home at the first and last tick of each day)`; for a built-in group it reads
-      `a meeting needs a tick in 1..<n>; give structure.groups to set it`. A group without
-      `meeting_days` never meets and is not told of meetings, so it does not warn. `ticks_per_day: 4`
-      without `structure.groups` warns for both built-in groups (ticks 3 and 6).
+      a day, so the meeting never happens on them, though its members are told it meets on <day
+      names>` (the prompt names day `d % 7`).
+    - `<group>.meeting_tick: <t> is the first tick of the day, when the schedule sends agents home, so
+      the meeting never happens, though its members are told it meets on <days> at <time>;
+      meeting_tick defaults to 0, and a meeting needs a tick in 1..<ticks_per_day - 2>` (`a meeting
+      needs tick 1` for 3 ticks a day), with `last` (or `only`) for the other home tick, or `<t> is
+      outside the day's ticks 0..<ticks_per_day - 1>` for one the day never reaches. With 2 ticks or
+      fewer the end reads `with ticks_per_day <n> no tick can hold a meeting (the schedule sends agents
+      home at the first and last tick of each day): a meeting needs ticks_per_day of at least 3`. For
+      a built-in group it reads `a meeting needs a tick in 1..<n>; give structure.groups to set it`,
+      or, with 2 ticks or fewer, only the `ticks_per_day` clause. A group without `meeting_days` never
+      meets and is not told of meetings, so it does not warn. `ticks_per_day: 4` without
+      `structure.groups` warns for both built-in groups (ticks 3 and 6).
     - `<workplace>.workdays: entries <list> are outside 0..6 (0 is Monday, 6 is Sunday) and never match
-      a day, so members never go to work on them`.
-    - `<workplace>: with ticks_per_day <n> each tick is the first or the last of the day, when agents are
-      at home, so members never go to work (work is at ticks 1..4 of a workday)`, for `ticks_per_day`
-      1 or 2.
+      a day, so the schedule never sends members to work on them`.
+    - `<workplace>: with ticks_per_day <n> each tick is the first or the last of the day, when the
+      schedule sends agents home, so it never sends members to work (work is at ticks 1..4 of a
+      workday)`, for `ticks_per_day` 1 or 2.
+
+  A message several entries share (two groups with one name) is given once, and each condition is
+  named once.
   - A shock whose targets select nobody in every run: `shocks[<i>].targets: <why>, so the <type> shock
     on day <day> targets nobody: <what>`. `<why>` is `agents is []`, `exclude lists every agent` (`...
     every agent in agents`), or `fraction <f> of <n> agents rounds to 0` (`round(f x n)`, halves to

@@ -1010,24 +1010,25 @@ def _garden(smoke_dict, **fields):
     return smoke_dict
 
 
-AT_HOME = ("structure.groups[Garden Club].meeting_tick: {t} is the {which} tick of the day, when agents are "
-           "at home, so the group never meets, though its members are told it meets on Monday, Tuesday at "
-           "{time}; meeting_tick defaults to 0, and a meeting needs a tick in 1..{hi}")
-OUTSIDE = ("structure.groups[Garden Club].meeting_tick: {t} is outside the day's ticks 0..{last}, so the group "
-           "never meets, though its members are told it meets on Monday, Tuesday at {time}; meeting_tick "
-           "defaults to 0, and a meeting needs a tick in 1..{hi}")
+AT_HOME = ("structure.groups[Garden Club].meeting_tick: {t} is the {which} tick of the day, when the schedule "
+           "sends agents home, so the meeting never happens, though its members are told it meets on Monday, "
+           "Tuesday at {time}; meeting_tick defaults to 0, and a meeting needs {need}")
+OUTSIDE = ("structure.groups[Garden Club].meeting_tick: {t} is outside the day's ticks 0..{last}, so the meeting "
+           "never happens, though its members are told it meets on Monday, Tuesday at {time}; meeting_tick "
+           "defaults to 0, and a meeting needs {need}")
+UP_TO_6 = "a tick in 1..6"
 
 
 def test_config_warnings_meeting_tick_left_at_its_default_0(smoke_dict):
     _garden(smoke_dict, meeting_tick=None)
-    assert config_warnings(build(smoke_dict)) == [AT_HOME.format(t=0, which="first", time="07:00", hi=6)]
+    assert config_warnings(build(smoke_dict)) == [AT_HOME.format(t=0, which="first", time="07:00", need=UP_TO_6)]
 
 
 @pytest.mark.parametrize("tick, warning", [
-    (7, AT_HOME.format(t=7, which="last", time="21:00", hi=6)),
-    (8, OUTSIDE.format(t=8, last=7, time="07:00", hi=6)),
-    (11, OUTSIDE.format(t=11, last=7, time="13:00", hi=6)),
-    (-1, OUTSIDE.format(t=-1, last=7, time="21:00", hi=6)),
+    (7, AT_HOME.format(t=7, which="last", time="21:00", need=UP_TO_6)),
+    (8, OUTSIDE.format(t=8, last=7, time="07:00", need=UP_TO_6)),
+    (11, OUTSIDE.format(t=11, last=7, time="13:00", need=UP_TO_6)),
+    (-1, OUTSIDE.format(t=-1, last=7, time="21:00", need=UP_TO_6)),
     (1, None), (6, None),  # the first and the last tick a meeting can use
 ])
 def test_config_warnings_meeting_tick_agents_spend_at_home_or_never_reach(smoke_dict, tick, warning):
@@ -1042,10 +1043,11 @@ def test_config_warnings_meeting_tick_in_a_day_with_no_tick_free(smoke_dict, tpd
     _garden(smoke_dict, meeting_tick=tick)
     time = "09:00" if tick else "07:00"
     assert config_warnings(build(smoke_dict)) == [
-        (f"structure.groups[Garden Club].meeting_tick: {tick} is the {which} tick of the day, when agents are at "
-         f"home, so the group never meets, though its members are told it meets on Monday, Tuesday at {time}; "
-         f"meeting_tick defaults to 0, and with ticks_per_day {tpd} no tick can hold a meeting (agents are at "
-         "home at the first and last tick of each day)")]
+        (f"structure.groups[Garden Club].meeting_tick: {tick} is the {which} tick of the day, when the schedule "
+         f"sends agents home, so the meeting never happens, though its members are told it meets on Monday, "
+         f"Tuesday at {time}; meeting_tick defaults to 0, and with ticks_per_day {tpd} no tick can hold a meeting "
+         "(the schedule sends agents home at the first and last tick of each day): a meeting needs ticks_per_day "
+         "of at least 3")]
 
 
 def test_config_warnings_meeting_tick_of_a_group_without_meeting_days(smoke_dict):
@@ -1055,10 +1057,10 @@ def test_config_warnings_meeting_tick_of_a_group_without_meeting_days(smoke_dict
 
 
 @pytest.mark.parametrize("days, warning", [
-    ([9], ("entries [9] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so the group never "
-           "meets on them, though its members are told it meets on Wednesday")),
+    ([9], ("entries [9] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so the meeting never "
+           "happens on them, though its members are told it meets on Wednesday")),
     ([0, -1, 7], ("entries [-1, 7] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so the "
-                  "group never meets on them, though its members are told it meets on Sunday, Monday")),
+                  "meeting never happens on them, though its members are told it meets on Sunday, Monday")),
     ([6], None), ([0, 6], None),
 ])
 def test_config_warnings_meeting_days_outside_the_week(smoke_dict, days, warning):
@@ -1068,10 +1070,10 @@ def test_config_warnings_meeting_days_outside_the_week(smoke_dict, days, warning
 
 
 @pytest.mark.parametrize("days, warning", [
-    ([-1, 12], ("entries [-1, 12] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so members "
-                "never go to work on them")),
-    ([6, 7], ("entries [7] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so members never "
-              "go to work on them")),
+    ([-1, 12], ("entries [-1, 12] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so the "
+                "schedule never sends members to work on them")),
+    ([6, 7], ("entries [7] are outside 0..6 (0 is Monday, 6 is Sunday) and never match a day, so the schedule "
+              "never sends members to work on them")),
     ([6], None), ([0, 1, 2, 3, 4, 5, 6], None), ([], None),
 ])
 def test_config_warnings_workdays_outside_the_week(smoke_dict, days, warning):
@@ -1080,8 +1082,8 @@ def test_config_warnings_workdays_outside_the_week(smoke_dict, days, warning):
     assert config_warnings(build(smoke_dict)) == expected
 
 
-NO_WORK = ("{where}: with ticks_per_day {tpd} each tick is the first or the last of the day, when agents are at "
-           "home, so members never go to work (work is at ticks 1..4 of a workday)")
+NO_WORK = ("{where}: with ticks_per_day {tpd} each tick is the first or the last of the day, when the schedule "
+           "sends agents home, so it never sends members to work (work is at ticks 1..4 of a workday)")
 
 
 @pytest.mark.parametrize("tpd, warns", [(1, True), (2, True), (3, False)])
@@ -1094,12 +1096,13 @@ def test_config_warnings_work_never_happens_in_a_day_of_at_most_2_ticks(smoke_di
 
 
 BUILT_IN = 'structure.{kind} (built-in default "{name}")'
-BUILT_IN_AT_HOME = ('{where}.meeting_tick: {t} is the last tick of the day, when agents are at home, so the group '
-                    "never meets, though its members are told it meets on {day} at {time}; a meeting needs a tick "
-                    "in 1..{hi}; give structure.groups to set it")
-BUILT_IN_OUTSIDE = ("{where}.meeting_tick: {t} is outside the day's ticks 0..{last}, so the group never meets, "
-                    "though its members are told it meets on {day} at {time}; a meeting needs a tick in 1..{hi}; "
-                    "give structure.groups to set it")
+BUILT_IN_AT_HOME = ("{where}.meeting_tick: {t} is the last tick of the day, when the schedule sends agents home, "
+                    "so the meeting never happens, though its members are told it meets on {day} at {time}; a "
+                    "meeting needs a tick in 1..{hi}; give structure.groups to set it")
+BUILT_IN_OUTSIDE = ("{where}.meeting_tick: {t} is outside the day's ticks 0..{last}, so the meeting never happens, "
+                    "though its members are told it meets on {day} at {time}; {fix}")
+NEEDS_3 = ("with ticks_per_day {tpd} no tick can hold a meeting (the schedule sends agents home at the first and "
+           "last tick of each day): a meeting needs ticks_per_day of at least 3")
 GARDEN = BUILT_IN.format(kind="groups", name="Community Garden Club")
 NEIGHBOURS = BUILT_IN.format(kind="groups", name="Neighbourhood Association")
 
@@ -1110,13 +1113,27 @@ def test_config_warnings_built_in_groups_that_never_meet(smoke_dict):
     smoke_dict["shocks"][0]["tick"] = 0
     assert config_warnings(build(smoke_dict)) == [
         BUILT_IN_AT_HOME.format(where=GARDEN, t=3, day="Saturday", time="13:00", hi=2),
-        BUILT_IN_OUTSIDE.format(where=NEIGHBOURS, t=6, last=3, day="Wednesday", time="11:00", hi=2),
+        BUILT_IN_OUTSIDE.format(where=NEIGHBOURS, t=6, last=3, day="Wednesday", time="11:00",
+                                fix="a meeting needs a tick in 1..2; give structure.groups to set it"),
     ]
     smoke_dict["ticks_per_day"] = 7  # the Neighbourhood Association's tick 6 is the last
     assert config_warnings(build(smoke_dict)) == [
         BUILT_IN_AT_HOME.format(where=NEIGHBOURS, t=6, day="Wednesday", time="19:00", hi=5)]
     smoke_dict["ticks_per_day"] = 8
     assert config_warnings(build(smoke_dict)) == []
+
+
+def test_config_warnings_built_in_groups_in_a_day_with_no_tick_free(smoke_dict):
+    # No meeting_tick works in a day of 2 ticks, so giving structure.groups would not help.
+    del smoke_dict["structure"]["groups"]
+    smoke_dict["structure"]["workplaces"][0]["workdays"] = []  # no work warning
+    smoke_dict["ticks_per_day"] = 2
+    smoke_dict["shocks"][0]["tick"] = 0
+    assert config_warnings(build(smoke_dict)) == [
+        BUILT_IN_OUTSIDE.format(where=GARDEN, t=3, last=1, day="Saturday", time="09:00", fix=NEEDS_3.format(tpd=2)),
+        BUILT_IN_OUTSIDE.format(where=NEIGHBOURS, t=6, last=1, day="Wednesday", time="07:00",
+                                fix=NEEDS_3.format(tpd=2)),
+    ]
 
 
 def test_config_warnings_built_in_workplaces_where_no_one_works(smoke_dict):
@@ -1129,10 +1146,10 @@ def test_config_warnings_built_in_workplaces_where_no_one_works(smoke_dict):
         for name in ("Harbour Logistics", "Island Clinic", "Island Market Co-op")]
 
 
-EMPTY_GROUPS = ('structure.groups: [] means the built-in defaults, not none: the run has the groups '
+EMPTY_GROUPS = ("structure.groups: an empty list means the built-in defaults, not none: the run has the groups "
                 '"Community Garden Club" and "Neighbourhood Association"')
-EMPTY_WORKPLACES = ('structure.workplaces: [] means the built-in defaults, not none: the run has the workplaces '
-                    '"Harbour Logistics", "Island Clinic" and "Island Market Co-op"')
+EMPTY_WORKPLACES = ("structure.workplaces: an empty list means the built-in defaults, not none: the run has the "
+                    'workplaces "Harbour Logistics", "Island Clinic" and "Island Market Co-op"')
 
 
 def test_config_warnings_an_explicit_empty_list_gives_the_built_in_defaults(smoke_dict):
@@ -1171,8 +1188,8 @@ def test_config_warnings_follow_each_conditions_ticks_per_day(smoke_dict):
     smoke_dict["shocks"][0]["tick"] = 0
     smoke_dict["factors"] = {"ticks_per_day": [4, 8, 3]}
     assert config_warnings(build(smoke_dict)) == [
-        AT_HOME.format(t=3, which="last", time="13:00", hi=2) + " (condition 'ticks_per_day=4')",
-        OUTSIDE.format(t=3, last=2, time="07:00", hi=1) + " (condition 'ticks_per_day=3')",
+        AT_HOME.format(t=3, which="last", time="13:00", need="a tick in 1..2") + " (condition 'ticks_per_day=4')",
+        OUTSIDE.format(t=3, last=2, time="07:00", need="tick 1") + " (condition 'ticks_per_day=3')",
     ]
 
 
