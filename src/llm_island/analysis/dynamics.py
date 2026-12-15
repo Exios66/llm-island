@@ -82,7 +82,9 @@ def _group_rows(tone_df: pd.DataFrame, keys: str | list[str]) -> list[tuple[obje
 
 
 def blame_concentration(tone_df: pd.DataFrame, agents: list[str] | None = None) -> dict:
-    """Per-agent blame in-counts and their Gini (zeros included for all agents).
+    """Per-agent blame in-counts and their Gini (zeros included for all agents); the Gini is
+    None when nobody was blamed (no rows, or none naming anyone): 0 would read as blame spread
+    evenly.
 
     A row counts against an agent if it names them in ``blame`` (any valence) or
     names them in ``gossip_about`` while the valence is negative.
@@ -96,7 +98,7 @@ def blame_concentration(tone_df: pd.DataFrame, agents: list[str] | None = None) 
             hit.add(r["gossip_about"])
         for a in hit:
             counts[a] = counts.get(a, 0) + 1
-    return {"per_agent": counts, "gini": gini(counts.values())}
+    return {"per_agent": counts, "gini": gini(counts.values()) if sum(counts.values()) > 0 else None}
 
 
 def ostracism_index(events_df: pd.DataFrame, day_split: int) -> pd.DataFrame:

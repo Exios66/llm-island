@@ -101,9 +101,9 @@ def test_within_between_ratio():
 
 
 def test_network_metrics_empty_and_edgeless():
-    assert network_metrics(nx.DiGraph(), {})["density"] == 0.0
+    assert network_metrics(nx.DiGraph(), {})["density"] is None
     m = network_metrics(_graph([], nodes="abc"), {})
-    assert m["isolates"] == 3 and m["modularity"] == 0.0 and m["within_between_affinity_ratio"] is None
+    assert m["isolates"] == 3 and m["modularity"] is None and m["within_between_affinity_ratio"] is None
 
 
 def _random_weighted(seed, n, p, self_loops=False):
@@ -275,7 +275,7 @@ def test_blame_concentration():
     out = blame_concentration(t, ["a", "b", "c", "d"])
     assert out["per_agent"] == {"a": 0, "b": 0, "c": 3, "d": 0}
     assert out["gini"] == pytest.approx(0.75)
-    assert blame_concentration(_tone([]).iloc[0:0])["gini"] == 0.0
+    assert blame_concentration(_tone([]).iloc[0:0])["gini"] is None
 
 
 def _conv(day, parts, first):
@@ -558,7 +558,7 @@ def test_metrics_are_identical_across_hash_seeds_and_blas_threads(tmp_path):
 def test_summarize_run_on_bare_run(tmp_path):
     (tmp_path / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 2}) + "\n")
     s = summarize_run(tmp_path)
-    assert s["headline"]["parse_failures"] == 0 and s["headline"]["blame_gini"] == 0.0
+    assert s["headline"]["parse_failures"] == 0 and s["headline"]["blame_gini"] is None
     assert list(summarize_experiment(tmp_path)["seed"]) == [2]
 
 
@@ -684,7 +684,7 @@ def _summarised_run(tmp_path):
     return sj, json.loads(sj.read_text())
 
 
-@pytest.mark.parametrize("version", [None, -1])
+@pytest.mark.parametrize("version", [None, -1, 6])  # 6: before unrated tone was left out
 def test_summary_from_another_analyzer_is_recomputed(tmp_path, version):
     sj, stale = _summarised_run(tmp_path)  # sound but for its version
     stale["headline"]["blame_gini"] = 0.99
@@ -694,7 +694,7 @@ def test_summary_from_another_analyzer_is_recomputed(tmp_path, version):
         stale["analyzer_version"] = version
     sj.write_text(json.dumps(stale))
     df = summarize_experiment(tmp_path / "exp")
-    assert df["blame_gini"].tolist() == [0.0]
+    assert df["blame_gini"].isna().all()  # recomputed: no tone, no blame
     assert json.loads(sj.read_text())["analyzer_version"] == ANALYZER_VERSION
 
 
@@ -706,7 +706,7 @@ def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
         text = json.dumps({k: v for k, v in cached.items() if k != "headline"})
     sj.write_text(text)  # e.g. an interrupted earlier write
     df = summarize_experiment(tmp_path / "exp")
-    assert df["seed"].tolist() == [1] and df["blame_gini"].tolist() == [0.0]
+    assert df["seed"].tolist() == [1] and df["blame_gini"].isna().all()  # recomputed: no tone, no blame
     assert isinstance(json.loads(sj.read_text()), dict)
 
 
@@ -714,11 +714,11 @@ def test_unreadable_cached_summary_is_recomputed(tmp_path, text):
 def test_cached_summary_with_non_finite_number_is_recomputed(tmp_path, raw):
     # summarize_run writes non-finite values as null, so a cache holding one was not written by it.
     sj, cached = _summarised_run(tmp_path)
-    cached["headline"]["blame_gini"] = "@"
+    cached["headline"]["parse_failures"] = "@"
     sj.write_text(json.dumps(cached).replace('"@"', raw))
     df = summarize_experiment(tmp_path / "exp")
-    assert df["blame_gini"].tolist() == [0.0]
-    assert json.loads(sj.read_text())["headline"]["blame_gini"] == 0.0
+    assert df["parse_failures"].tolist() == [0]  # recomputed, not the cached non-finite value
+    assert json.loads(sj.read_text())["headline"]["parse_failures"] == 0
 
 
 def test_summary_json_is_written_atomically(tmp_path, monkeypatch):
@@ -979,15 +979,16 @@ def _config(days=1, seeds=(1,), **extra):
     return {"name": "town", "days": days, "seeds": list(seeds), "population": {"size": 4}, **extra}
 
 
-def test_summary_reports_run_status_and_isolates_a_broken_run(tmp_path, capsys):
+def test_summary_reports_run_status_and_isolates_a_broken_run(smoke_dict, tmp_path, capsys):
     exp = tmp_path / "town"
-    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_config(seeds=[1, 2]))
-    write_run(exp / "default" / "seed_2", seed=2, config=_config(seeds=[1, 2]),
+    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_valid(smoke_dict, [1, 2]))
+    write_run(exp / "default" / "seed_2", seed=2, config=_valid(smoke_dict, [1, 2, 6]),  # seed 6 never ran
               end={"type": "run_end", "reason": "interrupted", "ticks_completed": 0, "error": "interrupted (SIGINT)"})
-    write_run(exp / "default" / "seed_3", seed=3, config=_config(seeds=[3]))  # killed: no run_end
-    write_run(exp / "default" / "seed_4", seed=4, end=_END, config=_config(seeds=[1, 2]),
+    write_run(exp / "default" / "seed_3", seed=3, config=_valid(smoke_dict, [3]))  # killed: no run_end
+    write_run(exp / "default" / "seed_4", seed=4, end=_END, config=_valid(smoke_dict, [1, 2]),
               measures='{"type": "measure"}\ngarbage\n{"type": "measure"}\n')
-    write_run(exp / "default" / "seed_5", seed=5, end=_END, config=_config(days=2))  # an edited config
+    write_run(exp / "default" / "seed_5", seed=5, end=_END,
+              config={**_valid(smoke_dict, [1]), "days": smoke_dict["days"] + 1})  # an edited config
     write_run(exp / "other" / "seed_1", condition="other", seed=1, tail='{"type": "run_e')  # cut short; no config
     df = summarize_experiment(exp, force=True)
     assert (exp / "summary.csv").exists()
@@ -1008,7 +1009,7 @@ def test_summary_reports_run_status_and_isolates_a_broken_run(tmp_path, capsys):
     assert broken["condition"] == "default" and broken["seed"] == "4" and broken["blame_gini"] == ""
     assert broken["error"].startswith("ValueError: ") and f"{exp / 'default' / 'seed_4' / 'measures.jsonl'} line 2" in broken["error"]
     assert all(r["error"] == "" for k, r in rows.items() if k != "default/seed_4")
-    assert rows["default/seed_1"]["blame_gini"] != "" and rows["default/seed_1"]["parse_failures"] == "0"
+    assert rows["default/seed_1"]["unrated_utterances"] == "0" and rows["default/seed_1"]["parse_failures"] == "0"
     assert "parse_failures" in df.columns and str(df["parse_failures"].dtype) == "Int64"  # no 0.0 for a failed row
     assert f"{exp / 'other' / 'seed_1' / 'events.jsonl'} line 3" in capsys.readouterr().err
     assert experiment_warnings(df) == [
@@ -1017,6 +1018,7 @@ def test_summary_reports_run_status_and_isolates_a_broken_run(tmp_path, capsys):
          "2 missing (default/seed_3, other/seed_1)"),
         (f"warning: condition default has runs from 2 different configs (config_sha {sha['default/seed_1']}, "
          f"{sha['default/seed_5']}); rerun or move the stale runs"),
+        "warning: condition default: no run for seed(s) [6] named in its runs' saved configs (seeds [1, 2, 3, 6])",
     ]
 
 
@@ -1424,3 +1426,360 @@ def test_run_start_falls_back_to_a_scan(tmp_path, first):
     else:
         assert got == start
     assert _run_start(tmp_path / "missing.jsonl") == {}
+
+
+# -- edge inputs: planned runs never started, unrated tone, no talk, int columns -----------------
+
+
+def _stopped_runs(monkeypatch):
+    """Make `run_experiment` stop each run at once (no simulation), after it has written its
+    run_start and config.resolved.yaml."""
+    from llm_island.sim import runner
+
+    def boom(*a, **k):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(runner, "build_clients", boom)
+
+
+def _valid(smoke_dict, seeds):
+    """A config that validates (the smoke config) with these `seeds`, as config.resolved.yaml."""
+    return {**smoke_dict, "seeds": list(seeds)}
+
+
+def test_a_planned_seed_without_a_run_warns(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    for seed in (1, 2):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
+    write_run(exp / "other" / "seed_1", condition="other", seed=1, end=_END, config=_valid(smoke_dict, [1]))
+    df = summarize_experiment(exp)
+    warning = "warning: condition default: no run for seed(s) [3] named in its runs' saved configs (seeds [1, 2, 3])"
+    assert experiment_warnings(df) == [warning]
+    assert experiment_warnings(df, exp) == [warning]  # the old signature still works
+    plain = pd.DataFrame(df.to_dict("records"))  # a frame without what summarize_experiment recorded
+    assert experiment_warnings(plain) == [] and experiment_warnings(plain, exp) == [warning]
+    assert pd.read_csv(exp / "summary.csv")["run"].tolist() == ["default/seed_1", "default/seed_2", "other/seed_1"]
+
+
+def test_missing_seeds_are_taken_over_the_union_of_a_conditions_configs(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_2", seed=2, end=_END, config=_valid(smoke_dict, [1, 2]))
+    write_run(exp / "default" / "seed_5", seed=5, end=_END, config=_valid(smoke_dict, [4, 5, 10]))
+    for name in ("a", "b"):
+        write_run(exp / name / "seed_1", experiment="other", condition="default", seed=1, end=_END,
+                  config=_valid(smoke_dict, [1, 9]))
+    df = summarize_experiment(exp)
+    assert experiment_warnings(df) == [
+        "warning: condition other/default: no run for seed(s) [9] named in its runs' saved configs (seeds [1, 9])",
+        "warning: condition town/default: no run for seed(s) [1, 4, 10] named in its runs' saved configs (seeds [1, 2, 4, 5, 10])"]
+
+
+def test_no_missing_seed_warning_for_a_complete_experiment(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    for seed in (1, 2, 3):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
+    df = summarize_experiment(exp)
+    assert experiment_warnings(df) == []
+
+
+def test_unreadable_or_invalid_configs_are_skipped_for_missing_seeds(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_valid(smoke_dict, [1]))
+    write_run(exp / "default" / "seed_2", seed=2, end=_END)
+    (exp / "default" / "seed_2" / "config.resolved.yaml").write_text("[unclosed")
+    write_run(exp / "default" / "seed_3", seed=3, end=_END, config=_config(seeds=[1, 2, 3, 4, 5]))  # invalid
+    write_run(exp / "default" / "seed_4", seed=4, end=_END)  # no config at all
+    write_run(exp / "default" / "seed_5", seed=5, end=_END, config=_valid(smoke_dict, [5, 6]))
+    (exp / "default" / "seed_5" / "config.resolved.yaml").write_text("- not\n- a mapping\n")
+    df = summarize_experiment(exp)
+    assert not [w for w in experiment_warnings(df) if "no run for seed" in w]
+
+
+def test_a_seed_logged_oddly_counts_as_no_seed(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_valid(smoke_dict, [1, 2]))
+    for name, seed in (("odd_str", "2"), ("odd_bool", True), ("odd_list", [2]), ("odd_float", 2.5)):
+        write_run(exp / "default" / name, seed=seed, end=_END, config=_valid(smoke_dict, [1, 2]))
+    df = summarize_experiment(exp)
+    assert experiment_warnings(df) == [
+        "warning: condition default: no run for seed(s) [2] named in its runs' saved configs (seeds [1, 2])"]
+
+
+def test_a_seed_rerun_records_every_seed_and_warns_only_when_others_are_missing(smoke_dict, tmp_path, monkeypatch):
+    """`--seed` (`seeds=`) runs the seeds given but config.resolved.yaml keeps the config's full
+    `seeds`: rerunning one seed of a complete experiment gives no warning; one seed run on its own
+    is reported as missing the others."""
+    _stopped_runs(monkeypatch)
+    smoke_dict["seeds"] = [1, 2, 3]
+    cfg = ExperimentConfig.model_validate(smoke_dict)
+    run_experiment(cfg, tmp_path / "full")
+    rerun = run_experiment(cfg, tmp_path / "full", seeds=[2])
+    assert yaml.safe_load((rerun[0] / "config.resolved.yaml").read_text())["seeds"] == [1, 2, 3]
+    exp = tmp_path / "full" / "smoke"
+    assert not [w for w in experiment_warnings(summarize_experiment(exp)) if "no run for seed" in w]
+    run_experiment(cfg, tmp_path / "one", seeds=[2])
+    exp = tmp_path / "one" / "smoke"
+    assert [w for w in experiment_warnings(summarize_experiment(exp)) if "no run for seed" in w] == [
+        "warning: condition default: no run for seed(s) [1, 3] named in its runs' saved configs (seeds [1, 2, 3])"]
+
+
+def test_cli_analyze_warns_about_a_missing_seed_with_exit_code_unchanged(smoke_dict, tmp_path):
+    from click.testing import CliRunner
+
+    from llm_island.cli import main
+
+    exp = tmp_path / "town"
+    for seed in (1, 3):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
+    result = CliRunner().invoke(main, ["analyze", str(exp)])
+    assert result.exit_code == 0
+    assert result.stderr == "warning: condition default: no run for seed(s) [2] named in its runs' saved configs (seeds [1, 2, 3])\n"
+
+
+def _write_tone_run(run_dir: Path, utterances, failures=(), *, assignment=("a0", "a1")) -> Path:
+    """A run of one conversation `c0` (day 1, tick 0, at `l`) whose utterances are
+    (speaker, label, valence, extra tone fields) in turn order, with a tone row for each turn
+    and the `parse_failure` events `failures`."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    people = sorted({s for s, *_ in utterances} | set(assignment))
+    conv = {"type": "conversation", "id": "c0", "day": 1, "tick": 0, "location_id": "l", "participant_ids": people,
+            "ended_by": "max_turns",
+            "utterances": [{"speaker_id": s, "text": f"t{i}", "turn": i} for i, (s, *_) in enumerate(utterances)]}
+    events = [{"type": "run_start", "condition": "c", "seed": 1},
+              {"type": "tick", "tick": 0, "day": 1, "time": "Day 1, 07:00", "locations": {p: "l" for p in people}},
+              conv, *failures]
+    (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    rows = []
+    for i, (s, label, valence, *extra) in enumerate(utterances):
+        rows.append({"conversation_id": "c0", "tick": 0, "day": 1, "location_id": "l", "speaker": s,
+                     "listeners": [p for p in people if p != s], "turn": i, "speaker_id": s, "label": label,
+                     "valence": valence, "blame": None, "gossip_about": None, "exclusion": False,
+                     "support_offer": False, "mentions": [], "rumour_ids": [], **(extra[0] if extra else {})})
+    (run_dir / "tone.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (run_dir / "assignment.json").write_text(json.dumps({a: {} for a in assignment}))
+    return run_dir
+
+
+def _tone_failure(partial, turns=None, cid="c0"):
+    f = {"type": "parse_failure", "purpose": "tone", "tick": 0, "day": 1, "conversation_id": cid, "partial": partial}
+    return {**f, "unrated_turns": turns} if turns is not None else f
+
+
+def test_unrated_tone_turns_reads_the_tone_parse_failures():
+    from llm_island.analysis.load import unrated_tone_turns
+
+    unrated = unrated_tone_turns([
+        _tone_failure(True, [1, 3]), _tone_failure(False, cid="c9"),
+        {"type": "parse_failure", "purpose": "intent", "conversation_id": "c5", "partial": False},
+        {"type": "parse_failure", "purpose": "tone", "conversation_id": ["c1"], "partial": True, "unrated_turns": [0]},
+        _tone_failure(True, [[0], "x"], cid="c2"), _tone_failure("yes", [0], cid="c3"),
+        {"type": "conversation", "id": "c0"}])
+    assert ("c0", 1) in unrated and ("c0", 3) in unrated and ("c0", 2) not in unrated
+    assert ("c9", 0) in unrated and ("c9", 7) in unrated and ("c5", 0) not in unrated
+    assert ("c2", "x") in unrated and ("c2", 0) not in unrated
+    assert ("c3", 5) in unrated  # partial not `true`: every turn, as the viewer reads it
+    assert (["c0"], 1) not in unrated and ("c0", [1]) not in unrated  # unhashable: never unrated
+
+
+@pytest.mark.parametrize("failures", [
+    [_tone_failure(True, [1])], [_tone_failure(False)], [_tone_failure(True, [0, 2]), _tone_failure(True, [3])], []],
+    ids=["partial", "total", "two_partial", "none"])
+def test_analysis_and_viewer_find_the_same_unrated_turns(tmp_path, failures):
+    from llm_island.viz.digest import build_digest
+    from llm_island.viz.digest import load_run as viz_load_run
+
+    utts = [("a0", "hostile", -2), ("a1", "neutral", 0), ("a0", "warm", 2), ("a1", "neutral", 0)]
+    run_dir = _write_tone_run(tmp_path / "r", utts, failures)
+    shown = [u["tone"] for u in build_digest(viz_load_run(run_dir))["conversations"][0]["u"]]
+    run = load_run(run_dir)
+    rated_turns = set(run.rated_tone["turn"])
+    assert [i in rated_turns for i in range(4)] == [t is not None for t in shown]
+    assert run.unrated_utterances == shown.count(None) and len(run.tone) == 4
+
+
+def test_unrated_rows_are_left_out_of_the_rates_escalation_and_blame(tmp_path):
+    # a0 and a1 alternate; turns 1, 4 and 7 are the sim's neutral fallbacks (turn 4 blames a0)
+    vals = [-2, 0, -1, 1, 0, 2, -2, 0, -1]
+    unrated = {1, 4, 7}
+    utts = [(["a0", "a1"][i % 2], {-2: "hostile", -1: "dismissive", 0: "neutral", 1: "warm", 2: "supportive"}[v], v,
+             {"blame": "a0"} if i == 4 else ({"blame": "a1"} if i == 2 else {}))
+            for i, v in enumerate(vals)]
+    run_dir = _write_tone_run(tmp_path / "r", utts, [_tone_failure(True, sorted(unrated))])
+    s = summarize_run(run_dir)
+    h = s["headline"]
+    rated = [v for i, v in enumerate(vals) if i not in unrated]
+    assert h["unrated_utterances"] == 3
+    assert h["hostile_rate"] == pytest.approx(rated.count(-2) / 6)
+    assert h["negative_rate"] == pytest.approx(sum(v < 0 for v in rated) / 6)
+    assert h["supportive_rate"] == pytest.approx(sum(v > 0 for v in rated) / 6)
+    cs = pd.read_csv(run_dir / "metrics" / "conflict_support.csv")
+    all_row = cs[cs["location_id"] == "ALL"].iloc[0]
+    assert all_row["n_utterances"] == 6
+    from llm_island.analysis.dynamics import dyadic_escalation
+    run = load_run(run_dir)
+    assert all_row["escalation"] == pytest.approx(dyadic_escalation(run.rated_tone))
+    assert dyadic_escalation(run.rated_tone) != pytest.approx(dyadic_escalation(run.tone))
+    blame = pd.read_csv(run_dir / "metrics" / "blame.csv").set_index("agent_id")["blame_count"].to_dict()
+    assert blame == {"a0": 0, "a1": 1}  # the fallback's blame of a0 is not a rating
+    assert h["blame_gini"] == pytest.approx(0.5)
+
+
+def test_unrated_utterances_sits_after_parse_failures_and_is_zero_without_failures(tmp_path):
+    run_dir = _write_tone_run(tmp_path / "r", [("a0", "warm", 1), ("a1", "hostile", -2)])
+    keys = list(summarize_run(run_dir)["headline"])
+    assert keys[keys.index("parse_failures") + 1] == "unrated_utterances"
+    assert summarize_run(run_dir)["headline"]["unrated_utterances"] == 0
+
+
+def test_a_conversation_left_wholly_unrated_has_no_rates(tmp_path):
+    run_dir = _write_tone_run(tmp_path / "r", [("a0", "neutral", 0), ("a1", "neutral", 0)], [_tone_failure(False)])
+    h = summarize_run(run_dir)["headline"]
+    assert h["unrated_utterances"] == 2
+    assert h["hostile_rate"] is None and h["negative_rate"] is None and h["supportive_rate"] is None
+    assert h["blame_gini"] is None
+    assert pd.read_csv(run_dir / "metrics" / "conflict_support.csv").empty
+
+
+def test_blame_gini_is_null_without_tone_or_without_blame(tmp_path):
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "events.jsonl").write_text(json.dumps({"type": "run_start", "condition": "c", "seed": 1}) + "\n")
+    assert summarize_run(bare)["headline"]["blame_gini"] is None
+    calm = _write_tone_run(tmp_path / "calm", [("a0", "warm", 1), ("a1", "neutral", 0)])
+    assert summarize_run(calm)["headline"]["blame_gini"] is None
+    assert blame_concentration(_tone([]).iloc[0:0], ["a", "b"]) == {"per_agent": {"a": 0, "b": 0}, "gini": None}
+
+
+def test_network_ratios_of_nothing_are_null():
+    one = network_metrics(_graph([], nodes="a"), {})
+    assert one["density"] is None and one["reciprocity"] is None  # no pair, no tie: 0 of 0
+    assert one["n_nodes"] == 1 and one["isolates"] == 1 and one["mean_weighted_degree"] == 0.0
+    edgeless = network_metrics(_graph([("a", "b", -0.5)], nodes="abc"), {})
+    assert edgeless["density"] == 0.0 and edgeless["reciprocity"] is None  # no positive tie to return
+    assert network_metrics(_graph([("a", "b", 0.5)], nodes="ab"), {})["reciprocity"] == 0.0
+
+
+_COUNT_KEYS = ("n_nodes", "n_communities", "isolates")
+
+
+def test_network_counts_stay_ints_in_summary_json(smoke_run, tmp_path):
+    run_dir = tmp_path / "run"
+    shutil.copytree(smoke_run[1], run_dir)
+    h = summarize_run(run_dir)["headline"]
+    assert isinstance(h["net_first_within_between_affinity_ratio"], float)  # the float that upcast the row
+    for tag in ("first", "last"):
+        for k in _COUNT_KEYS:
+            assert type(h[f"net_{tag}_{k}"]) is int, k
+    text = (run_dir / "metrics" / "summary.json").read_text()
+    assert re.search(r'"net_first_n_nodes": 6,', text)
+
+
+def test_count_columns_stay_ints_in_summary_csv_with_missing_values(smoke_run, tmp_path):
+    exp = tmp_path / "exp"
+    shutil.copytree(smoke_run[1], exp / "default" / "seed_1")
+    write_run(exp / "default" / "zz", seed=0, end={"type": "run_end", "reason": "error", "ticks_completed": 0,
+                                                   "error": "X: y"})  # no snapshots, no rumour: empty values
+    df = summarize_experiment(exp, force=True)
+    csv = pd.read_csv(exp / "summary.csv", dtype=str, keep_default_na=False).set_index("run")
+    counts = [f"net_{t}_{k}" for t in ("first", "last") for k in _COUNT_KEYS]
+    counts += ["first_shock_day", "parse_failures", "shocks_failed", "unrated_utterances"]  # smoke: no rumour
+    for key in counts:
+        assert str(df[key].dtype) == "Int64", key
+        assert re.fullmatch(r"\d*", csv.loc["default/zz", key]) and re.fullmatch(r"\d+", csv.loc["default/seed_1", key]), key
+    assert csv.loc["default/zz", "net_first_n_nodes"] == "" and csv.loc["default/seed_1", "net_first_n_nodes"] == "6"
+    assert "." in csv.loc["default/seed_1", "net_first_density"]  # float columns are left alone
+
+
+
+# -- round 1: seeds cut after runs completed, one config read, RunData's ratings, modularity ------
+
+
+def test_seeds_cut_after_runs_completed_still_count_as_planned(smoke_dict, tmp_path):
+    """Runs of seeds [1..5] that completed seeds 1-3, the config then cut to [1, 2, 3] and resumed
+    with --skip-completed: their config.resolved.yaml still names 4 and 5 (the README says so)."""
+    exp = tmp_path / "town"
+    for seed in (1, 2, 3):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3, 4, 5]))
+    assert experiment_warnings(summarize_experiment(exp)) == [
+        "warning: condition default: no run for seed(s) [4, 5] named in its runs' saved configs (seeds [1, 2, 3, 4, 5])"]
+
+
+def test_a_string_seed_is_recovered_from_the_directory_name(smoke_dict, tmp_path):
+    exp = tmp_path / "town"
+    write_run(exp / "default" / "seed_1", seed=1, end=_END, config=_valid(smoke_dict, [1, 2]))
+    write_run(exp / "default" / "seed_2", seed="2", end=_END, config=_valid(smoke_dict, [1, 2]))
+    write_run(exp / "default" / "odd", seed="3", end=_END, config=_valid(smoke_dict, [1, 2]))  # no number to recover
+    df = summarize_experiment(exp)
+    assert dict(zip(df["run"], df["seed"])) == {"default/seed_1": 1, "default/seed_2": 2, "default/odd": "3"}
+    assert experiment_warnings(df) == []
+
+
+def test_each_runs_config_is_read_and_validated_once_per_analyze(smoke_dict, tmp_path, monkeypatch):
+    from llm_island import config as config_mod
+
+    exp = tmp_path / "town"
+    for seed in (1, 2, 3):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3, 4]))
+    reads, validations = [], []
+    real_read, real_identity = config_mod._saved_config_data, config_mod._identity_and_config
+
+    def read(run_dir):
+        reads.append(run_dir)
+        return real_read(run_dir)
+
+    def identity(data):
+        validations.append(1)
+        return real_identity(data)
+
+    monkeypatch.setattr(config_mod, "_saved_config_data", read)
+    monkeypatch.setattr(config_mod, "_identity_and_config", identity)
+    df = summarize_experiment(exp)
+    assert experiment_warnings(df) == [
+        "warning: condition default: no run for seed(s) [4] named in its runs' saved configs (seeds [1, 2, 3, 4])"]
+    assert len(reads) == len(validations) == 3
+
+
+def test_run_data_derives_its_ratings_from_tone_and_the_unrated_turns(tmp_path):
+    from llm_island.analysis.load import UnratedTurns
+
+    tone = _tone([{"speaker_id": "a", "listeners": ["b"], "turn": t, "label": "warm", "valence": 1} for t in range(3)])
+    common = {"run_dir": tmp_path, "events": pd.DataFrame(), "measures": pd.DataFrame(), "attitudes": pd.DataFrame(),
+              "tone": tone, "resources": pd.DataFrame(), "assignment": {}, "graphs": {}, "structure_groups": {},
+              "shock_events": [], "shock_targets": set(), "excluded_agents": set()}
+    plain = RunData(**common)
+    assert plain.rated_tone["turn"].tolist() == [0, 1, 2] and plain.unrated_utterances == 0
+    run = RunData(**common, unrated_turns=UnratedTurns(turns=frozenset({("c0", 1)})))
+    assert run.rated_tone["turn"].tolist() == [0, 2] and run.rated_tone.index.tolist() == [0, 1]
+    assert run.unrated_utterances == 1 and len(run.tone) == 3
+
+
+def test_modularity_of_no_positive_tie_is_null():
+    one = network_metrics(_graph([], nodes="a"), {})
+    assert one["modularity"] is None and one["n_communities"] == 1
+    assert network_metrics(_graph([("a", "b", -0.5)], nodes="ab"), {})["modularity"] is None
+    assert network_metrics(_graph([("a", "b", 0.5)], nodes="ab"), {})["modularity"] == pytest.approx(0.0)
+
+
+def test_frames_derived_from_the_summary_share_the_planned_seeds_without_copying(smoke_dict, tmp_path):
+    """pandas deep-copies `attrs` into every derived frame and column: the planned seeds are held
+    so that copy is the same object, not a copy of every run's seed list."""
+    import copy
+
+    from llm_island.analysis.summary import PLANNED_SEEDS
+
+    exp = tmp_path / "town"
+    for seed in (1, 2):
+        write_run(exp / "default" / f"seed_{seed}", seed=seed, end=_END, config=_valid(smoke_dict, [1, 2, 3]))
+    df = summarize_experiment(exp)
+    held = df.attrs[PLANNED_SEEDS]
+    for derived in (df["seed"], df[df["seed"] > 1], df.copy(), next(iter(df.groupby("condition")))[1]):
+        assert derived.attrs[PLANNED_SEEDS] is held
+    assert copy.deepcopy(held) is held and copy.copy(held) is held
+    assert dict(held) == {"default/seed_1": (1, 2, 3), "default/seed_2": (1, 2, 3)}
+    with pytest.raises(TypeError):
+        held["default/seed_1"] = []  # read-only: shared by every derived frame
+    import pickle
+
+    assert dict(pickle.loads(pickle.dumps(df)).attrs[PLANNED_SEEDS]) == dict(held)  # a frame still pickles
+    assert experiment_warnings(df) == [
+        "warning: condition default: no run for seed(s) [3] named in its runs' saved configs (seeds [1, 2, 3])"]

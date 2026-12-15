@@ -10,13 +10,19 @@ import re
 import sys
 import time
 import uuid
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import networkx as nx
 import numpy as np
 import pandas as pd
 
-from llm_island.config import saved_config_identity
+from llm_island.config import (
+    SavedConfig,
+    read_saved_config,
+    saved_config_identity,
+    saved_config_seeds,
+)
 from llm_island.sim.logging import run_end
 
 from . import dynamics as dyn
@@ -24,12 +30,42 @@ from .load import RunData, cut_short_lines, cut_short_warning, load_run
 from .network import network_metrics
 
 # Bump when summary.json's content changes, so cached summaries are recomputed.
-ANALYZER_VERSION = 6
+ANALYZER_VERSION = 7
 # summary.csv: the leading columns, then the headline keys, then these (computed afresh each time,
 # never cached: a run resumed or cut short since its last summary is reported as it is now).
 LEAD_COLUMNS = ("experiment", "run", "condition", "seed")
 RUN_COLUMNS = ("run_end_reason", "ticks_completed", "config_sha", "error")
 LISTED_RUNS = 3  # runs named per reason in the "did not complete" warning
+# `summarize_experiment` frame's `attrs` key for each run's saved `seeds` (`experiment_warnings`).
+PLANNED_SEEDS = "planned_seeds"
+
+
+class _PlannedSeeds(Mapping):
+    """Each run's saved `seeds` (a tuple, or None), by `run`: read-only, and its copies are itself.
+
+    pandas deep-copies a frame's `attrs` into every frame and column derived from it (each
+    `groupby` group, each column read), so a plain dict of every run's seeds there made each of
+    those copy them all: `experiment_warnings` went quadratic in runs x conditions."""
+
+    __slots__ = ("_seeds",)
+
+    def __init__(self, seeds: dict[str, list[int] | None]) -> None:
+        self._seeds = {run: None if s is None else tuple(s) for run, s in seeds.items()}
+
+    def __getitem__(self, run: str) -> tuple[int, ...] | None:
+        return self._seeds[run]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._seeds)
+
+    def __len__(self) -> int:
+        return len(self._seeds)
+
+    def __copy__(self) -> _PlannedSeeds:
+        return self
+
+    def __deepcopy__(self, memo: dict) -> _PlannedSeeds:
+        return self
 # The tables `summarize_run` writes to metrics/<name>.csv, in the order it writes them.
 METRIC_TABLES = ("network", "blame", "ostracism", "contagion", "conflict_support", "rumour_reach",
                  "belief_convergence", "resource_behaviour", "trajectories")
@@ -178,11 +214,14 @@ def summarize_run(run_dir: str | Path) -> dict:
     first_shock = min(shock_days) if shock_days else None
 
     net = _network_frame(run)
-    blame = dyn.blame_concentration(run.tone, run.agents or None)
+    # Ratings only (`run.rated_tone`) for what reads a tone row's label, valence, blame or gossip;
+    # every row for who talked with whom (contagion partners, the agents listed, rumour reach:
+    # the sim's neutral fallback carries no rumour ids).
+    blame = dyn.blame_concentration(run.rated_tone, run.agents or sorted(dyn._tone_agents(run.tone)))
     ost = (dyn.ostracism_index(run.events, first_shock) if first_shock is not None
            else dyn.ostracism_index(pd.DataFrame(), 1))
     cont = dyn.emotional_contagion(run.measures, run.tone)
-    rates = dyn.conflict_support_rates(run.tone)
+    rates = dyn.conflict_support_rates(run.rated_tone)
     rum = dyn.rumour_reach(run.tone, run.events)
     belief = dyn.belief_convergence(run.attitudes, run.structure_groups)
     res = dyn.resource_behaviour(run.resources, run.agents)
@@ -202,10 +241,11 @@ def summarize_run(run_dir: str | Path) -> dict:
 
     headline: dict = {}
     if not net.empty:
-        for tag, row in (("first", net.iloc[0]), ("last", net.iloc[-1])):
-            for k, v in row.items():
+        # Per column: a row (`net.iloc[0]`) of an all-numeric frame upcasts the counts to floats.
+        for tag, pos in (("first", 0), ("last", -1)):
+            for k in net.columns:
                 if k != "day":
-                    headline[f"net_{tag}_{k}"] = v
+                    headline[f"net_{tag}_{k}"] = net[k].iloc[pos]
     headline["blame_gini"] = blame["gini"]
     headline["contagion_r"] = cont["r"]
     headline["contagion_p"] = cont["p"]
@@ -221,6 +261,7 @@ def summarize_run(run_dir: str | Path) -> dict:
     headline["first_shock_day"] = first_shock
     headline["parse_failures"] = (int((run.events["type"] == "parse_failure").sum())
                                   if not run.events.empty else 0)
+    headline["unrated_utterances"] = run.unrated_utterances
     shocks = _shock_outcomes(run)
     headline["shocks_failed"] = sum(not x["ok"] for x in shocks)
 
@@ -247,13 +288,17 @@ def config_sha(run_dir: str | Path) -> str:
     across `runtime` settings and updates that add config fields, and different once the config
     is edited. A saved config that no longer validates is digested as written, without `seeds`.
     Empty if the file is missing or not YAML (or not a mapping)."""
-    identity = saved_config_identity(run_dir)
+    return _sha_of(saved_config_identity(run_dir))
+
+
+def _sha_of(identity) -> str:
     return "" if identity is None else identity.digest[:12]
 
 
-def run_status(run_dir: str | Path) -> dict:
+def run_status(run_dir: str | Path, saved: SavedConfig | None = None) -> dict:
     """`run_end_reason` and `ticks_completed` from the last line of the run's events.jsonl, read
-    afresh (`sim.logging.run_end`), and its `config_sha`.
+    afresh (`sim.logging.run_end`), and its `config_sha` (from `saved`, the run's config read
+    already, if given).
 
     The reason is `missing` when that line is not a complete run_end (the run was killed or is
     still going), `unreadable` when the file cannot be opened or the run_end has no reason.
@@ -271,7 +316,7 @@ def run_status(run_dir: str | Path) -> dict:
     ticks = end.get("ticks_completed") if end is not None else None
     return {"run_end_reason": reason,
             "ticks_completed": ticks if isinstance(ticks, int) and not isinstance(ticks, bool) else None,
-            "config_sha": config_sha(run_dir)}  # fmt: skip
+            "config_sha": config_sha(run_dir) if saved is None else _sha_of(saved.identity)}  # fmt: skip
 
 
 def _run_start(events: Path) -> dict:
@@ -376,6 +421,7 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     """
     exp_dir = Path(exp_dir).resolve()  # so `.` and `..` still give real directory names
     rows = []
+    planned: dict[str, list[int] | None] = {}
     for ev in sorted(exp_dir.rglob("events.jsonl")):
         run_dir = ev.parent
         error, headline = "", {}
@@ -386,17 +432,19 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
         start = _run_start(ev)
         condition = start.get("condition", run_dir.parent.name)
         seed = start.get("seed")
-        if seed is None:
+        if not _is_int(seed):  # missing, or logged as something else: the directory's number
             tail = run_dir.name.replace("seed_", "")
-            seed = int(tail) if tail.isdigit() else None
+            seed = int(tail) if tail.isdigit() else seed
         rel = run_dir.relative_to(exp_dir)
+        saved = read_saved_config(run_dir)  # read once: config_sha and the planned seeds
+        planned[rel.as_posix()] = saved.seeds
         experiment = start.get("experiment")
         if not isinstance(experiment, str) or not experiment:
             # Runner layout `<out>/<experiment>/<condition>/seed_<n>`; no name when the run sits
             # too shallow for a grand-parent inside the analysed directory.
             experiment = run_dir.parent.parent.name if len(rel.parts) >= 2 else ""
         rows.append({"experiment": experiment, "run": rel.as_posix(), "condition": condition,
-                     "seed": seed, **headline, **run_status(run_dir), "error": error})
+                     "seed": seed, **headline, **run_status(run_dir, saved), "error": error})
     rows.sort(key=lambda r: (r["experiment"], str(r["condition"]),
                              (r["seed"] is None, r["seed"] if isinstance(r["seed"], int) else 0),
                              r["run"]))
@@ -406,12 +454,17 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     headline_keys = list(dict.fromkeys(k for r in rows for k in r if k not in fixed))
     columns = [*LEAD_COLUMNS, *headline_keys, *RUN_COLUMNS]
     df = pd.DataFrame(rows, columns=columns)
-    # A failed row's empty headline values must not turn the others' whole numbers into floats.
-    summarised = pd.DataFrame([r for r in rows if not r["error"]], columns=columns)
+    # A headline count stays a whole number whatever the other rows hold: a failed row's empty
+    # values, or a key another run leaves out or null (no graph snapshots, no rumour), must not
+    # turn the others' ints into floats.
     for key in [*headline_keys, "ticks_completed"]:
-        if key == "ticks_completed" or pd.api.types.is_integer_dtype(summarised[key].dtype):
+        values = [r[key] for r in rows if not r["error"] and r.get(key) is not None]
+        if key == "ticks_completed" or (values and all(_is_int(v) for v in values)):
             df[key] = df[key].astype("Int64")
     df.to_csv(exp_dir / "summary.csv", index=False)
+    # Not a column: the `seeds` each run's config.resolved.yaml names (None when it is missing,
+    # unreadable or invalid), by `run`, for `experiment_warnings`.
+    df.attrs[PLANNED_SEEDS] = _PlannedSeeds(planned)
     return df
 
 
@@ -420,10 +473,45 @@ def _clipped(items: list[str]) -> str:
     return ", ".join(shown + ([f"+{len(items) - len(shown)} more"] if len(items) > len(shown) else []))
 
 
-def experiment_warnings(df: pd.DataFrame) -> list[str]:
+def _seed_of(v) -> int | None:
+    """A `seed` cell of the summary frame as an int, or None: a column with a missing seed holds
+    floats, and a run_start may log anything (a string, a bool, a list is no seed)."""
+    if isinstance(v, (bool, np.bool_)):
+        return None
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    if isinstance(v, (float, np.floating)) and math.isfinite(v) and float(v).is_integer():
+        return int(v)
+    return None
+
+
+def _missing_seeds(planned: dict, runs: list[str], seeds) -> tuple[list[int], list[int]] | None:
+    """For one condition's runs (`run` paths) and their seeds: the seeds named in the union of
+    their saved configs' `seeds` (`planned`, by run; None for a config left out) with no run, and
+    that union; None if none is missing."""
+    union: set[int] = set()
+    for run in runs:
+        union.update(planned.get(run) or [])
+    missing = sorted(union - {s for s in map(_seed_of, seeds) if s is not None})
+    return (missing, sorted(union)) if missing else None
+
+
+def experiment_warnings(df: pd.DataFrame, exp_dir: str | Path | None = None) -> list[str]:
     """The `warning:` lines for a `summarize_experiment` frame: one per run that could not be
     summarised; one counting the runs whose `run_end_reason` is not `completed`, by reason (runs
-    listed, clipped); one per condition whose runs come from more than one config."""
+    listed, clipped); one per condition whose runs come from more than one config; and one per
+    condition with no run for some seed named in its runs' saved configs (the union of the
+    `seeds` in their config.resolved.yaml, which `--seed` runs record in full; missing,
+    unreadable or invalid files left out).
+
+    The saved seeds are those `summarize_experiment` recorded in the frame's `attrs`; for a frame
+    without them (built otherwise), they are read below `exp_dir` if it is given (the directory
+    the frame's `run` paths are relative to), and the check is skipped if it is not.
+
+    A condition with no run at all cannot be noticed: factors are not in the resolved configs.
+    Seeds cut from a config after some of its runs completed are still reported as missing:
+    `run --skip-completed` leaves those runs' config.resolved.yaml as written, naming the old
+    seeds, so the warning fires even when the experiment is complete for the config as it is now."""
     lines = [f"warning: run {r['run']} could not be summarised: {r['error']}"
              for r in df.to_dict("records") if r["error"]]  # fmt: skip
     unfinished = df[df["run_end_reason"] != "completed"]
@@ -431,11 +519,18 @@ def experiment_warnings(df: pd.DataFrame) -> list[str]:
         by_reason = unfinished.groupby("run_end_reason", sort=True)["run"]
         parts = [f"{len(runs)} {reason} ({_clipped(list(runs))})" for reason, runs in by_reason]
         lines.append(f"warning: {len(unfinished)} of {len(df)} runs did not complete: {', '.join(parts)}")
+    planned = df.attrs.get(PLANNED_SEEDS)
+    if planned is None and exp_dir is not None:
+        planned = {run: saved_config_seeds(Path(exp_dir) / run) for run in df["run"]}
     several = df["experiment"].nunique() > 1
-    for (experiment, condition), shas in df.groupby(["experiment", "condition"], sort=True)["config_sha"]:
-        distinct = list(dict.fromkeys(x for x in shas if x))
+    for (experiment, condition), group in df.groupby(["experiment", "condition"], sort=True):
+        name = f"{experiment}/{condition}" if several else condition
+        distinct = list(dict.fromkeys(x for x in group["config_sha"] if x))
         if len(distinct) > 1:
-            name = f"{experiment}/{condition}" if several else condition
             lines.append(f"warning: condition {name} has runs from {len(distinct)} different configs "
                          f"(config_sha {', '.join(distinct)}); rerun or move the stale runs")
+        gap = _missing_seeds(planned, list(group["run"]), group["seed"]) if planned is not None else None
+        if gap is not None:
+            lines.append(f"warning: condition {name}: no run for seed(s) {gap[0]} named in its runs' saved "
+                         f"configs (seeds {gap[1]})")
     return lines

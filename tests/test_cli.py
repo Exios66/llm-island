@@ -1292,8 +1292,8 @@ def test_config_sha_fallbacks(tmp_path):
 
 
 def test_skip_check_and_config_sha_share_one_function(tmp_path, monkeypatch):
-    """The skip check and config_sha are one notion of the same config: both call
-    config.config_identity, so they cannot drift apart."""
+    """The skip check and config_sha are one notion of the same config: both go through
+    config._identity_and_config (behind config_identity), so they cannot drift apart."""
     from llm_island import config as config_module
     from llm_island.analysis import summary
     from llm_island.sim import runner
@@ -1302,13 +1302,13 @@ def test_skip_check_and_config_sha_share_one_function(tmp_path, monkeypatch):
     assert _run(path, "--out", out, "--seed", "1").exit_code == 0
     done, _ = _run_dirs(out)
     seen = []
-    real = config_module.config_identity
+    real = config_module._identity_and_config
 
     def spy(data):
         seen.append(1)
         return real(data)
 
-    monkeypatch.setattr(config_module, "config_identity", spy)
+    monkeypatch.setattr(config_module, "_identity_and_config", spy)
     summary.config_sha(done)
     assert seen
     seen.clear()

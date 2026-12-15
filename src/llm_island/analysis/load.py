@@ -6,7 +6,7 @@ import contextlib
 import json
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +23,50 @@ ATTITUDE_COLUMNS = ["agent_id", "day", "tick", "probe_id", "value"]
 TONE_COLUMNS = ["conversation_id", "tick", "day", "location_id", "speaker", "speaker_id",
                 "listeners", "label", "valence", "blame", "gossip_about", "exclusion",
                 "support_offer", "mentions", "rumour_ids", "turn"]
+
+
+@dataclass(frozen=True)
+class UnratedTurns:
+    """The utterances whose tone row is the sim's neutral fallback, not a rating
+    (`unrated_tone_turns`): `conversations` all of whose turns are unrated, and (conversation id,
+    turn) `turns` unrated in a partial reply. `(conversation_id, turn) in unrated` asks for one;
+    a key that cannot be hashed is never unrated."""
+
+    conversations: frozenset = frozenset()
+    turns: frozenset = frozenset()
+
+    def __contains__(self, key: object) -> bool:
+        try:
+            return key[0] in self.conversations or key in self.turns  # type: ignore[index]
+        except TypeError:  # unhashable: not a key a failure can name
+            return False
+
+
+def unrated_tone_turns(events: Iterable[dict]) -> UnratedTurns:
+    """The turns the sim rated with its neutral fallback, from the run's `parse_failure` events
+    (purpose `tone`, a string `conversation_id`): with `partial: true`, the turns listed in
+    `unrated_turns` (a list; unhashable entries left out); otherwise every turn of the
+    conversation (sim/game_master.py `_converse`). tone.jsonl does not mark these rows. Shared by
+    analysis, which leaves them out of the tone metrics, and the viewer, which shows them unrated."""
+    whole: set = set()
+    turns: set = set()
+    for e in events:
+        if e.get("type") != "parse_failure" or e.get("purpose") != "tone":
+            continue
+        cid = e.get("conversation_id")
+        if not isinstance(cid, str):
+            continue
+        if e.get("partial") is True:
+            listed = e.get("unrated_turns")
+            for t in listed if isinstance(listed, list) else []:
+                try:
+                    hash(t)
+                except TypeError:
+                    continue
+                turns.add((cid, t))
+        else:
+            whole.add(cid)
+    return UnratedTurns(frozenset(whole), frozenset(turns))
 
 
 @dataclass
@@ -44,6 +88,23 @@ class RunData:
     # Agents logged as controls by any shock (eligible but not targeted), minus the shocked
     # cohort and minus every agent any shock targeted; everyone when the run had no shock.
     control_cohort: set[str] = field(default_factory=set)
+    # The turns whose tone row is the sim's neutral fallback (`unrated_tone_turns`). `tone` keeps
+    # every row (who spoke to whom); `rated_tone`, derived from both, is `tone` without those
+    # rows, index renumbered: the ratings; `unrated_utterances` counts the rows left out.
+    unrated_turns: UnratedTurns = field(default_factory=UnratedTurns)
+    rated_tone: pd.DataFrame = field(init=False)
+    unrated_utterances: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        tone = self.tone
+        if tone.empty or "conversation_id" not in tone or "turn" not in tone:
+            is_unrated = [False] * len(tone)
+        else:
+            is_unrated = [(cid, turn) in self.unrated_turns
+                          for cid, turn in zip(tone["conversation_id"], tone["turn"], strict=True)]
+        self.unrated_utterances = sum(is_unrated)
+        self.rated_tone = (tone[[not u for u in is_unrated]].reset_index(drop=True) if self.unrated_utterances
+                           else tone)
 
 
 def _reject_constant(token: str) -> object:
@@ -252,4 +313,5 @@ def load_run(run_dir: str | Path) -> RunData:
         # A focal shock's told targets are not in the shocked cohort, but they were exposed, so a
         # later shock that logs them as controls must not make them controls.
         control_cohort=(controls - cohort - shock_targets) if shock_events else set(assignment),
+        unrated_turns=unrated_tone_turns(events_rows),
     )
