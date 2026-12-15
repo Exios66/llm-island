@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -111,14 +112,30 @@ def _dry_world(cfg: ExperimentConfig, ids: list[str]) -> World:
                  [], np.random.default_rng(0))  # fmt: skip
 
 
+def _check_persona_cache(cfg: ExperimentConfig) -> None:
+    """An explicit `population.persona_cache` must name a file: not an existing directory, and
+    not a path ending in a separator (which can only be a directory)."""
+    given = cfg.population.persona_cache
+    if not given:
+        return
+    if given.endswith(tuple(sep for sep in ("/", os.sep, os.altsep) if sep)):
+        raise ConfigError(f"population.persona_cache: {given!r} ends in a path separator; it must name a file, "
+                          "e.g. personas/<name>.json")
+    if Path(given).is_dir():
+        raise ConfigError(f"population.persona_cache: {given!r} is a directory; it must name a file, "
+                          "e.g. personas/<name>.json")
+
+
 def validate_run_config(cfg: ExperimentConfig) -> None:
     """Checks that need more than the schema, all without any LLM call.
 
-    Instrument names, group venues, explicit group members and leaders, resource scopes,
+    An explicit persona cache that is a directory (`_check_persona_cache`), instrument names,
+    group venues, explicit group members and leaders, resource scopes,
     top-level rumours, and every shock: each is dry-applied, in firing order, to a throwaway
     copy of the run's deterministic structure (from `persona_seed`) with stand-in agents.
     """
     load_instruments(cfg)
+    _check_persona_cache(cfg)
     _check_planted_ids(cfg)
     town = default_island_map()
     for i, spec in enumerate(cfg.structure.groups or DEFAULT_GROUPS):

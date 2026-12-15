@@ -699,6 +699,32 @@ def test_validate_accepts_unique_planted_id(smoke_dict):
     assert agent_ids(cfg_of(smoke_dict)) == ["a01", "a02", "a03", "a04", "a05", "zed"]
 
 
+@pytest.mark.parametrize("cache, says", [
+    (".", "is a directory"),
+    ("{tmp}", "is a directory"),
+    ("personas/", "ends in a path separator"),
+    ("{tmp}/new/", "ends in a path separator"),
+])
+def test_validate_refuses_a_persona_cache_that_is_a_directory(smoke_dict, tmp_path, cache, says):
+    """A directory as `persona_cache` would fail every run with IsADirectoryError once its
+    directory was cleared; the check refuses it, and one ending in a separator, up front."""
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["population"]["persona_cache"] = cache.format(tmp=tmp_path)
+    with pytest.raises(ConfigError, match=rf"population\.persona_cache: .*{says}"):
+        validate_run_config(cfg_of(smoke_dict))
+
+
+def test_validate_accepts_a_persona_cache_file_that_does_not_exist_yet(smoke_dict, tmp_path):
+    from llm_island.sim.runner import validate_run_config
+
+    smoke_dict["population"]["persona_cache"] = str(tmp_path / "personas" / "p.json")
+    validate_run_config(cfg_of(smoke_dict))
+    (tmp_path / "p.json").write_text("{}")
+    smoke_dict["population"]["persona_cache"] = str(tmp_path / "p.json")
+    validate_run_config(cfg_of(smoke_dict))
+
+
 class DropsAnswers:
     """Mock-backed client whose questionnaire replies miss one item and garble another."""
 

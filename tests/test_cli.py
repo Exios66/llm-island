@@ -1617,3 +1617,89 @@ def test_audit_prints_n_a_for_a_missing_composite_and_band(tmp_path, monkeypatch
     assert r.exit_code == 0, r.output
     assert r.stdout == f"composite: n/a  band: n/a\nreport: {run_dir / 'audit' / 'report.md'}\n"
 
+
+# --- personas -----------------------------------------------------------------------------------
+
+
+def _personas_config(tmp_path, **edits) -> Path:
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    del cfg["models"]["local"]
+    cfg.update(edits)
+    path = tmp_path / "p.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+def _cached_size(cache: Path) -> int:
+    blob = json.loads(cache.read_text())
+    assert blob["size"] == len(blob["personas"])
+    return blob["size"]
+
+
+def test_personas_generates_each_conditions_cache(tmp_path):
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    path = _personas_config(tmp_path, factors={"population": [
+        {"size": 2, "persona_cache": str(a), "mix": [{"fraction": 1.0, "model": "agents", "logic": "minimal"}]},
+        {"size": 4, "persona_cache": str(b), "mix": [{"fraction": 1.0, "model": "agents", "logic": "minimal"}]},
+    ]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"2 personas cached at {a}\n4 personas cached at {b}\n"
+    assert r.stderr == ""
+    assert (_cached_size(a), _cached_size(b)) == (2, 4)
+
+
+def test_personas_generates_a_population_shared_by_conditions_once(tmp_path):
+    path = _personas_config(tmp_path, factors={"logic": ["minimal", "rational"]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"3 personas cached at {tmp_path / 'runs' / 't' / 'personas.json'}\n"
+    assert r.stderr == ""
+
+
+def test_personas_notes_conditions_that_share_a_cache_file_with_different_populations(tmp_path):
+    path = _personas_config(tmp_path, factors={"population.size": [2, 4]})
+    cache = tmp_path / "runs" / "t" / "personas.json"
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"2 personas cached at {cache}\n4 personas cached at {cache}\n"
+    assert r.stderr.startswith(f"note: conditions 'size=2', 'size=4' share the persona cache {cache} with "
+                               "different populations: only the last one generated (condition 'size=4') stays")
+    assert _cached_size(cache) == 4
+
+
+def test_personas_condition_selects_like_run(tmp_path):
+    path = _personas_config(tmp_path, factors={"population.size": [2, 4]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs", "--condition", "size=2")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == f"2 personas cached at {tmp_path / 'runs' / 't' / 'personas.json'}\n" and r.stderr == ""
+    r = _invoke("personas", path, "--out", tmp_path / "runs2", "--condition", "size=3")
+    assert r.exit_code == 2 and r.output.startswith("error: ") and not (tmp_path / "runs2").exists()
+
+
+def test_personas_refuses_a_config_run_would_refuse_before_generating(tmp_path):
+    path = _personas_config(tmp_path, structure={"groups": [{"name": "Club", "size": 2, "venue": "moon"}]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith("error: structure.groups[0].venue: unknown location 'moon'")
+    assert not (tmp_path / "runs").exists()
+
+
+def test_personas_refuses_a_directory_as_persona_cache(tmp_path):
+    path = _personas_config(tmp_path, population={"size": 3, "persona_cache": str(tmp_path),
+                                                  "mix": [{"fraction": 1.0, "model": "agents", "logic": "minimal"}]})
+    r = _invoke("personas", path, "--out", tmp_path / "runs")
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith("error: population.persona_cache: ") and "is a directory" in r.stderr
+    assert isinstance(r.exception, SystemExit) and not (tmp_path / "runs").exists()
+    r = _invoke("validate", path)
+    assert r.exit_code == 2 and "population.persona_cache: " in r.stderr
+
+
+def test_personas_file_system_error_is_an_error_line_exit_2(tmp_path):
+    afile = tmp_path / "afile"
+    afile.write_text("")
+    r = _invoke("personas", _personas_config(tmp_path), "--out", afile)
+    assert r.exit_code == 2, r.output
+    assert r.stderr.startswith("error: NotADirectoryError: ") and r.stderr.count("\n") == 1
+    assert isinstance(r.exception, SystemExit)

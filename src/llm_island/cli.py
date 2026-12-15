@@ -262,26 +262,60 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
 @main.command()
 @click.argument("config", type=click.Path(exists=True, dir_okay=False))
 @click.option("--out", default="runs", show_default=True, help="Output directory.")
-def personas(config: str, out: str) -> None:
-    """Generate (and cache) the personas of CONFIG without running a simulation."""
+@click.option("--condition", "conditions", multiple=True,
+              help="Only the populations of these conditions (repeatable), named as for run.")
+def personas(config: str, out: str, conditions: tuple[str, ...]) -> None:
+    """Generate (and cache) the personas of CONFIG's conditions without running a simulation."""
     from llm_island.agents.persona import load_or_generate_personas
     from llm_island.llm.base import CallLog
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
-    from llm_island.sim.runner import _PERSONA_STREAM, _stream, persona_generator
+    from llm_island.sim.runner import (
+        _PERSONA_STREAM,
+        _persona_key,
+        _stream,
+        persona_cache_path,
+        persona_generator,
+        validate_run_config,
+    )
 
     cfg = _load(config)
-    exp_dir = Path(out) / cfg.name
-    cache = Path(cfg.population.persona_cache) if cfg.population.persona_cache else exp_dir / "personas.json"
     try:
-        client = build_client_checked(cfg, cfg.instrument_model, cfg.population.persona_seed,
-                                      CallLog(None, None))  # fmt: skip
-        exp_dir.mkdir(parents=True, exist_ok=True)  # only once the client is built
-        ps = load_or_generate_personas(
-            cfg.population, client, _stream(cfg.population.persona_seed, _PERSONA_STREAM), cache,
-            generator_model=persona_generator(cfg))
+        conds = select_conditions(expand_conditions(cfg), list(conditions) or None)
+        for c in conds:  # what run would refuse is refused before anything is generated
+            validate_run_config(c.config)
+    except ConfigError as e:
+        _fail(str(e))
+    # One population per (cache file, cache key), as runs share them (`estimate_calls`); files
+    # compared by resolved path. Conditions in order; each population by its first condition.
+    first: dict[tuple[str, str], Condition] = {}
+    users: dict[str, list[Condition]] = {}  # conditions by file
+    for c in conds:
+        file = str(persona_cache_path(c.config, out).resolve())
+        first.setdefault((file, _persona_key(c.config)), c)
+        users.setdefault(file, []).append(c)
+    try:
+        # Every client first: a setup error writes nothing.
+        clients = [build_client_checked(c.config, c.config.instrument_model, c.config.population.persona_seed,
+                                        CallLog(None, None)) for c in first.values()]  # fmt: skip
+        for c, client in zip(first.values(), clients):
+            (Path(out) / c.config.name).mkdir(parents=True, exist_ok=True)
+            cache = persona_cache_path(c.config, out)
+            pop = c.config.population
+            ps = load_or_generate_personas(pop, client, _stream(pop.persona_seed, _PERSONA_STREAM), cache,
+                                           generator_model=persona_generator(c.config))  # fmt: skip
+            click.echo(f"{len(ps)} personas cached at {cache}")
     except CLIENT_SETUP_ERRORS as e:
         _fail(f"{e}")
-    click.echo(f"{len(ps)} personas cached at {cache}")
+    except OSError as e:  # an --out that is a file, an unwritable cache directory
+        _fail(f"{type(e).__name__}: {e}")
+    for file, cs in users.items():
+        keys = [key for (f, key) in first if f == file]
+        if len(keys) > 1:
+            last = first[(file, keys[-1])]
+            click.echo(f"note: conditions {', '.join(repr(c.name) for c in cs)} share the persona cache "
+                       f"{persona_cache_path(last.config, out)} with different populations: only the last one "
+                       f"generated (condition {last.name!r}) stays, and run regenerates the others' as their "
+                       "runs need them", err=True)  # fmt: skip
 
 
 @main.command()
