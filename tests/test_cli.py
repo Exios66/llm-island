@@ -2934,7 +2934,7 @@ def test_the_failure_list_shows_each_error_on_one_line_and_run_end_keeps_it_whol
 # --- replies cut off at max_tokens or refused (run_end cut_off) -----------------------------------------
 
 
-def _cut_off_replies(monkeypatch, cut):
+def _cut_off_calls(monkeypatch, cut):
     """Mock replies of `cut[purpose] = (stop_reason, empty)` carry that stop reason, and are empty
     (a reply that stopped before its JSON) when `empty`; the others are the mock's own."""
     import dataclasses
@@ -2978,7 +2978,7 @@ def test_run_says_its_unparsed_replies_stopped_at_max_tokens_and_warns_to_raise_
     """Every questionnaire reply stopped at max_tokens before its JSON: the tally adds how many model
     calls stopped there (retries included), and its warning keeps the usual hint and adds one to
     raise the profile's max_tokens."""
-    _cut_off_replies(monkeypatch, {"questionnaire": ("max_tokens", True)})
+    _cut_off_calls(monkeypatch, {"questionnaire": ("max_tokens", True)})
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
@@ -2993,7 +2993,7 @@ def test_run_says_its_unparsed_replies_stopped_at_max_tokens_and_warns_to_raise_
 def test_run_with_a_few_unparsed_replies_cut_off_at_max_tokens_warns_too(tmp_path, monkeypatch):
     """Narration alone failing is a note; once its replies stopped at max_tokens, a warning, with only
     the hint to raise max_tokens (the parse failures alone would not have warned)."""
-    _cut_off_replies(monkeypatch, {"narration": ("length", True), "utterance": ("content_filter", False)})
+    _cut_off_calls(monkeypatch, {"narration": ("length", True), "utterance": ("content_filter", False)})
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
@@ -3009,7 +3009,7 @@ def test_run_with_a_few_unparsed_replies_cut_off_at_max_tokens_warns_too(tmp_pat
 def test_run_notes_calls_cut_off_whose_replies_still_parsed(tmp_path, monkeypatch):
     """A refused or cut-off reply that still parsed is reported, as a note while they are at most
     a quarter of the run's calls."""
-    _cut_off_replies(monkeypatch, {"utterance": ("refusal", False), "tone": ("max_tokens", False)})
+    _cut_off_calls(monkeypatch, {"utterance": ("refusal", False), "tone": ("max_tokens", False)})
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
@@ -3021,7 +3021,7 @@ def test_run_notes_calls_cut_off_whose_replies_still_parsed(tmp_path, monkeypatc
 
 
 def test_run_warns_when_more_than_a_quarter_of_its_calls_were_cut_off_though_they_parsed(tmp_path, monkeypatch):
-    _cut_off_replies(monkeypatch, {"intent": ("max_tokens", False)})
+    _cut_off_calls(monkeypatch, {"intent": ("max_tokens", False)})
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
@@ -3032,7 +3032,7 @@ def test_run_warns_when_more_than_a_quarter_of_its_calls_were_cut_off_though_the
 
 
 def test_run_refusals_alone_over_a_quarter_of_the_calls_warn_without_the_max_tokens_hint(tmp_path, monkeypatch):
-    _cut_off_replies(monkeypatch, {"intent": ("refusal", False)})
+    _cut_off_calls(monkeypatch, {"intent": ("refusal", False)})
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
@@ -3044,7 +3044,7 @@ def test_run_refusals_alone_over_a_quarter_of_the_calls_warn_without_the_max_tok
 def test_run_refusals_over_a_quarter_make_a_parse_failure_note_a_warning_with_the_usual_hint(tmp_path, monkeypatch):
     """Tone failing alone is a note; refusals of more than a quarter of the calls (intents that still
     parsed) make it a warning, which ends with the usual hint (no max_tokens one)."""
-    _cut_off_replies(monkeypatch, {"tone": ("end_turn", True), "intent": ("refusal", False)})
+    _cut_off_calls(monkeypatch, {"tone": ("end_turn", True), "intent": ("refusal", False)})
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
@@ -3057,7 +3057,7 @@ def test_run_refusals_over_a_quarter_make_a_parse_failure_note_a_warning_with_th
 
 def test_run_says_calls_stopped_at_the_context_window_and_that_more_max_tokens_will_not_help(tmp_path,
                                                                                             monkeypatch):
-    _cut_off_replies(monkeypatch, {"narration": ("model_context_window_exceeded", True)})
+    _cut_off_calls(monkeypatch, {"narration": ("model_context_window_exceeded", True)})
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
@@ -3068,7 +3068,7 @@ def test_run_says_calls_stopped_at_the_context_window_and_that_more_max_tokens_w
 
 
 def test_run_interrupted_says_its_calls_cut_off(tmp_path, monkeypatch):
-    _cut_off_replies(monkeypatch, {"intent": ("max_tokens", True)})
+    _cut_off_calls(monkeypatch, {"intent": ("max_tokens", True)})
     _interrupt_at_end_of_day(monkeypatch)
     path, out = _measured_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
@@ -3089,7 +3089,7 @@ def test_run_interrupted_with_logs_too_large_still_says_its_calls_cut_off(tmp_pa
     def no_tally(*args):
         raise AssertionError("the logs are over the bound: not read")
 
-    _cut_off_replies(monkeypatch, {"intent": ("max_tokens", True)})
+    _cut_off_calls(monkeypatch, {"intent": ("max_tokens", True)})
     _interrupt_at_end_of_day(monkeypatch)
     monkeypatch.setattr(cli, "_reply_tally", no_tally)
     monkeypatch.setattr(cli, "_TALLY_ON_INTERRUPT_MAX_BYTES", 1000)
@@ -3180,7 +3180,7 @@ _AUDIT_RAISE = ("raise structured_max_tokens of model profile 'instruments' (409
 
 def test_audit_says_to_raise_structured_max_tokens_when_its_replies_stopped_at_max_tokens(tmp_path, monkeypatch):
     run_dir = _mock_run(tmp_path)
-    _cut_off_replies(monkeypatch, {"audit": ("max_tokens", True)})
+    _cut_off_calls(monkeypatch, {"audit": ("max_tokens", True)})
     r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
     assert r.exit_code == 1, r.output
     assert r.stderr == f"warning: no dimension could be scored (all 19 INCOMPLETE: stopped_at_max_tokens); {_AUDIT_RAISE}\n"

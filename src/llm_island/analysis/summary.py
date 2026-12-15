@@ -263,7 +263,7 @@ def summarize_run(run_dir: str | Path) -> dict:
     headline["parse_failures"] = (int((run.events["type"] == "parse_failure").sum())
                                   if not run.events.empty else 0)
     headline["unrated_utterances"] = run.unrated_utterances
-    headline["cut_off_replies"] = _cut_off_replies(run_end(run_dir))
+    headline["cut_off_calls"] = _cut_off_calls(run_end(run_dir))
     shocks = _shock_outcomes(run)
     headline["shocks_failed"] = sum(not x["ok"] for x in shocks)
 
@@ -283,12 +283,18 @@ def summarize_run(run_dir: str | Path) -> dict:
     return summary
 
 
-def _cut_off_replies(end: dict | None) -> int:
-    """The simulation replies that stopped at max_tokens or were refused, as the run's run_end
-    counts them (`cut_off`, `CallLog.cut_off`); 0 without one, or with one that is malformed."""
-    value = None if end is None else end.get("cut_off")
-    if not valid_cut_off(value):
+def _cut_off_calls(end: dict | None) -> int | None:
+    """The simulation's model calls (retries included) that the provider cut off, at max_tokens,
+    at the context window or by a refusal, as the run's run_end counts them (`cut_off`,
+    `CallLog.cut_off`): 0 for a run_end without one; None (unknown) without a run_end (a killed
+    run), or with a `cut_off` that is malformed."""
+    if end is None:
+        return None
+    if "cut_off" not in end:
         return 0
+    value = end["cut_off"]
+    if not valid_cut_off(value):
+        return None
     return sum(n for kind in CUT_OFF_KINDS for by in value.get(kind, {}).values() for n in by.values())
 
 

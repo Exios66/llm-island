@@ -2063,7 +2063,7 @@ def test_run_end_has_no_cut_off_when_no_reply_was_cut_off(smoke_dict, tmp_path, 
     assert run_end(run_dir) == {"type": "run_end", "reason": "completed", "ticks_completed": 8}
 
 
-def test_an_interrupted_run_end_still_counts_its_cut_off_replies(smoke_dict, tmp_path, monkeypatch):
+def test_an_interrupted_run_end_still_counts_its_cut_off_calls(smoke_dict, tmp_path, monkeypatch):
     smoke_dict["days"], smoke_dict["shocks"] = 1, []
     _stopping_mock(monkeypatch, lambda purpose, agent_id: "max_tokens" if purpose == "intent" else None)
 

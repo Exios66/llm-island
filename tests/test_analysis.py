@@ -972,7 +972,9 @@ def test_summarize_run_with_a_truncated_last_event(smoke_run, tmp_path):
     shutil.copytree(smoke_run[1], run_dir)
     events = run_dir / "events.jsonl"
     events.write_bytes(events.read_bytes()[:-25])  # the run_end line cut short mid-write
-    assert summarize_run(run_dir)["headline"] == summarize_run(smoke_run[1])["headline"]
+    cut, whole = summarize_run(run_dir)["headline"], summarize_run(smoke_run[1])["headline"]
+    assert cut.pop("cut_off_calls") is None and whole.pop("cut_off_calls") == 0  # no run_end: unknown
+    assert cut == whole
 
 
 def _config(days=1, seeds=(1,), **extra):
@@ -1785,7 +1787,7 @@ def test_frames_derived_from_the_summary_share_the_planned_seeds_without_copying
         "warning: condition default: no run for seed(s) [3] named in its runs' saved configs (seeds [1, 2, 3])"]
 
 
-# -- replies cut off at max_tokens or refused (run_end cut_off) -----------------------------------------
+# -- model calls cut off at max_tokens, at the context window, or refused (run_end cut_off) --------------
 
 
 def _ending(run_dir: Path, end: dict) -> Path:
@@ -1794,30 +1796,43 @@ def _ending(run_dir: Path, end: dict) -> Path:
     return run_dir
 
 
-def test_cut_off_replies_counts_both_kinds_of_the_run_ends_cut_off(tmp_path):
+def test_cut_off_calls_counts_every_kind_of_the_run_ends_cut_off(tmp_path):
     run_dir = _write_tone_run(tmp_path / "r", [("a0", "warm", 1), ("a1", "hostile", -2)])
     _ending(run_dir, {"type": "run_end", "reason": "completed", "ticks_completed": 1,
                       "cut_off": {"calls": 20, "max_tokens": {"intent": {"a": 3, "b": 1}, "tone": {"i": 2}},
-                                  "refusal": {"utterance": {"a": 1}}}})
+                                  "context_window": {"narration": {"i": 4}}, "refusal": {"utterance": {"a": 1}}}})
     h = summarize_run(run_dir)["headline"]
-    assert h["cut_off_replies"] == 7
+    assert h["cut_off_calls"] == 11
     keys = list(h)
-    assert keys[keys.index("unrated_utterances") + 1] == "cut_off_replies"  # with the other diagnostic counts
+    assert keys[keys.index("unrated_utterances") + 1] == "cut_off_calls"  # with the other diagnostic counts
 
 
-@pytest.mark.parametrize("end", [None, {"type": "run_end", "reason": "completed", "ticks_completed": 1},
-                                 {"type": "run_end", "reason": "completed", "ticks_completed": 1, "cut_off": "x"}],
-                         ids=["no_run_end", "none_cut_off", "malformed"])
-def test_cut_off_replies_is_zero_without_a_well_formed_cut_off(tmp_path, end):
+def test_cut_off_calls_is_zero_with_a_run_end_without_cut_off(tmp_path):
+    run_dir = _ending(_write_tone_run(tmp_path / "r", [("a0", "warm", 1)]),
+                      {"type": "run_end", "reason": "completed", "ticks_completed": 1})
+    assert summarize_run(run_dir)["headline"]["cut_off_calls"] == 0
+
+
+@pytest.mark.parametrize("end", [None, {"type": "run_end", "reason": "completed", "ticks_completed": 1, "cut_off": "x"}],
+                         ids=["no_run_end", "malformed"])
+def test_cut_off_calls_is_unknown_without_a_run_end_or_with_a_malformed_cut_off(tmp_path, end):
+    """A killed run logged no run_end, so its calls cut off are unknown: null, an empty cell in
+    summary.csv, as other values a run cannot give are; not 0, which would read as none."""
     run_dir = _write_tone_run(tmp_path / "r", [("a0", "warm", 1)])
     if end is not None:
         _ending(run_dir, end)
-    assert summarize_run(run_dir)["headline"]["cut_off_replies"] == 0
+    assert summarize_run(run_dir)["headline"]["cut_off_calls"] is None
 
 
-def test_cut_off_replies_is_a_whole_number_column_of_summary_csv(smoke_run, tmp_path):
+def test_cut_off_calls_is_a_whole_number_column_of_summary_csv(smoke_run, tmp_path):
     exp = tmp_path / "exp"
     shutil.copytree(smoke_run[1], exp / "default" / "seed_1")
+    killed = exp / "default" / "seed_2"
+    shutil.copytree(smoke_run[1], killed)
+    events = killed / "events.jsonl"
+    events.write_text("".join(events.read_text().splitlines(keepends=True)[:-1]))  # no run_end
     df = summarize_experiment(exp, force=True)
-    assert str(df["cut_off_replies"].dtype) == "Int64" and df["cut_off_replies"].tolist() == [0]
+    assert str(df["cut_off_calls"].dtype) == "Int64"
+    csv = pd.read_csv(exp / "summary.csv", dtype=str, keep_default_na=False).set_index("run")
+    assert csv.loc["default/seed_1", "cut_off_calls"] == "0" and csv.loc["default/seed_2", "cut_off_calls"] == ""
     assert ANALYZER_VERSION == 8  # summary.json gained the key: cached summaries are recomputed

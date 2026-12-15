@@ -1422,7 +1422,7 @@ def test_the_call_log_records_a_stop_reason_only_when_there_is_one(tmp_path):
     assert "stop_reason" not in recs[2]  # a mock or chaos record stays as before
 
 
-def test_the_call_log_counts_cut_off_replies_by_kind_purpose_and_profile(tmp_path):
+def test_the_call_log_counts_cut_off_calls_by_kind_purpose_and_profile(tmp_path):
     log = CallLog(None, None)
     assert log.cut_off() is None
     a = log.wrap(_Stopping("a", intent="max_tokens", tone="length", utterance="refusal", narration="end_turn"))
