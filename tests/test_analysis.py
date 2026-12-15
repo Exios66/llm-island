@@ -1645,5 +1645,36 @@ def test_network_ratios_of_nothing_are_null():
     assert network_metrics(_graph([("a", "b", 0.5)], nodes="ab"), {})["reciprocity"] == 0.0
 
 
+_COUNT_KEYS = ("n_nodes", "n_communities", "isolates")
+
+
+def test_network_counts_stay_ints_in_summary_json(smoke_run, tmp_path):
+    run_dir = tmp_path / "run"
+    shutil.copytree(smoke_run[1], run_dir)
+    h = summarize_run(run_dir)["headline"]
+    assert isinstance(h["net_first_within_between_affinity_ratio"], float)  # the float that upcast the row
+    for tag in ("first", "last"):
+        for k in _COUNT_KEYS:
+            assert type(h[f"net_{tag}_{k}"]) is int, k
+    text = (run_dir / "metrics" / "summary.json").read_text()
+    assert re.search(r'"net_first_n_nodes": 6,', text)
+
+
+def test_count_columns_stay_ints_in_summary_csv_with_missing_values(smoke_run, tmp_path):
+    exp = tmp_path / "exp"
+    shutil.copytree(smoke_run[1], exp / "default" / "seed_1")
+    write_run(exp / "default" / "zz", seed=0, end={"type": "run_end", "reason": "error", "ticks_completed": 0,
+                                                   "error": "X: y"})  # no snapshots, no rumour: empty values
+    df = summarize_experiment(exp, force=True)
+    csv = pd.read_csv(exp / "summary.csv", dtype=str, keep_default_na=False).set_index("run")
+    counts = [f"net_{t}_{k}" for t in ("first", "last") for k in _COUNT_KEYS]
+    counts += ["first_shock_day", "parse_failures", "shocks_failed", "unrated_utterances"]  # smoke: no rumour
+    for key in counts:
+        assert str(df[key].dtype) == "Int64", key
+        assert re.fullmatch(r"\d*", csv.loc["default/zz", key]) and re.fullmatch(r"\d+", csv.loc["default/seed_1", key]), key
+    assert csv.loc["default/zz", "net_first_n_nodes"] == "" and csv.loc["default/seed_1", "net_first_n_nodes"] == "6"
+    assert "." in csv.loc["default/seed_1", "net_first_density"]  # float columns are left alone
+
+
 def test_analyzer_version_is_seven():
     assert ANALYZER_VERSION == 7

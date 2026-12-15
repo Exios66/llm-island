@@ -205,10 +205,11 @@ def summarize_run(run_dir: str | Path) -> dict:
 
     headline: dict = {}
     if not net.empty:
-        for tag, row in (("first", net.iloc[0]), ("last", net.iloc[-1])):
-            for k, v in row.items():
+        # Per column: a row (`net.iloc[0]`) of an all-numeric frame upcasts the counts to floats.
+        for tag, pos in (("first", 0), ("last", -1)):
+            for k in net.columns:
                 if k != "day":
-                    headline[f"net_{tag}_{k}"] = v
+                    headline[f"net_{tag}_{k}"] = net[k].iloc[pos]
     headline["blame_gini"] = blame["gini"]
     headline["contagion_r"] = cont["r"]
     headline["contagion_p"] = cont["p"]
@@ -410,10 +411,12 @@ def summarize_experiment(exp_dir: str | Path, *, force: bool = False) -> pd.Data
     headline_keys = list(dict.fromkeys(k for r in rows for k in r if k not in fixed))
     columns = [*LEAD_COLUMNS, *headline_keys, *RUN_COLUMNS]
     df = pd.DataFrame(rows, columns=columns)
-    # A failed row's empty headline values must not turn the others' whole numbers into floats.
-    summarised = pd.DataFrame([r for r in rows if not r["error"]], columns=columns)
+    # A headline count stays a whole number whatever the other rows hold: a failed row's empty
+    # values, or a key another run leaves out or null (no graph snapshots, no rumour), must not
+    # turn the others' ints into floats.
     for key in [*headline_keys, "ticks_completed"]:
-        if key == "ticks_completed" or pd.api.types.is_integer_dtype(summarised[key].dtype):
+        values = [r[key] for r in rows if not r["error"] and r.get(key) is not None]
+        if key == "ticks_completed" or (values and all(_is_int(v) for v in values)):
             df[key] = df[key].astype("Int64")
     df.to_csv(exp_dir / "summary.csv", index=False)
     return df
