@@ -177,10 +177,18 @@ def test_factors_over_name_seeds_or_factors_are_config_errors(smoke_dict, key, v
         expand_conditions(build(smoke_dict))
 
 
-def test_no_factor_shorthand_names_a_refused_path():
-    from llm_island.config import FACTOR_SHORTHAND
+def test_no_factor_shorthand_names_a_refused_path(smoke_dict):
+    """With the code's own refusal (its FACTOR_REFUSED, through `_overlap`): no shorthand reaches
+    a refused field, and each expands; every refused field has its message here."""
+    from llm_island import config
 
-    assert not any(p.split(".")[0].split("[")[0] in FACTOR_REFUSED for p in FACTOR_SHORTHAND.values())
+    assert set(config.FACTOR_REFUSED) == set(FACTOR_REFUSED)
+    values = {"logic": ["minimal", "esa"], "model": ["mock"]}
+    assert set(config.FACTOR_SHORTHAND) == set(values)
+    for key, path in config.FACTOR_SHORTHAND.items():
+        assert not any(config._overlap(config._parse_path(path), [(f, None)]) for f in config.FACTOR_REFUSED)
+        smoke_dict["factors"] = {key: values[key]}
+        assert len(expand_conditions(build(smoke_dict))) == len(values[key])
 
 
 def test_disjoint_factor_paths_on_one_list_are_allowed(smoke_dict):
