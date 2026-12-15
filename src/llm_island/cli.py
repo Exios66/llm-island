@@ -677,7 +677,7 @@ def analyze(path: str, force: bool) -> None:
 def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete: bool) -> None:
     """Score a finished run with the LLM auditor."""
     from llm_island.analysis.load import load_run
-    from llm_island.audit.auditor import audit_run
+    from llm_island.audit.auditor import AUDIT_MAX_TOKENS, audit_run
     from llm_island.llm.base import CallLog, error_text
     from llm_island.llm.registry import CLIENT_SETUP_ERRORS, build_client_checked
     from llm_island.sim.logging import run_end
@@ -757,11 +757,14 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
         n, k = len(dims), sum(reasons.values())
         why = ", ".join(reason if len(reasons) == 1 else f"{reason} {count}"
                         for reason, count in sorted(reasons.items(), key=lambda rc: (-rc[1], rc[0])))  # fmt: skip
+        # A reply that stopped at max_tokens: the hint says which limit to raise.
+        hint = (f"raise structured_max_tokens of model profile {profile!r} ({AUDIT_MAX_TOKENS} for the audit when unset); "
+                "models that think count their thinking toward it") if "stopped_at_max_tokens" in reasons else None
         if k == n:
             click.echo(f"warning: no dimension could be scored (all {n} INCOMPLETE: {why}); "
-                       f"check model profile {profile!r}", err=True)  # fmt: skip
+                       + (hint or f"check model profile {profile!r}"), err=True)  # fmt: skip
             sys.exit(EXIT_RUN_FAILED)
-        click.echo(f"note: {k} of {n} dimensions INCOMPLETE ({why})", err=True)
+        click.echo(f"note: {k} of {n} dimensions INCOMPLETE ({why})" + (f"; {hint}" if hint else ""), err=True)
 
 
 @main.command()

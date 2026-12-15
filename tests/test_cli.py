@@ -3119,3 +3119,29 @@ def test_tally_passes_over_a_malformed_cut_off(tmp_path, cut_off):
     run_dir = _run_dirs(out)[0]
     _with_cut_off(run_dir, cut_off)
     assert _reply_tally(run_dir, "instruments") is None
+
+
+_AUDIT_RAISE = ("raise structured_max_tokens of model profile 'instruments' (4096 for the audit when unset); "
+                "models that think count their thinking toward it")
+
+
+def test_audit_says_to_raise_structured_max_tokens_when_its_replies_stopped_at_max_tokens(tmp_path, monkeypatch):
+    run_dir = _mock_run(tmp_path)
+    _cut_off_replies(monkeypatch, {"audit": ("max_tokens", True)})
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 1, r.output
+    assert r.stderr == f"warning: no dimension could be scored (all 19 INCOMPLETE: stopped_at_max_tokens); {_AUDIT_RAISE}\n"
+    calls = [json.loads(x) for x in (run_dir / "audit" / "llm_calls.jsonl").read_text().splitlines()]
+    assert calls and all(c["stop_reason"] == "max_tokens" for c in calls)
+
+
+def test_audit_note_of_replies_cut_off_at_max_tokens_says_to_raise_it(tmp_path, monkeypatch):
+    from llm_island.audit import auditor
+
+    dims = {f"d{i}": {"status": "OK", "score": 50.0} for i in range(12)}
+    dims |= {f"g{i}": {"status": "INCOMPLETE", "reason": "stopped_at_max_tokens"} for i in range(7)}
+    report = {"paper_composite": 50.0, "band": "Performed", "dimensions": dims}
+    monkeypatch.setattr(auditor, "audit_run", lambda *a, **k: report)
+    r = CliRunner().invoke(main, ["audit", str(_mock_run(tmp_path)), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert r.stderr == f"note: 7 of 19 dimensions INCOMPLETE (stopped_at_max_tokens); {_AUDIT_RAISE}\n"

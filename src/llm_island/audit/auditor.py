@@ -14,7 +14,7 @@ import numpy as np
 import yaml
 
 from llm_island.analysis.load import RunData, load_run, read_jsonl
-from llm_island.llm.base import LLMClient, complete_json
+from llm_island.llm.base import LLMClient, complete_json, cut_off
 from llm_island.prompts import render
 from llm_island.sim.logging import run_end  # noqa: F401 - re-export
 
@@ -297,6 +297,20 @@ def _check(entry: object, valid_refs: set[str]) -> dict:
             "citations": list(dict.fromkeys(norm))}
 
 
+class _LastStop:
+    """`client`, keeping the stop reason of its last reply (`LLMResponse.stop_reason`)."""
+
+    def __init__(self, client: LLMClient):
+        self._client = client
+        self.name = client.name
+        self.stop_reason: str | None = None
+
+    def complete(self, prompt, **kw):
+        resp = self._client.complete(prompt, **kw)
+        self.stop_reason = resp.stop_reason
+        return resp
+
+
 def _score_set(client: LLMClient, dims: list[dict], excerpt: str,
                max_tokens: int = AUDIT_MAX_TOKENS) -> dict[str, dict]:  # fmt: skip
     dim_text = "\n".join(
@@ -304,10 +318,12 @@ def _score_set(client: LLMClient, dims: list[dict], excerpt: str,
         f"Anchors: 0 = {d['anchors'][0]} 50 = {d['anchors'][50]} 100 = {d['anchors'][100]}"
         for d in dims)
     prompt = render("audit", excerpt=excerpt, dimensions=dim_text)
-    resp = complete_json(client, prompt, purpose="audit", required=("scores",),
+    last = _LastStop(client)
+    resp = complete_json(last, prompt, purpose="audit", required=("scores",),
                          max_tokens=max_tokens)  # fmt: skip
-    if resp is None:
-        return {d["id"]: {"status": "INCOMPLETE", "reason": "parse_failure"} for d in dims}
+    if resp is None:  # its last try stopped at max_tokens: that is why, likely enough to say so
+        why = "stopped_at_max_tokens" if cut_off(last.stop_reason) == "max_tokens" else "parse_failure"
+        return {d["id"]: {"status": "INCOMPLETE", "reason": why} for d in dims}
     scores = resp["scores"] if isinstance(resp["scores"], dict) else {}
     valid = excerpt_refs(excerpt)
     return {d["id"]: _check(scores.get(d["id"]), valid) for d in dims}
