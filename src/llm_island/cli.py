@@ -447,8 +447,8 @@ def audit(run_dir: str, model: str | None, sample_agents: int, allow_incomplete:
     # report beside a new calls log; the calls log starts empty.
     try:
         out.mkdir(exist_ok=True)
-        for name in ("report.md", "report.json"):
-            (out / name).unlink(missing_ok=True)
+        for name in ("llm_calls.jsonl", "report.md", "report.json"):
+            (out / name).unlink(missing_ok=True)  # never written through: a link keeps its content
         calls.write_text("", encoding="utf-8")
     except OSError as e:
         _fail(f"{type(e).__name__}: {e}")

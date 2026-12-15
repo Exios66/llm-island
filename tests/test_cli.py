@@ -1833,3 +1833,19 @@ def test_dry_run_with_a_persona_cache_that_cannot_be_statted_still_estimates(tmp
     r = _run(path, "--out", out, "--dry-run")
     assert r.exit_code == 0, r.output
     assert json.loads(r.stdout)["experiment"]["runs"] == 2
+
+
+def test_audit_replaces_a_linked_calls_log_without_writing_through_the_link(tmp_path):
+    """The old calls log is unlinked, not truncated: a hard link to it (a backup, say) keeps the
+    old audit's calls."""
+    run_dir = _mock_run(tmp_path)
+    assert CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"]).exit_code == 0
+    calls = run_dir / "audit" / "llm_calls.jsonl"
+    backup = tmp_path / "backup.jsonl"
+    os.link(calls, backup)
+    before = backup.read_bytes()
+    assert before
+    r = CliRunner().invoke(main, ["audit", str(run_dir), "--sample-agents", "2"])
+    assert r.exit_code == 0, r.output
+    assert backup.read_bytes() == before
+    assert not os.path.samefile(calls, backup) and calls.read_bytes()
