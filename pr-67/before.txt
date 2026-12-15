@@ -1,0 +1,49 @@
+$ llm-island validate no_model.yaml   #  agents: backend: openai_compatible base_url: http://localhost:8000/v1 instruments: backend: mock 
+no_model.yaml: OK, 1 condition(s): default
+[exit 0]
+
+$ llm-island validate no_scheme.yaml   #  agents: backend: openai_compatible model: m base_url: 127.0.0.1:18001/v1 instruments: backend: mock 
+no_scheme.yaml: OK, 1 condition(s): default
+[exit 0]
+
+$ llm-island validate pasted_key.yaml   #  agents: backend: anthropic model: m api_key_env: sk-abc123secretkey instruments: backend: mock 
+pasted_key.yaml: OK, 1 condition(s): default
+[exit 0]
+
+$ llm-island validate hot.yaml   #  agents: backend: openai_compatible model: m base_url: http://localhost:8000/v1 temperature: 7 instruments: backend: mock 
+hot.yaml: OK, 1 condition(s): default
+[exit 0]
+
+$ llm-island validate warn.yaml   #  agents: backend: openai_compatible model: m instruments: backend: mock chaos: rate: 0.5 
+warn.yaml: OK, 1 condition(s): default
+[exit 0]
+
+$ llm-island run pasted_key.yaml --out out_key
+error: model profile 'agents': api_key_env names sk-abc123secretkey, which is unset; set it to the API key for this profile
+[exit 2]
+files under out_key: 0
+
+$ llm-island run closed_anthropic.yaml --out out_anthropic   # base_url at a closed port, retry attempts 3, concurrency 2, seeds [1, 2]
+run 1/2: default seed 1
+out_anthropic/t/default/seed_1
+run 2/2: default seed 2
+out_anthropic/t/default/seed_2
+error: 2 run(s) failed:
+  out_anthropic/t/default/seed_1: APIConnectionError: Connection to 127.0.0.1:51731 failed: [Errno 111] Connection refused
+  out_anthropic/t/default/seed_2: APIConnectionError: Connection to 127.0.0.1:51731 failed: [Errno 111] Connection refused
+[exit 1]
+run_end seed_1: {"error": "APIConnectionError: Connection to 127.0.0.1:51731 failed: [Errno 111] Connection refused", "reason": "error", "ticks_completed": 0, "type": "run_end"}
+run_end seed_2: {"error": "APIConnectionError: Connection to 127.0.0.1:51731 failed: [Errno 111] Connection refused", "reason": "error", "ticks_completed": 0, "type": "run_end"}
+
+$ llm-island run closed_openai_compatible.yaml --out out_openai_compatible   # base_url at a closed port, retry attempts 3, concurrency 2, seeds [1, 2]
+run 1/2: default seed 1
+out_openai_compatible/t/default/seed_1
+run 2/2: default seed 2
+out_openai_compatible/t/default/seed_2
+error: 2 run(s) failed:
+  out_openai_compatible/t/default/seed_1: APIConnectionError: Connection error.
+  out_openai_compatible/t/default/seed_2: APIConnectionError: Connection error.
+[exit 1]
+run_end seed_1: {"error": "APIConnectionError: Connection error.", "reason": "error", "ticks_completed": 0, "type": "run_end"}
+run_end seed_2: {"error": "APIConnectionError: Connection error.", "reason": "error", "ticks_completed": 0, "type": "run_end"}
+

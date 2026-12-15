@@ -1,0 +1,18 @@
+PR 67 verification at head 24e87ad (on staging 38acadd)
+
+$ PYTHONPATH=src python -m pytest -q
+2272 passed, 6 skipped in 116.69s (0:01:56)
+  skipped: root permissions, the browser test without VIZ_REQUIRE_BROWSER=1, and the
+  real-openai SDK tests (openai is not installed here; they pass with it on the path)
+$ ruff check .
+All checks passed!
+
+Against staging 38acadd (cmp):
+  run-log hashes of every example config, persona cache cleared per tree: byte-identical
+  chaos fast 0..999, deep 0..499, gate 1500: byte-identical
+
+Fast tier (taskset -c 0,1 scripts/ci fast), alternating on a quiet box:
+  head run 1: 43.4 s wall-clock
+  staging run 1: 42.3 s wall-clock
+  head run 2: 42.9 s wall-clock
+  staging run 2: 40.3 s wall-clock
