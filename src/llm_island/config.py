@@ -1557,10 +1557,26 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset(),
         measures += [f"{path}: pre_post, but {why}, so there is no pre measurement: it is measured once, at "
                      f"the end of the last day (day {cfg.days})"
                      for path, schedule in effective if schedule == "pre_post"]
+    measures += _twice_daily_warnings(cfg, effective)
     measures += _sociometric_warnings(cfg)
     shocks = _shock_warnings(cfg) + ([UNTOLD_RUMOURS] if cfg.rumours else [])
     return (([clock] if clock else []), _structure_warnings(cfg, given), shocks, measures,
             _budget_warnings(cfg), _profile_warnings(cfg, temperatures))
+
+
+def _twice_daily_warnings(cfg: ExperimentConfig, effective: list[tuple[str, str | list[int]]]) -> list[str]:
+    """Each `twice_daily` schedule the run uses (`effective`, by config path), when the day has fewer
+    than 4 ticks: `due_instruments` measures it at ticks `ticks_per_day // 2 - 1` and the last, so
+    the first measurement is at tick 0 (when the schedule sends everyone home), or none at all."""
+    from llm_island.measures.instruments import due_instruments
+
+    tpd = cfg.ticks_per_day
+    if tpd >= 4:
+        return []
+    ticks = [t for t in range(tpd) if due_instruments({"x": "twice_daily"}, 1, t, tpd, None, cfg.days)]
+    at = f"once a day, at tick {ticks[0]}" if len(ticks) == 1 else f"at ticks {ticks[0]} and {ticks[1]}"
+    return [f"{path}: twice_daily with ticks_per_day {tpd} measures {at}, not mid-day and the last tick"
+            for path, schedule in effective if schedule == "twice_daily"]
 
 
 def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
@@ -1659,7 +1675,8 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
     - each `pre_post` instrument or attitude probe without a pre measurement, because the first
       shock (`first_shock_day`, as the run uses it) is on day 1 or there is none, judged on the
       schedule the run uses: an instrument in both `individual` and `group` is measured on the
-      group schedule only, and its individual entry gets a warning of its own; and sociometric
+      group schedule only, and its individual entry gets a warning of its own; each `twice_daily`
+      one in a day of fewer than 4 ticks, which is not measured at mid-day; and sociometric
       settings that leave it nobody, or not the most familiar, to rate;
     - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick, and a
       `runtime.concurrency` above 1 with a budget, which makes the run sequential;
@@ -1668,7 +1685,8 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       without `base_url`; and `chaos` settings on a profile of another backend (`_profile_warnings`);
     and, of `cfg` itself, each factor over `runtime` with more than one value (`_factor_warnings`).
     Clock warnings come first, then structure, shocks, top-level rumours, those individual entries,
-    the `pre_post` ones in config order (individual, group, probes), sociometric, the budget,
+    the `pre_post` ones in config order (individual, group, probes), the `twice_daily` ones in the
+    same order, sociometric, the budget,
     concurrency with a budget, the model profiles' (in the order of `models`, each profile's in the
     order above), and the factors. A message
     shared by several conditions is given once; when `cfg` has factors it ends with the conditions it

@@ -1184,6 +1184,7 @@ def test_config_warnings_clock_wraps_with_the_times_it_shows(smoke_dict):
     (2, 1440, 0, "; within a day, some times repeat", "00:00, 00:00"),
 ])
 def test_config_warnings_clock_wrap_says_only_what_the_times_show(smoke_dict, tpd, minutes, start, what, times):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     # Past 24 hours a day always runs past midnight; its ticks show earlier times only when one
     # starts after midnight, and times repeat only when two ticks are 24 hours apart.
     smoke_dict.update(ticks_per_day=tpd, tick_minutes=minutes, start_hour=start)
@@ -1195,6 +1196,7 @@ def test_config_warnings_clock_wrap_says_only_what_the_times_show(smoke_dict, tp
 
 @pytest.mark.parametrize("tpd, minutes, warns", [(10, 144, False), (11, 131, True), (1, 1440, False), (1, 1441, True)])
 def test_config_warnings_clock_wrap_boundary_is_exact(smoke_dict, tpd, minutes, warns):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict.update(ticks_per_day=tpd, tick_minutes=minutes, start_hour=0)
     smoke_dict["shocks"][0]["tick"] = 0
     _no_meetings_or_work(smoke_dict)
@@ -1315,6 +1317,7 @@ UP_TO_6 = "a tick in 1..6"
 
 @pytest.mark.parametrize("tpd", [8, 5, 3])
 def test_config_warnings_none_for_a_meeting_tick_left_out(smoke_dict, tpd):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     # Left out, the group meets at ticks_per_day - 2, the last tick before home (`build_structure`).
     smoke_dict["ticks_per_day"] = tpd
     _garden(smoke_dict, meeting_tick=None)
@@ -1362,6 +1365,7 @@ def test_config_warnings_meeting_tick_agents_spend_at_home_or_never_reach(smoke_
     (2, None, "first"), (1, None, "only"),  # left out: no tick before home, so tick 0
 ])
 def test_config_warnings_meeting_tick_in_a_day_with_no_tick_free(smoke_dict, tpd, tick, which):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict["ticks_per_day"] = tpd
     smoke_dict["structure"]["workplaces"][0]["workdays"] = []  # no work warning
     _garden(smoke_dict, meeting_tick=tick)
@@ -1413,6 +1417,7 @@ NO_WORK = ("{where}: with ticks_per_day {tpd} each tick is the first or the last
 
 @pytest.mark.parametrize("tpd, warns", [(1, True), (2, True), (3, False)])
 def test_config_warnings_work_never_happens_in_a_day_of_at_most_2_ticks(smoke_dict, tpd, warns):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict["ticks_per_day"] = tpd
     smoke_dict["shocks"][0]["tick"] = 0
     _garden(smoke_dict, meeting_days=None)
@@ -1449,6 +1454,7 @@ def test_config_warnings_built_in_groups_that_never_meet(smoke_dict):
 
 
 def test_config_warnings_built_in_groups_in_a_day_with_no_tick_free(smoke_dict):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     # No meeting_tick works in a day of 2 ticks, so giving structure.groups would not help.
     del smoke_dict["structure"]["groups"]
     smoke_dict["structure"]["workplaces"][0]["workdays"] = []  # no work warning
@@ -1462,6 +1468,7 @@ def test_config_warnings_built_in_groups_in_a_day_with_no_tick_free(smoke_dict):
 
 
 def test_config_warnings_built_in_workplaces_where_no_one_works(smoke_dict):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict["structure"] = {"groups": smoke_dict["structure"]["groups"]}
     _garden(smoke_dict, meeting_days=None)
     smoke_dict["ticks_per_day"] = 2
@@ -1510,6 +1517,7 @@ def test_config_warnings_an_explicit_empty_list_in_a_structure_factor(smoke_dict
 
 
 def test_config_warnings_follow_each_conditions_ticks_per_day(smoke_dict):
+    smoke_dict["measurement"]["individual"]["esm_affect"] = "daily"  # twice_daily warns in a short day
     smoke_dict["shocks"][0]["tick"] = 0
     smoke_dict["factors"] = {"ticks_per_day": [4, 8, 3]}
     assert config_warnings(build(smoke_dict)) == [
@@ -1710,8 +1718,62 @@ def test_config_warnings_top_level_rumours_from_a_factor_name_their_condition(sm
     assert config_warnings(build(smoke_dict)) == [UNTOLD + f" (condition {conds[1].name!r})"]
 
 
+TWICE = "{path}: twice_daily with ticks_per_day {tpd} measures {at}, not mid-day and the last tick"
+
+
+@pytest.mark.parametrize("tpd, at", [
+    (1, "once a day, at tick 0"),
+    (2, "at ticks 0 and 1"),
+    (3, "at ticks 0 and 2"),
+])
+def test_config_warnings_twice_daily_in_a_short_day(smoke_dict, tpd, at):
+    # `due_instruments` measures twice_daily at ticks ticks_per_day // 2 - 1 and the last.
+    smoke_dict["ticks_per_day"] = tpd
+    smoke_dict["shocks"][0]["tick"] = 0
+    smoke_dict["structure"]["groups"][0].pop("meeting_tick")  # no meeting warnings
+    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 3, "workdays": []}]
+    smoke_dict["measurement"]["attitude_probes"].append(
+        {"id": "fair", "question": "Fair?", "scale": [1, 5], "schedule": "twice_daily"})
+    smoke_dict["measurement"]["group"]["belonging"] = "twice_daily"
+    assert [w for w in config_warnings(build(smoke_dict)) if "twice_daily" in w] == [
+        TWICE.format(path=path, tpd=tpd, at=at) for path in (
+            "measurement.individual.esm_affect", "measurement.group.belonging",
+            "measurement.attitude_probes[fair].schedule")]
+
+
+@pytest.mark.parametrize("tpd", [4, 5, 8])
+def test_config_warnings_no_twice_daily_warning_from_4_ticks(smoke_dict, tpd):
+    smoke_dict["ticks_per_day"] = tpd
+    assert not [w for w in config_warnings(build(smoke_dict)) if "twice_daily" in w]
+
+
+def test_config_warnings_twice_daily_ticks_are_those_the_run_measures_at():
+    from llm_island.measures.instruments import due_instruments
+
+    for tpd in (1, 2, 3):
+        due = [t for t in range(tpd) if due_instruments({"x": "twice_daily"}, 1, t, tpd, None, 5)]
+        assert due == {1: [0], 2: [0, 1], 3: [0, 2]}[tpd]
+
+
+def test_config_warnings_twice_daily_from_a_factor_names_its_condition(smoke_dict):
+    smoke_dict["factors"] = {"ticks_per_day": [8, 3]}
+    smoke_dict["structure"]["groups"][0]["meeting_tick"] = 1
+    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 3, "workdays": []}]
+    assert config_warnings(build(smoke_dict)) == [
+        TWICE.format(path="measurement.individual.esm_affect", tpd=3, at="at ticks 0 and 2")
+        + " (condition 'ticks_per_day=3')"]
+
+
+def test_config_warnings_twice_daily_only_on_the_schedule_the_run_uses(smoke_dict):
+    smoke_dict["ticks_per_day"] = 3
+    smoke_dict["structure"]["groups"][0]["meeting_tick"] = 1
+    smoke_dict["structure"]["workplaces"] = [{"name": "Island Shop", "size": 3, "workdays": []}]
+    smoke_dict["measurement"]["group"]["esm_affect"] = "daily"  # replaces the individual schedule
+    assert not [w for w in config_warnings(build(smoke_dict)) if "twice_daily with" in w]
+
+
 def test_config_warnings_order_clock_structure_shocks_measurements(smoke_dict):
-    smoke_dict.update(ticks_per_day=12, tick_minutes=180)
+    smoke_dict.update(ticks_per_day=3, tick_minutes=600)  # a day of 30 hours; twice_daily at ticks 0 and 2
     smoke_dict["shocks"][0]["day"] = 1
     smoke_dict["measurement"]["sociometric_max_targets"] = 0
     smoke_dict["structure"]["groups"] = []
@@ -1722,9 +1784,10 @@ def test_config_warnings_order_clock_structure_shocks_measurements(smoke_dict):
     smoke_dict["models"]["local"] = {"backend": "openai_compatible", "model": "m"}
     warnings = config_warnings(build(smoke_dict))
     assert [w.split(" ", 1)[0] for w in warnings] == [
-        "ticks_per_day", "structure.groups:", "shocks[1].targets:", "rumours:",
-        "measurement.attitude_probes[trust].schedule:", "measurement.sociometric_max_targets:",
-        "budget.max_llm_calls:", "runtime.concurrency:", "models.local.base_url"]
+        "ticks_per_day", "structure.groups:", *["structure.groups"] * 2, "shocks[1].targets:", "rumours:",
+        "measurement.attitude_probes[trust].schedule:", "measurement.individual.esm_affect:",
+        "measurement.sociometric_max_targets:", "budget.max_llm_calls:", "runtime.concurrency:",
+        "models.local.base_url"]
 
 
 def test_target_count_is_the_rounding_select_targets_uses():

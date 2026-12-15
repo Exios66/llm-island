@@ -260,7 +260,9 @@ factors:                         # full-factorial sweep: one condition per combi
 Notes:
 
 - **Schedules** (instruments and probes): `daily` (last tick of each day), `twice_daily` (mid-day
-  tick and last tick), `pre_post` (last tick of the day before the first shock, if any, and of the
+  tick and last tick: ticks `ticks_per_day // 2 - 1` and `ticks_per_day - 1`, so 3 and 7 in the default
+  8-tick day; with `ticks_per_day` below 4 that is tick 0 and the last, or once a day at tick 0 with 1
+  tick, and `validate` and `run` warn), `pre_post` (last tick of the day before the first shock, if any, and of the
   last day), or an explicit list of days (last tick of each listed day). `pre_post` needs a shock on
   day 2 or later in every condition: with the first shock on day 1, or no shock, it is measured only
   once, on the last day, and `validate` and `run` warn (see Config warnings).
@@ -300,6 +302,11 @@ Notes:
     has no shock, warns for its four `pre_post` instruments, the first being exactly `warning:
     measurement.individual.bfi2s: pre_post, but there is no shock, so there is no pre measurement: it is
     measured once, at the end of the last day (day 10)`.
+  - A `twice_daily` schedule the run uses, of an instrument or of an attitude probe, with `ticks_per_day`
+    below 4, where the run's mid-day tick (`ticks_per_day // 2 - 1`) is tick 0 or none:
+    `<path>: twice_daily with ticks_per_day <n> measures at ticks <a> and <b>, not mid-day and the last
+    tick` (`at ticks 0 and 1` for 2 ticks, `at ticks 0 and 2` for 3), or `measures once a day, at tick 0,
+    ...` for 1 tick. In config order, as the `pre_post` ones.
 
   - Structure that never takes effect, judged with the run's rules (`GameMaster._scheduled`): the
     schedule sends agents home at the first and last tick of each day, sends a group's members to its
@@ -414,7 +421,7 @@ Notes:
 
   Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
   in config order, the top-level rumours one, the individual entries a group one replaces, the `pre_post` ones in config order
-  (individual, group, probes), the sociometric one, the budget one, the concurrency one, the model profile ones in the order
+  (individual, group, probes), the `twice_daily` ones in the same order, the sociometric one, the budget one, the concurrency one, the model profile ones in the order
   of `models` (each profile's in the order above), and the `runtime` factor ones in
   config order.
 - <a id="factors"></a>**Factors** (this is the factors reference; condition names, shortened values and
