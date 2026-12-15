@@ -545,6 +545,58 @@ def test_run_experiment_conditions_and_shared_population(smoke_dict, tmp_path):
         run_experiment(cfg, tmp_path / "y", conditions=["logic=nope"])
 
 
+def test_run_experiment_reports_each_run_as_it_ends(smoke_dict, tmp_path):
+    """`on_run_start(run, i, n)` before each run that executes (n counts only those) and
+    `on_run_end(run, error)` as soon as each run ends, or at its place for a skipped one, on the
+    calling thread: seed 1 has ended, and seed 2 not started, when seed 1 is reported."""
+    smoke_dict.update(days=1, shocks=[], seeds=[1, 2])
+    cfg = cfg_of(smoke_dict)
+    seen = []
+
+    def start(run, i, n):
+        seen.append(("start", run.seed, i, n, run.run_dir.exists(), threading.current_thread().name))
+
+    def end(run, error):
+        seen.append(("end", run.seed, run.skip, error, (run.run_dir.parent / "seed_2").exists()))
+
+    dirs = run_experiment(cfg, tmp_path, on_run_start=start, on_run_end=end)
+    main = threading.main_thread().name
+    assert seen == [("start", 1, 1, 2, False, main), ("end", 1, False, None, False),
+                    ("start", 2, 2, 2, False, main), ("end", 2, False, None, True)]
+    assert [d.name for d in dirs] == ["seed_1", "seed_2"]
+
+    seen.clear()
+    _set_reason(dirs[1], "interrupted")  # seed 2 runs again, seed 1 is skipped
+    run_experiment(cfg, tmp_path, skip_completed=True, on_run_start=start, on_run_end=end)
+    assert seen == [("end", 1, True, None, True), ("start", 2, 1, 1, True, main), ("end", 2, False, None, True)]
+
+
+def test_run_experiment_reports_a_failed_run_with_its_error(smoke_dict, tmp_path, monkeypatch):
+    from llm_island.sim import runner
+
+    smoke_dict.update(days=1, shocks=[], seeds=[1, 2])
+    real = runner.build_world
+
+    def build_world(cfg, seed, *args, **kwargs):
+        if seed == 1:
+            raise RuntimeError("boom")
+        return real(cfg, seed, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "build_world", build_world)
+    ended = []
+    runs = run_experiment(cfg_of(smoke_dict), tmp_path, on_run_end=lambda run, error: ended.append((run.seed, error)))
+    assert ended == [(1, "RuntimeError: boom"), (2, None)]
+    assert runs.failed == [(runs[0], "RuntimeError: boom")]
+
+
+def _set_reason(run_dir, reason):
+    events = run_dir / "events.jsonl"
+    lines = events.read_text().splitlines()
+    end = json.loads(lines[-1])
+    end["reason"] = reason
+    events.write_text("\n".join([*lines[:-1], json.dumps(end)]) + "\n")
+
+
 def test_estimate_calls(smoke_dict):
     est = estimate_calls(cfg_of(smoke_dict))
     for key in ("decisions_minimal", "decisions_esa", "utterances", "tone", "narration",

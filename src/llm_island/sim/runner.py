@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import sys
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -576,6 +577,8 @@ def run_experiment(
     seeds: list[int] | None = None,
     conditions: list[str] | None = None,
     skip_completed: bool = False,
+    on_run_start: Callable[[PlannedRun, int, int], None] | None = None,
+    on_run_end: Callable[[PlannedRun, str | None], None] | None = None,
 ) -> ExperimentRuns:
     """Every (condition, seed) run in order; `conditions` selects by name, `seeds` replaces the config's.
 
@@ -587,22 +590,37 @@ def run_experiment(
     With `skip_completed`, a run that completed with the config it would run with now is left
     untouched and listed in `skipped` (`plan_runs`); only the runs that execute need their
     clients. A completed run whose config changed runs again, after a note on stderr.
+
+    Runs go one after another, and the callbacks are called on the calling thread, for the CLI
+    to report as it goes: `on_run_start(run, i, n)` just before the `i`-th of the `n` runs that
+    execute (skipped ones not counted), and `on_run_end(run, error)` as soon as a run has ended,
+    with its error or None (completed, or out of budget), and for a skipped run at its place in
+    the order. An interrupted run raises instead (no `on_run_end`).
     """
     plan = plan_runs(cfg, out_dir, seeds=seeds, conditions=conditions, skip_completed=skip_completed)
     preflight_clients(run.condition.config for run in plan if not run.skip)
+    total = sum(not run.skip for run in plan)
+    started = 0
     runs = ExperimentRuns()
     for run in plan:
         runs.append(run.run_dir)
         if run.skip:
             runs.skipped.append(run.run_dir)
+            if on_run_end is not None:
+                on_run_end(run, None)
             continue
         if run.note:
             print(run.note, file=sys.stderr)
+        started += 1
+        if on_run_start is not None:
+            on_run_start(run, started, total)
         c = run.condition
         run_dir, error = run_single_checked(c.config, c.name, run.seed, out_dir,
                                             factor_values=c.factor_values)  # fmt: skip
         if error is not None:
             runs.failed.append((run_dir, error))
+        if on_run_end is not None:
+            on_run_end(run, error)
     return runs
 
 

@@ -624,7 +624,7 @@ def test_unsafe_factor_values_run_into_short_directories_with_the_full_values_lo
     assert r.exit_code == 0, r.output
     run_dir = out / smoke_dict["name"] / names[1] / "seed_1"
     assert r.stdout.split() == [str(run_dir)]
-    assert r.stderr == warned[names[1]]  # only the condition that ran
+    assert r.stderr == warned[names[1]] + f"run 1/1: {names[1]} seed 1\n"  # only the condition that ran
     start = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
     assert start["condition"] == names[1]
     assert start["factor_values"] == {"shocks": [shock], "conversation": {"max_turns": 1}}
@@ -773,7 +773,8 @@ def test_run_ctrl_c_exits_130_naming_the_interrupted_run(tmp_path, monkeypatch):
     r = CliRunner().invoke(main, ["run", str(_long_mock_config(tmp_path)), "--out", str(out)])
     run_dir = out / "smoke_mock" / "default" / "seed_1"
     assert r.exit_code == 130, r.output
-    assert r.stdout == "" and r.stderr == f"interrupted (SIGINT) during run {run_dir}; no further run was started\n"
+    assert r.stdout == "" and r.stderr == ("run 1/2: default seed 1\n"
+                                           f"interrupted (SIGINT) during run {run_dir}; no further run was started\n")
     end = _events(run_dir)[-1]
     assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGINT)"
     assert not (out / "smoke_mock" / "default" / "seed_2").exists()
@@ -792,7 +793,8 @@ def test_run_ctrl_c_before_a_run_starts_logging_says_so_and_leaves_its_old_logs(
     (run_dir / "events.jsonl").write_text("an earlier run's log\n")
     r = CliRunner().invoke(main, ["run", str(_long_mock_config(tmp_path)), "--out", str(out)])
     assert r.exit_code == 130, r.output
-    assert r.stderr == f"interrupted (SIGINT) before run {run_dir} started logging; no further run was started\n"
+    assert r.stderr == ("run 1/2: default seed 1\n"
+                        f"interrupted (SIGINT) before run {run_dir} started logging; no further run was started\n")
     assert (run_dir / "events.jsonl").read_text() == "an earlier run's log\n"
     assert not (out / "smoke_mock" / "default" / "seed_2").exists()
 
@@ -837,7 +839,8 @@ def test_run_sigterm_mid_run_logs_interrupted_and_exits_143(tmp_path):
         proc.kill()
         proc.wait()
     assert proc.returncode == 143, stderr
-    assert stdout == b"" and stderr.decode().startswith("interrupted (SIGTERM)") and str(run_dir) in stderr.decode()
+    assert stdout == b"" and stderr.decode().startswith("run 1/2: default seed 1\ninterrupted (SIGTERM)")
+    assert str(run_dir) in stderr.decode()
     end = _events(run_dir)[-1]
     assert end["reason"] == "interrupted" and end["error"] == "interrupted (SIGTERM)"
     assert 0 <= end["ticks_completed"] < 50 * 8
@@ -989,7 +992,7 @@ def test_skip_completed_leaves_a_completed_run_untouched_and_reruns_an_interrupt
     r = _run(path, "--out", out, "--skip-completed")
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(cut)]
-    assert r.stderr == "skipped 1 completed run(s)\n"
+    assert r.stderr == "run 1/1: default seed 2\nskipped 1 completed run(s)\n"  # n counts the runs that execute
     assert _snapshot(done) == before
     assert json.loads((cut / "events.jsonl").read_text().splitlines()[-1])["reason"] == "completed"
     r = _run(path, "--out", out, "--skip-completed")  # now both completed: nothing runs
@@ -1021,7 +1024,7 @@ def test_skip_completed_reruns_a_run_that_did_not_complete(tmp_path, damage):
     r = _run(path, "--out", out, "--skip-completed")
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [f"skipped (completed): {done}", str(other)]
-    assert r.stderr == "skipped 1 completed run(s)\n"
+    assert r.stderr == "run 1/1: default seed 2\nskipped 1 completed run(s)\n"
     assert json.loads((other / "events.jsonl").read_text().splitlines()[-1])["reason"] == "completed"
 
 
@@ -1038,7 +1041,7 @@ def test_skip_completed_reruns_a_completed_run_whose_config_changed(tmp_path, ed
     r = _run(edited, "--out", out, "--skip-completed", "--seed", "1")
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [str(done)]
-    assert r.stderr == f"note: {done} completed with a different config; running it again\n"
+    assert r.stderr == f"note: {done} completed with a different config; running it again\nrun 1/1: default seed 1\n"
     assert (done / "config.resolved.yaml").read_text() != old_config
 
 
@@ -1099,7 +1102,7 @@ def test_skip_completed_reruns_a_completed_run_whose_saved_config_cannot_be_used
     assert r.exit_code == 0, r.output
     assert r.stdout.splitlines() == [str(done)]
     assert r.stderr == (f"note: {done} completed but its config.resolved.yaml is missing, unreadable or no "
-                        "longer valid; running it again\n")
+                        "longer valid; running it again\nrun 1/1: default seed 1\n")
     assert yaml.safe_load(saved_path.read_text())["days"] == 1
 
 
@@ -1125,7 +1128,8 @@ def test_without_skip_completed_a_completed_run_is_run_again(tmp_path):
     time.sleep(0.01)
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
-    assert r.stdout.splitlines() == [str(done), str(other)] and r.stderr == ""
+    assert r.stdout.splitlines() == [str(done), str(other)]
+    assert r.stderr == "run 1/2: default seed 1\nrun 2/2: default seed 2\n"
     after = _snapshot(done)
     assert after.keys() == before.keys()
     assert all(after[k][1] != before[k][1] for k in ("events.jsonl", "config.resolved.yaml"))
@@ -1227,7 +1231,7 @@ def test_analyze_does_not_call_runs_kept_after_a_runtime_only_change_stale(tmp_p
     assert _run(_two_seed_config(tmp_path), "--out", out, "--seed", "1").exit_code == 0
     r = _run(_two_seed_config(tmp_path, runtime={"concurrency": 2, "retry": {"attempts": 3}}), "--out", out,
              "--skip-completed")
-    assert r.exit_code == 0 and r.stderr == "skipped 1 completed run(s)\n", r.output
+    assert r.exit_code == 0 and r.stderr == "run 1/1: default seed 2\nskipped 1 completed run(s)\n", r.output
     assert _analyze_stderr(out / "t") == ""
     first, second = _shas(out / "t")
     assert first == second and re.fullmatch(r"[0-9a-f]{12}", first)
@@ -1390,7 +1394,7 @@ def test_run_prints_warnings_once_before_any_run_starts(tmp_path, monkeypatch):
     path, out = _warned_config(tmp_path), tmp_path / "runs"
     r = _run(path, "--out", out)
     assert r.exit_code == 0, r.output
-    assert r.stderr == _warning_lines(path) + "run starts\nrun starts\n"
+    assert r.stderr == _warning_lines(path) + "run 1/2: default seed 1\nrun starts\nrun 2/2: default seed 2\nrun starts\n"
     assert r.stdout == "".join(f"{d}\n" for d in _run_dirs(out))
 
 
@@ -1448,3 +1452,69 @@ def test_dry_run_estimates_the_size_of_llm_calls_jsonl_from_the_calls(tmp_path, 
                         f"{per_run['size=8']} per run for size=8; {total} in total for 4 run(s) (2.1 KB per "
                         "estimated call; mock runs of 4 to 240 agents wrote 0.56 to 1.8 times that, more in "
                         "larger towns, and real models' longer replies make it bigger)\n")  # fmt: skip
+
+
+# --- run reports as it goes -------------------------------------------------------------------
+
+
+def test_run_prints_each_run_directory_as_it_ends_with_progress_on_stderr(tmp_path):
+    """stdout is as before (each run directory, in order); stderr adds `run i/n` as each run
+    starts. In the interleaved output, a run's directory comes before the next run starts."""
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    one, two = _run_dirs(out)
+    assert r.stdout == f"{one}\n{two}\n"
+    assert r.stderr == "run 1/2: default seed 1\nrun 2/2: default seed 2\n"
+    assert r.output.splitlines() == ["run 1/2: default seed 1", str(one), "run 2/2: default seed 2", str(two)]
+
+
+def test_run_progress_names_the_condition_and_counts_the_selected_runs(tmp_path, smoke_dict):
+    smoke_dict.update(days=1, shocks=[], seeds=[1, 2], factors={"logic": ["minimal", "esa"]})
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict))
+    r = _run(path, "--out", tmp_path / "runs", "--condition", "logic=esa", "--seed", 2)
+    assert r.exit_code == 0, r.output
+    assert [line for line in r.stderr.splitlines() if line.startswith("run ")] == ["run 1/1: logic=esa seed 2"]
+    assert r.stdout == f"{tmp_path / 'runs' / 'smoke' / 'logic=esa' / 'seed_2'}\n"
+
+
+@pytest.mark.parametrize("budget", [20, 0])
+def test_run_notes_a_run_stopped_by_its_budget(tmp_path, budget):
+    path, out = _two_seed_config(tmp_path, seeds=[1], budget={"max_llm_calls": budget}), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    assert r.exit_code == 0, r.output
+    run_dir = _run_dirs(out)[0]
+    end = json.loads((run_dir / "events.jsonl").read_text().splitlines()[-1])
+    assert end["reason"] == "budget_exhausted"
+    assert end["ticks_completed"] == (3 if budget else 0)
+    total = load_config(path).days * load_config(path).ticks_per_day
+    note = (f"note: {run_dir} stopped at its LLM call budget (max_llm_calls {budget}) after "
+            f"{end['ticks_completed']} tick(s) of {total}\n")
+    warning = "warning: budget.max_llm_calls: 0 allows no LLM call" if budget == 0 else None
+    assert r.stdout == f"{run_dir}\n"
+    assert r.stderr.endswith(f"run 1/1: default seed 1\n{note}")
+    assert (warning in r.stderr) if warning else "warning:" not in r.stderr
+
+
+def test_run_reports_a_failed_run_only_in_the_final_list(tmp_path, monkeypatch):
+    """A failed run's directory is printed as it ends, as before; its error only in the list at
+    the end (exit 1), not twice."""
+    from llm_island.sim import runner
+
+    real = runner.build_world
+
+    def build_world(cfg, seed, *args, **kwargs):
+        if seed == 1:
+            raise RuntimeError("boom")
+        return real(cfg, seed, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "build_world", build_world)
+    path, out = _two_seed_config(tmp_path), tmp_path / "runs"
+    r = _run(path, "--out", out)
+    one, two = _run_dirs(out)
+    assert r.exit_code == 1
+    assert r.stdout == f"{one}\n{two}\n"
+    assert r.stderr == ("run 1/2: default seed 1\nrun 2/2: default seed 2\n"
+                        f"error: 1 run(s) failed:\n  {one}: RuntimeError: boom\n")  # fmt: skip
+

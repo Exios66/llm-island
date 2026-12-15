@@ -127,6 +127,28 @@ def _end_problem(end: dict | None) -> str | None:
             + (f": {end['error']}" if end.get("error") else "") + ")")  # fmt: skip
 
 
+def _run_started(run, i: int, n: int) -> None:
+    """`run`'s progress on stderr as the `i`-th of the `n` runs that execute starts."""
+    click.echo(f"run {i}/{n}: {run.condition.name} seed {run.seed}", err=True)
+
+
+def _run_ended(run, error: str | None) -> None:
+    """A run's directory on stdout as soon as it has ended (`skipped (completed): <dir>` for one
+    `--skip-completed` left alone; click.echo flushes), and a note on stderr when it stopped at
+    its LLM call budget. A failed run's error is listed at the end."""
+    from llm_island.sim.logging import run_end
+
+    if run.skip:
+        click.echo(f"skipped (completed): {run.run_dir}")
+        return
+    click.echo(str(run.run_dir))
+    end = run_end(run.run_dir) if error is None else None
+    if end is not None and end.get("reason") == "budget_exhausted":
+        c = run.condition.config
+        click.echo(f"note: {run.run_dir} stopped at its LLM call budget (max_llm_calls {c.budget.max_llm_calls}) "
+                   f"after {end.get('ticks_completed')} tick(s) of {c.days * c.ticks_per_day}", err=True)  # fmt: skip
+
+
 @click.group()
 def main() -> None:
     """LLM Island: LLM agents in a simulated town, for studying group dynamics."""
@@ -193,7 +215,8 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
             return
         with _sigterm_interrupts():
             dirs = run_experiment(cfg, Path(out), seeds=list(seeds) or None,
-                                  conditions=list(conditions) or None, skip_completed=skip_completed)
+                                  conditions=list(conditions) or None, skip_completed=skip_completed,
+                                  on_run_start=_run_started, on_run_end=_run_ended)  # fmt: skip
     except ConfigError as e:
         _fail(str(e))
     except CLIENT_SETUP_ERRORS as e:  # from the preflight, before any run directory is touched
@@ -201,8 +224,6 @@ def run(config: str, out: str, seeds: tuple[int, ...], conditions: tuple[str, ..
     except KeyboardInterrupt as e:  # Ctrl-C, or SIGTERM (Terminated): the run logged it
         _interrupted(e)
     skipped = set(dirs.skipped)
-    for d in dirs:
-        click.echo(f"skipped (completed): {d}" if d in skipped else str(d))
     if skipped:
         click.echo(f"skipped {len(skipped)} completed run(s)", err=True)
     if dirs.failed:

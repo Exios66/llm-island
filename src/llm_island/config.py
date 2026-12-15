@@ -1334,7 +1334,7 @@ def _sociometric_warnings(cfg: ExperimentConfig) -> list[str]:
 
 def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset()) -> tuple[list[str], ...]:
     """`config_warnings` of one condition's config, without the condition: those about its
-    clock, its structure, its shocks and its measurements. `given` names the structure lists
+    clock, its structure, its shocks, its measurements and its budget. `given` names the structure lists
     the condition gives explicitly (`_given_structure`)."""
     clock = _clock_warning(cfg)
     m = cfg.measurement
@@ -1358,7 +1358,20 @@ def _run_warnings(cfg: ExperimentConfig, given: set[str] = frozenset()) -> tuple
                      f"the end of the last day (day {cfg.days})"
                      for path, schedule in effective if schedule == "pre_post"]
     measures += _sociometric_warnings(cfg)
-    return ([clock] if clock else []), _structure_warnings(cfg, given), _shock_warnings(cfg), measures
+    return (([clock] if clock else []), _structure_warnings(cfg, given), _shock_warnings(cfg), measures,
+            _budget_warnings(cfg))
+
+
+def _budget_warnings(cfg: ExperimentConfig) -> list[str]:
+    """A `budget.max_llm_calls` of 0 or less: the budget is checked before each simulation call
+    (`CallLog.reserve`), and every tick starts with each agent's decision, which calls its model,
+    so the run stops at its first decision having completed no tick."""
+    n = cfg.budget.max_llm_calls
+    if n is None or n > 0:
+        return []
+    return [(f"budget.max_llm_calls: {n} allows no LLM call, so every run stops at its first decision, with "
+             "run_end reason budget_exhausted after 0 ticks (persona generation is not budgeted); leave budget "
+             "out for no limit")]
 
 
 def _given_structure(cfg: ExperimentConfig, condition: Condition) -> set[str]:
@@ -1392,16 +1405,17 @@ def config_warnings(cfg: ExperimentConfig, conditions: list[Condition] | None = 
       shock (`first_shock_day`, as the run uses it) is on day 1 or there is none, judged on the
       schedule the run uses: an instrument in both `individual` and `group` is measured on the
       group schedule only, and its individual entry gets a warning of its own; and sociometric
-      settings that leave it nobody, or not the most familiar, to rate.
+      settings that leave it nobody, or not the most familiar, to rate;
+    - a `budget.max_llm_calls` of 0 or less, which lets no run complete a tick.
     Clock warnings come first, then structure, shocks, those individual entries, the `pre_post`
-    ones in config order (individual, group, probes), and sociometric. A message shared by several
+    ones in config order (individual, group, probes), sociometric, and the budget. A message shared by several
     conditions is given once; when `cfg` has factors it ends with the conditions it holds for,
     each name quoted (names hold commas).
     """
     conds = expand_conditions(cfg) if conditions is None else conditions
     found = [_run_warnings(c.config, _given_structure(cfg, c)) for c in conds]
     where: dict[str, list[str]] = {}
-    for kind in range(4):  # the clock's first, in every condition, then structure, shocks, measurements
+    for kind in range(5):  # the clock's first, in every condition, then structure, shocks, measurements, budget
         for c, messages in zip(conds, found):
             for message in messages[kind]:
                 names = where.setdefault(message, [])
