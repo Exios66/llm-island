@@ -869,34 +869,66 @@ def test_config_warnings_budget_comes_last_and_names_its_conditions(smoke_dict):
     ]
 
 
-RUNTIME_FACTOR = ("factors.{key}: sets {path}, which changes no run's output (only wall time and the line order "
-                  "of llm_calls.jsonl), so its conditions differ only in how fast they run")
+RUNTIME_FACTOR = {
+    "concurrency": ("factors.{key}: sets {path}, which changes no run's output (only wall time and the line order "
+                    "of llm_calls.jsonl), so its conditions differ only in how fast they run"),
+    "sequential": ("factors.{key}: sets {path}, which changes no run's output, and budget.max_llm_calls makes "
+                   "every run sequential whatever runtime.concurrency is, so its conditions do not even differ in "
+                   "how fast they run"),
+    "retry": ("factors.{key}: sets {path}, which changes no simulation result, only how provider errors are "
+              "retried, so its conditions differ in wall time and, when a provider keeps failing, in whether a "
+              "run completes or ends with an error"),
+    "both": ("factors.{key}: sets {path}, which changes no simulation result, only wall time, the line order of "
+             "llm_calls.jsonl and, when a provider keeps failing, whether a run completes or ends with an error"),
+}
 
 
-@pytest.mark.parametrize("key, values", [
-    ("runtime.concurrency", [1, 2]),
-    ("runtime", [{}, {"concurrency": 2}]),
-    ("runtime.retry", [{}, {"attempts": 2}]),
+@pytest.mark.parametrize("key, values, kind", [
+    ("runtime.concurrency", [1, 2], "concurrency"),
+    ("runtime", [{}, {"concurrency": 2}], "concurrency"),
+    ("runtime", [{"concurrency": 2}, {"concurrency": 2, "retry": {"attempts": 8}}], "both"),  # no contrast
+    ("runtime.retry", [{}, {"attempts": 2}], "retry"),
+    ("runtime.retry.cap_s", [60, 120], "retry"),
+    ("runtime", [{}, {"retry": {"attempts": 2}}], "retry"),
+    ("runtime", [{"concurrency": 1}, {"concurrency": 2, "retry": {"attempts": 2}}], "both"),
 ])
-def test_config_warnings_a_factor_over_runtime(smoke_dict, key, values):
+def test_config_warnings_a_factor_over_runtime(smoke_dict, key, values, kind):
     smoke_dict["factors"] = {key: values}
-    assert config_warnings(build(smoke_dict)) == [RUNTIME_FACTOR.format(key=key, path=key)]
+    assert config_warnings(build(smoke_dict)) == [RUNTIME_FACTOR[kind].format(key=key, path=key)]
+
+
+@pytest.mark.parametrize("key, values, kind", [
+    ("runtime.concurrency", [1, 2], "sequential"),
+    ("runtime", [{}, {"concurrency": 2}], "sequential"),
+    ("runtime.retry.attempts", [1, 2], "retry"),  # a budget does not stop retries
+    ("runtime", [{"concurrency": 1}, {"concurrency": 2, "retry": {"attempts": 2}}], "both"),
+])
+def test_config_warnings_a_concurrency_factor_with_a_budget_changes_not_even_the_wall_time(
+        smoke_dict, key, values, kind):
+    smoke_dict["budget"] = {"max_llm_calls": 1000}
+    smoke_dict["factors"] = {key: values}
+    assert config_warnings(build(smoke_dict)) == [RUNTIME_FACTOR[kind].format(key=key, path=key)]
+    smoke_dict["factors"]["budget.max_llm_calls"] = [None, 1000]  # one condition runs in parallel
+    assert config_warnings(build(smoke_dict))[-1] == RUNTIME_FACTOR[
+        "concurrency" if kind == "sequential" else kind].format(key=key, path=key)
+
+
+@pytest.mark.parametrize("key, values", [("runtime.concurrency", [2]), ("runtime", [{"concurrency": 4}])])
+def test_config_warnings_no_runtime_warning_for_a_factor_of_one_value(smoke_dict, key, values):
+    smoke_dict["factors"] = {key: values, "logic": ["esa", "minimal"]}  # sets runtime for all: no contrast
+    assert config_warnings(build(smoke_dict)) == []
 
 
 def test_config_warnings_one_per_runtime_factor_after_the_others(smoke_dict):
     smoke_dict["budget"] = {"max_llm_calls": 0}
     smoke_dict["factors"] = {"runtime.retry.attempts": [1, 2], "days": [2, 3], "runtime.concurrency": [1, 2]}
     conds = expand_conditions(build(smoke_dict))
+    runtime = [RUNTIME_FACTOR["retry"].format(key="runtime.retry.attempts", path="runtime.retry.attempts"),
+               RUNTIME_FACTOR["sequential"].format(key="runtime.concurrency", path="runtime.concurrency")]
     assert config_warnings(build(smoke_dict)) == [
-        NO_CALL.format(n=0) + f" (conditions {', '.join(repr(c.name) for c in conds)})",
-        RUNTIME_FACTOR.format(key="runtime.retry.attempts", path="runtime.retry.attempts"),
-        RUNTIME_FACTOR.format(key="runtime.concurrency", path="runtime.concurrency"),
-    ]
+        NO_CALL.format(n=0) + f" (conditions {', '.join(repr(c.name) for c in conds)})", *runtime]
     # About the factor, not a condition: also with one condition selected.
-    assert config_warnings(build(smoke_dict), conds[:1])[1:] == [
-        RUNTIME_FACTOR.format(key="runtime.retry.attempts", path="runtime.retry.attempts"),
-        RUNTIME_FACTOR.format(key="runtime.concurrency", path="runtime.concurrency"),
-    ]
+    assert config_warnings(build(smoke_dict), conds[:1])[1:] == runtime
 
 
 def test_config_warnings_no_runtime_warning_without_a_runtime_factor(smoke_dict):

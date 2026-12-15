@@ -619,7 +619,7 @@ def test_validate_and_run_refuse_a_factor_over_name_seeds_or_factors(tmp_path, s
 
 
 def test_validate_warns_once_about_a_factor_over_runtime(tmp_path):
-    path = _two_seed_config(tmp_path, factors={"runtime.concurrency": [1, 2]})
+    path = _two_seed_config(tmp_path, factors={"runtime.concurrency": [1, 2]}, budget={})
     r = _invoke("validate", path)
     assert r.exit_code == 0, r.output
     assert r.stdout == f"{path}: OK, 2 condition(s): concurrency=1, concurrency=2\n"

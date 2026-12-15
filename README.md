@@ -335,11 +335,27 @@ Notes:
     ticks (persona generation is not budgeted); leave budget out for no limit`. Every tick starts with
     each agent's decision, which calls its model, and the budget is checked before each call, so such a
     run completes no tick. A small positive budget does not warn, however few ticks it covers.
-  - A factor over `runtime` or a part of it, once per such factor and without the conditions (it is
-    about the factor): `factors.<key>: sets runtime.<field>, which changes no run's output (only wall
-    time and the line order of llm_calls.jsonl), so its conditions differ only in how fast they run`
-    (`runtime.<field>` is the factor's path: `runtime`, `runtime.concurrency`, `runtime.retry.attempts`,
-    ...). Comparing wall times this way is fine; the conditions just hold the same results.
+  - A factor over `runtime` or a part of it with more than one value, once per such factor and
+    without the conditions (it is about the factor). A factor of one value sets `runtime` for every
+    condition, which contrasts nothing, and does not warn. `<path>` is the factor's path (`runtime`,
+    `runtime.concurrency`, `runtime.retry.attempts`, ...), and the message says what the factor
+    changes:
+    - `concurrency` only: `factors.<key>: sets <path>, which changes no run's output (only wall time and
+      the line order of llm_calls.jsonl), so its conditions differ only in how fast they run`. When every
+      condition has a finite `budget.max_llm_calls`, which makes each run sequential whatever
+      `runtime.concurrency` is (see `runtime.concurrency` below): `..., which changes no run's output,
+      and budget.max_llm_calls makes every run sequential whatever runtime.concurrency is, so its
+      conditions do not even differ in how fast they run`.
+    - `retry` only: `factors.<key>: sets <path>, which changes no simulation result, only how provider
+      errors are retried, so its conditions differ in wall time and, when a provider keeps failing, in
+      whether a run completes or ends with an error` (`attempts` decides when a call that keeps failing
+      gives up, which ends the run with reason `error`; mock and chaos runs ignore `runtime.retry`).
+    - both, or a `runtime` factor whose values set neither differently: `factors.<key>: sets <path>,
+      which changes no simulation result, only wall time, the line order of llm_calls.jsonl and, when a
+      provider keeps failing, whether a run completes or ends with an error`.
+
+    Comparing wall times with a `concurrency` factor and no budget is a fair use: the conditions just
+    hold the same results.
 
   Clock warnings come first, then the structure ones (empty lists, workplaces, groups), the shock ones
   in config order, the individual entries a group one replaces, the `pre_post` ones in config order
@@ -360,8 +376,9 @@ Notes:
   - `factors`: `factors: 'factors' sets factors: a factor cannot set the factors themselves; list each
     factor under factors`.
 
-  A factor over `runtime` or any part of it (`runtime.concurrency: [1, 4]`, to compare wall times) is
-  allowed, with a [config warning](#config-warnings), since its conditions run the same simulation.
+  A factor over `runtime` or any part of it (`runtime.concurrency: [1, 4]`, to compare wall times
+  without a budget) is allowed, with a [config warning](#config-warnings) when it has more than one
+  value, since its conditions run the same simulation.
 - **Condition names** are `key=value` joined by commas (`logic=esa`), `key` being the last field of the
   factor's path; with no `factors` the single condition is `default`. Each condition is one directory,
   so two conditions with the same name are a `ConfigError` that shows both conditions' factor values: a
