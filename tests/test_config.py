@@ -2119,7 +2119,11 @@ def test_a_key_pasted_anywhere_is_refused_and_never_shown(smoke_dict, where):
     (lambda d: d.update(factors={PASTED: [1, 2]}), "factors"),
     (lambda d: d.update(factors={"models.mock": [{"backend": "mock", PASTED: 1}]}), "factors.models.mock[0]"),
     (lambda d: d["population"]["mix"][0].update({PASTED: 1}), "population.mix[0]"),
-], ids=["profile", "top", "factor", "factor_profile", "mix"])
+    # A key with other text after a `.`, `:` or space is no key as a whole, but would be shown in the
+    # path of any error below it (here a second key), so a mapping key holding one is refused itself.
+    (lambda d: d["models"].update({f"{PASTED}.x": {"backend": "mock", "model": PASTED}}), "models"),
+    (lambda d: d["models"].update({f"team: {PASTED}": {"backend": "mock"}}), "models"),
+], ids=["profile", "top", "factor", "factor_profile", "mix", "key_then_dot", "text_then_key"])
 def test_a_key_pasted_as_a_mapping_key_is_refused_and_never_shown(smoke_dict, edit, path):
     edit(smoke_dict)
     with pytest.raises(ConfigError) as e:

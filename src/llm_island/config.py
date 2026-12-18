@@ -230,7 +230,9 @@ def pasted_key_problem(data: Any, path: str = "") -> str | None:
     (`looks_like_api_key`), or None: any value at any depth, in lists and in `factors` too, and
     any mapping key, searched in order. It names the string's path (`models.x.base_url`,
     `factors.models.mock.model[0]`) and never shows the string. Checked before anything else, so
-    no other message (one that shows a value, a condition name) can hold a key."""
+    no other message (one that shows a value, a condition name) can hold a key. A mapping key is
+    refused when any run of letters, digits, `_` and `-` in it looks like a key (`_key_in_text`),
+    not only the whole key: every message about what lies below it shows it in a path."""
     if isinstance(data, str):
         why = looks_like_api_key(data)
         if why is None:
@@ -238,7 +240,7 @@ def pasted_key_problem(data: Any, path: str = "") -> str | None:
         return f"{path} looks like an API key ({why}); its value is not shown. {PASTED_KEY_ADVICE}"
     if isinstance(data, dict):
         for key, value in data.items():
-            why = looks_like_api_key(key) if isinstance(key, str) else None
+            why = _key_in_text(key) if isinstance(key, str) else None
             if why is not None:
                 return (f"{path or 'the config'} has a key that looks like an API key ({why}); it is not shown. "
                         f"{PASTED_KEY_ADVICE}")
