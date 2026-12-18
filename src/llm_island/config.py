@@ -200,6 +200,59 @@ def api_key_env_problem(name: str, value: Any, where: str | None = None) -> str 
             "not starting with a digit), not hold the key itself; the value given is not shown")
 
 
+# The prefixes of well-known API key formats, for `looks_like_api_key`: a guard against a key pasted
+# into a config by mistake, not a secret scanner (a key of another format, or inside other text,
+# passes). `xox[bpas]-` is Slack's, `AKIA` an AWS access key id.
+API_KEY_PREFIXES = ("sk-ant-", "sk-proj-", "sk-", "AIza", "hf_", "gsk_", "xai-", "ghp_", "gho_", "github_pat_",
+                    "glpat-", "r8_", "pplx-", "AKIA", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "sk_live_", "rk_live_")
+API_KEY_MIN_LENGTH = 20
+_LONGEST_PREFIX_FIRST = sorted(API_KEY_PREFIXES, key=len, reverse=True)
+_KEY_CHARACTERS = re.compile(r"[A-Za-z0-9_-]*")
+PASTED_KEY_ADVICE = "Put the key in an environment variable and name that variable in the profile's api_key_env"
+
+
+def looks_like_api_key(text: str) -> str | None:
+    """Why `text` looks like an API key, as `starts with '<prefix>'` (never more of it), or None:
+    it starts with one of API_KEY_PREFIXES, has at least API_KEY_MIN_LENGTH characters, and
+    after the prefix only letters, digits, `_` and `-` (so no whitespace). Its ends are stripped
+    first, as a pasted line's may not be. Model names such as `gpt-4o-mini` pass."""
+    text = text.strip()
+    if len(text) < API_KEY_MIN_LENGTH:
+        return None
+    for prefix in _LONGEST_PREFIX_FIRST:
+        if text.startswith(prefix) and _KEY_CHARACTERS.fullmatch(text, len(prefix)):
+            return f"starts with {prefix!r}"
+    return None
+
+
+def pasted_key_problem(data: Any, path: str = "") -> str | None:
+    """The error for the first string in `data`, a config as loaded, that looks like an API key
+    (`looks_like_api_key`), or None: any value at any depth, in lists and in `factors` too, and
+    any mapping key, searched in order. It names the string's path (`models.x.base_url`,
+    `factors.models.mock.model[0]`) and never shows the string. Checked before anything else, so
+    no other message (one that shows a value, a condition name) can hold a key."""
+    if isinstance(data, str):
+        why = looks_like_api_key(data)
+        if why is None:
+            return None
+        return f"{path} looks like an API key ({why}); its value is not shown. {PASTED_KEY_ADVICE}"
+    if isinstance(data, dict):
+        for key, value in data.items():
+            why = looks_like_api_key(key) if isinstance(key, str) else None
+            if why is not None:
+                return (f"{path or 'the config'} has a key that looks like an API key ({why}); it is not shown. "
+                        f"{PASTED_KEY_ADVICE}")
+            problem = pasted_key_problem(value, f"{path}.{key}" if path else str(key))
+            if problem:
+                return problem
+    elif isinstance(data, (list, tuple)):
+        for i, value in enumerate(data):
+            problem = pasted_key_problem(value, f"{path}[{i}]")
+            if problem:
+                return problem
+    return None
+
+
 class ModelProfile(_Strict):
     backend: Literal["anthropic", "openai_compatible", "mock", "chaos"]
     model: str = "mock"
@@ -593,6 +646,17 @@ class ExperimentConfig(_Strict):
             raise ValueError(f"{path}: expected a finite number, got {value!r}")
         return data
 
+    @model_validator(mode="before")
+    @classmethod
+    def _no_pasted_keys(cls, data: Any) -> Any:
+        """No string that looks like an API key anywhere (`pasted_key_problem`). Defined last, so
+        it runs first (pydantic runs `before` validators last-defined first), and before every
+        field's check: none of their messages, nor a condition name, can show a key."""
+        problem = pasted_key_problem(data)
+        if problem:
+            raise ValueError(problem)
+        return data
+
     @model_validator(mode="after")
     def _check(self) -> ExperimentConfig:
         if self.days < 1:
@@ -695,7 +759,12 @@ def models_config(raw: Any, path: str | Path, used: str | None = None) -> tuple[
     `ModelProfile.problem`'s checks, which postdate some runs, apply only to the profile `used`
     (default `instrument_model`), the one the audit builds, and only if it is of a network
     backend, without the temperature range for anthropic: other profiles are never built, mock and
-    chaos never read those fields, and anthropic sends no temperature."""
+    chaos never read those fields, and anthropic sends no temperature. A string anywhere in `raw`
+    that looks like an API key (`pasted_key_problem`) is a ConfigError too, whichever part holds
+    it: the audit sends shock details (config text) to its model and writes them to report.md."""
+    problem = pasted_key_problem(raw)
+    if problem:
+        raise ConfigError(problem)
     try:
         return ExperimentConfig.model_validate(raw), None
     except ConfigError as e:
@@ -742,12 +811,44 @@ def read_yaml_file(path: Path) -> Any:
     try:
         return yaml.safe_load(text)
     except yaml.YAMLError as e:  # includes ConstructorError (an unknown tag)
-        raise ConfigError(str(e)) from e
+        why = _key_in_text(text)
+        raise ConfigError(str(e) if why is None else _unquoted(e, why)) from e
     except RecursionError as e:
         raise ConfigError("the nesting is too deep to read") from e
     except Exception as e:  # whatever the constructor raised
+        why = _key_in_text(text)
+        if why is not None:
+            raise ConfigError(f"{YAML_VALUE}; {KEY_IN_FILE.format(why=why)}") from e
         reason = str(e) if isinstance(e, (ValueError, OverflowError)) else f"{type(e).__name__}: {e}"
         raise ConfigError(f"{YAML_VALUE}: {_display(' '.join(reason.split()), 200)}") from e
+
+
+_KEY_RUN = re.compile(rf"[A-Za-z0-9_-]{{{API_KEY_MIN_LENGTH},}}")
+KEY_IN_FILE = "the file holds text that looks like an API key ({why}), so no text of the file is shown"
+
+
+def _key_in_text(text: str) -> str | None:
+    """`looks_like_api_key` of the first run of letters, digits, `_` and `-` in `text` that looks
+    like a key, or None. For an error about a file that could not be parsed, so has no values to
+    walk (`pasted_key_problem`)."""
+    for run in _KEY_RUN.finditer(text):
+        why = looks_like_api_key(run.group())
+        if why is not None:
+            return why
+    return None
+
+
+def _unquoted(e: yaml.YAMLError, why: str) -> str:
+    """yaml's message for `e` without the lines of the file it quotes, which may hold a key
+    (`_key_in_text` found one, `why`): each part with its line and column only, and a part whose
+    own text holds the key (an unknown tag's name) as "an error"."""
+    parts = []
+    if isinstance(e, yaml.MarkedYAMLError):
+        for what, mark in ((e.context, e.context_mark), (e.problem, e.problem_mark)):
+            if what:
+                what = "an error" if _key_in_text(what) else what
+                parts.append(what if mark is None else f"{what} at line {mark.line + 1}, column {mark.column + 1}")
+    return "; ".join([*(parts or ["a YAML error"]), KEY_IN_FILE.format(why=why)])
 
 
 def load_config(path: str | Path) -> ExperimentConfig:
