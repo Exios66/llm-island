@@ -15,9 +15,14 @@ The CodeAnt review bot rewrites a description after the PR is opened. The checke
 ## Making the test-log screenshot
 
 ```sh
-python -m pytest -q 2>&1 | tee /tmp/t.log
-scripts/render_log.py /tmp/t.log evidence.png --title '$ python -m pytest -q'
+scripts/ci full 2>&1 | tee /tmp/t.log
+scripts/render_log.py /tmp/t.log evidence.png --title '$ scripts/ci full'
 ```
+
+`scripts/ci full` runs every test (the whole browser file included) over every core and ends with
+one summed line, `===== full suite: <n> passed, <k> skipped in all =====`, then `OK`: the same tests
+as a serial `python -m pytest -q`, in a third of the time or less. To keep the image short, render
+only its summary: `grep -E '^(=====|OK|FAIL)' /tmp/t.log | scripts/render_log.py - evidence.png ...`.
 
 `render_log.py` turns the log (ANSI colours included) into a dark terminal-style page and screenshots it with Playwright when `node` and `playwright` are installed. Otherwise it writes `evidence.html` and tells you to screenshot that. `-` as the log file reads stdin.
 

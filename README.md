@@ -862,11 +862,41 @@ Everything runs through `scripts/ci` (Python standard library only), the same wa
 git hook or any CI service. It needs `pip install -e '.[dev]'` and git, never network access or
 API keys.
 
+**Which gate, when.** Each gate costs wall-clock time that whoever runs it, a person or an agent,
+spends waiting, so run the cheapest one that answers the question, and each once per tree:
+
+| When | Command | About (4 cores) |
+| --- | --- | --- |
+| While editing | `python -m pytest -q -x tests/test_<area>.py` (`-k` to narrow) | seconds |
+| Before each push | `make check` (`ruff check .`, then `scripts/ci fast --base origin/staging`) | 25-30 s |
+| Once, at a PR's final head, for its test log | `scripts/ci full` (every test, the whole browser file) | 45 s |
+| When `src/` or `configs/` changed | `scripts/ci identity --base origin/staging` | 90 s per tree it probes; under 1 s cached |
+| When a PR changes test timing (`tests/`, `scripts/ci`) | `taskset -c 0,1 scripts/ci fast`, alternating with the base | 50 s a run |
+| Before `staging` is merged to `main` | `scripts/ci deep` | 30 min |
+
+`scripts/ci full` replaces a serial `python -m pytest -q` (about 2.5-3 min) for a PR's test log:
+the same tests, over every core, with the browser file in two shards, and one summed result line
+(`===== full suite: <n> passed, <k> skipped in all =====`). `scripts/ci identity` replaces running
+both trees by hand: it digests every output of the example configs (on the mock backend, then
+analyzed) and of chaos scenarios (fast seeds 0-999, deep 0-499, and config validation of 1500 per
+tier) for `--base` and for the working tree, and lists the items that differ (exit 1) or says the
+outputs are byte-identical (exit 0). A tree's digest is cached in the git directory (shared by its
+worktrees), keyed by the git trees of `src/` and `configs/`, the probe, its options and the Python
+and library versions; the working tree is cached only when nothing under `src/` or `configs/` is
+changed or untracked. So the base is probed once for every PR that compares with it, and a PR head
+that lands unchanged is already cached as the next base. Every pytest and chaos process the gates
+start, and plain `pytest` through `tests/conftest.py`, imports the package from the checkout's own
+`src/`, never from another worktree an editable install points at.
+
 ```bash
+make check                               # ruff, then scripts/ci fast --base origin/staging (BASE=... to change)
 scripts/ci fast                          # unit tests + chaos fast tier; fails past 60 s
 scripts/ci fast --base origin/staging    # ... with the browser smoke subset if viz paths changed since the ref
 scripts/ci fast --browser                # ... with the browser smoke subset whatever changed
 scripts/ci fast --browser-full           # ... with the whole browser file; usually over 60 s on 2 cores, use deep
+scripts/ci fast --jobs 2                 # ... in 2 pytest processes (default: one per core, at most 4)
+scripts/ci full                          # every test, the whole browser file included, over every core; no budget
+scripts/ci identity --base origin/staging  # outputs byte-identical to the ref? (--no-examples, --fast/--deep/--gate N)
 scripts/ci deep --budget-minutes 30      # chaos deep tier from a random (printed) seed; --seed N repeats one
 scripts/ci changed --base origin/main    # prints yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change
 scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/, scripts/ci or viz tests changed in 7 days
@@ -879,7 +909,9 @@ scripts/ci should-deep --since 7d        # exit 0 only if src/, tests/chaos/, sc
   mode and every invariant must be exercised) plus the fast statistical checks. The budget is 60 s
   of wall-clock for all of `scripts/ci fast` on a 2-core machine, with the target under 45 s; at
   60 s it stops the tests, lists the slowest ones and fails. It runs one pytest process per core
-  (at most 2) on whole test files; the measured costs are recorded at the top of `scripts/ci`.
+  (at most 4, or `--jobs N`) on whole test files; the measured costs are recorded at the top of
+  `scripts/ci`. The budget's figures are for 2 cores (`taskset -c 0,1` gives 2 processes); on 4
+  cores the same tests took 25 s against 46 s with 2 processes.
   On Windows, which has no process groups, a stopped pytest is terminated rather than
   interrupted, so its durations may not be printed and workers it started are not killed.
 - **Deep**: `llm-island chaos run --tier deep` on random seeds until the time budget is spent (a
