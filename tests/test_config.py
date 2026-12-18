@@ -1,3 +1,4 @@
+import copy
 import re
 
 import pytest
@@ -2005,6 +2006,192 @@ def test_a_key_in_a_factor_is_refused_before_any_condition_name_can_show_it(smok
     with pytest.raises(ConfigError) as e:
         expand_conditions(build(smoke_dict))
     assert str(e.value) == KEY_NOT_SHOWN.format(name="net")
+
+
+# --- a key pasted anywhere in a config ---------------------------------------------------------
+
+PASTED = "sk-ant-FAKEFAKEFAKEFAKEFAKE0000"
+PASTED_ADVICE = "Put the key in an environment variable and name that variable in the profile's api_key_env"
+
+
+def pasted(path: str, why: str = "sk-ant-") -> str:
+    return f"{path} looks like an API key (starts with {why!r}); its value is not shown. {PASTED_ADVICE}"
+
+
+def pasted_name(path: str, why: str = "sk-ant-") -> str:
+    return f"{path} has a key that looks like an API key (starts with {why!r}); it is not shown. {PASTED_ADVICE}"
+
+
+BODY = "Ab3_x-Yz9" * 4  # 36 characters of [A-Za-z0-9_-]
+
+
+@pytest.mark.parametrize("prefix", ["sk-ant-", "sk-proj-", "sk-", "AIza", "hf_", "gsk_", "xai-", "ghp_", "gho_",
+                                    "github_pat_", "glpat-", "r8_", "pplx-", "AKIA", "xoxb-", "xoxp-", "xoxa-",
+                                    "xoxs-", "sk_live_", "rk_live_"])
+def test_looks_like_api_key_says_the_prefix_only(prefix):
+    from llm_island.config import looks_like_api_key
+
+    assert looks_like_api_key(prefix + BODY) == f"starts with {prefix!r}"
+
+
+def test_looks_like_api_key_bounds():
+    from llm_island.config import looks_like_api_key
+
+    assert looks_like_api_key("sk-ant-" + "a" * 13) == "starts with 'sk-ant-'"  # 20 characters
+    assert looks_like_api_key("sk-ant-" + "a" * 12) is None  # 19
+    assert looks_like_api_key(f" {PASTED}\n") == "starts with 'sk-ant-'"  # a pasted line's ends
+    assert looks_like_api_key("AKIAABCDEFGHIJKLMNOP") == "starts with 'AKIA'"  # an AWS access key id
+
+
+@pytest.mark.parametrize("text", [
+    "claude-sonnet-5-5", "claude-haiku-5-5", "gpt-4o-mini", "gpt-4o-mini-2024-07-18-long-name",
+    "meta-llama/Llama-3.3-70B-Instruct", "gemma-3-27b", "sk", "skipper-7b", "skipper-7b-instruct-v2-long",
+    "", "A" * 3000, "sk-ant-FAKE FAKEFAKEFAKEFAKE00", "sk-ant-FAKE.FAKEFAKEFAKEFAKE00", "sk-ant-FAKE/FAKEFAKE00000",
+    f"my key is {PASTED}", "SK-ANT-FAKEFAKEFAKEFAKEFAKE0000", "akiaabcdefghijklmnop", "xoxz-" + BODY,
+    "http://localhost:8000/v1", "ANTHROPIC_API_KEY_FOR_THE_TEAM",
+], ids=lambda t: t[:40])
+def test_looks_like_api_key_passes_model_names_and_other_text(text):
+    from llm_island.config import looks_like_api_key
+
+    assert looks_like_api_key(text) is None
+
+
+def _paste(d: dict, where: str) -> str:
+    """Paste PASTED at `where` in the smoke config `d`; the path the error names."""
+    if where == "base_url":
+        d["models"]["net"] = {"backend": "openai_compatible", "model": "m", "base_url": PASTED}
+        return "models.net.base_url"
+    if where == "model":
+        d["models"]["net"] = {"backend": "anthropic", "model": PASTED}
+        return "models.net.model"
+    if where == "api_key_env":
+        d["models"]["mock"]["api_key_env"] = PASTED
+        return "models.mock.api_key_env"
+    if where == "instrument_model":
+        d["instrument_model"] = PASTED
+        return "instrument_model"
+    if where == "mix_model":
+        d["population"]["mix"][1]["model"] = PASTED
+        return "population.mix[1].model"
+    if where == "name":
+        d["name"] = PASTED
+        return "name"
+    if where == "days":
+        d["days"] = PASTED
+        return "days"
+    if where == "rumour":
+        d["rumours"] = [{"id": "r1", "claim": PASTED}]
+        return "rumours[0].claim"
+    if where == "persona":
+        d["population"]["personas"] = [{"name": "Ann", "worldview": PASTED}]
+        return "population.personas[0].worldview"
+    if where == "probe":
+        d["measurement"]["attitude_probes"][0]["question"] = PASTED
+        return "measurement.attitude_probes[0].question"
+    if where == "unknown_key":
+        d["notes"] = [PASTED]
+        return "notes[0]"
+    if where == "factor":
+        d["factors"] = {"models.mock.model": [PASTED, "b"]}
+        return "factors.models.mock.model[0]"
+    if where == "factor_profile":
+        d["factors"] = {"models.mock": [{"backend": "mock"}, {"backend": "mock", "model": PASTED}]}
+        return "factors.models.mock[1].model"
+    raise AssertionError(where)
+
+
+PASTED_WHERE = ["base_url", "model", "api_key_env", "instrument_model", "mix_model", "name", "days", "rumour",
+                "persona", "probe", "unknown_key", "factor", "factor_profile"]
+
+
+@pytest.mark.parametrize("where", PASTED_WHERE)
+def test_a_key_pasted_anywhere_is_refused_and_never_shown(smoke_dict, where):
+    path = _paste(smoke_dict, where)
+    with pytest.raises(ConfigError) as e:
+        build(smoke_dict)
+    assert str(e.value) == pasted(path)
+    assert "FAKE" not in str(e.value)
+
+
+@pytest.mark.parametrize("edit, path", [
+    (lambda d: d["models"].update({PASTED: {"backend": "mock"}}), "models"),
+    (lambda d: d.update({PASTED: 1}), "the config"),
+    (lambda d: d.update(factors={PASTED: [1, 2]}), "factors"),
+    (lambda d: d.update(factors={"models.mock": [{"backend": "mock", PASTED: 1}]}), "factors.models.mock[0]"),
+    (lambda d: d["population"]["mix"][0].update({PASTED: 1}), "population.mix[0]"),
+    # A key with other text after a `.`, `:` or space is no key as a whole, but would be shown in the
+    # path of any error below it (here a second key), so a mapping key holding one is refused itself.
+    (lambda d: d["models"].update({f"{PASTED}.x": {"backend": "mock", "model": PASTED}}), "models"),
+    (lambda d: d["models"].update({f"team: {PASTED}": {"backend": "mock"}}), "models"),
+], ids=["profile", "top", "factor", "factor_profile", "mix", "key_then_dot", "text_then_key"])
+def test_a_key_pasted_as_a_mapping_key_is_refused_and_never_shown(smoke_dict, edit, path):
+    edit(smoke_dict)
+    with pytest.raises(ConfigError) as e:
+        build(smoke_dict)
+    assert str(e.value) == pasted_name(path)
+    assert "FAKE" not in str(e.value)
+
+
+def test_a_key_is_refused_before_the_base_url_check_that_shows_its_value(smoke_dict):
+    """The base_url check shows the value, which helps with a typo; a key never reaches it."""
+    smoke_dict["models"]["net"] = {"backend": "openai_compatible", "model": "m", "base_url": "htp://host/v1"}
+    with pytest.raises(ConfigError) as e:
+        build(smoke_dict)
+    assert str(e.value) == "models.net.base_url must start with http:// or https://, got 'htp://host/v1'"
+    smoke_dict["models"]["net"]["base_url"] = PASTED
+    with pytest.raises(ConfigError) as e:
+        build(smoke_dict)
+    assert str(e.value) == pasted("models.net.base_url")
+
+
+def test_a_key_in_a_config_file_and_the_first_one_is_named(tmp_path, smoke_dict):
+    import yaml
+
+    smoke_dict["models"]["net"] = {"backend": "openai_compatible", "model": "m", "base_url": "ghp_" + BODY}
+    smoke_dict["rumours"] = [{"id": "r1", "claim": PASTED}]
+    path = tmp_path / "pasted.yaml"
+    path.write_text(yaml.safe_dump(smoke_dict, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ConfigError) as e:
+        load_config(path)
+    assert str(e.value) == pasted("models.net.base_url", "ghp_")
+    assert BODY not in str(e.value)
+
+
+@pytest.mark.parametrize("text, where", [
+    ("models:\n  x: {base_url: KEY\n", "line 3"),  # a flow mapping left open: yaml quotes the line
+    ("a: 1\nb: KEY: x\n", "line 2"),  # mapping values are not allowed here
+    ("a: !!int KEY\n", None),  # a value YAML cannot build: int() shows it
+    ("a: !KEY x\n", None),  # an unknown tag, the key in the tag
+], ids=["open-flow", "mapping-value", "int-tag", "tag"])
+def test_a_yaml_error_never_quotes_a_key(tmp_path, text, where):
+    path = tmp_path / "broken.yaml"
+    path.write_text(text.replace("KEY", PASTED), encoding="utf-8")
+    with pytest.raises(ConfigError) as e:
+        load_config(path)
+    message = str(e.value)
+    assert "FAKE" not in message and "looks like an API key (starts with 'sk-ant-')" in message, message
+    assert where is None or where in message, message
+    path.write_text(text.replace("KEY", "plain"), encoding="utf-8")  # without a key: as before
+    with pytest.raises(ConfigError) as e:
+        load_config(path)
+    assert "looks like an API key" not in str(e.value)
+
+
+def test_a_key_in_a_saved_config_is_refused_by_the_audit_reader_wherever_it_is(smoke_dict):
+    """The audit sends shock details (config text) to its model and writes them to report.md, so
+    a key anywhere in the saved config is refused, not only in the profile it builds."""
+    from llm_island.config import models_config
+
+    for where in ("rumour", "base_url", "persona"):
+        d = copy.deepcopy(smoke_dict)
+        path = _paste(d, where)
+        with pytest.raises(ConfigError) as e:
+            models_config(d, "config.resolved.yaml")
+        assert str(e.value) == pasted(path)
+    smoke_dict["models"]["unused"] = {"backend": "mock", PASTED: 1}  # a mapping key; never built
+    with pytest.raises(ConfigError) as e:
+        models_config(smoke_dict, "config.resolved.yaml")
+    assert str(e.value) == pasted_name("models.unused")
 
 
 @pytest.mark.parametrize("t", [-0.1, 2.5, 7, 1e9, 2.0000001])

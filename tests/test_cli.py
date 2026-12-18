@@ -2763,6 +2763,57 @@ def test_a_key_in_a_factor_is_never_shown(tmp_path, factor):
     assert not out.exists()
 
 
+PASTED = "sk-ant-FAKEFAKEFAKEFAKEFAKE0000"
+PASTED_ADVICE = "Put the key in an environment variable and name that variable in the profile's api_key_env"
+
+
+def _pasted_config(tmp_path, where: str) -> tuple[Path, str]:
+    """A config with PASTED at `where`, and the error `validate`, `run` and `personas` give."""
+    cfg = yaml.safe_load(_UNUSED_LOCAL_PROFILE)
+    said = "looks like an API key (starts with 'sk-ant-'); its value is not shown"
+    if where == "base_url":
+        cfg["models"]["local"]["base_url"], path = PASTED, "models.local.base_url"
+    elif where == "model":
+        cfg["models"]["local"]["model"], path = PASTED, "models.local.model"
+    elif where == "factor":
+        cfg["factors"], path = {"models.agents.model": [PASTED, "b"]}, "factors.models.agents.model[0]"
+    elif where == "rumour":
+        cfg["rumours"], path = [{"id": "r1", "claim": PASTED}], "rumours[0].claim"
+    else:  # a mapping key: a profile named with the key
+        cfg["models"][PASTED] = {"backend": "mock"}
+        path, said = "models", "has a key that looks like an API key (starts with 'sk-ant-'); it is not shown"
+    file = tmp_path / f"{where}.yaml"
+    file.write_text(yaml.safe_dump(cfg))
+    return file, f"error: {path} {said}. {PASTED_ADVICE}\n"
+
+
+@pytest.mark.parametrize("where", ["base_url", "model", "factor", "rumour", "mapping_key"])
+def test_a_key_pasted_anywhere_is_refused_by_every_command_and_never_shown(tmp_path, where):
+    path, error = _pasted_config(tmp_path, where)
+    out = tmp_path / "runs"
+    for args in (["validate", path], ["run", path, "--out", out], ["run", path, "--out", out, "--dry-run"],
+                 ["personas", path, "--out", out]):
+        r = _invoke(*args)
+        assert r.exit_code == 2, r.output
+        assert r.stdout == "" and r.stderr == error
+        assert "FAKE" not in r.stdout + r.stderr
+    assert not out.exists()  # so no config.resolved.yaml, run directory or log can hold it
+
+
+def test_audit_refuses_a_saved_config_holding_a_key_anywhere_and_never_shows_it(tmp_path):
+    run_dir = _mock_run(tmp_path)
+    resolved = run_dir / "config.resolved.yaml"
+    raw = yaml.safe_load(resolved.read_text())
+    raw["rumours"] = [{"id": "r1", "claim": PASTED}]  # a run made before the check
+    resolved.write_text(yaml.safe_dump(raw))
+    before = _snapshot(run_dir)
+    r = _invoke("audit", run_dir, "--sample-agents", "2")
+    assert r.exit_code == 2, r.output
+    assert r.stderr == (f"error: rumours[0].claim looks like an API key (starts with 'sk-ant-'); its value is not "
+                        f"shown. {PASTED_ADVICE}\n")
+    assert "FAKE" not in r.stdout + r.stderr and _snapshot(run_dir) == before
+
+
 @pytest.mark.parametrize("name, profile", [
     ("unused", {"backend": "openai_compatible", "model": "gemma", "base_url": "localhost:8000/v1"}),
     ("unused", {"backend": "mock", "api_key_env": SECRET}),
