@@ -1,6 +1,7 @@
 # Smallest real-model run: 4 ESA agents, 1 day, one seed, no shock. A check that a real provider,
 # its key and the model profiles work end to end before paying for a full experiment.
-# `run --dry-run` estimates about 300 calls; budget.max_llm_calls stops it at 400 whatever happens.
+# `run --dry-run` estimates about 300 calls. budget.max_llm_calls stops the run after at most 400
+# simulation calls; the 8 persona calls of the first run (none once personas/ holds them) are not counted.
 # Look at: the run's stderr notes (replies that could not be parsed, calls stopped at max_tokens),
 # parse_failures and cut_off_calls in summary.csv, then `llm-island audit` on the run directory.
 
