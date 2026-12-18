@@ -25,7 +25,8 @@ structure:
     - {name: "Island Clinic", size: 2}
     - {name: "Island Market Co-op", size: 2}
   groups:
-    - {name: "Community Garden Club", kind: club, size: 4, venue: park, meeting_days: [1], meeting_tick: 3}
+    # Day 1 is a Monday, weekday 0: the club meets then, ahead of the work slot at tick 3.
+    - {name: "Community Garden Club", kind: club, size: 4, venue: park, meeting_days: [0], meeting_tick: 3}
 resources:
   - {name: garden, scope: town, quantity: 40, regen_per_day: 8, capacity: 50}
 shocks: []
