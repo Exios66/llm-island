@@ -158,6 +158,9 @@ models:                          # named profiles
   # backend: anthropic | openai_compatible | mock | chaos (see Testing);  api_key_env optional
   # (api_key_env: VAR names the key's variable; unset or empty VAR is an error, see Quickstart; a
   # value that is no variable name, such as a pasted key, is a config error that does not show it)
+  # A string anywhere in a config (any field, a factor value, a mapping key) that looks like an API
+  # key (sk-ant-, sk-, AIza, hf_, ghp_ and other well-known prefixes, 20 or more characters) is a
+  # config error that names its path without showing it, and audit refuses a saved config holding one
   # model: required for anthropic and openai_compatible (a config error if left out, also by a
   # factor); mock and chaos ignore it
   # base_url: the server's URL for openai_compatible (usually ending in /v1); for anthropic, optional:
