@@ -317,3 +317,22 @@ def test_probe_gate_and_chaos_lines(tmp_path):
     assert (kind, tier, seed) == ("chaos", "fast", "0")
     assert {"validation", "violations", "modes", "runs"} <= set(json.loads(record))
     assert not (tmp_path / "chaos" / "fast_0").exists()  # its run removed
+
+
+def test_probe_failed_example_line_holds_no_work_path(tmp_path, monkeypatch):
+    """A failed example's line names its runs relative to the work directory, which differs
+    between the base's probe and the head's: the same failure must read the same in both."""
+    from llm_island.sim import runner
+
+    def fail(cfg, out):
+        return types.SimpleNamespace(failed=[(out / cfg.name / "default" / "seed_1", f"OSError: cannot write {out}/x")])
+
+    monkeypatch.setattr(runner, "run_experiment", fail)
+    lines = [probe.example(str(ROOT / "configs" / "smoke_mock.yaml"), str(work))[0]
+             for work in (tmp_path / "base", tmp_path / "head")]
+    assert lines[0] == lines[1] and str(tmp_path) not in lines[0]
+    assert lines[0].startswith("examples FAILED  smoke_mock.yaml: ") and "smoke_mock/default/seed_1" in lines[0]
+
+
+def test_probe_chaos_digests_every_log_of_a_run():
+    assert probe.RUN_LOGS == ("events", "measures", "tone", "resources", "llm_calls", "llm_calls_personas")

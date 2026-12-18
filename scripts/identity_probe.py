@@ -15,7 +15,8 @@ trees, so it uses only long-standing package entry points. One line per item, in
   only fields that differ between two runs of one tree.
 - `chaos <tier> <seed> <json>`: one generated chaos scenario (seeds 0..N-1 of each tier): its
   config validation, invariant violations, modes, checks, and for each run its run_end and the
-  digests of its events, measures, tone, resources and llm_calls (without latency).
+  digests of its RUN_LOGS (events, measures, tone, resources, llm_calls and llm_calls_personas,
+  the last two without latency).
 - `gate <tier> <seed> <outcome>`: config validation alone, for the first N seeds of each tier.
 
 Items run in a process pool (the examples first, as they are the longest), and print in order.
@@ -32,6 +33,9 @@ import shutil
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+
+# The logs of a chaos run that are digested (llm_calls* without latency).
+RUN_LOGS = ("events", "measures", "tone", "resources", "llm_calls", "llm_calls_personas")
 
 
 def _sha(data: bytes) -> str:
@@ -82,8 +86,10 @@ def example(cfg_path: str, work: str) -> list[str]:
     out = root / Path(cfg_path).stem
     shutil.rmtree(out, ignore_errors=True)
     runs = run_experiment(cfg, out)
-    if runs.failed:
-        return [f"examples FAILED  {Path(cfg_path).name}: {runs.failed}"]
+    if runs.failed:  # named relative to the work directory, which differs between the two probes
+        failed = [(Path(d).relative_to(root).as_posix(), str(err).replace(str(root), "<work>"))
+                  for d, err in runs.failed]  # fmt: skip
+        return [f"examples FAILED  {Path(cfg_path).name}: {failed}"]
     summarize_experiment(out / cfg.name, force=True)
     files = sorted(p for p in out.rglob("*") if p.is_file())
     lines = [f"examples {_digest(p)}  {p.relative_to(root).as_posix()}" for p in files]
@@ -121,8 +127,7 @@ def chaos(tier: str, seed: int, work: str) -> list[str]:
         end = run_end(r) or {}
         ends.append({"dir": r.relative_to(wd).as_posix(), "reason": end.get("reason"),
                      "ticks": end.get("ticks_completed"), "error": end.get("error"),
-                     **{name: _digest(r / f"{name}.jsonl")
-                        for name in ("events", "measures", "tone", "resources", "llm_calls")}})  # fmt: skip
+                     **{name: _digest(r / f"{name}.jsonl") for name in RUN_LOGS}})  # fmt: skip
     shutil.rmtree(wd, ignore_errors=True)
     record = {"expect": sc.expect, "validation": validation, "modes": res.modes_seen,
               "violations": sorted([v.invariant, v.detail] for v in res.violations),
