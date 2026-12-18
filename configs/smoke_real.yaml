@@ -1,0 +1,37 @@
+# Smallest real-model run: 4 ESA agents, 1 day, one seed, no shock. A check that a real provider,
+# its key and the model profiles work end to end before paying for a full experiment.
+# `run --dry-run` estimates about 300 calls; budget.max_llm_calls stops it at 400 whatever happens.
+# Look at: the run's stderr notes (replies that could not be parsed, calls stopped at max_tokens),
+# parse_failures and cut_off_calls in summary.csv, then `llm-island audit` on the run directory.
+
+name: smoke_real
+seeds: [1]
+days: 1
+models:
+  # Claude models think before they answer, and thinking counts toward max_tokens (see the
+  # config reference): 4000 leaves room for it.
+  agents: {backend: anthropic, model: claude-sonnet-5-5, max_tokens: 4000}
+  instruments: {backend: anthropic, model: claude-haiku-5-5, max_tokens: 4000}
+instrument_model: instruments
+population:
+  size: 4
+  persona_seed: 0
+  persona_cache: personas/smoke_real.json
+  mix:
+    - {fraction: 1.0, model: agents, logic: esa}
+structure:
+  households: {size_range: [1, 2]}
+  workplaces:
+    - {name: "Island Clinic", size: 2}
+    - {name: "Island Market Co-op", size: 2}
+  groups:
+    - {name: "Community Garden Club", kind: club, size: 4, venue: park, meeting_days: [1], meeting_tick: 3}
+resources:
+  - {name: garden, scope: town, quantity: 40, regen_per_day: 8, capacity: 50}
+shocks: []
+measurement:
+  individual: {swls: daily, esm_affect: daily}
+  group: {cohesion: daily}
+  attitude_probes:
+    - {id: trust, question: "How much do you trust the people of this town?", scale: [1, 7], schedule: daily}
+budget: {max_llm_calls: 400}

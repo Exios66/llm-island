@@ -60,6 +60,7 @@ With a real model (example: the job-loss manipulation, 20 agents, 12 days, three
 ```bash
 pip install -e '.[anthropic]'
 export ANTHROPIC_API_KEY=...
+llm-island run configs/smoke_real.yaml --out runs          # first: 4 agents, 1 day, at most 400 calls
 llm-island run configs/paper_job_loss.yaml --dry-run       # estimate LLM calls first
 llm-island run configs/paper_job_loss.yaml --seed 1 --condition logic=minimal   # one cheap run
 llm-island run configs/paper_job_loss.yaml                 # everything
@@ -104,6 +105,7 @@ An invalid config prints `error: <message naming the field>` on stderr and exits
 | File | Manipulation |
 |---|---|
 | `smoke_mock.yaml` | 6 agents, 2 days, mock model, one scarcity shock. Used by the tests. |
+| `smoke_real.yaml` | 4 agents, 1 day, real models, no shock, at most 400 calls: checks a provider, its key and the profiles before a full experiment. |
 | `baseline.yaml` | No shock; the reference for drift. |
 | `paper_job_loss.yaml` | Day 6: half the employed town laid off. Logic crossed [minimal, rational, esa]. |
 | `paper_mugging.yaml` | Day 6: half the town mugged. Logic crossed [minimal, rational, esa]. |
@@ -114,7 +116,7 @@ An invalid config prints `error: <message naming the field>` on stderr and exits
 | `betrayal.yaml` | Day 5: trusted planted member `a00` secretly takes up to 40 from the club fund (members may have spent it; `details.taken` and `ok` record what happened); two members find out. |
 | `mixed_models.yaml` | Half hosted model, half local model, scarcity shock, logic crossed. |
 
-Real-model configs use 20 agents, 10 or 12 days, agents on `claude-sonnet-5-5`, instruments on
+The other real-model configs use 20 agents, 10 or 12 days, agents on `claude-sonnet-5-5`, instruments on
 `claude-haiku-5-5`, seeds `[1, 2, 3]`. Each file starts with a comment on what is manipulated and which
 metrics to look at.
 
