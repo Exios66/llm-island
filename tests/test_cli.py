@@ -17,7 +17,7 @@ from llm_island.sim.runner import run_single, validate_run_config
 
 CONFIGS = Path(__file__).parent.parent / "configs"
 EXAMPLES = sorted(CONFIGS.glob("*.yaml"))
-EXPECTED = {"smoke_mock", "baseline", "paper_job_loss", "paper_mugging", "scarcity", "rumour",
+EXPECTED = {"smoke_mock", "smoke_real", "baseline", "paper_job_loss", "paper_mugging", "scarcity", "rumour",
             "exclusion", "leader_change", "betrayal", "mixed_models"}
 
 
