@@ -1,6 +1,13 @@
 import copy
 import functools
+import sys
 from pathlib import Path
+
+# Test this tree's package: with an editable install of another checkout (a second git worktree,
+# say), `import llm_island` would otherwise load that checkout's code. Before any test module imports it.
+SRC = str(Path(__file__).resolve().parents[1] / "src")
+if sys.path[:1] != [SRC]:
+    sys.path.insert(0, SRC)
 
 import pytest
 import yaml

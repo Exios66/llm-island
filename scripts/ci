@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The only CI entry point: run it the same way on a laptop, a git hook or any CI service.
 
-    scripts/ci fast [--base REF] [--browser | --browser-full]
+    scripts/ci fast [--base REF] [--browser | --browser-full] [--jobs N]
                                         unit tests + chaos fast tier; fails past FAST_BUDGET_S;
                                         the browser SMOKE subset only when viz paths changed since
                                         REF (or with --browser); --browser-full runs the whole file
@@ -11,12 +11,28 @@
                     [--scenario-timeout S]
                                         chaos deep tier from a random (printed) seed until
                                         the budget is spent, then the whole browser file (required)
+    scripts/ci full [--jobs N]          the whole suite, every browser test included, over every core
+                                        (no time budget; FULL_BUDGET_S only stops a hang): the one
+                                        command for a PR's test log, instead of a serial `pytest -q`
+    scripts/ci identity --base REF [--no-examples] [--fast N] [--deep N] [--gate N] [--no-cache]
+                                        are the outputs of the examples and of chaos scenarios
+                                        byte-identical between REF and the working tree? REF's (and a
+                                        clean tree's) digest is cached per tree in the git directory
     scripts/ci changed --base REF       prints yes/no: did code paths change since REF (exit 0)
     scripts/ci should-deep --since 7d   exit 0 only if src/, tests/chaos/, scripts/ci or the viz
                                         test paths (VIZ_PATHS) changed in the window (so a
                                         scheduled deep run on an idle repo does nothing)
 
-Standard library only; the repository is the parent of this script's directory.
+Standard library only; the repository is the parent of this script's directory. Every pytest
+and chaos process it starts imports the package from this repository's src/ (PYTHONPATH), never
+from another checkout an editable install points at.
+
+Processes (fast and full): one pytest process per core, at most FAST_MAX_JOBS = 4 (`--jobs N`
+sets the count). The budget below is defined, and its figures measured, for 2 cores
+(`taskset -c 0,1`, which gives 2 processes); on 4 cores `fast` took 25 s against 46 s with 2
+processes (2026-12-18), the same tests. With 3 or more processes `full` splits the browser file
+in two (BROWSER_SHARDS): the tests that use a module-scoped page fixture of the file, which build
+each page once, and the rest, which each launch their own browser.
 
 Browser tests (tests/test_viz_browser.py: Node + Playwright + headless Chromium)
 - deep always runs the whole file, after the chaos run (whatever its exit code), with
@@ -45,7 +61,7 @@ Browser tests (tests/test_viz_browser.py: Node + Playwright + headless Chromium)
 Fast tier budget (spec §7 and §10.7)
 - FAST_BUDGET_S = 60 s of wall-clock for all of `scripts/ci fast`, on a 2-core machine, with at
   least 25% headroom: the target is under 45 s.
-- The suite runs as n pytest processes (n = one per core, at most FAST_MAX_JOBS = 2), each
+- The suite runs as n pytest processes (n = one per core, at most FAST_MAX_JOBS = 4, or `--jobs`), each
   running `python -m pytest -q --durations=15` on whole test files, balanced by the measured
   FILE_SECONDS (so module fixtures are built once; the browser smoke subset weighs
   BROWSER_CONTENTION_S more; a cost the table counts in each file that pays it, SHARED_SECONDS,
@@ -194,6 +210,10 @@ Measured 2026-12-13 on a 4-core Linux box with Python 3.13; "2 cores" means pinn
 from __future__ import annotations
 
 import argparse
+import ast
+import hashlib
+import io
+import json
 import os
 import re
 import secrets
@@ -201,6 +221,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -208,7 +229,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FAST_BUDGET_S = 60
-FAST_MAX_JOBS = 2
+FAST_MAX_JOBS = 4  # processes for fast and full without --jobs: one per core, at most this many
+FULL_BUDGET_S = 900  # `full` has no time target: this only stops a hung process (the whole suite: ~65 s on 4 cores)
+# The browser file's tests that use one of its module-scoped page fixtures, as a share of the whole
+# file's seconds (BROWSER_FULL_SECONDS): 40.5 of 77.0 s (2026-12-18, the file alone, 4 cores, durations summed
+# per test); the rest launch a browser each. `full` splits the file into these two shards with 3+ processes.
+BROWSER_PAGES_SHARE = 0.5
+BROWSER_SHARD_MIN_JOBS = 3
 FAST_GRACE_S = 10  # after the budget: time for a stopped pytest to print its durations
 # Seconds per test file inside the fast tier, to balance the processes: re-measured as a whole on
 # 2026-12-15 for PR #71 (fast-tier headroom), on its final tree; before that on 2026-12-14 for Task H5 (before it for
@@ -354,6 +381,9 @@ DEEP_PATHS = ("src/", "tests/chaos/", "scripts/ci",
               *(p if p.endswith(".py") else p + "*" for p in VIZ_PATHS if p.startswith("tests/")))
 DEEP_SEED_RANGE = 100_000_000  # a deep run starts at a fresh random seed, printed with the command
 _DURATION_RE = re.compile(r"^(\d+\.\d+)s (call|setup|teardown)\s+(\S.*)$")
+_RESULT_WORDS = ("passed", "failed", "errors", "error", "skipped", "deselected", "xfailed", "xpassed", "warnings", "warning")
+_RESULT_RE = re.compile(r"\d+ (passed|failed|errors?|skipped)\b.* in [\d.]+s")
+_COUNT_RE = re.compile(r"(\d+) (" + "|".join(_RESULT_WORDS) + r")\b")
 _SINCE_RE = re.compile(r"(\d+)([hdw])")
 _SINCE_UNITS = {"h": "hours", "d": "days", "w": "weeks"}
 
@@ -363,6 +393,19 @@ def _cpus() -> int:
         return len(os.sched_getaffinity(0))
     except AttributeError:  # not on Linux
         return os.cpu_count() or 1
+
+
+def _jobs(requested: int | None) -> int:
+    """The pytest processes for fast and full: `--jobs` as given, else one per core, at most FAST_MAX_JOBS."""
+    return requested if requested else max(1, min(FAST_MAX_JOBS, _cpus()))
+
+
+def _env() -> dict[str, str]:
+    """The environment for the processes this script starts: output unbuffered, and this
+    repository's src/ first on PYTHONPATH, so they test this tree even where an editable install
+    points at another checkout (a second git worktree, say)."""
+    path = os.pathsep.join(filter(None, [str(ROOT / "src"), os.environ.get("PYTHONPATH")]))
+    return dict(os.environ, PYTHONUNBUFFERED="1", PYTHONPATH=path)
 
 
 def _git(*args: str) -> subprocess.CompletedProcess:
@@ -395,6 +438,9 @@ def _partition(files: list[str], jobs: int, full: bool = False) -> list[list[str
     def weight(f: str) -> float:
         if f == VIZ_BROWSER_FILE:
             return BROWSER_FULL_SECONDS if full else FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS) + BROWSER_CONTENTION_S
+        if f in BROWSER_SHARDS:  # `full` with 3+ processes: the browser file in two
+            share = BROWSER_PAGES_SHARE if f == BROWSER_SHARDS[0] else 1 - BROWSER_PAGES_SHARE
+            return BROWSER_FULL_SECONDS * share
         return FILE_SECONDS.get(f, DEFAULT_FILE_SECONDS)
 
     parts: list[list[str]] = [[] for _ in range(jobs)]
@@ -402,7 +448,8 @@ def _partition(files: list[str], jobs: int, full: bool = False) -> list[list[str
     heavy = [0] * jobs
 
     def weight_in(f: str, j: int) -> float:  # less what process j already pays
-        return weight(f) - sum(s for s, group in SHARED_SECONDS if f in group and group.intersection(parts[j]))
+        held = {_file_of(x) for x in parts[j]}
+        return weight(f) - sum(s for s, group in SHARED_SECONDS if _file_of(f) in group and group & held)
 
     for f in sorted(files, key=lambda f: (f not in PARALLEL_FILES, -weight(f), f)):
         k = min(range(jobs), key=lambda j: (heavy[j], load[j], j) if f in PARALLEL_FILES
@@ -411,6 +458,61 @@ def _partition(files: list[str], jobs: int, full: bool = False) -> list[list[str
         parts[k].append(f)
         heavy[k] += f in PARALLEL_FILES
     return [sorted(p) for p in parts if p]
+
+
+BROWSER_SHARDS = (f"{VIZ_BROWSER_FILE}::pages", f"{VIZ_BROWSER_FILE}::rest")
+
+
+def _file_of(item: str) -> str:
+    """The test file of a `_partition` item: a file, or one of BROWSER_SHARDS."""
+    return item.split("::", 1)[0]
+
+
+def _browser_page_tests(source: str) -> list[str]:
+    """The test functions of the browser file that use one of its module-scoped fixtures, directly
+    or through other fixtures the file defines, in file order (found with `ast`, nothing imported)."""
+    tree = ast.parse(source)
+    fixtures: dict[str, list[str]] = {}
+    module_scoped: set[str] = set()
+    tests: list[tuple[str, list[str]]] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        args = [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
+        decorators = [ast.unparse(d) for d in node.decorator_list]
+        if any("fixture" in d for d in decorators):
+            fixtures[node.name] = args
+            if any(re.search(r"scope\s*=\s*['\"](module|package|session)['\"]", d) for d in decorators):
+                module_scoped.add(node.name)
+        elif node.name.startswith("test"):
+            tests.append((node.name, args))
+
+    def uses_page(names: list[str], seen: set[str]) -> bool:
+        for name in names:
+            if name in seen:
+                continue
+            seen.add(name)
+            if name in module_scoped or uses_page(fixtures.get(name, []), seen):
+                return True
+        return False
+
+    return [name for name, args in tests if uses_page(args, set())]
+
+
+def _shard_args(part: list[str]) -> list[str]:
+    """The pytest arguments for one process's `_partition` items: files as they are; the pages
+    shard as the node ids of its tests; the rest shard as the browser file with those deselected
+    (so a test the `ast` scan misses still runs, in the rest); both shards together as the file."""
+    if not set(BROWSER_SHARDS) & set(part):
+        return list(part)
+    if set(BROWSER_SHARDS) <= set(part):
+        return sorted({_file_of(x) for x in part})
+    names = _browser_page_tests((ROOT / VIZ_BROWSER_FILE).read_text(encoding="utf-8"))
+    ids = [f"{VIZ_BROWSER_FILE}::{name}" for name in names]
+    out = [x for x in part if x not in BROWSER_SHARDS]
+    if BROWSER_SHARDS[0] in part:
+        return out + ids
+    return out + [VIZ_BROWSER_FILE] + [arg for i in ids for arg in ("--deselect", i)]
 
 
 def _slowest(outputs: list[str], k: int = SLOWEST_SHOWN) -> list[str]:
@@ -470,7 +572,7 @@ def run_processes(cmds: list[list[str]], budget_s: float, grace_s: float) -> dic
     and seconds, the wall-clock, and the 1-based numbers of the processes stopped at the deadline.
     """
     t0 = time.monotonic()
-    env = dict(os.environ, PYTHONUNBUFFERED="1")  # stream, so a hang shows where it stopped
+    env = _env()  # unbuffered, so a hang shows where it stopped; this tree's src/ first
     procs: list[subprocess.Popen] = []
     lines: list[list[str]] = [[] for _ in cmds]
     readers: list[threading.Thread] = []
@@ -545,24 +647,42 @@ def include_browser(base: str | None, force: bool | str) -> bool:
     return _browser_why(base, force) is not None
 
 
-def cmd_fast(args: argparse.Namespace) -> int:
-    jobs = max(1, min(FAST_MAX_JOBS, _cpus()))
-    base = [sys.executable, "-m", "pytest", "-q", f"--durations={SLOWEST_SHOWN}", "-p", "no:cacheprovider",
+def _pytest_base() -> list[str]:
+    return [sys.executable, "-m", "pytest", "-q", f"--durations={SLOWEST_SHOWN}", "-p", "no:cacheprovider",
             "-o", TMP_RETENTION]  # fmt: skip
-    full = args.browser_full
-    why = _browser_why(args.base, "full" if full else args.browser)
-    include = why is not None
-    if include:
-        base += [] if full else ["-m", SMOKE_SELECT]  # the smoke subset, unless --browser-full
-        print(f"browser tests: included, {'full file' if full else 'smoke subset'} ({why})")
-    else:
-        print("browser tests: skipped (no viz path changed; use --browser or --browser-full to force)")
-    if jobs > 1:
-        parts = _partition(fast_files(_test_files(), include), jobs, full=include and full)
-    else:  # [] = pytest's own testpaths
-        parts = [[]] if include else [[f"--ignore={VIZ_BROWSER_FILE}"]]
+
+
+def _totals(outputs: list[str], drop: tuple[str, ...] = ()) -> str:
+    """The processes' pytest result lines summed, e.g. `2536 passed, 7 skipped`, without the words in
+    `drop`; `` when none printed one."""
+    counts: dict[str, int] = {}
+    for out in outputs:
+        last = next((ln for ln in reversed(out.splitlines()) if _RESULT_RE.search(ln)), "")
+        for n, word in _COUNT_RE.findall(last.split(" in ")[0]):
+            counts[word] = counts.get(word, 0) + int(n)
+    return ", ".join(f"{counts[w]} {w}" for w in _RESULT_WORDS if w in counts and w not in drop)
+
+
+def _describe(part: list[str]) -> str:
+    """One process's pytest arguments for the log: its files, a browser shard as the file and its
+    test count (node ids) or the count it deselects."""
+    files = [a for a in part if not a.startswith("-") and "::" not in a]
+    picked = sum("::" in a for a in part if not a.startswith("-")) - sum(a == "--deselect" for a in part)
+    dropped = sum(a == "--deselect" for a in part)
+    shown = " ".join(a for a in part if a.startswith("--ignore")) or ""
+    out = f"{len(files)} test file(s): {' '.join(files)}" if files or picked else "all test file(s): testpaths"
+    if picked:
+        out += f" + {picked} test(s) of {VIZ_BROWSER_FILE} (its page-fixture shard)"
+    if dropped:
+        out += f" ({VIZ_BROWSER_FILE}: {dropped} test(s) deselected, run by the page-fixture shard)"
+    return f"{out} {shown}".rstrip()
+
+
+def _run_suite(label: str, base: list[str], parts: list[list[str]], budget_s: float, drop: tuple[str, ...] = ()) -> int:
+    """Run one pytest process per part (its arguments), within `budget_s`, and report as the fast
+    tier does: each process's result, the wall-clock, a failure or an overrun, and OK."""
     for i, part in enumerate(parts):
-        print(f"[{i + 1}] {len(part) or 'all'} test file(s): {' '.join(part) or 'testpaths'}")
+        print(f"[{i + 1}] {_describe(part)}")
     # A tmp root per process: in pytest's shared default root both processes clean up the same
     # old directories at exit and race (a PytestWarning from rm_rf). The roots are removed after
     # a run whose processes all passed, inside the timed window (the budget covers the cleanup,
@@ -571,7 +691,7 @@ def cmd_fast(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     try:
         cmds = [[*base, f"--basetemp={tmp / str(i + 1)}", *part] for i, part in enumerate(parts)]
-        res = run_processes(cmds, FAST_BUDGET_S, FAST_GRACE_S)
+        res = run_processes(cmds, budget_s, FAST_GRACE_S)
     except BaseException:
         print(f"tmp files kept in {tmp}", file=sys.stderr)
         raise
@@ -585,15 +705,18 @@ def cmd_fast(args: argparse.Namespace) -> int:
     for i in range(n):
         tail = next((ln for ln in reversed(res["outputs"][i].splitlines()) if ln.strip()), "(no output)")
         print(f"===== pytest process {i + 1} of {n}: exit {res['codes'][i]}, {res['seconds'][i]:.1f} s: {tail}")
-    print(f"===== fast tier: {wall:.1f} s wall-clock with {n} process(es); budget {FAST_BUDGET_S} s =====")
+    totals = _totals(res["outputs"], drop)
+    print(f"===== {label}: {wall:.1f} s wall-clock with {n} process(es); budget {budget_s:g} s =====")
+    if totals:
+        print(f"===== {label}: {totals} in all =====")
     ok = True
-    if res["stopped"] or wall > FAST_BUDGET_S:
+    if res["stopped"] or wall > budget_s:
         ok = False
         if res["stopped"]:
-            print(f"FAIL: over the budget of {FAST_BUDGET_S} s; stopped process(es) "
+            print(f"FAIL: over the budget of {budget_s:g} s; stopped process(es) "
                   f"{', '.join(map(str, res['stopped']))}. Slowest tests known:")  # fmt: skip
         else:
-            print(f"FAIL: the fast tier took {wall:.1f} s, over its budget of {FAST_BUDGET_S} s. Slowest:")
+            print(f"FAIL: the {label} took {wall:.1f} s, over its budget of {budget_s:g} s. Slowest:")
         slowest = _slowest(res["outputs"])
         print("\n".join(f"  {line}" for line in slowest) if slowest else "  (no durations were reported)")
     failed = [i + 1 for i in range(n) if res["codes"][i] != 0 and i + 1 not in res["stopped"]]
@@ -605,6 +728,40 @@ def cmd_fast(args: argparse.Namespace) -> int:
     if ok:
         print("OK")
     return 0 if ok else 1
+
+
+def cmd_fast(args: argparse.Namespace) -> int:
+    jobs = _jobs(args.jobs)
+    base = _pytest_base()
+    full = args.browser_full
+    why = _browser_why(args.base, "full" if full else args.browser)
+    include = why is not None
+    if include:
+        base += [] if full else ["-m", SMOKE_SELECT]  # the smoke subset, unless --browser-full
+        print(f"browser tests: included, {'full file' if full else 'smoke subset'} ({why})")
+    else:
+        print("browser tests: skipped (no viz path changed; use --browser or --browser-full to force)")
+    if jobs > 1:
+        parts = _partition(fast_files(_test_files(), include), jobs, full=include and full)
+    else:  # [] = pytest's own testpaths
+        parts = [[]] if include else [[f"--ignore={VIZ_BROWSER_FILE}"]]
+    return _run_suite("fast tier", base, parts, FAST_BUDGET_S)
+
+
+def cmd_full(args: argparse.Namespace) -> int:
+    """Every test, the whole browser file included, over `--jobs` processes (default one per core,
+    at most FAST_MAX_JOBS), with no budget but FULL_BUDGET_S against a hang. With 3 or more processes
+    the browser file runs as its two BROWSER_SHARDS."""
+    jobs = _jobs(args.jobs)
+    print(f"full suite: every test file, the whole browser file included, in {jobs} process(es)")
+    if jobs == 1:
+        return _run_suite("full suite", _pytest_base(), [[]], FULL_BUDGET_S)
+    files = _test_files()
+    if jobs >= BROWSER_SHARD_MIN_JOBS and VIZ_BROWSER_FILE in files:
+        files = [f for f in files if f != VIZ_BROWSER_FILE] + list(BROWSER_SHARDS)
+    parts = [_shard_args(part) for part in _partition(files, jobs, full=True)]
+    # The rest shard deselects the tests the pages shard runs: not a count of tests left out.
+    return _run_suite("full suite", _pytest_base(), parts, FULL_BUDGET_S, drop=("deselected",))
 
 
 # --- deep ---------------------------------------------------------------------------------
@@ -622,7 +779,7 @@ def cmd_deep(args: argparse.Namespace) -> int:
            "--seed", str(seed), "--out", str(Path(args.out).resolve())]  # fmt: skip
     print(f"$ llm-island chaos run --tier deep --budget-minutes {args.budget_minutes:g} "
           f"--workers {workers} {''.join(f'{a} ' for a in limit)}--seed {seed} --out {args.out}", flush=True)  # fmt: skip
-    code = subprocess.run(cmd, cwd=ROOT, check=False).returncode
+    code = subprocess.run(cmd, cwd=ROOT, env=_env(), check=False).returncode
     failures = sorted(Path(args.out).resolve().joinpath("failures").glob("*.json"))
     if failures:
         print(f"{len(failures)} failure file(s) in {shown}. Fix the bugs, then run:")
@@ -633,10 +790,180 @@ def cmd_deep(args: argparse.Namespace) -> int:
     # turns a missing Node, Playwright or Chromium into a failure.
     print(f"$ VIZ_REQUIRE_BROWSER=1 python -m pytest -q {VIZ_BROWSER_FILE}", flush=True)
     browser = subprocess.run([sys.executable, "-m", "pytest", "-q", VIZ_BROWSER_FILE], cwd=ROOT,
-                             env={**os.environ, "VIZ_REQUIRE_BROWSER": "1"}, check=False).returncode  # fmt: skip
+                             env={**_env(), "VIZ_REQUIRE_BROWSER": "1"}, check=False).returncode  # fmt: skip
     if browser:
         print(f"FAIL: the browser tests failed (exit {browser})")
     return chaos if chaos else (1 if browser else 0)
+
+
+# --- identity -----------------------------------------------------------------------------
+
+IDENTITY_PROBE = "scripts/identity_probe.py"
+IDENTITY_PATHS = ("src", "configs")  # what the outputs depend on, besides the probe and the libraries
+IDENTITY_CACHE = "llm-island-identity"  # under the git common directory, shared by every worktree
+IDENTITY_SHOWN = 10  # differing items printed per section
+# The libraries whose versions key the cache: a new numpy or pandas may change an output.
+_LIBS = ("numpy", "pandas", "networkx", "scipy", "pydantic", "yaml")
+
+
+def _probe_options(args: argparse.Namespace) -> list[str]:
+    return [*([] if args.examples else ["--no-examples"]), "--fast", str(args.fast), "--deep", str(args.deep),
+            "--gate", str(args.gate)]  # fmt: skip
+
+
+def _libraries() -> str:
+    """Python's and the libraries' versions, as the interpreter the probe runs with reports them."""
+    code = ("import importlib, sys; print(sys.version.split()[0], *(getattr(importlib.import_module(m), "
+            "'__version__', '?') for m in sys.argv[1:]))")
+    r = subprocess.run([sys.executable, "-c", code, *_LIBS], capture_output=True, text=True, check=False)
+    return r.stdout.strip() if r.returncode == 0 else f"unknown ({r.stderr.strip()[-200:]})"
+
+
+def _tree_ids(rev: str) -> list[str] | None:
+    """The git tree ids of IDENTITY_PATHS at `rev`, or None when one is missing there."""
+    ids = []
+    for path in IDENTITY_PATHS:
+        r = _git("rev-parse", "--verify", "--quiet", f"{rev}:{path}")
+        if r.returncode != 0:
+            return None
+        ids.append(r.stdout.strip())
+    return ids
+
+
+def _identity_key(tree_ids: list[str], options: list[str], libraries: str) -> str:
+    probe = hashlib.sha256((ROOT / IDENTITY_PROBE).read_bytes()).hexdigest()
+    return hashlib.sha256(json.dumps([tree_ids, probe, options, libraries]).encode()).hexdigest()[:32]
+
+
+def _cache_dir() -> Path | None:
+    r = _git("rev-parse", "--git-common-dir")
+    return (ROOT / r.stdout.strip()).resolve() / IDENTITY_CACHE if r.returncode == 0 else None
+
+
+def _probe(tree: Path, options: list[str], work: Path) -> tuple[list[str] | None, str]:
+    """Run the probe (this tree's file) on `tree`'s package and configs, from the empty `work`;
+    its lines, or None and why."""
+    env = dict(os.environ, PYTHONPATH=str(tree / "src"), PYTHONDONTWRITEBYTECODE="1")
+    cmd = [sys.executable, str(ROOT / IDENTITY_PROBE), "--repo", str(tree), "--work", str(work), *options]
+    r = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        return None, f"the probe failed (exit {r.returncode}):\n{r.stderr.strip()[-3000:]}"
+    return r.stdout.splitlines(), ""
+
+
+def _extract(rev: str, dest: Path) -> str | None:
+    """Write IDENTITY_PATHS at `rev` under `dest` (git archive); an error message, or None."""
+    r = subprocess.run(["git", "archive", "--format=tar", rev, *IDENTITY_PATHS], cwd=ROOT, capture_output=True,
+                       check=False)  # fmt: skip
+    if r.returncode != 0:
+        return r.stderr.decode(errors="replace").strip()
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tar:
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(dest, filter="data")
+        else:  # Python before 3.11.4: git's own archive of this repository
+            tar.extractall(dest)
+    return None
+
+
+def _digest_of(side: str, rev: str | None, key: str | None, options: list[str], work: Path,
+               cache: Path | None, use_cache: bool) -> list[str] | None:  # fmt: skip
+    """The probe's lines for `rev` (None: the working tree), from the cache when `key` is there."""
+    name = rev or "the working tree"
+    file = cache / f"{key}.txt" if cache and key else None
+    if use_cache and file and file.is_file():
+        print(f"{side}: {name}: cached digest ({file.name})")
+        return file.read_text(encoding="utf-8").splitlines()
+    t0 = time.monotonic()
+    if rev is None:
+        tree = ROOT
+    else:
+        tree = work / f"{side}-tree"
+        error = _extract(rev, tree)
+        if error:
+            print(f"error: cannot read {rev}: {error}", file=sys.stderr)
+            return None
+    run = work / f"{side}-run"
+    run.mkdir()
+    print(f"{side}: {name}: probing ...", flush=True)
+    lines, why = _probe(tree, options, run)
+    if lines is None:
+        print(f"error: {side} ({name}): {why}", file=sys.stderr)
+        return None
+    print(f"{side}: {name}: {len(lines)} items in {time.monotonic() - t0:.1f} s")
+    if file:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        partial = file.with_suffix(f".{os.getpid()}.part")
+        partial.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+        partial.replace(file)
+    return lines
+
+
+def _item_key(line: str) -> tuple[str, str]:
+    """(section, item) of a probe line: `examples` and the file's path, or `chaos fast` and the seed."""
+    kind, rest = line.split(" ", 1)
+    if kind == "examples":
+        return kind, rest.split("  ", 1)[-1]
+    tier, seed, _ = rest.split(" ", 2)
+    return f"{kind} {tier}", seed
+
+
+def identity_report(base: list[str], head: list[str]) -> tuple[bool, list[str]]:
+    """Compare two probe outputs item by item: whether they are identical, and the report lines
+    (per section `identical, <n> items` or `<k> of <n> items differ`, then up to IDENTITY_SHOWN
+    differing items with both lines, cut to 300 characters)."""
+    a = {_item_key(x): x for x in base}
+    b = {_item_key(x): x for x in head}
+    sections = sorted({k[0] for k in (*a, *b)}, key=lambda s: (s.split()[0] != "examples", s))
+    out, same = [], True
+    for section in sections:
+        keys = sorted({k for k in (*a, *b) if k[0] == section}, key=lambda k: (len(k[1]), k[1]))
+        differ = [k for k in keys if a.get(k) != b.get(k)]
+        if not differ:
+            out.append(f"{section}: identical, {len(keys)} items")
+            continue
+        same = False
+        out.append(f"{section}: {len(differ)} of {len(keys)} items differ")
+        for k in differ[:IDENTITY_SHOWN]:
+            out.append(f"  - base: {(a.get(k) or '(missing)')[:300]}")
+            out.append(f"  + head: {(b.get(k) or '(missing)')[:300]}")
+        if len(differ) > IDENTITY_SHOWN:
+            out.append(f"  ... and {len(differ) - IDENTITY_SHOWN} more")
+    return same, out
+
+
+def cmd_identity(args: argparse.Namespace) -> int:
+    r = _git("rev-parse", "--verify", "--quiet", f"{args.base}^{{commit}}")
+    if r.returncode != 0:
+        print(f"error: --base {args.base!r} is not a commit", file=sys.stderr)
+        return 2
+    base_rev = r.stdout.strip()
+    options = _probe_options(args)
+    libraries = _libraries()
+    cache = None if args.no_cache else _cache_dir()
+    base_ids = _tree_ids(base_rev)
+    if base_ids is None:
+        print(f"error: {args.base} has no {' or '.join(IDENTITY_PATHS)}", file=sys.stderr)
+        return 2
+    # The working tree is cached as HEAD's trees when it has no change under IDENTITY_PATHS (untracked files included).
+    dirty = _git("status", "--porcelain", "--untracked-files=all", "--", *IDENTITY_PATHS)
+    head_ids = _tree_ids("HEAD") if dirty.returncode == 0 and not dirty.stdout.strip() else None
+    print(f"identity: {args.base} ({base_rev[:12]}) against the working tree; probe {' '.join(options)}")
+    work = Path(tempfile.mkdtemp(prefix="llm-island-identity-"))
+    try:
+        base = _digest_of("base", args.base, _identity_key(base_ids, options, libraries), options, work, cache,
+                          not args.no_cache)  # fmt: skip
+        if base is None:
+            return 2
+        head_key = _identity_key(head_ids, options, libraries) if head_ids else None
+        head = _digest_of("head", None, head_key, options, work, cache, not args.no_cache)
+        if head is None:
+            return 2
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    same, report = identity_report(base, head)
+    print("\n".join(report))
+    print("OK: the outputs are byte-identical" if same else "DIFFERENT: the outputs differ (see above)")
+    return 0 if same else 1
 
 
 # --- changed / should-deep ----------------------------------------------------------------
@@ -713,11 +1040,28 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--out", default="chaos-out")
     d.add_argument("--seed", type=int, default=None,
                    help="first scenario seed (default: a random one, printed; give it to repeat a run)")
+    f.add_argument("--jobs", type=int, default=None,
+                   help=f"pytest processes (default: one per core, at most {FAST_MAX_JOBS})")
+    u = sub.add_parser("full", help="every test, the whole browser file included, over every core; no time budget")
+    u.add_argument("--jobs", type=int, default=None,
+                   help=f"pytest processes (default: one per core, at most {FAST_MAX_JOBS})")
+    i = sub.add_parser("identity", help="are the examples' and chaos scenarios' outputs byte-identical to REF's?")
+    i.add_argument("--base", required=True, help="git ref to compare the working tree with, e.g. origin/staging")
+    i.add_argument("--no-examples", dest="examples", action="store_false",
+                   help="skip the example configs (run on the mock backend, then analyzed)")
+    i.add_argument("--fast", type=int, default=1000, help="chaos fast-tier seeds 0..N-1 (default 1000)")
+    i.add_argument("--deep", type=int, default=500, help="chaos deep-tier seeds 0..N-1 (default 500)")
+    i.add_argument("--gate", type=int, default=1500, help="config validation only, seeds 0..N-1 per tier (default 1500)")
+    i.add_argument("--no-cache", action="store_true", help="probe both trees, and store nothing")
     c = sub.add_parser("changed", help="print yes/no: did src/ tests/ configs/ scripts/ pyproject.toml change")
     c.add_argument("--base", required=True, help="git ref to compare the working tree with")
     s = sub.add_parser("should-deep", help="exit 0 only if src/, tests/chaos/, scripts/ci or viz tests changed recently")
     s.add_argument("--since", default="7d", help="window, e.g. 7d, 36h, 2w")
     args = p.parse_args(argv)
+    if getattr(args, "jobs", None) is not None and args.jobs < 1:
+        p.error("--jobs must be a positive integer")
+    if args.command == "identity" and min(args.fast, args.deep, args.gate) < 0:
+        p.error("--fast, --deep and --gate must be >= 0")
     if args.command == "deep":
         # NaN fails every comparison, and inf or 1e300 passes "> 0", so each float has a range;
         # --workers is compared as the number it is ("01" is 1), not as typed.
@@ -733,7 +1077,8 @@ def main(argv: list[str] | None = None) -> int:
             p.error(f"--scenario-timeout must be > 0 and at most {MAX_SCENARIO_TIMEOUT_S:g} (one day): {TIMEOUT_CAP_WHY}")
         if args.scenario_timeout is not None and args.workers == 1:
             p.error("--scenario-timeout needs --workers auto or 2 or more (with 1, scenarios run in-process)")
-    handler = {"fast": cmd_fast, "deep": cmd_deep, "changed": cmd_changed, "should-deep": cmd_should_deep}
+    handler = {"fast": cmd_fast, "full": cmd_full, "identity": cmd_identity, "deep": cmd_deep,
+               "changed": cmd_changed, "should-deep": cmd_should_deep}  # fmt: skip
     return handler[args.command](args)
 
 
